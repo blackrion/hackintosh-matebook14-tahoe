@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Local pre-push safety gate for public repo:
+# 1. Runs repo invariant + public privacy checks before anything leaves this machine.
+# 2. Blocks commits authored with a local hostname email (*.local).
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+
+echo "[pre-push] Running check_invariants.py repo (includes public privacy gate)..."
+python3 macos/check_invariants.py repo .
+
+BAD_EMAILS="$(git log -n 10 --format='%h %an <%ae>' | grep -i '\.local>' || true)"
+if [ -n "$BAD_EMAILS" ]; then
+  echo "ABORT [pre-push]: Commit authored with local hostname email:" >&2
+  echo "$BAD_EMAILS" >&2
+  echo "Fix with: git config user.email blackrion@users.noreply.github.com && git commit --amend --reset-author" >&2
+  exit 1
+fi
+echo "[pre-push] OK"

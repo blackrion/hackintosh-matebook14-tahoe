@@ -116,9 +116,25 @@ HOME_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])/" + "User" + r"s/[A-Za-z0-9._-]+")
 DANGER_DISK0S1_RE = re.compile(r"\bdisk0s1\b")
 DANGER_SPINDUMP_RE = re.compile(r"\bspindump\b")
 
+PUBLIC_ZERO_SMBIOS = {
+    "MLB": "00000000000000000",
+    "SystemSerialNumber": "000000000000",
+    "SystemUUID": "00000000-0000-0000-0000-000000000000",
+    "ROM": b"\x00" * 6,
+}
+SECRET_TOKEN_RES = (
+    ("GitHub token", re.compile(r"\b(?:" + "gh" + r"[po]_[A-Za-z0-9]{20,}|" + "github_" + r"pat_[A-Za-z0-9_]{20,})")),
+    ("AWS access key", re.compile(r"\b" + "AK" + r"IA[0-9A-Z]{16}\b")),
+    ("private key header", re.compile(r"-----BEG" + r"IN [A-Z ]*PRIVATE KEY-----")),
+    ("private Notion link", re.compile(r"https?://(?:www\.|app\.)?not" + r"ion\.(?:so|com)/", re.I)),
+)
+REAL_MAC_RE = re.compile(r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:])")
+BENIGN_MACS = frozenset({"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"})
+
 LF_EXTS = {".sh", ".py", ".md", ".dsl", ".patch", ".yml", ".yaml"}
-PATH_EXTS = {".sh", ".py", ".yml", ".yaml"}
+PATH_EXTS = {".sh", ".py", ".md", ".yml", ".yaml"}
 DANGER_EXTS = {".sh", ".py", ".yml", ".yaml"}
+PRIVACY_EXTS = {".sh", ".py", ".md", ".dsl", ".patch", ".yml", ".yaml", ".json", ".txt", ".plist"}
 VER_RE = re.compile(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?")
 C_COMMENT_RE = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
 
@@ -545,6 +561,23 @@ def check_agents_doc(doc_path: pathlib.Path) -> tuple[list[str], str]:
     return errors, f"{len(text.encode('utf-8'))} B"
 
 
+def check_public_privacy(plist_path: pathlib.Path) -> tuple[list[str], str]:
+    """Ensure the public template config.plist never carries live SMBIOS serials or ROM."""
+    errors: list[str] = []
+    if not plist_path.is_file():
+        return [f"Missing template plist: {plist_path}"], ""
+    try:
+        cfg = plistlib.loads(plist_path.read_bytes())
+    except Exception as exc:
+        return [f"Invalid plist {plist_path}: {exc}"], ""
+    gen = cfg.get("PlatformInfo", {}).get("Generic", {})
+    for field, zero_val in PUBLIC_ZERO_SMBIOS.items():
+        got = gen.get(field)
+        if got != zero_val:
+            errors.append(f"{plist_path.name}: PlatformInfo.Generic.{field} must be zeroed in public repo (got non-zero value)")
+    return errors, "SMBIOS zeroed"
+
+
 def check_repo(repo_root: pathlib.Path, max_kexts: int = 26) -> tuple[list[str], str]:
     errors: list[str] = []
     plist_errs, _ = check_plist(
@@ -553,6 +586,9 @@ def check_repo(repo_root: pathlib.Path, max_kexts: int = 26) -> tuple[list[str],
         max_kexts=max_kexts,
     )
     errors.extend(f"efi_reference: {e}" for e in plist_errs)
+
+    priv_errs, _ = check_public_privacy(repo_root / "efi_reference/OC/config.plist")
+    errors.extend(f"public-privacy: {e}" for e in priv_errs)
 
     allow_errs, _ = check_nvmtl_allow(repo_root / "macos/nvmtl-allow.txt")
     errors.extend(allow_errs)
@@ -583,7 +619,7 @@ def check_repo(repo_root: pathlib.Path, max_kexts: int = 26) -> tuple[list[str],
         if suf == ".patch":
             _check_patch_hacks(p, errors)
             _check_patch_hunks(p, errors)
-        if suf not in (LF_EXTS | PATH_EXTS | DANGER_EXTS):
+        if suf not in (LF_EXTS | PATH_EXTS | DANGER_EXTS | PRIVACY_EXTS):
             continue
         raw = p.read_bytes()
         if b"\x00" in raw:
@@ -594,6 +630,14 @@ def check_repo(repo_root: pathlib.Path, max_kexts: int = 26) -> tuple[list[str],
             if b"\r" in raw:
                 errors.append(f"CR byte in {rel}")
         text = raw.decode("utf-8", errors="replace")
+        if suf in PRIVACY_EXTS:
+            for ln, line in enumerate(text.splitlines(), 1):
+                for label, rx in SECRET_TOKEN_RES:
+                    if rx.search(line):
+                        errors.append(f"{rel}:{ln}: public-privacy forbidden {label}")
+                for m in REAL_MAC_RE.finditer(line):
+                    if m.group(0).lower() not in BENIGN_MACS:
+                        errors.append(f"{rel}:{ln}: public-privacy possible hardware MAC ({m.group(0)})")
         if suf in PATH_EXTS:
             for ln, line in enumerate(text.splitlines(), 1):
                 m = HOME_PATH_RE.search(line)

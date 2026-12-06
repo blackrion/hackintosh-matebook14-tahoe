@@ -247,7 +247,42 @@ def main() -> int:
         no_redline.write_text("# AGENTS.md\n\n" + "hardware notes. " * 200, encoding="utf-8")
         _expect_fail(ci.check_agents_doc(no_redline)[0], "anchor", "AGENTS.md missing red-line anchors")
 
-    print("PASS: check_invariants.py positive + negative regression tests (15 groups)")
+        # 16. Public-repo privacy gate: non-zero SMBIOS, tokens, private keys, Notion links, real MACs rejected
+        assert not ci.check_public_privacy(REPO / "efi_reference/OC/config.plist")[0]
+        for field, bad_val in (
+            ("MLB", "C02FAKE0000000001"),
+            ("SystemSerialNumber", "C02FAKESER01"),
+            ("SystemUUID", "11111111-2222-3333-4444-555555555555"),
+            ("ROM", b"\x12\x34\x56\x78\x9a\xbc"),
+        ):
+            c = copy.deepcopy(base_cfg)
+            c["PlatformInfo"]["Generic"][field] = bad_val
+            _expect_fail(ci.check_public_privacy(_write_plist(tmp / f"smbios-{field}.plist", c))[0], field, f"non-zero {field}")
+
+        leak_repo = tmp / "leak_repo"
+        (leak_repo / "efi_reference/OC/ACPI").mkdir(parents=True)
+        shutil.copy(REPO / "efi_reference/OC/config.plist", leak_repo / "efi_reference/OC/config.plist")
+        for f in (REPO / "efi_reference/OC/ACPI").glob("*.aml"):
+            shutil.copy(f, leak_repo / "efi_reference/OC/ACPI" / f.name)
+        (leak_repo / "macos").mkdir()
+        shutil.copy(REPO / "macos/nvmtl-allow.txt", leak_repo / "macos/nvmtl-allow.txt")
+        shutil.copy(REPO / "AGENTS.md", leak_repo / "AGENTS.md")
+        (leak_repo / "ci_wifi_repo/patches").mkdir(parents=True)
+        shutil.copy(REPO / "ci_wifi_repo/patches/tahoe-ax201.patch", leak_repo / "ci_wifi_repo/patches/tahoe-ax201.patch")
+        (leak_repo / "notes.md").write_text(
+            "tok=" + "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2\n"
+            + "-----BEG" + "IN OPENSSH PRIVATE KEY-----\n"
+            + "https://app.not" + "ion.com/p/deadbeef\n"
+            + "mac=" + "aa:bb:cc" + ":dd:ee:01\n",
+            encoding="utf-8",
+        )
+        lk_errs, _ = ci.check_repo(leak_repo)
+        _expect_fail(lk_errs, "GitHub token", "leaked GitHub token")
+        _expect_fail(lk_errs, "private key header", "leaked private key")
+        _expect_fail(lk_errs, "private Notion link", "leaked Notion link")
+        _expect_fail(lk_errs, "hardware MAC", "leaked MAC address")
+
+    print("PASS: check_invariants.py positive + negative regression tests (16 groups)")
     return 0
 
 
