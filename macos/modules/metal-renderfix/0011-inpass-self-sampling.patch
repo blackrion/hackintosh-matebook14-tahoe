@@ -1,0 +1,138 @@
+Subject: [PATCH] plugin: Intel GENERAL-layout in-pass self-sampling to eliminate WindowServer snap copies and pass splits
+
+When NVMTL framebuffer fetch is active (VK_IMAGE_LAYOUT_GENERAL colour attachments +
+subpass self-dependency, enabled via NVMTL_FBFETCH_WS=1 on Intel Xe-LPG with noccs):
+1. Broaden the subpass self-dependency (deps[2] and deps2[2]) to dependencyFlags=0 and
+   SHADER_READ|INPUT_ATTACHMENT_READ so cross-tile textureBarrier reads (e.g. p.x-256)
+   are 100% Vulkan-spec-valid inside a single render pass;
+2. Add nvmtl_vk_cmd_self_barrier() emitting a scoped COLOR_ATTACHMENT_OUTPUT ->
+   FRAGMENT_SHADER in-pass memory barrier (setting self_tex=2 to avoid double-barriering
+   the next draw);
+3. On Intel (0x8086) when fbfetch is on, sample the active colour attachment directly
+   in-pass instead of copying full-screen snapshots at pass start (passcopy) and
+   splitting the render pass on every textureBarrier (endRenderPass + copy + beginRenderPass);
+4. Provide instant runtime kill-switch /Library/GPUBundles/noinpassself (re-checked every
+   1s) and env NVMTL_NO_INPASS_SELF=1 to revert cleanly to the snapshot path.
+---
+
+--- a/plugin/NVMTLObjects.m	2026-12-06 14:27:40
++++ b/plugin/NVMTLObjects.m	2026-12-06 14:27:41
+@@ -3304,7 +3304,8 @@
+     // the pass samples its own target: read the copy taken before the pass (nvmtl_self_snap), else put a barrier before
+     // its draws (nvmtl_self_tex_barrier); xe-live bit 256 turns both off
+     if (_target && (nt->_parent ?: nt) == (_target->_parent ?: _target) && !(nvmtl_xe_live_mask_r(1) & 256)) {
+-        if (_snap && !nt->_parent) nt = _snap;
++        if (nvmtl_vk_inpass_self_on()) { _cb->_c.self_tex = 1; }   // <inpass0011>
++        else if (_snap && !nt->_parent) nt = _snap;
+         else { _cb->_c.self_tex = 1; nvmtl_self_snap(_target->_parent ?: _target, YES); }
+     }
+     { NVMTLTexture *rt = nt->_parent ? nt->_parent : nt; nvtrace("FTEX[%lu] %ux%u surf %u view %d", (unsigned long)i, [nt nvi]->w, [nt nvi]->h,
+@@ -3728,7 +3729,7 @@
+         || _passDepth || _pass.ds || _passSamples > 1 || _resolve || _visBuf || _visActive
+         || _target->_parent || _target->_viewParent || _target->_baseLevel || _target->_baseSlice
+         || _pass.col_level[0] || _pass.col_layer[0] || _cb->_c.self_tex || (nvmtl_xe_live_mask_r(1) & 8192)) {
+-        nvmtl_vk_cmd_barrier(&_cb->_c); return;
++        nvmtl_vk_cmd_self_barrier(&_cb->_c); return;   // <inpass0011>
+     }
+     NVMTLTexture *root = _target->_parent ?: _target;
+     if ([root nvi]->samples > 1 || [root nvi]->layers > 1 || [root nvi]->mips > 1 || [root nvi]->fmt != [_snap nvi]->fmt
+@@ -5264,7 +5265,7 @@
+     if (e->_target) nvmtl_surface_cpu_dump(e->_target->_parent ?: e->_target);   // the final display surface is never sampled
+     if (e->_target && d.colorAttachments[0].loadAction == MTLLoadActionLoad) {
+         NVMTLTexture *r = e->_target->_parent ?: e->_target, *snap = nvmtl_self_snap(r, NO);
+-        if (snap && !(nvmtl_xe_live_mask_r(1) & 256) && !nvmtl_vk_cmd_copy_image(&_c, [r nvi], 0, 0, [snap nvi], 0, 0, [r nvi]->w, [r nvi]->h)) {
++        if (snap && !nvmtl_vk_inpass_self_on() && !(nvmtl_xe_live_mask_r(1) & 256) && !nvmtl_vk_cmd_copy_image(&_c, [r nvi], 0, 0, [snap nvi], 0, 0, [r nvi]->w, [r nvi]->h)) {
+             e->_snap = snap; if (!_resources) _resources = [NVMTLResSet new]; [_resources addObject:snap];
+             { extern uint64_t nvmtl_fl[12]; __atomic_fetch_add(&nvmtl_fl[9], 1, __ATOMIC_RELAXED); } }   // <framelog>
+     }
+--- a/plugin/nvmtl_vk.c	2026-12-06 14:27:40
++++ b/plugin/nvmtl_vk.c	2026-12-06 14:27:41
+@@ -3669,11 +3669,35 @@
+                           VK_DEPENDENCY_BY_REGION_BIT, 1, &mb, 0, NULL, 0, NULL);
+ }
+ // <wtl>
++// <inpass0011>
++int nvmtl_vk_inpass_self_on(void)
++{
++    if (g_vendor != 0x8086 || !nvmtl_fbfetch_on()) return 0;
++    static int env_off = -1;
++    if (env_off < 0) {
++        const char *e = getenv("NVMTL_NO_INPASS_SELF");
++        env_off = (e && e[0] == '1') ? 1 : 0;
++    }
++    if (env_off) return 0;
++    static _Atomic uint64_t chk;
++    static _Atomic int on = 1;
++    static _Atomic int told;
++    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), last = atomic_load(&chk);
++    if ((!last || now - last > 1000000000ull) && atomic_compare_exchange_strong(&chk, &(uint64_t){last}, now))
++        atomic_store(&on, access("/Library/GPUBundles/noinpassself", F_OK) != 0);
++    const int active = atomic_load(&on);
++    if (active && !atomic_exchange(&told, 1))
++        nvlog("vk: in-pass GENERAL self-sampling ON (kill-switch: /Library/GPUBundles/noinpassself or NVMTL_NO_INPASS_SELF=1)");
++    return active;
++}
++// </inpass0011>
+ static void nvmtl_self_tex_barrier(nvk_cmdbuf *c)
+ {
+     // A draw that samples its own pass's attachment must see the earlier draws: Intel's render cache is not coherent
+     // with the sampler, so without this WindowServer's software cursor read stale display pixels (a square trail).
+     if (!c->self_tex || !c->in_rp || !nvmtl_fbfetch_on()) return;
++    if (c->self_tex == 2) { c->self_tex = 1; return; }   // <inpass0011> explicit self_barrier already emitted before this draw
++    if (!c->dr_state) return;   // <inpass0011> nothing drawn in this pass yet; external subpass dep covers prior passes
+     VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT };
+     pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                           VK_DEPENDENCY_BY_REGION_BIT, 1, &mb, 0, NULL, 0, NULL);
+@@ -4151,7 +4175,7 @@
+         { 0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+           VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0 },
+         { 0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+-          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT } };
++          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT, 0 } };
+     VkRenderPassCreateInfo rpci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, NULL, 0, n, atts, 1, &sp, fetch ? 3u : 2u, deps };
+     return pvkCreateRenderPass(g_dev, &rpci, NULL, out);
+ }
+@@ -5714,7 +5738,7 @@
+         { VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2, NULL, 0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+           VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0, 0 },
+         { VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2, NULL, 0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+-          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT, 0 } };
++          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT, 0, 0 } };
+     VkRenderPassCreateInfo2 rci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2, NULL, 0, n, atts, 1, &sp, fetch ? 3u : 2u, deps2, 0, NULL };
+     return pvkCreateRenderPass2(g_dev, &rci, NULL, out);
+ }
+@@ -7687,6 +7711,22 @@
+     pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                           0, 1, &mb, 0, NULL, 0, NULL);
+ }
++// <inpass0011-bar>
++void nvmtl_vk_cmd_self_barrier(nvk_cmdbuf *c)
++{
++    if (c && c->in_rp && nvmtl_fbfetch_on()) {
++        VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
++            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
++            VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT };
++        pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
++                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
++                              0, 1, &mb, 0, NULL, 0, NULL);
++        if (c->self_tex) c->self_tex = 2;
++        return;
++    }
++    nvmtl_vk_cmd_barrier(c);
++}
++// </inpass0011-bar>
+ void nvmtl_vk_cmd_barrier_c2c(nvk_cmdbuf *c)
+ {
+     VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+--- a/plugin/nvmtl_vk.h	2026-12-06 14:27:40
++++ b/plugin/nvmtl_vk.h	2026-12-06 14:27:41
+@@ -101,6 +101,9 @@
+    Takes the dirty state (the caller copies right after). nvmtl_region_on(): /Library/GPUBundles/nobarrierregion absent. */
+ int nvmtl_vk_snapshot_dirty(nvk_cmdbuf *c, int32_t *x, int32_t *y, uint32_t *w, uint32_t *h);
+ int nvmtl_region_on(void);
++/* <inpass0011> Intel GENERAL-layout in-pass self-sampling (kill-switch: /Library/GPUBundles/noinpassself or NVMTL_NO_INPASS_SELF=1) */
++int nvmtl_vk_inpass_self_on(void);
++void nvmtl_vk_cmd_self_barrier(nvk_cmdbuf *c);
+ int  nvmtl_vk_init(void);
+ int nvmtl_vk_sample_positions_backend(void);
+ int nvmtl_vk_sample_positions_default(uint32_t count, nvmtl_sample_pattern *out);

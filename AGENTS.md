@@ -1,0 +1,24 @@
+# AGENTS.md — HUAWEI MateBook 14 2024 (FLMH-XX-PCB) x macOS 26 Tahoe
+
+Single source of truth for agents and maintainers. Hackintosh on Core Ultra 5 125H / Arc Xe-LPG `8086:7D55` / AX201, macOS Tahoe + Windows 11 dual-boot. Owner is not a kernel developer: reliability, upstream alignment, and one-command rollback beat clever experiments.
+
+**Machine-enforced rules live in `macos/check_invariants.py` and CI** (kext blocklist/budget/order, ACPI checksums + MADT ordering, ASCII comments, banned boot-args, banned scaler/NVMTL patch content, LF endings, hardcoded paths, `WriteFlash=False`, Wi-Fi Gen3 TX ring, `disk0s1`/`spindump` script scan, `nvmtl-allow.txt` policy, AuxKC 3-kext set, this file's integrity). Run `python3 macos/check_invariants.py repo .` before and after any change; `sudo bash macos/macos-dev.sh verify-esp` before rebooting.
+
+## Non-negotiable judgment calls (cannot be machine-checked)
+
+1. **Upstream-first**: never hand-roll kernel/MMIO drivers, framebuffer mode tables, or binary patches. Align with `watchthelight-labs/WTLIntelGfx` (GPU/Metal), `zdienos` (framebuffer), `OpenIntelWireless/itlwm` (Wi-Fi), `samwu07` (MTL peripherals — filtering Sequoia-era breakage). For scaled HiDPI beyond native `1440x960`, use userspace BetterDisplay or wait for upstream `i915 KMS` — the kernel path is off-limits, period.
+2. **Single-variable reboot budget**: at most ONE subsystem per reboot; `git commit && git push` before any `OC_ESP` write; never auto-reboot.
+3. **Measure-first**: tuning changes need `sudo bash macos/perf-kpi.sh 15 before-X`/`after-X` A/B evidence, isolated, one at a time.
+4. **Recovery**: `disk0s1` (Windows ESP) is untouchable; AuxKC breakage recovery is `sudo bash /Volumes/OC_ESP/TahoeXeGfx/rollback-auxkc.sh` after booting `-xeintelfbnohidpi`.
+
+## Hardware facts that determine the possible
+
+- CPU `4P+8E` 16T; LP-E cores (APIC 64,66) disabled in custom MADT, BSP=32. `CpuTopologyRebuild` hangs on this topology — do not retry it.
+- OLED `2880x1920@120Hz` driven by Intel DPCD AUX `0x340` brightness, no PWM. No VideoToolbox HW decode, no DRM/FairPlay ever (no T2).
+- S0ix sleep only (no S3): keep `pmset sleep 0 disablesleep 1` until upstream XeGfx supports resume.
+- No SD card reader exists on this chassis (verified in OEM DSDT). Fingerprint unavailable on macOS. DMIC unsupported; 3.5mm jack has static (skipped).
+- USB-C/HDMI external video requires upstream multi-pipe KMS; the current flip-only framebuffer cannot modeset. Do not attempt it repo-side.
+
+## Layout
+
+`efi_reference/` golden config.plist + ACPI (kexts reproducible via CI); `ci_wifi_repo/` kext build recipes; `macos/` on-device scripts (entry: `macos-dev.sh`) + modules; `acpi/` OEM dumps + SSDT sources. Measured KPI baselines live in git history (`git log`) and `~/Library/Logs/flmh-kpi/` on-device, not in this file.

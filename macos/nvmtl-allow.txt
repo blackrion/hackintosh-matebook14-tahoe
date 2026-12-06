@@ -1,0 +1,25 @@
+# Intel GPU (XeGfx) Metal plugin policy (HUAWEI MateBook 14 2024 FLMH-XX-PCB)
+# Blacklist + armed boot-guard + catch-all '*' (backed by XGDR sandbox DRM + 0007 cache redirect):
+# 1) Deny known incompatible system processes first.
+# 2) Keep desktop/boot processes strictly armed-only ('!' checks debug.nvaccelfb=1).
+# 3) Final '*' allows sandboxed apps (Chromium gpu.sb blocks sysctl-read debug.nvaccelfb).
+-com.apple.WebKit.GPU
+-com.apple.WebKit.WebContent
+-Safari
+-VTDecoderXPCService
+-VTEncoderXPCService
+-iconservicesagent
+-iconservicesd
+-Dock
+-Antigravity
+-Antigravity Helper
+-Antigravity Helper (GPU)
+-Antigravity Helper (Renderer)
+-Antigravity Helper (Plugin)
+!WindowServer
+!loginwindow
+!Terminal
+!WallpaperAgent
+!WallpaperImageExtension
+!WallpaperVideoExtension
+*

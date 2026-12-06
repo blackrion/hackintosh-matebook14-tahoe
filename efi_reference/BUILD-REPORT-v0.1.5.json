@@ -1,0 +1,12 @@
+{
+  "target": "macOS Tahoe 26 / Darwin25 x86_64",
+  "abi": "__MAC_26_0",
+  "revision": "0.1.5-p15-flmh-ax201-tahoe",
+  "firmwareEmbedded": "iwlwifi-ma-b0-hr-b0-83.ucode",
+  "firmwareSHA256": "03b67d28b4916634c544e057abdc46b15b636a85064df993ca431fd92fe4a835",
+  "undefinedSymbolCount": 1000,
+  "baselineUndefinedSymbolCount": 1000,
+  "extraUndefinedSymbols": [],
+  "codesignStrictVerified": true,
+  "note": "Live build is the P1.5 single-variable ScanResult throttle (4872443) on top of the proven v0.1.5 base; the v0.1.6 TX ring wrap was reverted (afb9f46). binarySHA256/zipSHA256 must be refreshed from the CI artifact on-device: shasum -a 256 of the deployed AirportItlwm binary, then update this file."
+}

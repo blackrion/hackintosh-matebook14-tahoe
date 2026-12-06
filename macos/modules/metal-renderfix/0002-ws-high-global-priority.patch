@@ -1,0 +1,66 @@
+Subject: [PATCH] plugin: WindowServer HIGH global Vulkan queue priority (VK_KHR_global_priority)
+
+Requests VK_KHR_global_priority and creates WindowServer's Vulkan queue with
+VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR (falling back to default priority if refused
+or if NVMTL_NO_HIGH_PRIO=1 is set; NVMTL_FORCE_HIGH_PRIO=1 enables testing in
+standalone Metal probes such as mtlprobe).
+---
+ plugin/nvmtl_vk.c | 25 ++++++++++++++++++++-----
+ 1 file changed, 20 insertions(+), 5 deletions(-)
+
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -775,21 +775,21 @@ static int nvmtl_vk_initialize(void)
+     float prio = 1.0f;
+     VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, g_qfam, 1, &prio };
+ 
+-    static const char *kWant[16] = { "VK_EXT_extended_dynamic_state3", "VK_EXT_depth_clip_enable", "VK_EXT_memory_budget",
++    static const char *kWant[17] = { "VK_EXT_extended_dynamic_state3", "VK_EXT_depth_clip_enable", "VK_EXT_memory_budget",
+                                     "VK_KHR_acceleration_structure", "VK_KHR_ray_query", "VK_KHR_deferred_host_operations",
+                                     "VK_EXT_external_memory_host",
+                                     "VK_EXT_image_drm_format_modifier",
+                                     "VK_KHR_external_memory_fd",
+                                     "VK_EXT_mutable_descriptor_type", "VK_KHR_cooperative_matrix", "VK_EXT_calibrated_timestamps", "VK_EXT_sample_locations", "VK_KHR_pipeline_executable_properties",
+-                                    "VK_EXT_provoking_vertex", "VK_KHR_vertex_attribute_divisor" };
+-    const char *exts[16]; uint32_t next = 0; int have[16] = {0};
++                                    "VK_EXT_provoking_vertex", "VK_KHR_vertex_attribute_divisor", "VK_KHR_global_priority" };
++    const char *exts[17]; uint32_t next = 0; int have[17] = {0};
+     uint32_t na = 0;
+     if (pvkEnumerateDeviceExtensionProperties &&
+         pvkEnumerateDeviceExtensionProperties(g_pdev, NULL, &na, NULL) == VK_SUCCESS && na) {
+         VkExtensionProperties *props = calloc(na, sizeof *props);
+         if (props && pvkEnumerateDeviceExtensionProperties(g_pdev, NULL, &na, props) == VK_SUCCESS)
+             for (uint32_t i = 0; i < na; i++)
+-                for (int w = 0; w < 16; w++)
++                for (int w = 0; w < 17; w++)
+                     if (!have[w] && !strcmp(props[i].extensionName, kWant[w])) { have[w] = 1; exts[next++] = kWant[w]; }
+         free(props);
+     }
+@@ -970,9 +970,25 @@ static int nvmtl_vk_initialize(void)
+     if (pnvk_sparse && pnvk_sparse() == 1 && supported.sparseBinding) { enabled.sparseBinding = VK_TRUE; g_sparse = 1; }
+     nvlog("vk: alphaToCoverage always, alphaToOne %s", g_a2one ? "AVAILABLE" : "ABSENT");
+     nvlog("vk: tessellation %s, vertex-stage stores %s", g_tess ? "AVAILABLE" : "ABSENT", supported.vertexPipelineStoresAndAtomics ? "on" : "off");
++    /* WindowServer HIGH global Vulkan queue priority (VK_KHR_global_priority) so GuC prioritizes compositor frames */
++    VkDeviceQueueGlobalPriorityCreateInfoKHR qprio = {
++        VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR, NULL, VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR
++    };
++    const int want_high_prio = have[16]
++        && ((getprogname() && !strcmp(getprogname(), "WindowServer")) || getenv("NVMTL_FORCE_HIGH_PRIO"))
++        && !getenv("NVMTL_NO_HIGH_PRIO");
++    if (want_high_prio) qci.pNext = &qprio;
+     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, g_dyn3 ? (const void *)&dyn3 : (const void *)&v11, 0,
+                                1, &qci, 0, NULL, next, next ? exts : NULL, &enabled };
+-    VKCK(pvkCreateDevice(g_pdev, &dci, NULL, &g_dev), "vkCreateDevice");
++    VkResult drc = pvkCreateDevice(g_pdev, &dci, NULL, &g_dev);
++    if (drc != VK_SUCCESS && want_high_prio) {
++        nvlog("vk: HIGH global queue priority refused (VkResult %d) — falling back to default priority", (int)drc);
++        qci.pNext = NULL;
++        drc = pvkCreateDevice(g_pdev, &dci, NULL, &g_dev);
++    } else if (drc == VK_SUCCESS && want_high_prio) {
++        nvlog("vk: WindowServer queue created with VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR");
++    }
++    VKCK(drc, "vkCreateDevice");
+     DEVICE_FNS(LOAD_D)
+     if (g_pstat) { p_pstat_props = (PFN_vkGetPipelineExecutablePropertiesKHR)pvkGetDeviceProcAddr(g_dev, "vkGetPipelineExecutablePropertiesKHR");
+                    p_pstat_stats = (PFN_vkGetPipelineExecutableStatisticsKHR)pvkGetDeviceProcAddr(g_dev, "vkGetPipelineExecutableStatisticsKHR");

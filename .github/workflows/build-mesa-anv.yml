@@ -1,0 +1,39 @@
+name: Build FLMH Mesa ANV (Zero-Weak-Import libvulkan_intel)
+
+on:
+  push:
+    paths:
+      - "ci_wifi_repo/build_mesa_anv_flmh.py"
+      - "ci_wifi_repo/patches/hostptr-mesa.patch"
+      - "ci_wifi_repo/patches/mesa-anv-perf-fastpath.patch"
+      - ".github/workflows/build-mesa-anv.yml"
+  workflow_dispatch:
+
+defaults:
+  run:
+    working-directory: ci_wifi_repo
+
+jobs:
+  build-tahoe-mesa-anv:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Mesa build toolchain (prebuilt ARM64 bottles)
+        run: |
+          brew install llvm@20 spirv-tools glslang ninja cmake pkg-config bison flex
+          python3 -m venv "$RUNNER_TEMP/mesa-venv"
+          "$RUNNER_TEMP/mesa-venv/bin/pip" install --quiet --upgrade pip meson mako pyyaml packaging
+          echo "$RUNNER_TEMP/mesa-venv/bin" >> "$GITHUB_PATH"
+      - name: Build x86_64 libvulkan_intel.dylib (zero flat weak imports + hostptr fix)
+        run: |
+          sw_vers && xcrun clang --version && meson --version && ninja --version && python3 --version
+          python3 -c "import mako, yaml, packaging; print('python deps ok')"
+          python3 build_mesa_anv_flmh.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Mesa-ANV-FLMH-ZeroWeak
+          path: |
+            ci_wifi_repo/dist/libvulkan_intel-flmh-zero-weak.zip
+            ci_wifi_repo/dist/MESA-ANV-REPORT.json
+          if-no-files-found: error

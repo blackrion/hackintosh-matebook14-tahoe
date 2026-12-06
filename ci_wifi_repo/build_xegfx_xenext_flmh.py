@@ -1,0 +1,1303 @@
+#!/usr/bin/env python3
+"""
+Build official watchthelight-labs/WTLIntelGfx origin/xe-next (3800430) XeGfx.kext
+for HUAWEI MateBook 14 2024 (FLMH-XX-PCB, Intel Arc Xe-LPG 8086:7D55) on macOS 26 Tahoe.
+
+Includes official SLPC GT clock floor sysctls (0da7e39 + 3800430) + P3 boot-arg default:
+  - debug.xegfx_gt_act (RO, live GT frequency in MHz)
+  - debug.xegfx_gt_min (RW, GuC SLPC min frequency floor in MHz; 0 = driver default)
+  - boot-arg xegfx_gt_min=<MHz> (optional; applied once after stage 4 SLPC bring-up; 0/absent = upstream default)
+"""
+from pathlib import Path
+import hashlib
+import json
+import os
+import plistlib
+import re
+import shutil
+import subprocess
+import urllib.request
+
+from _ci_lib import (
+    codesign_bundle,
+    find_sdk,
+    git_shallow_clone,
+    macho_uuid,
+    nm_undef_symbols,
+    run,
+    toolchain_info,
+    write_report,
+    zip_and_sha256,
+)
+
+ROOT = Path(__file__).resolve().parent
+WORK = ROOT / "build_xegfx_core"
+WTL_DIR = WORK / "WTLIntelGfx"
+XE_SRC = WORK / "xe-src"
+DIST = ROOT / "dist"
+BASELINE_JSON = ROOT / "baseline_xegfx_symbols.json"
+
+WTL_XENEXT_REV = "380043070b2a34c25f336b416832d3f0f89ac61d"
+DRM_KMOD_REV = "c16de0f9fa84f70b9551f69fde837a7f3a73c0e9"
+FREEBSD_SRC_REV = "6c2e1cd39ed57f75bcc612515b70907b6f33170d"
+GUC_FW_URL = "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/f2a23165093f/i915/mtl_guc_70.bin"
+GUC_LIC_URL = "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/f2a23165093f/LICENSE.i915"
+
+REQUIRED_STRINGS = [
+    b"xegfx_gt_min",
+    b"xegfx_gt_act",
+    b"boot-arg xegfx_gt_min=%d",
+    b"xegfx.irqoff_check",
+    b"xegfx_rpg",
+    b"xegfx_slpc_mtl",
+    b"xgDrmOpen",
+    b"xgDrmClose",
+    b"xgSurfTicket",
+    b"xg_iosurface",
+    b"mtl_guc_70.bin",
+    b"WindowServer",
+]
+
+EXPECTED_NEW_UNDEFINED = {
+    "_proc_selfname",
+}
+
+EXPECTED_NEW_DEFINED_NON_XG = {
+    "_sysctl__debug_xegfx_gt_min",
+    "_sysctl__debug_xegfx_gt_act",
+}
+
+
+def patch_compositor_priority(wtl_dir: Path):
+    """Allow WindowServer (_windowserver, UID 88) to raise its GuC context priority (ArrowWhatever 0028)."""
+    fd_h = wtl_dir / "shim" / "include" / "xg_fd.h"
+    txt = fd_h.read_text(encoding="utf-8")
+    old = "int\txg_fd_xnu_issuser(void);\n"
+    new = "int\txg_fd_xnu_issuser(void);\nint\txg_fd_xnu_is_compositor(void);\n"
+    assert old in txt, f"Expected declaration not found in {fd_h}"
+    fd_h.write_text(txt.replace(old, new, 1), encoding="utf-8")
+
+    fd_c = wtl_dir / "shim" / "src" / "fbsd" / "xg_fd.c"
+    txt = fd_c.read_text(encoding="utf-8")
+    old = (
+        "int\n"
+        "priv_check(struct thread *td, int priv)\n"
+        "{\n"
+        "\t/* every privilege is the superuser's; XNU decides who that is */\n"
+        "\treturn (xg_fd_xnu_issuser() ? 0 : EPERM);\n"
+        "}\n"
+    )
+    new = (
+        "int\n"
+        "priv_check(struct thread *td, int priv)\n"
+        "{\n"
+        "\t/* allow WindowServer (_windowserver) to raise its GuC context priority (ArrowWhatever 0028) */\n"
+        "\tif ((priv == PRIV_SCHED_SETPRIORITY || priv == PRIV_SCHED_RTPRIO) && xg_fd_xnu_is_compositor())\n"
+        "\t\treturn (0);\n"
+        "\t/* every privilege is the superuser's; XNU decides who that is */\n"
+        "\treturn (xg_fd_xnu_issuser() ? 0 : EPERM);\n"
+        "}\n"
+    )
+    assert old in txt, f"Expected priv_check not found in {fd_c}"
+    fd_c.write_text(txt.replace(old, new, 1), encoding="utf-8")
+
+    fd_cpp = wtl_dir / "shim" / "src" / "xnu" / "xg_fd.cpp"
+    txt = fd_cpp.read_text(encoding="utf-8")
+    old = (
+        'extern "C" int\n'
+        "xg_fd_xnu_issuser(void)\n"
+        "{\n"
+        "\treturn (kauth_cred_issuser(kauth_cred_get()));\n"
+        "}\n"
+    )
+    new = (
+        old
+        + "\n"
+        + 'extern "C" int\n'
+        + "xg_fd_xnu_is_compositor(void)\n"
+        + "{\n"
+        + "\tchar nm[32] = { 0 };\n"
+        + "\n"
+        + "\tproc_selfname(nm, sizeof(nm));\n"
+        + '\treturn (strcmp(nm, "WindowServer") == 0);\n'
+        + "}\n"
+    )
+    assert old in txt, f"Expected xg_fd_xnu_issuser not found in {fd_cpp}"
+    fd_cpp.write_text(txt.replace(old, new, 1), encoding="utf-8")
+    print("Applied ArrowWhatever 0028 WindowServer GuC HIGH priority privilege allowance.", flush=True)
+
+
+def patch_gt_min_boot_arg(wtl_dir: Path):
+    """Apply optional boot-arg xegfx_gt_min=<MHz> once when stage bring-up crosses stage 4 (P3)."""
+    kext_cpp = wtl_dir / "shim" / "src" / "xnu" / "xg_kext.cpp"
+    txt = kext_cpp.read_text(encoding="utf-8")
+
+    old_inc = "#include <mach/kmod.h>\n"
+    new_inc = "#include <mach/kmod.h>\n#include <pexpert/pexpert.h>\n"
+    assert old_inc in txt, f"Expected kmod.h include not found in {kext_cpp}"
+    txt = txt.replace(old_inc, new_inc, 1)
+
+    old_fn = (
+        "static int\n"
+        "xegfx_stage_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)\n"
+        "{\n"
+        "\tint v = gStage, err = sysctl_handle_int(nullptr, &v, 0, req);\n"
+        "\n"
+        "\tif (err || !req->newptr)\n"
+        "\t\treturn err;\n"
+        "\tif (v < 0 || v > 7)\n"
+        "\t\treturn EINVAL;\n"
+        "\tIOLockLock(gStageLock);\n"
+        "\twhile (gStage < v) {\n"
+        "\t\tint s = gStage + 1, rc = xg_run_stage(s);\n"
+        "\t\tgResult[s] = rc;\n"
+        "\t\tif (gResident)\n"
+        "\t\t\tgResident->setProperty(\"XeGfxStage\", (unsigned long long)s, 32);\n"
+        "\t\tif (rc < 0)\n"
+        "\t\t\tbreak;\n"
+        "\t\tgStage = s;\n"
+        "\t}\n"
+        "\tIOLockUnlock(gStageLock);\n"
+        "\treturn 0;\n"
+        "}\n"
+    )
+    new_fn = (
+        "static void\n"
+        "xg_apply_gt_min_boot_arg(int prev_stage, int cur_stage)\n"
+        "{\n"
+        "\tint gt_min = 0;\n"
+        "\n"
+        "\tif (prev_stage >= 4 || cur_stage < 4)\n"
+        "\t\treturn;\n"
+        "\tif (!PE_parse_boot_argn(\"xegfx_gt_min\", &gt_min, sizeof(gt_min)) || gt_min <= 0)\n"
+        "\t\treturn;\n"
+        "\tint gerr = xg_i915_gt_set_min((unsigned int)gt_min);\n"
+        "\tIOLog(\"XeGfx: boot-arg xegfx_gt_min=%d -> %d\\n\", gt_min, gerr);\n"
+        "}\n"
+        "\n"
+        "static int\n"
+        "xegfx_stage_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)\n"
+        "{\n"
+        "\tint v = gStage, err = sysctl_handle_int(nullptr, &v, 0, req);\n"
+        "\n"
+        "\tif (err || !req->newptr)\n"
+        "\t\treturn err;\n"
+        "\tif (v < 0 || v > 7)\n"
+        "\t\treturn EINVAL;\n"
+        "\tIOLockLock(gStageLock);\n"
+        "\tint prev_stage = gStage;\n"
+        "\twhile (gStage < v) {\n"
+        "\t\tint s = gStage + 1, rc = xg_run_stage(s);\n"
+        "\t\tgResult[s] = rc;\n"
+        "\t\tif (gResident)\n"
+        "\t\t\tgResident->setProperty(\"XeGfxStage\", (unsigned long long)s, 32);\n"
+        "\t\tif (rc < 0)\n"
+        "\t\t\tbreak;\n"
+        "\t\tgStage = s;\n"
+        "\t}\n"
+        "\tint cur_stage = gStage;\n"
+        "\tIOLockUnlock(gStageLock);\n"
+        "\txg_apply_gt_min_boot_arg(prev_stage, cur_stage);\n"
+        "\treturn 0;\n"
+        "}\n"
+    )
+    assert old_fn in txt, f"Expected xegfx_stage_sysctl not found in {kext_cpp}"
+    kext_cpp.write_text(txt.replace(old_fn, new_fn, 1), encoding="utf-8")
+    print("Applied P3 boot-arg xegfx_gt_min=<MHz> stage-4 SLPC floor hook.", flush=True)
+
+
+def patch_irqoff_boot_arg(wtl_dir: Path):
+    """Port Fromnowon 0009: honor boot-arg xegfx.irqoff_check=0 via PE_parse_boot_argn to stop 20 ms timer wakeups."""
+    kext_cpp = wtl_dir / "shim" / "src" / "xnu" / "xg_kext.cpp"
+    txt = kext_cpp.read_text(encoding="utf-8")
+    old = (
+        '\t/* xegfx.irqoff_check=0 turns the checker off: N-290 passed with it, is its 20 ms wakeup the fix? */\n'
+        '\tif (gIrqoffCall && !xg_env_has("xegfx.irqoff_check=0") && OSCompareAndSwap(0, 1, &gIrqoffArmed))\n'
+        '\t\txg_irqoff_check(nullptr, nullptr);\n'
+    )
+    new = (
+        '\t/* xegfx.irqoff_check=0 turns the checker off: N-290 passed with it, is its 20 ms wakeup the fix? */\n'
+        '\tint irqoff_arg = 1;\n'
+        '\t(void)PE_parse_boot_argn("xegfx.irqoff_check", &irqoff_arg, sizeof(irqoff_arg));\n'
+        '\tif (gIrqoffCall && irqoff_arg != 0 && !xg_env_has("xegfx.irqoff_check=0") && OSCompareAndSwap(0, 1, &gIrqoffArmed))\n'
+        '\t\txg_irqoff_check(nullptr, nullptr);\n'
+    )
+    assert old in txt, f"Expected gIrqoffCall anchor not found in {kext_cpp}"
+    kext_cpp.write_text(txt.replace(old, new, 1), encoding="utf-8")
+    print("Applied Fromnowon 0009 boot-arg xegfx.irqoff_check=0 (stops 20 ms debug timer wakeup).", flush=True)
+
+
+def patch_sandbox_xgdr(wtl_dir: Path):
+    """Port Fromnowon 0012: per-process remote renderD open/close over IOKit 'XGDR' for App Sandbox / Chromium gpu.sb."""
+    fd_h = wtl_dir / "shim" / "include" / "xg_fd.h"
+    htxt = fd_h.read_text(encoding="utf-8")
+    old_h1 = "int\txg_fd_inst_alloc(int slot);\n"
+    new_h1 = "int\txg_fd_find_render_slot(void);\nint\txg_fd_inst_alloc(int slot);\n"
+    assert old_h1 in htxt, f"Expected xg_fd_inst_alloc declaration not found in {fd_h}"
+    htxt = htxt.replace(old_h1, new_h1, 1)
+
+    old_h2 = "int\txg_fd_remote_ioctl(int minor, unsigned long cmd, unsigned long long uarg);\n"
+    new_h2 = (
+        old_h2
+        + "int\txg_fd_remote_open(int *minor_out);\n"
+        + "int\txg_fd_remote_close(int minor, int owner_pid);\n"
+    )
+    assert old_h2 in htxt, f"Expected xg_fd_remote_ioctl declaration not found in {fd_h}"
+    fd_h.write_text(htxt.replace(old_h2, new_h2, 1), encoding="utf-8")
+
+    fd_c = wtl_dir / "shim" / "src" / "fbsd" / "xg_fd.c"
+    ctxt = fd_c.read_text(encoding="utf-8")
+    old_c1 = "static struct xg_fd_cdev *xg_fd_slots[XG_FD_NCDEV];\n"
+    new_c1 = old_c1 + "static int xg_fd_render_slot = -1;\n"
+    assert old_c1 in ctxt, f"Expected xg_fd_slots not found in {fd_c}"
+    ctxt = ctxt.replace(old_c1, new_c1, 1)
+
+    old_c2 = (
+        "\tLIST_INSERT_HEAD(&pdev->si_children, dev, si_siblings);\n"
+        "\tdev_unlock();\n"
+        "\t*cdev = dev;\n"
+    )
+    new_c2 = (
+        "\tLIST_INSERT_HEAD(&pdev->si_children, dev, si_siblings);\n"
+        "\tdev_unlock();\n"
+        "\tif (strncmp(dev->si_name, \"dri/renderD\", 11) == 0) {\n"
+        "\t\txg_fd_lock();\n"
+        "\t\txg_fd_render_slot = xc->xc_slot;\n"
+        "\t\txg_fd_unlock();\n"
+        "\t}\n"
+        "\t*cdev = dev;\n"
+    )
+    assert old_c2 in ctxt, f"Expected make_dev_alias_p insertion point not found in {fd_c}"
+    ctxt = ctxt.replace(old_c2, new_c2, 1)
+
+    old_c3 = "int\nxg_fd_inst_alloc(int slot)\n"
+    new_c3 = (
+        "int\n"
+        "xg_fd_find_render_slot(void)\n"
+        "{\n"
+        "\tint slot, found = -1;\n"
+        "\n"
+        "\txg_fd_lock();\n"
+        "\tif (xg_fd_render_slot >= 0 && xg_fd_render_slot < XG_FD_NCDEV) {\n"
+        "\t\tstruct xg_fd_cdev *xc = xg_fd_slots[xg_fd_render_slot];\n"
+        "\t\tif (xc != NULL && !xc->xc_gone)\n"
+        "\t\t\tfound = xg_fd_render_slot;\n"
+        "\t}\n"
+        "\tif (found < 0) {\n"
+        "\t\tfor (slot = 0; slot < XG_FD_NCDEV; slot++) {\n"
+        "\t\t\tstruct xg_fd_cdev *xc = xg_fd_slots[slot];\n"
+        "\t\t\tif (xc != NULL && !xc->xc_gone &&\n"
+        "\t\t\t    (strncmp(xc->xc_cdev.si_name, \"dri/renderD\", 11) == 0 ||\n"
+        "\t\t\t     strncmp(xc->xc_cdev.si_name, \"drm/128\", 7) == 0)) {\n"
+        "\t\t\t\tfound = slot;\n"
+        "\t\t\t\tbreak;\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\txg_fd_unlock();\n"
+        "\treturn (found);\n"
+        "}\n"
+        "\n"
+        + old_c3
+    )
+    assert old_c3 in ctxt, f"Expected xg_fd_inst_alloc definition not found in {fd_c}"
+    fd_c.write_text(ctxt.replace(old_c3, new_c3, 1), encoding="utf-8")
+
+    fd_cpp = wtl_dir / "shim" / "src" / "xnu" / "xg_fd.cpp"
+    ptxt = fd_cpp.read_text(encoding="utf-8")
+    old_p = (
+        "/* what d_ioctl would get, with the copies ioctl(2) makes around it; only the opener may use an instance */\n"
+        'extern "C" int\n'
+        "xg_fd_remote_ioctl(int minor, unsigned long cmd, unsigned long long uarg)\n"
+    )
+    new_p = (
+        "/* Open a renderD clone instance on behalf of a sandboxed process via IOKit 'XGDR' without devfs access. */\n"
+        'extern "C" int\n'
+        "xg_fd_remote_open(int *minor_out)\n"
+        "{\n"
+        "\tint slot = xg_fd_find_render_slot();\n"
+        "\tint inst, error;\n"
+        "\n"
+        "\tif (slot < 0)\n"
+        "\t\treturn (ENOENT);\n"
+        "\tinst = xg_fd_inst_alloc(slot);\n"
+        "\tif (inst < 0)\n"
+        "\t\treturn (ENFILE);\n"
+        "\terror = xg_fd_errno(xg_fd_dev_open(inst, FREAD | FWRITE));\n"
+        "\tif (error != 0)\n"
+        "\t\treturn (error);\n"
+        "\tif (minor_out != NULL)\n"
+        "\t\t*minor_out = XG_FD_INST_MINOR(inst, slot);\n"
+        "\treturn (0);\n"
+        "}\n"
+        "\n"
+        "/* Close an instance opened by xg_fd_remote_open (from explicit close or IOUserClient::clientClose). */\n"
+        'extern "C" int\n'
+        "xg_fd_remote_close(int minor, int owner_pid)\n"
+        "{\n"
+        "\tint inst = xg_fd_inst_of(xg_fd_makedev(0, minor));\n"
+        "\n"
+        "\tif (inst < 0)\n"
+        "\t\treturn (EBADF);\n"
+        "\tif (owner_pid <= 0 || xg_fd_inst_owner(inst) != owner_pid)\n"
+        "\t\treturn (EBADF);\n"
+        "\tIOLockLock(xg_fd_sel_lock);\n"
+        "\tif (xg_fd_sels[inst].recorded)\n"
+        "\t\tselthreadclear((struct selinfo *)xg_fd_sels[inst].si);\n"
+        "\tbzero(&xg_fd_sels[inst], sizeof(xg_fd_sels[inst]));\n"
+        "\tIOLockUnlock(xg_fd_sel_lock);\n"
+        "\treturn (xg_fd_errno(xg_fd_dev_close(inst)));\n"
+        "}\n"
+        "\n"
+        + old_p
+    )
+    assert old_p in ptxt, f"Expected xg_fd_remote_ioctl anchor not found in {fd_cpp}"
+    fd_cpp.write_text(ptxt.replace(old_p, new_p, 1), encoding="utf-8")
+
+    kext_cpp = wtl_dir / "shim" / "src" / "xnu" / "xg_kext.cpp"
+    ktxt = kext_cpp.read_text(encoding="utf-8")
+    old_k = (
+        '\tif (name && name->isEqualTo("xgDrmIoctl") && p4) {\n'
+        "\t\t*(int *)p4 = xg_fd_remote_ioctl((int)(uintptr_t)p1, (unsigned long)p2, (unsigned long long)(uintptr_t)p3);\n"
+        "\t\treturn kIOReturnSuccess;\n"
+        "\t}\n"
+    )
+    new_k = (
+        old_k
+        + '\tif (name && name->isEqualTo("xgDrmOpen") && p1 && p2) {\n'
+        + "\t\t*(int *)p2 = xg_fd_remote_open((int *)p1);\n"
+        + "\t\treturn kIOReturnSuccess;\n"
+        + "\t}\n"
+        + '\tif (name && name->isEqualTo("xgDrmClose") && p3) {\n'
+        + "\t\t*(int *)p3 = xg_fd_remote_close((int)(uintptr_t)p1, (int)(uintptr_t)p2);\n"
+        + "\t\treturn kIOReturnSuccess;\n"
+        + "\t}\n"
+    )
+    assert old_k in ktxt, f"Expected xgDrmIoctl callPlatformFunction anchor not found in {kext_cpp}"
+    kext_cpp.write_text(ktxt.replace(old_k, new_k, 1), encoding="utf-8")
+    print("Applied Fromnowon 0012 sandbox XGDR remote open/close hooks (xgDrmOpen/xgDrmClose).", flush=True)
+
+
+def patch_mtl_power_saving(wtl_dir: Path, drm_dir: Path):
+    """Port upstream Linux 9d3d9776bd3b (MTL Render PG) and 4f7fad42aa1a (MTL SLPC Balancer/DCC) with boot-arg kill-switches (P1.1)."""
+    kext_cpp = wtl_dir / "shim" / "src" / "xnu" / "xg_kext.cpp"
+    ktxt = kext_cpp.read_text(encoding="utf-8")
+    anchor = (
+        "\tint gerr = xg_i915_gt_set_min((unsigned int)gt_min);\n"
+        "\tIOLog(\"XeGfx: boot-arg xegfx_gt_min=%d -> %d\\n\", gt_min, gerr);\n"
+        "}\n"
+    )
+    helpers = (
+        anchor
+        + "\n"
+        + 'extern "C" int\n'
+        + "xg_p11_rpg_enabled(void)\n"
+        + "{\n"
+        + "\tint en = 1;\n"
+        + "\n"
+        + "\tif (PE_parse_boot_argn(\"xegfx_rpg\", &en, sizeof(en)))\n"
+        + "\t\ten = (en != 0);\n"
+        + "\telse\n"
+        + "\t\ten = 1;\n"
+        + "\tIOLog(\"XeGfx: P1.1 MTL render-PG=%d (boot-arg xegfx_rpg)\\n\", en);\n"
+        + "\treturn en;\n"
+        + "}\n"
+        + "\n"
+        + 'extern "C" int\n'
+        + "xg_p11_slpc_mtl_enabled(void)\n"
+        + "{\n"
+        + "\tint en = 1;\n"
+        + "\n"
+        + "\tif (PE_parse_boot_argn(\"xegfx_slpc_mtl\", &en, sizeof(en)))\n"
+        + "\t\ten = (en != 0);\n"
+        + "\telse\n"
+        + "\t\ten = 1;\n"
+        + "\tIOLog(\"XeGfx: P1.1 MTL SLPC balancer/DCC=%d (boot-arg xegfx_slpc_mtl)\\n\", en);\n"
+        + "\treturn en;\n"
+        + "}\n"
+    )
+    assert anchor in ktxt, f"Expected xg_apply_gt_min_boot_arg anchor not found in {kext_cpp}"
+    kext_cpp.write_text(ktxt.replace(anchor, helpers, 1), encoding="utf-8")
+
+    # 1. Upstream Linux 9d3d9776bd3b: restore GEN9_RENDER_PG_ENABLE on MTL (boot-arg xegfx_rpg=0 disables)
+    rc6_c = drm_dir / "drivers" / "gpu" / "drm" / "i915" / "gt" / "intel_rc6.c"
+    rtxt = rc6_c.read_text(encoding="utf-8")
+    old_rc6 = (
+        "\tif (IS_GFX_GT_IP_RANGE(gt, IP_VER(12, 70), IP_VER(12, 74)))\n"
+        "\t\tpg_enable =\n"
+        "\t\t\tGEN9_MEDIA_PG_ENABLE |\n"
+        "\t\t\tGEN11_MEDIA_SAMPLER_PG_ENABLE;\n"
+        "\telse\n"
+        "\t\tpg_enable =\n"
+        "\t\t\tGEN9_RENDER_PG_ENABLE |\n"
+        "\t\t\tGEN9_MEDIA_PG_ENABLE |\n"
+        "\t\t\tGEN11_MEDIA_SAMPLER_PG_ENABLE;\n"
+    )
+    new_rc6 = (
+        "\t{\n"
+        "\t\textern int xg_p11_rpg_enabled(void);\n"
+        "\t\tif (IS_GFX_GT_IP_RANGE(gt, IP_VER(12, 70), IP_VER(12, 74)) && !xg_p11_rpg_enabled())\n"
+        "\t\t\tpg_enable =\n"
+        "\t\t\t\tGEN9_MEDIA_PG_ENABLE |\n"
+        "\t\t\t\tGEN11_MEDIA_SAMPLER_PG_ENABLE;\n"
+        "\t\telse\n"
+        "\t\t\tpg_enable =\n"
+        "\t\t\t\tGEN9_RENDER_PG_ENABLE |\n"
+        "\t\t\t\tGEN9_MEDIA_PG_ENABLE |\n"
+        "\t\t\t\tGEN11_MEDIA_SAMPLER_PG_ENABLE;\n"
+        "\t}\n"
+    )
+    assert old_rc6 in rtxt, f"Expected MTL RPG WA block not found in {rc6_c}"
+    rc6_c.write_text(rtxt.replace(old_rc6, new_rc6, 1), encoding="utf-8")
+
+    # 2. Upstream Linux 4f7fad42aa1a: allow GuC SLPC Balancer & DCC on MTL+ (boot-arg xegfx_slpc_mtl=0 disables)
+    slpc_c = drm_dir / "drivers" / "gpu" / "drm" / "i915" / "gt" / "uc" / "intel_guc_slpc.c"
+    stxt = slpc_c.read_text(encoding="utf-8")
+    old_slpc_fn = (
+        "static void slpc_shared_data_reset(struct slpc_shared_data *data)\n"
+        "{\n"
+        "\tmemset(data, 0, sizeof(struct slpc_shared_data));\n"
+        "\n"
+        "\tdata->header.size = sizeof(struct slpc_shared_data);\n"
+        "\n"
+        "\t/* Enable only GTPERF task, disable others */\n"
+        "\tslpc_mem_set_enabled(data, SLPC_PARAM_TASK_ENABLE_GTPERF,\n"
+        "\t\t\t     SLPC_PARAM_TASK_DISABLE_GTPERF);\n"
+        "\n"
+        "\tslpc_mem_set_disabled(data, SLPC_PARAM_TASK_ENABLE_BALANCER,\n"
+        "\t\t\t      SLPC_PARAM_TASK_DISABLE_BALANCER);\n"
+        "\n"
+        "\tslpc_mem_set_disabled(data, SLPC_PARAM_TASK_ENABLE_DCC,\n"
+        "\t\t\t      SLPC_PARAM_TASK_DISABLE_DCC);\n"
+        "}\n"
+    )
+    new_slpc_fn = (
+        "static void slpc_shared_data_reset(struct intel_guc_slpc *slpc)\n"
+        "{\n"
+        "\textern int xg_p11_slpc_mtl_enabled(void);\n"
+        "\tstruct drm_i915_private *i915 = slpc_to_i915(slpc);\n"
+        "\tstruct slpc_shared_data *data = slpc->vaddr;\n"
+        "\n"
+        "\tmemset(data, 0, sizeof(struct slpc_shared_data));\n"
+        "\n"
+        "\tdata->header.size = sizeof(struct slpc_shared_data);\n"
+        "\n"
+        "\t/* Enable only GTPERF task, disable others */\n"
+        "\tslpc_mem_set_enabled(data, SLPC_PARAM_TASK_ENABLE_GTPERF,\n"
+        "\t\t\t     SLPC_PARAM_TASK_DISABLE_GTPERF);\n"
+        "\n"
+        "\tif (GRAPHICS_VER_FULL(i915) < IP_VER(12, 70) || !xg_p11_slpc_mtl_enabled()) {\n"
+        "\t\tslpc_mem_set_disabled(data, SLPC_PARAM_TASK_ENABLE_BALANCER,\n"
+        "\t\t\t\t      SLPC_PARAM_TASK_DISABLE_BALANCER);\n"
+        "\n"
+        "\t\tslpc_mem_set_disabled(data, SLPC_PARAM_TASK_ENABLE_DCC,\n"
+        "\t\t\t\t      SLPC_PARAM_TASK_DISABLE_DCC);\n"
+        "\t}\n"
+        "}\n"
+    )
+    old_slpc_call = "\tslpc_shared_data_reset(slpc->vaddr);\n"
+    new_slpc_call = "\tslpc_shared_data_reset(slpc);\n"
+    assert old_slpc_fn in stxt, f"Expected slpc_shared_data_reset not found in {slpc_c}"
+    assert stxt.count(old_slpc_call) == 1, f"Expected single slpc_shared_data_reset call site in {slpc_c}"
+    stxt = stxt.replace(old_slpc_fn, new_slpc_fn, 1).replace(old_slpc_call, new_slpc_call, 1)
+    slpc_c.write_text(stxt, encoding="utf-8")
+    print("Applied P1.1 upstream Linux MTL Render PG (9d3d9776bd3b) + SLPC Balancer/DCC (4f7fad42aa1a).", flush=True)
+
+
+def patch_vmap_prefault_and_kvcalloc(wtl_dir: Path):
+    """
+    Port two root-cause stability fixes to XeGfx core (zero new kernel symbols):
+    1. WTLIntelGfx #26 (zdienos): IOKit populateDevicePager only faults the first page of each
+       segment in a multi-segment physical IOMemoryDescriptor, so a subsequent first access under
+       lck_spin (e.g. GuC CT write) triggers a VF:5 page-fault panic. Pre-touch every page in
+       thread context via non-foldable inline asm in xg_vm_map_ranges() and xg_vm_x_map_at().
+    2. ArrowWhatever 0028 (Mountainatic): xg_map_ranges() used kcalloc() for per-page arrays,
+       falling into IOMallocContiguous above 1 page and shrinking max GEM mmap from 152 MB to
+       48-64 MB under fragmentation. Use kvcalloc()/kvfree() (virtually contiguous).
+    """
+    vm_cpp = wtl_dir / "shim" / "src" / "xnu" / "xg_vm.cpp"
+    txt = vm_cpp.read_text(encoding="utf-8")
+
+    old_decl = (
+        "static xg_vm_xmem_t\n"
+        "xg_vm_map_ranges(task_t task, const unsigned long long *pa, const unsigned long long *len, unsigned int n, int cache,\n"
+        "    int writable, unsigned long long *addr)\n"
+        "{\n"
+    )
+    new_decl = (
+        "/* WTLIntelGfx #26: fault every page of a multi-segment kernel mapping in thread context */\n"
+        "static inline void\n"
+        "xg_vm_prefault_kernel(mach_vm_address_t va, mach_vm_size_t size, int write_touch)\n"
+        "{\n"
+        "\tfor (mach_vm_size_t off = 0; off < size; off += PAGE_SIZE) {\n"
+        "\t\tvolatile unsigned char *p = (volatile unsigned char *)(va + off);\n"
+        "#if defined(__x86_64__)\n"
+        "\t\tif (write_touch) {\n"
+        "\t\t\t__asm__ __volatile__(\"lock; orb $0, (%0)\" : : \"r\"(p) : \"memory\", \"cc\");\n"
+        "\t\t} else {\n"
+        "\t\t\tunsigned char v;\n"
+        "\t\t\t__asm__ __volatile__(\"movb (%1), %0\" : \"=q\"(v) : \"r\"(p) : \"memory\");\n"
+        "\t\t\t(void)v;\n"
+        "\t\t}\n"
+        "#else\n"
+        "\t\tunsigned char v = *p;\n"
+        "\t\tif (write_touch)\n"
+        "\t\t\t*p = v;\n"
+        "#endif\n"
+        "\t}\n"
+        "}\n"
+        "\n"
+        + old_decl
+    )
+    assert old_decl in txt, f"Expected xg_vm_map_ranges definition not found in {vm_cpp}"
+    txt = txt.replace(old_decl, new_decl, 1)
+
+    old_map_ret = (
+        "\tmap = md->createMappingInTask(task, 0, kIOMapAnywhere | xg_vm_cacheopt(cache) | (writable ? 0 : kIOMapReadOnly),\n"
+        "\t    0, size);\n"
+        "\tif (map == nullptr) {\n"
+        "\t\tmd->release();\n"
+        "\t\treturn nullptr;\n"
+        "\t}\n"
+        "\t*addr = map->getAddress();\n"
+        "\treturn xg_vm_xnew(md, map);\n"
+    )
+    new_map_ret = (
+        "\tmap = md->createMappingInTask(task, 0, kIOMapAnywhere | xg_vm_cacheopt(cache) | (writable ? 0 : kIOMapReadOnly),\n"
+        "\t    0, size);\n"
+        "\tif (map == nullptr) {\n"
+        "\t\tmd->release();\n"
+        "\t\treturn nullptr;\n"
+        "\t}\n"
+        "\tif (task == kernel_task && n > 1 && size > PAGE_SIZE)\n"
+        "\t\txg_vm_prefault_kernel(map->getAddress(), size, writable && cache != XG_VM_CACHE_UC);\n"
+        "\t*addr = map->getAddress();\n"
+        "\treturn xg_vm_xnew(md, map);\n"
+    )
+    assert old_map_ret in txt, f"Expected xg_vm_map_ranges return block not found in {vm_cpp}"
+    txt = txt.replace(old_map_ret, new_map_ret, 1)
+
+    old_at_ret = (
+        "\tmap = md->createMappingInTask(kernel_task, (mach_vm_address_t)va, kIOMapOverwrite | xg_vm_cacheopt(cache), 0,\n"
+        "\t    ptoa_64(n));\n"
+        "\tif (map == nullptr) {\n"
+        "\t\tmd->release();\n"
+        "\t\treturn nullptr;\n"
+        "\t}\n"
+        "\treturn xg_vm_xnew(md, map);\n"
+    )
+    new_at_ret = (
+        "\tmap = md->createMappingInTask(kernel_task, (mach_vm_address_t)va, kIOMapOverwrite | xg_vm_cacheopt(cache), 0,\n"
+        "\t    ptoa_64(n));\n"
+        "\tif (map == nullptr) {\n"
+        "\t\tmd->release();\n"
+        "\t\treturn nullptr;\n"
+        "\t}\n"
+        "\tif (nr > 1 && n > 1)\n"
+        "\t\txg_vm_prefault_kernel((mach_vm_address_t)va, ptoa_64(n), cache != XG_VM_CACHE_UC);\n"
+        "\treturn xg_vm_xnew(md, map);\n"
+    )
+    assert old_at_ret in txt, f"Expected xg_vm_x_map_at return block not found in {vm_cpp}"
+    txt = txt.replace(old_at_ret, new_at_ret, 1)
+    vm_cpp.write_text(txt, encoding="utf-8")
+
+    map_c = wtl_dir / "xkpi" / "src" / "i915" / "xg_i915_map.c"
+    mtxt = map_c.read_text(encoding="utf-8")
+    old_alloc = (
+        "\tpa = kcalloc(sgt->orig_nents, sizeof(*pa), GFP_KERNEL);\n"
+        "\tlen = kcalloc(sgt->orig_nents, sizeof(*len), GFP_KERNEL);\n"
+        "\tif (pa == NULL || len == NULL) {\n"
+        "\t\tkfree(pa);\n"
+        "\t\tkfree(len);\n"
+        "\t\treturn -ENOMEM;\n"
+        "\t}\n"
+    )
+    new_alloc = (
+        "\tpa = kvcalloc(sgt->orig_nents, sizeof(*pa), GFP_KERNEL);\n"
+        "\tlen = kvcalloc(sgt->orig_nents, sizeof(*len), GFP_KERNEL);\n"
+        "\tif (pa == NULL || len == NULL) {\n"
+        "\t\tkvfree(pa);\n"
+        "\t\tkvfree(len);\n"
+        "\t\treturn -ENOMEM;\n"
+        "\t}\n"
+    )
+    assert old_alloc in mtxt, f"Expected kcalloc block not found in {map_c}"
+    mtxt = mtxt.replace(old_alloc, new_alloc, 1)
+
+    # Remaining 4 pairs (varying tab depths): stolen error, size!=0 error, mmap success, mmap ranges: cleanup
+    mtxt, n_pairs = re.subn(
+        r"^(\t+)kfree\(pa\);\n\1kfree\(len\);$",
+        r"\1kvfree(pa);\n\1kvfree(len);",
+        mtxt,
+        flags=re.M,
+    )
+    assert n_pairs == 4, f"Expected 4 kfree(pa)/kfree(len) pairs in {map_c}, got {n_pairs}"
+    assert "kcalloc(" not in mtxt, f"Unexpected kcalloc() remaining in {map_c}"
+    assert "kfree(pa)" not in mtxt and "kfree(len)" not in mtxt, f"Unexpected kfree(pa/len) remaining in {map_c}"
+    map_c.write_text(mtxt, encoding="utf-8")
+    print("Applied WTLIntelGfx #26 vmap() prefault + ArrowWhatever 0028 kvcalloc() to XeGfx core.", flush=True)
+
+
+def patch_surf_ticket_xegfx(wtl_dir: Path):
+    """Port ArrowWhatever 0028 IOSurface import-by-ticket (xgSurfTicket + XG_DRM_IOCTL_SURF_EXPECT) to XeGfx core.
+
+    Replaces per-page IOMemoryDescriptor::withAddressRange() userptr wiring (which leaks 100% of IOSurface
+    backing pages into Owned physical footprint on macOS 26 Tahoe) with direct IOMemoryDescriptor range
+    import handed over from XeGfxAccel sel=11. Zero new undefined kernel KPI symbols and zero non-xg symbols.
+    """
+    # 1. shim/include/xg_vm_xnu.h: declare xg_md_* and xg_current_task helpers
+    vm_h = wtl_dir / "shim" / "include" / "xg_vm_xnu.h"
+    htxt = vm_h.read_text(encoding="utf-8")
+    old_h = "void xg_vm_x_flush(void *va, unsigned long long len);\n"
+    new_h = (
+        old_h
+        + "\n"
+        + "/* ArrowWhatever 0028: IOSurface IOMemoryDescriptor helpers for import-by-ticket */\n"
+        + "void xg_md_retain(void *md);\n"
+        + "void xg_md_drop(void *md, int prepared);\n"
+        + "unsigned long long xg_md_length(void *md);\n"
+        + "int xg_md_prepare_ranges(void *md, unsigned long long size, unsigned long long *pa, unsigned long long *len,\n"
+        + "    unsigned int cap, unsigned int *n);\n"
+        + "void *xg_current_task(void);\n"
+    )
+    assert old_h in htxt, f"Expected xg_vm_x_flush declaration not found in {vm_h}"
+    vm_h.write_text(htxt.replace(old_h, new_h, 1), encoding="utf-8")
+
+    # 2. shim/src/xnu/xg_vm.cpp: implement xg_md_* and xg_current_task
+    vm_cpp = wtl_dir / "shim" / "src" / "xnu" / "xg_vm.cpp"
+    vtxt = vm_cpp.read_text(encoding="utf-8")
+    old_v = (
+        'extern "C" void\n'
+        "xg_vm_x_flush(void *va, unsigned long long len)\n"
+        "{\n"
+        "\tIOFlushProcessorCache(kernel_task, (IOVirtualAddress)va, (IOByteCount)len);\n"
+        "}\n"
+    )
+    new_v = (
+        old_v
+        + "\n"
+        + "/* ArrowWhatever 0028: IOSurface memory descriptors for import-by-ticket (xg_i915_map.c) */\n"
+        + 'extern "C" void\n'
+        + "xg_md_retain(void *md)\n"
+        + "{\n"
+        + "\tif (md != nullptr)\n"
+        + "\t\t((IOMemoryDescriptor *)md)->retain();\n"
+        + "}\n"
+        + "\n"
+        + 'extern "C" void\n'
+        + "xg_md_drop(void *md, int prepared)\n"
+        + "{\n"
+        + "\tIOMemoryDescriptor *m = (IOMemoryDescriptor *)md;\n"
+        + "\n"
+        + "\tif (m == nullptr)\n"
+        + "\t\treturn;\n"
+        + "\tif (prepared)\n"
+        + "\t\tm->complete();\n"
+        + "\tm->release();\n"
+        + "}\n"
+        + "\n"
+        + 'extern "C" unsigned long long\n'
+        + "xg_md_length(void *md)\n"
+        + "{\n"
+        + "\treturn md != nullptr ? (unsigned long long)((IOMemoryDescriptor *)md)->getLength() : 0;\n"
+        + "}\n"
+        + "\n"
+        + 'extern "C" int\n'
+        + "xg_md_prepare_ranges(void *md, unsigned long long size, unsigned long long *pa, unsigned long long *len,\n"
+        + "    unsigned int cap, unsigned int *np)\n"
+        + "{\n"
+        + "\tIOMemoryDescriptor *m = (IOMemoryDescriptor *)md;\n"
+        + "\tunsigned long long off = 0;\n"
+        + "\tunsigned int n = 0;\n"
+        + "\n"
+        + "\t*np = 0;\n"
+        + "\tif (m == nullptr || size == 0 || cap == 0 || m->prepare() != kIOReturnSuccess)\n"
+        + "\t\treturn -1;\n"
+        + "\twhile (off < size) {\n"
+        + "\t\tIOByteCount seg = 0;\n"
+        + "\t\taddr64_t p = m->getPhysicalSegment((IOByteCount)off, &seg, kIOMemoryMapperNone);\n"
+        + "\n"
+        + "\t\tif (p == 0 || seg == 0)\n"
+        + "\t\t\tbreak;\n"
+        + "\t\tif (seg > size - off)\n"
+        + "\t\t\tseg = (IOByteCount)(size - off);\n"
+        + "\t\tif (n > 0 && pa[n - 1] + len[n - 1] == p)\n"
+        + "\t\t\tlen[n - 1] += seg;\n"
+        + "\t\telse {\n"
+        + "\t\t\tif (n == cap)\n"
+        + "\t\t\t\tbreak;\n"
+        + "\t\t\tpa[n] = p;\n"
+        + "\t\t\tlen[n++] = seg;\n"
+        + "\t\t}\n"
+        + "\t\toff += seg;\n"
+        + "\t}\n"
+        + "\tif (off < size) {\n"
+        + "\t\tm->complete();\n"
+        + "\t\treturn -1;\n"
+        + "\t}\n"
+        + "\t*np = n;\n"
+        + "\treturn 0;\n"
+        + "}\n"
+        + "\n"
+        + 'extern "C" void *\n'
+        + "xg_current_task(void)\n"
+        + "{\n"
+        + "\treturn (void *)current_task();\n"
+        + "}\n"
+    )
+    assert old_v in vtxt, f"Expected xg_vm_x_flush definition not found in {vm_cpp}"
+    vm_cpp.write_text(vtxt.replace(old_v, new_v, 1), encoding="utf-8")
+
+    # 3. shim/src/fbsd/xg_fd.c: intercept DRM_IOCTL_I915_GEM_USERPTR ('d' 0x73, 24 bytes) via xg_fd_map_ioctl
+    fd_c = wtl_dir / "shim" / "src" / "fbsd" / "xg_fd.c"
+    ftxt = fd_c.read_text(encoding="utf-8")
+    old_f = (
+        "\t/* group 'N', plus DRM_IOCTL_GET_PCIINFO ('d' 0x15), which drm-kmod declares but does not implement */\n"
+        "\tif ((IOCGROUP(cmd) == 'N' || (IOCGROUP(cmd) == 'd' && (cmd & 0xff) == 0x15)) && xg_fd_map_ioctl != NULL &&\n"
+    )
+    new_f = (
+        "\t/* group 'N', plus DRM_IOCTL_GET_PCIINFO ('d' 0x15), and DRM_IOCTL_I915_GEM_USERPTR ('d' 0x73, 24B)\n"
+        "\t * for ArrowWhatever 0028 announced IOSurface ticket imports (ENOTTY falls through to i915 userptr). */\n"
+        "\tif ((IOCGROUP(cmd) == 'N' || (IOCGROUP(cmd) == 'd' && (cmd & 0xff) == 0x15) ||\n"
+        "\t    (IOCGROUP(cmd) == 'd' && (cmd & 0xff) == 0x73 && IOCPARM_LEN(cmd) == 24)) && xg_fd_map_ioctl != NULL &&\n"
+    )
+    assert old_f in ftxt, f"Expected xg_fd_map_ioctl dispatch not found in {fd_c}"
+    fd_c.write_text(ftxt.replace(old_f, new_f, 1), encoding="utf-8")
+
+    # 4. shim/src/xnu/xg_kext.cpp: handle "xgSurfTicket" callPlatformFunction on XeGfxResident
+    kext_cpp = wtl_dir / "shim" / "src" / "xnu" / "xg_kext.cpp"
+    ktxt = kext_cpp.read_text(encoding="utf-8")
+    old_k_hdr = '/* "xgDrmIoctl" (minor, cmd, user arg, int *errno): DRM for WindowServer, through XeGfxAccel\'s user client */\n'
+    new_k_hdr = (
+        'extern "C" int xg_surf_ticket(void *md, void *task, unsigned int *ticket, unsigned long long *size);\n'
+        + old_k_hdr
+    )
+    assert old_k_hdr in ktxt, f"Expected callPlatformFunction header comment not found in {kext_cpp}"
+    ktxt = ktxt.replace(old_k_hdr, new_k_hdr, 1)
+
+    old_k_fn = (
+        '\tif (name && name->isEqualTo("xgDrmClose") && p3) {\n'
+        "\t\t*(int *)p3 = xg_fd_remote_close((int)(uintptr_t)p1, (int)(uintptr_t)p2);\n"
+        "\t\treturn kIOReturnSuccess;\n"
+        "\t}\n"
+    )
+    new_k_fn = (
+        old_k_fn
+        + '\tif (name && name->isEqualTo("xgSurfTicket") && p1 && p2 && p3 && p4) {\n'
+        + "\t\tint err = xg_surf_ticket(p1, p2, (unsigned int *)p3, (unsigned long long *)p4);\n"
+        + "\t\treturn (err == 0 ? kIOReturnSuccess : err == -ENOMEM ? kIOReturnNoMemory : kIOReturnBadArgument);\n"
+        + "\t}\n"
+    )
+    assert old_k_fn in ktxt, f"Expected xgDrmClose callPlatformFunction hook not found in {kext_cpp}"
+    kext_cpp.write_text(ktxt.replace(old_k_fn, new_k_fn, 1), encoding="utf-8")
+
+    # 5. xkpi/src/i915/xg_i915_map.c: ticket table, SURF_EXPECT ('N' 0x4A), xg_surf_ops, xg_surf_userptr, xg_surf_close
+    map_c = wtl_dir / "xkpi" / "src" / "i915" / "xg_i915_map.c"
+    mtxt = map_c.read_text(encoding="utf-8")
+    old_m_anchor = "/* the PCI identity libdrm reads on the BSDs and Darwin to enumerate devices (drmParsePciBusInfo) */\n"
+    surf_code = (
+        "/*\n"
+        " * ArrowWhatever 0028: import an IOSurface by its kernel IOMemoryDescriptor instead of\n"
+        " * IOMemoryDescriptor::withAddressRange() userptr wiring (which leaks 100% of backing pages on macOS 26).\n"
+        " */\n"
+        "struct xg_drm_surf_expect {\n"
+        "\tu32\tticket;\n"
+        "\tu32\tpad;\n"
+        "\tu64\tuser_ptr;\n"
+        "\tu64\tuser_size;\n"
+        "};\n"
+        "#define XG_DRM_IOCTL_SURF_EXPECT\t_IOW('N', 0x4A, struct xg_drm_surf_expect)\n"
+        "\n"
+        "struct xg_ticket {\n"
+        "\tstruct list_head\tlink;\n"
+        "\tu32\t\t\tid;\n"
+        "\tvoid\t\t\t*task;\n"
+        "\tvoid\t\t\t*md;\n"
+        "\tu64\t\t\tsize;\n"
+        "\tu64\t\t\tborn;\n"
+        "\tvoid\t\t\t*key;\n"
+        "\tu64\t\t\tuser_ptr, user_size;\n"
+        "};\n"
+        "struct xg_surfobj {\n"
+        "\tstruct list_head\t\tlink;\n"
+        "\tstruct drm_i915_gem_object\t*obj;\n"
+        "\tvoid\t\t\t\t*md;\n"
+        "\tu64\t\t\t\t*pa, *len;\n"
+        "\tunsigned int\t\t\tn;\n"
+        "};\n"
+        "static LIST_HEAD(xg_tickets);\n"
+        "static LIST_HEAD(xg_expects);\n"
+        "static LIST_HEAD(xg_surfobjs);\n"
+        "static DEFINE_MUTEX(xg_surf_lock);\n"
+        "static u32 xg_ticket_next;\n"
+        "static u64 xg_surf_imports, xg_surf_pages, xg_surf_ns, xg_surf_ranges, xg_surf_frees, xg_surf_live, xg_surf_fail;\n"
+        "\n"
+        "static void\n"
+        "xg_surf_expire_locked(u64 now, struct list_head *stale)\n"
+        "{\n"
+        "\tstruct xg_ticket *e, *et;\n"
+        "\n"
+        "\tlist_for_each_entry_safe(e, et, &xg_tickets, link)\n"
+        "\t\tif (now > e->born && now - e->born > 2000000000ull)\n"
+        "\t\t\tlist_move(&e->link, stale);\n"
+        "\tlist_for_each_entry_safe(e, et, &xg_expects, link)\n"
+        "\t\tif (now > e->born && now - e->born > 2000000000ull)\n"
+        "\t\t\tlist_move(&e->link, stale);\n"
+        "}\n"
+        "\n"
+        "static void\n"
+        "xg_surf_drop_list(struct list_head *l)\n"
+        "{\n"
+        "\tstruct xg_ticket *e, *et;\n"
+        "\n"
+        "\tlist_for_each_entry_safe(e, et, l, link) {\n"
+        "\t\tlist_del(&e->link);\n"
+        "\t\txg_md_drop(e->md, 0);\n"
+        "\t\tkfree(e);\n"
+        "\t}\n"
+        "}\n"
+        "\n"
+        "int\n"
+        "xg_surf_ticket(void *md, void *task, unsigned int *ticket, unsigned long long *size)\n"
+        "{\n"
+        "\tstruct xg_ticket *t;\n"
+        "\tu64 now;\n"
+        "\tLIST_HEAD(stale);\n"
+        "\tu64 len;\n"
+        "\n"
+        "\tif (md == NULL || task == NULL || ticket == NULL || size == NULL)\n"
+        "\t\treturn -EINVAL;\n"
+        "\tlen = xg_md_length(md);\n"
+        "\tif (len == 0 || len > (4ull << 30))\n"
+        "\t\treturn -EINVAL;\n"
+        "\tt = kzalloc(sizeof(*t), GFP_KERNEL);\n"
+        "\tif (t == NULL)\n"
+        "\t\treturn -ENOMEM;\n"
+        "\txg_md_retain(md);\n"
+        "\tt->md = md;\n"
+        "\tt->task = task;\n"
+        "\tt->size = round_up(len, PAGE_SIZE);\n"
+        "\tmutex_lock(&xg_surf_lock);\n"
+        "\tnow = ktime_get_ns();\n"
+        "\tt->born = now;\n"
+        "\txg_surf_expire_locked(now, &stale);\n"
+        "\tif (++xg_ticket_next == 0)\n"
+        "\t\txg_ticket_next = 1;\n"
+        "\tt->id = xg_ticket_next;\n"
+        "\tlist_add_tail(&t->link, &xg_tickets);\n"
+        "\tmutex_unlock(&xg_surf_lock);\n"
+        "\txg_surf_drop_list(&stale);\n"
+        "\t*ticket = t->id;\n"
+        "\t*size = t->size;\n"
+        "\treturn 0;\n"
+        "}\n"
+        "\n"
+        "static int\n"
+        "xg_surf_expect(void *key, struct xg_drm_surf_expect *a)\n"
+        "{\n"
+        "\tstruct xg_ticket *t = NULL, *e;\n"
+        "\tvoid *task = xg_current_task();\n"
+        "\n"
+        "\tif (a->user_ptr == 0 || a->user_size == 0 || (a->user_ptr & (PAGE_SIZE - 1)) || (a->user_size & (PAGE_SIZE - 1)))\n"
+        "\t\treturn -EINVAL;\n"
+        "\tmutex_lock(&xg_surf_lock);\n"
+        "\tlist_for_each_entry(e, &xg_tickets, link)\n"
+        "\t\tif (e->id == a->ticket && e->task == task) {\n"
+        "\t\t\tt = e;\n"
+        "\t\t\tbreak;\n"
+        "\t\t}\n"
+        "\tif (t != NULL && a->user_size <= t->size) {\n"
+        "\t\tt->key = key;\n"
+        "\t\tt->user_ptr = a->user_ptr;\n"
+        "\t\tt->user_size = a->user_size;\n"
+        "\t\tt->born = ktime_get_ns();\n"
+        "\t\tlist_move_tail(&t->link, &xg_expects);\n"
+        "\t\tmutex_unlock(&xg_surf_lock);\n"
+        "\t\treturn 0;\n"
+        "\t}\n"
+        "\tif (t != NULL)\n"
+        "\t\tlist_del(&t->link);\n"
+        "\tmutex_unlock(&xg_surf_lock);\n"
+        "\tif (t != NULL) {\n"
+        "\t\txg_md_drop(t->md, 0);\n"
+        "\t\tkfree(t);\n"
+        "\t\treturn -E2BIG;\n"
+        "\t}\n"
+        "\treturn -ENOENT;\n"
+        "}\n"
+        "\n"
+        "static struct xg_surfobj *\n"
+        "xg_surfobj_find(struct drm_i915_gem_object *obj)\n"
+        "{\n"
+        "\tstruct xg_surfobj *so, *found = NULL;\n"
+        "\n"
+        "\tmutex_lock(&xg_surf_lock);\n"
+        "\tlist_for_each_entry(so, &xg_surfobjs, link)\n"
+        "\t\tif (so->obj == obj) {\n"
+        "\t\t\tfound = so;\n"
+        "\t\t\tbreak;\n"
+        "\t\t}\n"
+        "\tmutex_unlock(&xg_surf_lock);\n"
+        "\treturn found;\n"
+        "}\n"
+        "\n"
+        "static int\n"
+        "xg_surf_get_pages(struct drm_i915_gem_object *obj)\n"
+        "{\n"
+        "\tstruct xg_surfobj *so = xg_surfobj_find(obj);\n"
+        "\tstruct scatterlist *sg;\n"
+        "\tstruct sg_table *st;\n"
+        "\tunsigned int i;\n"
+        "\n"
+        "\tif (so == NULL)\n"
+        "\t\treturn -ENODEV;\n"
+        "\tst = kmalloc(sizeof(*st), GFP_KERNEL);\n"
+        "\tif (st == NULL)\n"
+        "\t\treturn -ENOMEM;\n"
+        "\tif (sg_alloc_table(st, so->n, GFP_KERNEL)) {\n"
+        "\t\tkfree(st);\n"
+        "\t\treturn -ENOMEM;\n"
+        "\t}\n"
+        "\tfor_each_sg(st->sgl, sg, so->n, i) {\n"
+        "\t\tsg->offset = 0;\n"
+        "\t\tsg->length = (unsigned int)so->len[i];\n"
+        "\t\tsg_dma_address(sg) = (dma_addr_t)so->pa[i];\n"
+        "\t\tsg_dma_len(sg) = (unsigned int)so->len[i];\n"
+        "\t}\n"
+        "\t__i915_gem_object_set_pages(obj, st);\n"
+        "\treturn 0;\n"
+        "}\n"
+        "\n"
+        "static void\n"
+        "xg_surf_put_pages(struct drm_i915_gem_object *obj, struct sg_table *pages)\n"
+        "{\n"
+        "\tsg_free_table(pages);\n"
+        "\tkfree(pages);\n"
+        "}\n"
+        "\n"
+        "static void\n"
+        "xg_surf_release(struct drm_i915_gem_object *obj)\n"
+        "{\n"
+        "\tstruct xg_surfobj *so = NULL, *e;\n"
+        "\n"
+        "\tmutex_lock(&xg_surf_lock);\n"
+        "\tlist_for_each_entry(e, &xg_surfobjs, link)\n"
+        "\t\tif (e->obj == obj) {\n"
+        "\t\t\tlist_del(&e->link);\n"
+        "\t\t\tso = e;\n"
+        "\t\t\tbreak;\n"
+        "\t\t}\n"
+        "\tmutex_unlock(&xg_surf_lock);\n"
+        "\tif (so == NULL)\n"
+        "\t\treturn;\n"
+        "\txg_md_drop(so->md, 1);\n"
+        "\tkvfree(so->pa);\n"
+        "\tkvfree(so->len);\n"
+        "\tkfree(so);\n"
+        "\txg_surf_frees++;\n"
+        "\txg_surf_live--;\n"
+        "}\n"
+        "\n"
+        "static const struct drm_i915_gem_object_ops xg_surf_ops = {\n"
+        "\t.name = \"xg_iosurface\",\n"
+        "\t.get_pages = xg_surf_get_pages,\n"
+        "\t.put_pages = xg_surf_put_pages,\n"
+        "\t.release = xg_surf_release,\n"
+        "};\n"
+        "\n"
+        "static int\n"
+        "xg_surf_userptr(struct file *filp, void *key, struct drm_i915_gem_userptr *u)\n"
+        "{\n"
+        "\tstatic struct lock_class_key lock_class;\n"
+        "\tstruct drm_file *file = filp->private_data;\n"
+        "\tstruct drm_device *dev = file->minor->dev;\n"
+        "\tstruct xg_ticket *t = NULL, *e;\n"
+        "\tstruct drm_i915_gem_object *obj;\n"
+        "\tstruct xg_surfobj *so;\n"
+        "\tconst u64 t0 = ktime_get_ns();\n"
+        "\tunsigned int npages, n = 0;\n"
+        "\tu32 handle = 0;\n"
+        "\tint err;\n"
+        "\n"
+        "\tmutex_lock(&xg_surf_lock);\n"
+        "\tlist_for_each_entry(e, &xg_expects, link)\n"
+        "\t\tif (e->key == key && e->user_ptr == u->user_ptr && e->user_size == u->user_size) {\n"
+        "\t\t\tlist_del(&e->link);\n"
+        "\t\t\tt = e;\n"
+        "\t\t\tbreak;\n"
+        "\t\t}\n"
+        "\tmutex_unlock(&xg_surf_lock);\n"
+        "\tif (t == NULL)\n"
+        "\t\treturn -ENOENT;\n"
+        "\tnpages = (unsigned int)(t->user_size >> PAGE_SHIFT);\n"
+        "\tso = kzalloc(sizeof(*so), GFP_KERNEL);\n"
+        "\tif (so != NULL) {\n"
+        "\t\tso->pa = kvcalloc(npages, sizeof(*so->pa), GFP_KERNEL);\n"
+        "\t\tso->len = kvcalloc(npages, sizeof(*so->len), GFP_KERNEL);\n"
+        "\t}\n"
+        "\tif (so == NULL || so->pa == NULL || so->len == NULL ||\n"
+        "\t    xg_md_prepare_ranges(t->md, t->user_size, so->pa, so->len, npages, &n) != 0) {\n"
+        "\t\tif (so != NULL) {\n"
+        "\t\t\tkvfree(so->pa);\n"
+        "\t\t\tkvfree(so->len);\n"
+        "\t\t\tkfree(so);\n"
+        "\t\t}\n"
+        "\t\txg_md_drop(t->md, 0);\n"
+        "\t\tkfree(t);\n"
+        "\t\txg_surf_fail++;\n"
+        "\t\treturn -ENOENT;\n"
+        "\t}\n"
+        "\tso->md = t->md;\n"
+        "\tso->n = n;\n"
+        "\tkfree(t);\n"
+        "\tobj = i915_gem_object_alloc();\n"
+        "\tif (obj == NULL) {\n"
+        "\t\txg_md_drop(so->md, 1);\n"
+        "\t\tkvfree(so->pa);\n"
+        "\t\tkvfree(so->len);\n"
+        "\t\tkfree(so);\n"
+        "\t\txg_surf_fail++;\n"
+        "\t\treturn -ENOMEM;\n"
+        "\t}\n"
+        "\tdrm_gem_private_object_init(dev, &obj->base, ((u64)npages) << PAGE_SHIFT);\n"
+        "\ti915_gem_object_init(obj, &xg_surf_ops, &lock_class, I915_BO_ALLOC_USER);\n"
+        "\tobj->mem_flags = 0;\n"
+        "\tobj->read_domains = I915_GEM_DOMAIN_CPU | I915_GEM_DOMAIN_GTT;\n"
+        "\tobj->write_domain = 0;\n"
+        "\ti915_gem_object_set_cache_coherency(obj, I915_CACHE_LLC);\n"
+        "\tif (u->flags & I915_USERPTR_READ_ONLY)\n"
+        "\t\ti915_gem_object_set_readonly(obj);\n"
+        "\tso->obj = obj;\n"
+        "\tmutex_lock(&xg_surf_lock);\n"
+        "\tlist_add_tail(&so->link, &xg_surfobjs);\n"
+        "\tmutex_unlock(&xg_surf_lock);\n"
+        "\txg_surf_live++;\n"
+        "\terr = drm_gem_handle_create(file, &obj->base, &handle);\n"
+        "\ti915_gem_object_put(obj);\n"
+        "\tif (err) {\n"
+        "\t\txg_surf_fail++;\n"
+        "\t\treturn err;\n"
+        "\t}\n"
+        "\tu->handle = handle;\n"
+        "\txg_surf_imports++;\n"
+        "\txg_surf_pages += npages;\n"
+        "\txg_surf_ranges += n;\n"
+        "\txg_surf_ns += ktime_get_ns() - t0;\n"
+        "\treturn 0;\n"
+        "}\n"
+        "\n"
+        "static void\n"
+        "xg_surf_close(void *key)\n"
+        "{\n"
+        "\tstruct xg_ticket *e, *et;\n"
+        "\tLIST_HEAD(gone);\n"
+        "\n"
+        "\tmutex_lock(&xg_surf_lock);\n"
+        "\tlist_for_each_entry_safe(e, et, &xg_expects, link)\n"
+        "\t\tif (e->key == key)\n"
+        "\t\t\tlist_move(&e->link, &gone);\n"
+        "\tmutex_unlock(&xg_surf_lock);\n"
+        "\txg_surf_drop_list(&gone);\n"
+        "}\n"
+        "\n"
+    )
+    assert old_m_anchor in mtxt, f"Expected xg_pciinfo anchor not found in {map_c}"
+    mtxt = mtxt.replace(old_m_anchor, surf_code + old_m_anchor, 1)
+
+    old_m_ioctl = (
+        "\telse if (cmd == DRM_IOCTL_GET_PCIINFO)\n"
+        "\t\terr = xg_pciinfo(lfile, data);\n"
+    )
+    new_m_ioctl = (
+        old_m_ioctl
+        + "\telse if (cmd == XG_DRM_IOCTL_SURF_EXPECT)\n"
+        + "\t\terr = xg_surf_expect(key, data);\n"
+        + "\telse if (cmd == DRM_IOCTL_I915_GEM_USERPTR) {\n"
+        + "\t\tif (list_empty(&xg_expects))\n"
+        + "\t\t\treturn ENOTTY;\n"
+        + "\t\terr = xg_surf_userptr(lfile, key, data);\n"
+        + "\t\tif (err == -ENOENT)\n"
+        + "\t\t\treturn ENOTTY;\n"
+        + "\t}\n"
+    )
+    assert old_m_ioctl in mtxt, f"Expected xg_map_ioctl dispatch not found in {map_c}"
+    mtxt = mtxt.replace(old_m_ioctl, new_m_ioctl, 1)
+
+    old_m_close = (
+        "\tlist_for_each_entry_safe(m, t, &dead, link)\n"
+        "\t\txg_map_free(m);\n"
+        "}\n"
+    )
+    new_m_close = (
+        "\tlist_for_each_entry_safe(m, t, &dead, link)\n"
+        "\t\txg_map_free(m);\n"
+        "\txg_surf_close(key);\n"
+        "}\n"
+    )
+    assert old_m_close in mtxt, f"Expected xg_map_close tail not found in {map_c}"
+    mtxt = mtxt.replace(old_m_close, new_m_close, 1)
+
+    map_c.write_text(mtxt, encoding="utf-8")
+    print("Applied ArrowWhatever 0028 xgSurfTicket + SURF_EXPECT IOSurface import to XeGfx core.", flush=True)
+
+
+def download_file(url: str, dst: Path):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(url, headers={"User-Agent": "flmh-xegfx-ci"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        dst.write_bytes(resp.read())
+    print(f"Downloaded {dst.name} ({dst.stat().st_size} B)", flush=True)
+
+
+def main():
+    baseline = json.loads(BASELINE_JSON.read_text(encoding="utf-8"))
+
+    if WORK.exists():
+        shutil.rmtree(WORK)
+    WORK.mkdir(parents=True, exist_ok=True)
+    DIST.mkdir(parents=True, exist_ok=True)
+
+    wtl_sha = git_shallow_clone(WTL_DIR, "https://github.com/watchthelight-labs/WTLIntelGfx.git", WTL_XENEXT_REV)
+    patch_compositor_priority(WTL_DIR)
+    patch_gt_min_boot_arg(WTL_DIR)
+    patch_irqoff_boot_arg(WTL_DIR)
+    patch_sandbox_xgdr(WTL_DIR)
+    patch_vmap_prefault_and_kvcalloc(WTL_DIR)
+    patch_surf_ticket_xegfx(WTL_DIR)
+    drm_sha = git_shallow_clone(XE_SRC / "drm-kmod", "https://github.com/freebsd/drm-kmod.git", DRM_KMOD_REV)
+    patch_mtl_power_saving(WTL_DIR, XE_SRC / "drm-kmod")
+    fbsd_sha = git_shallow_clone(
+        XE_SRC / "freebsd",
+        "https://github.com/freebsd/freebsd-src.git",
+        FREEBSD_SRC_REV,
+        sparse_paths=["sys"],
+    )
+
+    fw_dir = XE_SRC / "linux-firmware"
+    fw_bin, fw_lic = fw_dir / "mtl_guc_70.bin", fw_dir / "LICENSE.i915"
+    download_file(GUC_FW_URL, fw_bin)
+    download_file(GUC_LIC_URL, fw_lic)
+
+    fw_bytes = fw_bin.read_bytes()
+    fw_sha = hashlib.sha256(fw_bytes).hexdigest()
+    assert len(fw_bytes) == baseline["guc_firmware_size"], (
+        f"mtl_guc_70.bin size mismatch: {len(fw_bytes)} != {baseline['guc_firmware_size']}"
+    )
+    assert fw_sha == baseline["guc_firmware_sha256"], (
+        f"mtl_guc_70.bin SHA-256 mismatch: {fw_sha} != {baseline['guc_firmware_sha256']}"
+    )
+
+    # harness/score.py and tools/stubs.py read ~/src/xe-src
+    home_xe_src = Path.home() / "src" / "xe-src"
+    home_xe_src.parent.mkdir(parents=True, exist_ok=True)
+    created_symlink = False
+    if os.environ.get("CI") == "true" or not home_xe_src.exists():
+        if home_xe_src.is_symlink() or home_xe_src.is_file():
+            home_xe_src.unlink()
+        elif home_xe_src.is_dir():
+            shutil.rmtree(home_xe_src)
+        home_xe_src.symlink_to(XE_SRC)
+        created_symlink = True
+        print(f"Linked {home_xe_src} -> {XE_SRC}", flush=True)
+
+    try:
+        build_ver = subprocess.check_output(["sw_vers", "-buildVersion"], text=True).strip() or "unknown"
+        kpi_cache = WORK / "kpi-cache"
+        kpi_cache.mkdir(parents=True, exist_ok=True)
+        allow_syms = [
+            ln.strip()
+            for ln in (WTL_DIR / "tools" / "xnu-allow.txt").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        (kpi_cache / f"kpi-{build_ver}.json").write_text(
+            json.dumps(
+                {
+                    "build": build_ver,
+                    "full": True,
+                    "exported": {"_" + s: "xnu" for s in allow_syms},
+                    "absent": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        sdk = find_sdk()
+        env = os.environ.copy()
+        env.update(
+            SDKROOT=str(sdk),
+            NO_LINKCHECK="1",
+            XEGFX_FW=str(fw_dir),
+            XEGFX_KPI_CACHE=str(kpi_cache),
+        )
+
+        (WTL_DIR / "out").mkdir(parents=True, exist_ok=True)
+        run(["bash", str(WTL_DIR / "build" / "build_xegfx.sh")], env=env)
+
+        kext_dir = WTL_DIR / "out" / "XeGfx.kext"
+        binary = kext_dir / "Contents" / "MacOS" / "XeGfx"
+        plist_path = kext_dir / "Contents" / "Info.plist"
+        res_fw = kext_dir / "Contents" / "Resources" / "mtl_guc_70.bin"
+        assert binary.is_file(), f"Missing built binary: {binary}"
+        assert plist_path.is_file(), f"Missing Info.plist: {plist_path}"
+        assert res_fw.is_file(), f"Missing packaged GuC firmware: {res_fw}"
+        assert hashlib.sha256(res_fw.read_bytes()).hexdigest() == baseline["guc_firmware_sha256"]
+
+        codesign_bundle(kext_dir)
+
+        bin_bytes = binary.read_bytes()
+        missing = [s.decode("utf-8") for s in REQUIRED_STRINGS if s not in bin_bytes]
+        assert not missing, f"Built XeGfx missing required strings: {missing}"
+
+        undef = nm_undef_symbols(binary)
+        base_undef = set(baseline["undefined_symbols"])
+        extra_undef = sorted(set(undef) - base_undef - EXPECTED_NEW_UNDEFINED)
+
+        nm_gu = subprocess.check_output(["xcrun", "nm", "-gUm", str(binary)], text=True)
+        defined_ext = sorted({m.group(1) for m in re.finditer(r"\) external (\S+)", nm_gu)})
+        defined_non_xg = sorted(s for s in defined_ext if not s.startswith("_xg_"))
+        base_def = set(baseline["defined_external_non_xg"])
+        extra_def = sorted(set(defined_non_xg) - base_def - EXPECTED_NEW_DEFINED_NON_XG)
+        missing_expected_def = sorted(EXPECTED_NEW_DEFINED_NON_XG - set(defined_non_xg))
+
+        info = plistlib.loads(plist_path.read_bytes())
+        write_report(
+            DIST / "XEGFX-XENEXT-REPORT.json",
+            {
+                "bundle_id": info.get("CFBundleIdentifier"),
+                "bundle_version": info.get("CFBundleVersion"),
+                "wtl_xenext_sha": wtl_sha,
+                "drm_kmod_sha": drm_sha,
+                "freebsd_src_sha": fbsd_sha,
+                "sdk": str(sdk),
+                "toolchain": toolchain_info(sdk),
+                "binary_size": len(bin_bytes),
+                "binary_uuid": macho_uuid(binary),
+                "binary_sha256": hashlib.sha256(bin_bytes).hexdigest(),
+                "guc_firmware_size": res_fw.stat().st_size,
+                "guc_firmware_sha256": fw_sha,
+                "undefined_count": len(undef),
+                "baseline_undefined_count": len(base_undef),
+                "expected_new_undefined": sorted(EXPECTED_NEW_UNDEFINED),
+                "extra_undefined_symbols": extra_undef,
+                "defined_external_non_xg_count": len(defined_non_xg),
+                "expected_new_defined_non_xg": sorted(EXPECTED_NEW_DEFINED_NON_XG),
+                "missing_expected_defined_non_xg": missing_expected_def,
+                "extra_defined_non_xg": extra_def,
+            },
+        )
+
+        assert not extra_undef, f"ABI gate FAILED: extra undefined symbols vs 0.0.48 baseline: {extra_undef}"
+        assert not extra_def, f"Shadow gate FAILED: extra defined non-xg symbols vs 0.0.48 baseline: {extra_def}"
+        assert not missing_expected_def, f"Missing expected SLPC sysctl symbols: {missing_expected_def}"
+
+        zip_path = DIST / "XeGfx-0.0.48-xenext.zip"
+        zip_and_sha256(kext_dir, zip_path)
+        print(f"Packaged {zip_path} ({zip_path.stat().st_size} B)", flush=True)
+    finally:
+        if created_symlink and home_xe_src.is_symlink():
+            home_xe_src.unlink()
+        shutil.rmtree(WORK, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+upstream/
+build_obj/
+build_xegfx/
+build_xegfx_core/
+build_voodooi2c/
+dist/

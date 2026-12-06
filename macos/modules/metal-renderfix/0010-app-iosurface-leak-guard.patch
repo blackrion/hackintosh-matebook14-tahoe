@@ -1,0 +1,273 @@
+Subject: [PATCH] plugin: IOSurface kernel ticket import (sel=11 + SURF_EXPECT + S_ISFIFO) with zero-leak fail-safe
+
+Ports ArrowWhatever 0031 + Fromnowon 0023 IOSurface import-by-ticket onto WTLIntelGfx 137618a:
+1. Requests a task-scoped kernel IOMemoryDescriptor ticket via XeGfxAccel XGDR sel=11 and announces
+   it on ANV's DRM fd (supporting both char devfs and S_ISFIFO Chromium/Electron sandbox pipes) via
+   XG_DRM_IOCTL_SURF_EXPECT ('N' 0x4A) right before DRM_IOCTL_I915_GEM_USERPTR.
+2. Eliminates macOS 26 Tahoe IOMemoryDescriptor::withAddressRange() 100% physical footprint leaks
+   while keeping zero-copy IOSurface performance for both WindowServer and client apps.
+3. Zero-leak fail-safe: if sel=11 / SURF_EXPECT is unavailable (older kexts or .xemtl-no-surfimport),
+   non-WindowServer apps refuse raw userptr and route through safe private Vulkan staging.
+4. Restricts samwu07 g_surf_pin (384 MiB strong retention) to WindowServer by default
+   (opt-in override: NVMTL_APP_SURFPIN=1) and releases mach_vm_region() object port.
+---
+
+--- a/plugin/NVMTLDevice.m
++++ b/plugin/NVMTLDevice.m
+@@ -1079,6 +1079,14 @@
+ // /Library/GPUBundles/nosurfpin turns it off (checked once a second). Always called with @synchronized(device) held.
+ static NSMutableArray *g_surf_pin; static size_t g_surf_pin_bytes;
+ static int nvmtl_surfpin_on(void) {
++    // <lg0010-pin>
++    static int is_ws = -1;
++    if (is_ws < 0) {
++        const char *me = getprogname(), *ao = getenv("NVMTL_APP_SURFPIN");
++        is_ws = ((me && !strcmp(me, "WindowServer")) || (ao && ao[0] == '1')) ? 1 : 0;
++    }
++    if (!is_ws) return 0;
++    // </lg0010-pin>
+     static _Atomic uint64_t chk; static _Atomic int on = 1;
+     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), last = atomic_load(&chk);
+     if (now - last > 1000000000ull && atomic_compare_exchange_strong(&chk, &(uint64_t){last}, now))
+@@ -1226,7 +1234,10 @@
+             return alias;
+         }
+     }
+-    if (nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex)) {
++    nvmtl_vk_surface_set_sid(surf ? (uint32_t)IOSurfaceGetID(surf) : 0u);
++    const int sic_rc = nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex);
++    nvmtl_vk_surface_set_sid(0u);
++    if (sic_rc) {
+         nvlog("newTextureWithDescriptor:iosurface:plane: image create FAILED (%zux%zu)", w, h); return nil; }
+     t->_q = nvmtl_device_queue();
+     t->_surf = surf; if (surf) { CFRetain(surf); t->_surfOwned = YES; }
+
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -1385,7 +1385,9 @@
+     int rc = -1;
+     if (base && row) {
+         // <wtl> Intel/AMD: the surface's pages are imported once per texture; NVIDIA imports them per upload
++        nvmtl_vk_surface_set_sid((uint32_t)IOSurfaceGetID(r->_surf));
+         rc = nvmtl_surface_host_xfer(r, row, 1);
++        nvmtl_vk_surface_set_sid(0u);
+         if (rc && nvmtl_vk_vendor() == 0x10de && nvmtl_surfin_import()) {
+             const size_t off = (size_t)((uint8_t *)base - (uint8_t *)IOSurfaceGetBaseAddress(r->_surf));
+             rc = nvmtl_vk_image_write_host(r->_q, &r->_i, base, row, IOSurfaceGetAllocSize(r->_surf) - off);
+@@ -1459,7 +1461,13 @@
+     if (IOSurfaceLock(r->_surf, lockopt, NULL) != kIOReturnSuccess) { nvlog("G13 surface-out: IOSurfaceLock FAILED"); return NO; }
+     void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
+     size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
+-    int rc = !(base && row) ? -1 : !nvmtl_surface_host_xfer(r, row, 0) ? 0 : nvmtl_vk_image_read(r->_q, &r->_i, base, row);
++    int rc = -1;
++    if (base && row) {
++        nvmtl_vk_surface_set_sid((uint32_t)IOSurfaceGetID(r->_surf));
++        rc = nvmtl_surface_host_xfer(r, row, 0);
++        nvmtl_vk_surface_set_sid(0u);
++        if (rc) rc = nvmtl_vk_image_read(r->_q, &r->_i, base, row);
++    }
+     if (!rc && r->_i.bpp == 4) { char tag[24]; snprintf(tag, sizeof tag, "out%u-", (unsigned)IOSurfaceGetID(r->_surf)); nvmtl_frame_dump(tag, base, row, r->_i.w, r->_i.h); }
+     uint32_t seed = 0; IOReturn unlocked = IOSurfaceUnlock(r->_surf, lockopt, &seed); if (lockopt) seed = IOSurfaceGetSeed(r->_surf);
+     if (rc || unlocked != kIOReturnSuccess) { nvlog("G13 surface-out: readback FAILED (%ux%u)", r->_i.w, r->_i.h); return NO; }
+
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -6995,6 +6995,150 @@
+     return 0;
+ }
+ 
++// <lg0010-ticket>
++// ArrowWhatever 0031 + Fromnowon 0023: import IOSurfaces by kernel IOMemoryDescriptor ticket
++// (XeGfxAccel XGDR sel=11 -> XeGfx XG_DRM_IOCTL_SURF_EXPECT 'N' 0x4A) with S_ISFIFO sandbox
++// virtual DRM fd detection. Eliminates macOS 26 Tahoe IOMemoryDescriptor::withAddressRange()
++// 100% physical footprint leaks for both WindowServer and Chromium/Electron apps.
++// Fail-safe: if ticket import is unavailable (older kext or disabled), non-WindowServer apps
++// refuse raw userptr and route through bounded private Vulkan staging instead of leaking.
++#include <sys/ioctl.h>
++#include <errno.h>
++struct nvmtl_xg_surf_expect { uint32_t ticket, pad; uint64_t user_ptr, user_size; };
++#define NVMTL_XG_SURF_EXPECT _IOW('N', 0x4A, struct nvmtl_xg_surf_expect)
++static __thread uint32_t g_nvmtl_surf_sid;
++void nvmtl_vk_surface_set_sid(uint32_t sid) { g_nvmtl_surf_sid = sid; }
++static int (*p_nvmtl_drmIoctl)(int, unsigned long, void *);
++static int (*p_nvmtl_drmPrimeFDToHandle)(int, int, uint32_t *);
++static _Atomic int g_surf_ticket_nosel;
++static _Atomic uint64_t g_surf_ticket_ok, g_surf_ticket_fail;
++static int nvmtl_is_windowserver(void)
++{
++    static int is_ws = -1;
++    if (is_ws < 0) { const char *me = getprogname(); is_ws = (me && !strcmp(me, "WindowServer")) ? 1 : 0; }
++    return is_ws;
++}
++static int nvmtl_app_raw_userptr_on(void)
++{
++    static int ao = -1;
++    if (ao < 0) { const char *e = getenv("NVMTL_APP_SURFACE_HOST"); ao = (e && e[0] == '1') ? 1 : 0; }
++    return ao;
++}
++static int nvmtl_surf_ticket_disabled(void)
++{
++    static int env_off = -1;
++    if (env_off < 0) { const char *e = getenv("NVMTL_NO_SURFIMPORT"); env_off = (e && e[0] == '1') ? 1 : 0; }
++    if (env_off) return 1;
++    static _Atomic uint64_t checked;
++    static _Atomic int file_off;
++    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    const uint64_t last = atomic_load_explicit(&checked, memory_order_relaxed);
++    if ((last == 0 || now - last > 1000000000ull) &&
++        atomic_compare_exchange_strong(&checked, &(uint64_t){last}, now)) {
++        const int off = (access("/Library/GPUBundles/.xemtl-no-surfimport", F_OK) == 0 ||
++                         access("/private/tmp/xemtl-no-surfimport", F_OK) == 0);
++        atomic_store_explicit(&file_off, off, memory_order_release);
++    }
++    return atomic_load_explicit(&file_off, memory_order_acquire);
++}
++static int nvmtl_drm_syms(void)
++{
++    static _Atomic int st;
++    const int cur = atomic_load_explicit(&st, memory_order_acquire);
++    if (cur) return cur > 0;
++    void *d = dlopen("/Library/GPUBundles/nvmtl/libdrm.2.dylib", RTLD_NOW | RTLD_NOLOAD);
++    if (!d) d = dlopen("/Library/GPUBundles/xemtl/libdrm.2.dylib", RTLD_NOW | RTLD_NOLOAD);
++    if (!d) d = RTLD_DEFAULT;
++    p_nvmtl_drmPrimeFDToHandle = (int (*)(int, int, uint32_t *))dlsym(d, "drmPrimeFDToHandle");
++    p_nvmtl_drmIoctl = (int (*)(int, unsigned long, void *))dlsym(d, "drmIoctl");
++    const int ok = (p_nvmtl_drmIoctl && p_nvmtl_drmPrimeFDToHandle) ? 1 : -1;
++    atomic_store_explicit(&st, ok, memory_order_release);
++    return ok > 0;
++}
++static int nvmtl_is_drm_fd(const struct stat *st)
++{
++    return (S_ISCHR(st->st_mode) && (st->st_rdev & 0x800000)) || S_ISFIFO(st->st_mode);
++}
++static int nvmtl_find_drm_fd(int efd, uint32_t *handle)
++{
++    struct stat st;
++    for (int fd = 0; fd < 4096; fd++)
++        if (fstat(fd, &st) == 0 && S_ISCHR(st.st_mode) && (st.st_rdev & 0x800000) &&
++            p_nvmtl_drmPrimeFDToHandle(fd, efd, handle) == 0)
++            return fd;
++    for (int fd = 0; fd < 4096; fd++)
++        if (fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode) &&
++            p_nvmtl_drmPrimeFDToHandle(fd, efd, handle) == 0)
++            return fd;
++    return -1;
++}
++static int nvmtl_anv_drm_fd(void)
++{
++    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
++    static int fd = -2;
++    pthread_mutex_lock(&mu);
++    if (fd == -2) {
++        fd = -1;
++        PFN_vkGetMemoryFdKHR gfd = (PFN_vkGetMemoryFdKHR)pvkGetDeviceProcAddr(g_dev, "vkGetMemoryFdKHR");
++        const uint32_t all = g_memp.memoryTypeCount >= 32 ? 0xffffffffu : ((1u << g_memp.memoryTypeCount) - 1u);
++        const int mt = memtype(all, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++        if (gfd && mt >= 0 && nvmtl_drm_syms()) {
++            VkExportMemoryAllocateInfo ex = { VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT };
++            VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &ex, 4096, (uint32_t)mt };
++            VkDeviceMemory m = VK_NULL_HANDLE;
++            if (pvkAllocateMemory(g_dev, &mai, NULL, &m) == VK_SUCCESS) {
++                VkMemoryGetFdInfoKHR gi = { VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, NULL, m, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT };
++                int efd = -1; uint32_t h = 0;
++                // CRITICAL: drmPrimeFDToHandle in libdrm-xegfx returns m's EXISTING handle without refcounting;
++                // NEVER close h here -- pvkFreeMemory(g_dev, m, NULL) owns and frees it (closing h early corrupts ANV's BO cache!).
++                if (gfd(g_dev, &gi, &efd) == VK_SUCCESS && efd >= 0) { fd = nvmtl_find_drm_fd(efd, &h); close(efd); }
++                pvkFreeMemory(g_dev, m, NULL);
++            }
++        }
++        struct stat st;
++        const int is_fifo = (fd >= 0 && fstat(fd, &st) == 0 && nvmtl_is_drm_fd(&st) && S_ISFIFO(st.st_mode));
++        nvlog("surface import: ANV DRM fd=%d (%s)%s", fd, is_fifo ? "sandbox-pipe" : "char", fd < 0 ? " -- ticket import off" : "");
++    }
++    const int r = fd;
++    pthread_mutex_unlock(&mu);
++    return r;
++}
++static int nvmtl_vk_surface_expect(uint32_t sid, void *base, size_t size)
++{
++    if (nvmtl_surf_ticket_disabled() || atomic_load_explicit(&g_surf_ticket_nosel, memory_order_acquire) ||
++        !sid || !base || !size || nvmtl_vk_vendor() != 0x8086)
++        return -1;
++    io_connect_t conn = nvmtl_xgdr_mark_conn();
++    if (!conn) return -1;
++    const int drmfd = nvmtl_anv_drm_fd();
++    if (drmfd < 0) return -1;
++    uint64_t in = sid, o[2] = { 0, 0 };
++    uint32_t no = 2;
++    const kern_return_t kr = IOConnectCallScalarMethod(conn, 11, &in, 1, o, &no);
++    if (kr != KERN_SUCCESS || no != 2 || !o[0]) {
++        if (kr == (kern_return_t)0xe00002c7 || kr == (kern_return_t)0xe00002c2 || kr == (kern_return_t)0xe00002bc) {
++            if (!atomic_exchange(&g_surf_ticket_nosel, 1))
++                nvlog("surface import: accelerator has no selector 11 (0x%x) -- ticket import off", kr);
++        }
++        atomic_fetch_add(&g_surf_ticket_fail, 1);
++        return -1;
++    }
++    struct nvmtl_xg_surf_expect ex = { (uint32_t)o[0], 0, (uint64_t)(uintptr_t)base, (uint64_t)size };
++    if (p_nvmtl_drmIoctl(drmfd, NVMTL_XG_SURF_EXPECT, &ex) != 0) {
++        const unsigned n = (unsigned)atomic_fetch_add(&g_surf_ticket_fail, 1);
++        if (n < 8) nvlog("surface import: surface %u (%zu bytes at %p) SURF_EXPECT refused (errno %d)", sid, size, base, errno);
++        return -1;
++    }
++    const unsigned n = (unsigned)atomic_fetch_add(&g_surf_ticket_ok, 1);
++    if (n < 4) nvlog("surface import: surface %u (%zu bytes at %p) imported by kernel ticket %u", sid, size, base, ex.ticket);
++    return 0;
++}
++static int nvmtl_vk_surface_ticket_ready(void)
++{
++    return !nvmtl_surf_ticket_disabled() && !atomic_load_explicit(&g_surf_ticket_nosel, memory_order_acquire) &&
++           nvmtl_vk_vendor() == 0x8086 && nvmtl_xgdr_mark_conn() != 0 && nvmtl_anv_drm_fd() >= 0;
++}
++// </lg0010-ticket>
+ // <wtl>
+ // Surface-in/out on an Intel or AMD GPU staged each frame through a write-combining buffer that the CPU then copied:
+ // about 8 ms per 2560x1600 surface (N-266, I-108). The surface's own pages, imported once as a host pointer, let the
+@@ -7003,10 +7147,18 @@
+ {
+     static int on = -1;
+     if (on < 0) {
++        // <lg0010-host>
++        const char *me = getprogname();
+         const char *e = getenv("NVMTL_NO_SURFACE_HOST");
+-        on = !nvmtl_vk_init() && g_host_import && g_host_align && nvmtl_vk_vendor() != 0x10de && !(e && e[0] == '1');
+-        nvlog("vk: IOSurface copies %s (host import %s, NVMTL_NO_SURFACE_HOST=%s)", on ? "go straight to the surface's pages"
+-              : "stage through a buffer", g_host_import ? "present" : "ABSENT", e ? e : "unset");
++        const char *ao = getenv("NVMTL_APP_SURFACE_HOST");
++        const int is_ws = nvmtl_is_windowserver();
++        const int ticket_ok = (!nvmtl_vk_init() && g_host_import && g_host_align && nvmtl_vk_surface_ticket_ready());
++        const int allow_proc = is_ws || ticket_ok || (ao && ao[0] == '1');
++        on = allow_proc && !nvmtl_vk_init() && g_host_import && g_host_align && nvmtl_vk_vendor() != 0x10de && !(e && e[0] == '1');
++        nvlog("vk: IOSurface copies %s (proc=%s host_import=%s ticket=%d ws_only=%d NVMTL_NO_SURFACE_HOST=%s NVMTL_APP_SURFACE_HOST=%s)",
++              on ? "go straight to the surface's pages" : "stage through a buffer",
++              me ? me : "?", g_host_import ? "present" : "ABSENT", ticket_ok, !allow_proc, e ? e : "unset", ao ? ao : "unset");
++        // </lg0010-host>
+     }
+     return on;
+ }
+@@ -7033,9 +7185,14 @@
+         const size_t up = (alloc + g_host_align - 1) & ~(g_host_align - 1);
+         if (mach_vm_region(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) == KERN_SUCCESS
+             && a <= (uintptr_t)base && (uintptr_t)base + up <= a + sz) len = up;
++        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+         static int said; if (said++ < 4) nvlog("surface host import: %zu-byte surface ends mid-page -> %zu bytes (%s)", alloc, len,
+                                                len == up ? "rounded up inside its own mapping" : "rounded down, region too short");
+     }
++    // <lg0010-expect> Announce kernel IOSurface ticket before USERPTR; client apps never fall back to leaking raw userptr.
++    const int exp_rc = nvmtl_vk_surface_expect(g_nvmtl_surf_sid, base, len);
++    if (exp_rc != 0 && !nvmtl_is_windowserver() && !nvmtl_app_raw_userptr_on())
++        return -1;
+     return nvmtl_vk_buffer_import_host(base, len, out);
+ }
+ // <hc0006>
+
+--- a/plugin/nvmtl_vk.h
++++ b/plugin/nvmtl_vk.h
+@@ -240,6 +240,7 @@
+ int  nvmtl_vk_image_create_mips(uint32_t w, uint32_t h, int bgra, uint32_t mips, nvk_image *out);
+ int  nvmtl_vk_image_create_ex(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, nvk_image *out);
+ int  nvmtl_vk_image_create_ex2(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, nvk_image *out);
++void nvmtl_vk_surface_set_sid(uint32_t sid);
+ int  nvmtl_vk_format_is_storage(uint32_t vkfmt);
+ int  nvmtl_vk_bind_storage_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view);
+ uint32_t nvmtl_vk_bindless_put(void *view);

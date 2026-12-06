@@ -1,0 +1,443 @@
+#!/bin/bash
+# macos-dev.sh -- Native macOS Tahoe 26 dev/telemetry/deploy CLI for HUAWEI MateBook 14 2024 (FLMH-XX-PCB)
+set -euo pipefail
+export LC_ALL=C
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+CI_DIR="$REPO_ROOT/ci_wifi_repo"
+DIST_DIR="$CI_DIR/dist"
+BASELINE_JSON="$CI_DIR/baseline_undef_symbols.json"
+GH_REPO="blackrion/hackintosh-matebook14-tahoe"
+ARTIFACT_NAME="AirportItlwm-Tahoe-FLMH-AX201"
+ESP_MNT="/Volumes/OC_ESP"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  bash macos/macos-dev.sh status | logs [minutes] | stream | build-wifi
+  bash macos/macos-dev.sh fetch-ci <run_id> [--commit <sha>] [--artifact <name>]
+  sudo bash macos/macos-dev.sh mount-esp | verify-esp [--allow-dirty]
+  sudo bash macos/macos-dev.sh deploy-wifi|deploy-xegfx [options]
+    --expected-run <id> | --expected-commit <sha> | --expected-revision <rev>
+    --expected-uuid <uuid> | --expected-sha256 <hex> | --expected-running-uuid <id>
+    --expected-disk-sha256 <hex> | --allow-drift
+EOF
+}
+
+need_val() { [ "$2" -ge 2 ] || { echo "ERROR: $1 requires a value" >&2; exit 2; }; }
+sha256_of() { shasum -a 256 "$1" | awk '{print $1}'; }
+
+cmd_status() {
+  echo "=== System ==="; sw_vers
+  echo "boot-args: $(nvram boot-args 2>/dev/null || echo '(unreadable)')"
+  echo ""; echo "=== XeGfx / Metal / Backlight Sysctls ==="
+  for k in debug.xegfx_stage debug.xegfx_gt_act debug.xegfx_gt_min debug.nvaccelfb \
+           debug.nvaccel_xeflip debug.nvaccel_xeflip_flips debug.nvaccel_xeflip_copied \
+           debug.nvaccel_surface_gpu_on debug.xeintelfb_brightness; do
+    printf "  %-30s = %s\n" "$k" "$(sysctl -n "$k" 2>/dev/null || echo '<unset>')"
+  done
+  echo ""; echo "=== AuxKC XeGfx Kexts & nvmtl-allow.txt ==="
+  kmutil inspect -a x86_64 -A /Library/KernelCollections/AuxiliaryKernelExtensions.kc 2>/dev/null \
+    | grep -E 'XeGfx|watchthelight' || echo "  (kmutil inspect unavailable or no XeGfx entries)"
+  /usr/bin/python3 "$SCRIPT_DIR/check_invariants.py" nvmtl-allow "$SCRIPT_DIR/nvmtl-allow.txt" --live /Library/GPUBundles/nvmtl-allow.txt || true
+  echo ""; echo "=== Shader Cache Health ==="
+  local me_user cache_bad=0 cache_p cache_owner cache_mode
+  me_user="$(id -un)"
+  for cache_p in "$HOME/.cache/mesa_shader_cache" "$HOME/.cache/mesa_shader_cache_db" "$HOME/.cache/mesa_shader_cache_sf" \
+                 "$HOME/Library/Caches/nvmtl/aircache" "$HOME/Library/Caches/nvmtl/spvcache"; do
+    [ -e "$cache_p" ] || [ -L "$cache_p" ] || continue
+    cache_owner="$(stat -f '%Su:%Sg' "$cache_p" 2>/dev/null || echo '?')"
+    cache_mode="$(stat -f '%Lp' "$cache_p" 2>/dev/null || echo '?')"
+    if [ ! -d "$cache_p" ] || [ ! -w "$cache_p" ] || { [ "$(id -u)" -ne 0 ] && [ "${cache_owner%%:*}" != "$me_user" ]; } || \
+       { [ -e "$cache_p/index" ] && [ ! -w "$cache_p/index" ]; }; then
+      echo "  WARN: $cache_p unwritable or wrong owner ($cache_owner mode $cache_mode) -- fix: sudo chown -R $me_user:$(id -gn) \"$cache_p\""
+      cache_bad=1
+    fi
+  done
+  [ "$cache_bad" -eq 0 ] && echo "  OK: Mesa & NVMTL user shader caches writable ($me_user)"
+  echo ""; echo "=== Network Interfaces (en0..en4) ==="
+  for iface in en0 en1 en2 en3 en4; do
+    ifconfig "$iface" >/dev/null 2>&1 || continue
+    echo "--- $iface ---"
+    ifconfig "$iface" 2>/dev/null | grep -E 'flags=|ether |inet |status:|media:' || true
+  done
+  echo ""; echo "=== Battery, Trackpad & Bluetooth ==="
+  pmset -g batt 2>/dev/null || true
+  ioreg -r -c VoodooI2CHIDDevice -d 1 2>/dev/null | grep -E 'VoodooI2CHIDDevice|name|Product|VendorID' | head -12 || echo "  (VoodooI2CHIDDevice not loaded)"
+  ioreg -r -c IOUSBHostDevice -l 2>/dev/null | grep -E '"idVendor" = 32903|"idProduct" = 38|IntelBluetoothFirmware' | head -8 || true
+  system_profiler SPBluetoothDataType 2>/dev/null | grep -E 'State:|Chipset:|Address:|Firmware Version:' | head -8 || true
+  echo ""; echo "=== AirportItlwm X-Ray IORegistry Telemetry ==="
+  ioreg -l -w0 2>/dev/null | grep -E 'Latitude(Airport|WiFi|Join|WCL|Eapol|Tx|AWDLPrivateRevision)' | head -80 \
+    || echo "  (no Latitude* Wi-Fi telemetry found in IORegistry)"
+}
+
+cmd_logs() {
+  /usr/bin/log show --info --debug --last "${1:-3}m" --style compact \
+    --predicate 'processID == 0 AND (eventMessage CONTAINS[c] "itlwm" OR eventMessage CONTAINS[c] "iwx" OR eventMessage CONTAINS[c] "eapol" OR eventMessage CONTAINS[c] "80211" OR eventMessage CONTAINS[c] "xegfx" OR eventMessage CONTAINS[c] "xeintelfb")'
+}
+
+cmd_stream() {
+  echo "Streaming live kernel Wi-Fi logs (Ctrl+C to stop)..."
+  /usr/bin/log stream --info --debug --style compact \
+    --predicate 'processID == 0 AND (eventMessage CONTAINS[c] "itlwm" OR eventMessage CONTAINS[c] "iwx" OR eventMessage CONTAINS[c] "eapol" OR eventMessage CONTAINS[c] "80211")'
+}
+
+cmd_mount_esp() {
+  [ -d "$ESP_MNT" ] || diskutil mount OC_ESP >/dev/null
+  [ -d "$ESP_MNT" ] || { echo "ERROR: Failed to mount $ESP_MNT" >&2; exit 1; }
+  # Hard guard: verify OC_ESP volume name, FAT32 filesystem, and size >= 450 MB (never touch 200 MiB Windows ESP)
+  /usr/bin/python3 - "$ESP_MNT" <<'PYEOF'
+import plistlib, subprocess, sys
+info = plistlib.loads(subprocess.check_output(["diskutil", "info", "-plist", sys.argv[1]]))
+vol, fs, fs_name = info.get("VolumeName", ""), str(info.get("FilesystemType", "")).lower(), str(info.get("FilesystemName", ""))
+size, dev = int(info.get("TotalSize", 0)), info.get("DeviceIdentifier", "")
+print(f"Verified ESP: dev={dev}, VolumeName={vol!r}, FS={fs} ({fs_name}), TotalSize={size} B ({size/1048576:.1f} MiB)")
+if vol != "OC_ESP": raise SystemExit(f"ABORT: Refusing non-OC_ESP volume {vol!r} (device {dev})")
+if "msdos" not in fs and "fat32" not in fs_name.lower(): raise SystemExit(f"ABORT: Refusing non-FAT32 filesystem {fs!r} / {fs_name!r}")
+if size < 450_000_000: raise SystemExit(f"ABORT: Refusing small ESP ({size} B < 450 MB) -- possible Windows ESP {dev}!")
+PYEOF
+}
+
+cmd_verify_esp() {
+  local allow_dirty=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --allow-dirty) allow_dirty=1; shift ;;
+      -h|--help)     usage; return 0 ;;
+      *)             echo "ERROR: Unknown verify-esp option: $1" >&2; return 2 ;;
+    esac
+  done
+  cmd_mount_esp || return 1
+  local cfg="$ESP_MNT/EFI/OC/config.plist"
+  [ -f "$cfg" ] || { echo "ERROR: Missing $cfg" >&2; return 1; }
+  if command -v plutil >/dev/null 2>&1; then plutil -lint "$cfg" || return 1; fi
+  /usr/bin/python3 "$SCRIPT_DIR/check_invariants.py" plist "$cfg" --acpi-dir "$ESP_MNT/EFI/OC/ACPI" --kext-dir "$ESP_MNT/EFI/OC/Kexts" || return 1
+  if [ "${FLMH_TEST_NO_ROOT:-0}" != "1" ]; then
+    /usr/bin/python3 "$SCRIPT_DIR/check_invariants.py" auxkc || return 1
+    /usr/bin/python3 "$SCRIPT_DIR/check_invariants.py" nvmtl-allow "$SCRIPT_DIR/nvmtl-allow.txt" --live /Library/GPUBundles/nvmtl-allow.txt || return 1
+  fi
+  if [ "$allow_dirty" -eq 0 ] && command -v git >/dev/null 2>&1 && git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    local dirty ahead
+    dirty="$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null || true)"
+    ahead="$(git -C "$REPO_ROOT" log '@{u}..HEAD' --oneline 2>/dev/null || true)"
+    if [ -n "$dirty" ] || [ -n "$ahead" ]; then
+      echo "FAIL: Repo has uncommitted or unpushed changes. Run 'git commit && git push origin main' BEFORE reboot (or pass --allow-dirty)." >&2
+      if [ -n "$dirty" ]; then echo "$dirty" | head -10 >&2; fi
+      if [ -n "$ahead" ]; then echo "Unpushed commits:" >&2; echo "$ahead" | head -5 >&2; fi
+      return 1
+    fi
+  fi
+  echo "PASS: verify-esp OK."
+}
+
+cmd_build_wifi() {
+  echo "=== Building AirportItlwm-Tahoe.kext locally on macOS ==="
+  /usr/bin/python3 "$CI_DIR/patch_and_build_tahoe_ax201.py"
+}
+
+cmd_fetch_ci() {
+  local run_id="" expected_commit="" artifact="$ARTIFACT_NAME"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --run)      need_val "$1" $#; run_id="$2"; shift 2 ;;
+      --commit)   need_val "$1" $#; expected_commit="$2"; shift 2 ;;
+      --artifact) need_val "$1" $#; artifact="$2"; shift 2 ;;
+      -h|--help)  usage; exit 0 ;;
+      -*)         echo "ERROR: Unknown fetch-ci option: $1" >&2; usage; exit 2 ;;
+      *)          [ -z "$run_id" ] || { echo "ERROR: Unexpected argument: $1" >&2; exit 2; }; run_id="$1"; shift ;;
+    esac
+  done
+  if [ -z "$run_id" ] || ! [[ "$run_id" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: fetch-ci requires an explicit numeric <run_id> (refusing to guess latest CI run)." >&2
+    echo "Inspect runs first: gh run list -R $GH_REPO -L 10" >&2
+    exit 2
+  fi
+  command -v gh >/dev/null 2>&1 || { echo "ERROR: gh CLI not installed (brew install gh)" >&2; exit 1; }
+
+  local meta_json head_sha conclusion status wf_name
+  meta_json="$(gh run view "$run_id" -R "$GH_REPO" --json databaseId,headSha,conclusion,status,workflowName,url)" || exit 1
+  IFS=$'\t' read -r head_sha conclusion status wf_name < <(/usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.stdin.read())
+print("\t".join([d.get("headSha") or "", d.get("conclusion") or "", d.get("status") or "", (d.get("workflowName") or "").replace(" ","_")]))
+' <<< "$meta_json")
+  [ "$status" = "completed" ] && [ "$conclusion" = "success" ] || { echo "ABORT: CI run #$run_id not completed success (status=$status, conclusion=$conclusion)." >&2; exit 1; }
+  if [ -n "$expected_commit" ]; then
+    case "$head_sha" in "$expected_commit"*) ;; *) echo "ABORT: CI run #$run_id headSha=$head_sha does not match --commit $expected_commit" >&2; exit 1 ;; esac
+  fi
+
+  echo "=== Downloading CI artifact '$artifact' from $GH_REPO run #$run_id (commit ${head_sha:0:12}) ==="
+  mkdir -p "$DIST_DIR"
+  local tmp_dir; tmp_dir="$(mktemp -d "$DIST_DIR/.fetch-$run_id.XXXXXX")"
+  (
+    trap 'rm -rf "$tmp_dir"' EXIT
+    gh run download "$run_id" -R "$GH_REPO" -n "$artifact" -D "$tmp_dir" || exit 1
+    if [ "$artifact" = "$ARTIFACT_NAME" ]; then
+      [ -f "$tmp_dir/AirportItlwm-Tahoe-FLMH-AX201.zip" ] && [ -f "$tmp_dir/BUILD-REPORT.json" ] || { echo "ERROR: Missing zip or BUILD-REPORT.json in artifact" >&2; exit 1; }
+      ditto -x -k "$tmp_dir/AirportItlwm-Tahoe-FLMH-AX201.zip" "$tmp_dir" || exit 1
+      [ -d "$tmp_dir/AirportItlwm-Tahoe.kext" ] || { echo "ERROR: Extracted AirportItlwm-Tahoe.kext missing" >&2; exit 1; }
+      /usr/bin/python3 - "$tmp_dir/AirportItlwm-Tahoe.kext" "$tmp_dir/BUILD-REPORT.json" "$tmp_dir/AirportItlwm-Tahoe-FLMH-AX201.zip" "$run_id" "$head_sha" "$wf_name" "$artifact" "$tmp_dir/FETCH-PROVENANCE.json" <<'PYEOF' || exit 1
+import datetime, hashlib, json, plistlib, re, subprocess, sys
+from pathlib import Path
+kext, rep_p, zip_p = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+run_id, head_sha, wf_name, artifact, prov_p = sys.argv[4:9]
+rep = json.loads(rep_p.read_text(encoding="utf-8"))
+bin_sha = hashlib.sha256((kext / "Contents/MacOS/AirportItlwm").read_bytes()).hexdigest()
+zip_sha = hashlib.sha256(zip_p.read_bytes()).hexdigest()
+rev = plistlib.loads((kext / "Contents/Info.plist").read_bytes()).get("LatitudeAWDLPrivateRevision", "")
+m = re.search(r"uuid ([0-9A-Fa-f-]+)", subprocess.check_output(["otool", "-l", str(kext / "Contents/MacOS/AirportItlwm")], text=True))
+uuid = m.group(1).upper() if m else ""
+for label, exp, got in (("binarySHA256", rep.get("binarySHA256"), bin_sha), ("zipSHA256", rep.get("zipSHA256"), zip_sha),
+                        ("revision", rep.get("revision"), rev), ("binaryUUID", (rep.get("binaryUUID") or "").upper(), uuid)):
+    if exp and exp != got: raise SystemExit(f"ABORT: BUILD-REPORT {label} {exp!r} != {got!r}")
+prov = {"runId": int(run_id), "headSha": head_sha, "workflowName": wf_name, "artifactName": artifact,
+        "revision": rev, "binaryUUID": uuid, "binarySHA256": bin_sha, "zipSHA256": zip_sha,
+        "verificationStatus": "experimental-unverified",
+        "fetchedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+Path(prov_p).write_text(json.dumps(prov, indent=2) + "\n", encoding="utf-8")
+print(f"Verified CI artifact: run={run_id} commit={head_sha[:12]} rev={rev} uuid={uuid} sha256={bin_sha[:16]}...")
+PYEOF
+      for f in AirportItlwm-Tahoe.kext AirportItlwm-Tahoe-FLMH-AX201.zip BUILD-REPORT.json FETCH-PROVENANCE.json; do
+        rm -rf "$DIST_DIR/$f" && mv "$tmp_dir/$f" "$DIST_DIR/"
+      done
+      cat "$DIST_DIR/BUILD-REPORT.json"
+    else
+      cp -R "$tmp_dir"/. "$DIST_DIR"/
+    fi
+  )
+}
+
+deploy_kext() {
+  local kind="$1"; shift
+  local expected_run="" expected_commit="" expected_rev="" expected_uuid="" expected_sha=""
+  local expected_running_uuid="" expected_disk_sha="" allow_drift=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --expected-run)          need_val "$1" $#; expected_run="$2"; shift 2 ;;
+      --expected-commit)       need_val "$1" $#; expected_commit="$2"; shift 2 ;;
+      --expected-revision)     need_val "$1" $#; expected_rev="$2"; shift 2 ;;
+      --expected-uuid)         need_val "$1" $#; expected_uuid="$2"; shift 2 ;;
+      --expected-sha256)       need_val "$1" $#; expected_sha="$2"; shift 2 ;;
+      --expected-running-uuid) need_val "$1" $#; expected_running_uuid="$2"; shift 2 ;;
+      --expected-disk-sha256)  need_val "$1" $#; expected_disk_sha="$2"; shift 2 ;;
+      --allow-drift)           allow_drift=1; shift ;;
+      -h|--help)               usage; exit 0 ;;
+      *)                       echo "ERROR: Unknown deploy-$kind option: $1" >&2; usage; exit 2 ;;
+    esac
+  done
+
+  if [ "${FLMH_TEST_NO_ROOT:-0}" != "1" ]; then
+    [ "$(id -u)" -eq 0 ] || { echo "ERROR: deploy-$kind requires sudo: sudo bash $0 deploy-$kind" >&2; exit 1; }
+  fi
+  local kext_name zip_name baseline bin_rel bundle_id golden_report report_json prov_json
+  case "$kind" in
+    wifi)
+      kext_name="AirportItlwm-Tahoe.kext"; zip_name="AirportItlwm-Tahoe-FLMH-AX201.zip"
+      baseline="$BASELINE_JSON"; bin_rel="Contents/MacOS/AirportItlwm"
+      bundle_id="com.zxystd.AirportItlwm"; golden_report="$REPO_ROOT/efi_reference/BUILD-REPORT-v0.1.5.json"
+      report_json="$DIST_DIR/BUILD-REPORT.json"; prov_json="$DIST_DIR/FETCH-PROVENANCE.json" ;;
+    xegfx)
+      [ "${FLMH_TEST_NO_ROOT:-0}" = "1" ] || [ ! -e /Library/Extensions/XeGfx.kext ] || { echo "ABORT: /Library/Extensions/XeGfx.kext exists!" >&2; exit 1; }
+      kext_name="XeGfx.kext"; zip_name="XeGfx-0.0.48-xenext.zip"
+      baseline="$CI_DIR/baseline_xegfx_symbols.json"; bin_rel="Contents/MacOS/XeGfx"
+      bundle_id="org.watchthelight.XeGfx"; golden_report=""
+      report_json="$DIST_DIR/XEGFX-XENEXT-REPORT.json"; prov_json="$DIST_DIR/XEGFX-PROVENANCE.json" ;;
+    *) echo "ERROR: Unknown kext kind: $kind" >&2; exit 2 ;;
+  esac
+
+  local src_kext="$DIST_DIR/$kext_name" zip_path="$DIST_DIR/$zip_name"
+  if [ -f "$zip_path" ] && { [ ! -d "$src_kext" ] || [ "$zip_path" -nt "$src_kext" ]; }; then
+    echo "Extracting $zip_path..."; rm -rf "$src_kext"; ditto -x -k "$zip_path" "$DIST_DIR"
+  fi
+  [ -d "$src_kext" ] && [ -f "$baseline" ] || { echo "ERROR: Missing $src_kext or $baseline" >&2; exit 1; }
+
+  cmd_mount_esp || exit 1
+  local dst_kext="$ESP_MNT/EFI/OC/Kexts/$kext_name"
+  echo "=== Verifying codesign, ABI gate, and 4-way identity matrix for $kext_name ==="
+  codesign --verify --strict "$src_kext" || exit 1
+  local running_uuid=""
+  running_uuid="$(kextstat 2>/dev/null | awk -v bid="$bundle_id" '$6 == bid { print toupper($8); exit }' || true)"
+
+  /usr/bin/python3 - "$kind" "$src_kext" "$dst_kext" "$bin_rel" "$baseline" "$golden_report" \
+    "$report_json" "$prov_json" "$running_uuid" "$expected_run" "$expected_commit" "$expected_rev" \
+    "$expected_uuid" "$expected_sha" "$expected_running_uuid" "$expected_disk_sha" "$allow_drift" <<'PYEOF' || exit 1
+import hashlib, json, plistlib, re, subprocess, sys
+from pathlib import Path
+(kind, src_s, dst_s, bin_rel, base_s, golden_s, rep_s, prov_s, running_uuid,
+ exp_run, exp_commit, exp_rev, exp_uuid, exp_sha, exp_run_uuid, exp_disk_sha, allow_drift_s) = sys.argv[1:18]
+src, dst, base_path = Path(src_s), Path(dst_s), Path(base_s)
+golden_path, rep_path, prov_path, allow_drift = (Path(golden_s) if golden_s else None), Path(rep_s), Path(prov_s), allow_drift_s == "1"
+
+def inspect_kext(kdir: Path):
+    b, pl = kdir / bin_rel, kdir / "Contents/Info.plist"
+    if not (kdir.is_dir() and b.is_file() and pl.is_file()): return None
+    raw, info = b.read_bytes(), plistlib.loads(pl.read_bytes())
+    m = re.search(r"uuid ([0-9A-Fa-f-]+)", subprocess.check_output(["otool", "-l", str(b)], text=True))
+    return {"rev": str(info.get("LatitudeAWDLPrivateRevision") or info.get("CFBundleShortVersionString") or "<unknown>"),
+            "uuid": m.group(1).upper() if m else "", "sha256": hashlib.sha256(raw).hexdigest(), "bytes": raw, "binary": b}
+
+cand, disk = inspect_kext(src), inspect_kext(dst)
+assert cand is not None, f"Invalid candidate kext bundle: {src}"
+golden = json.loads(golden_path.read_text(encoding="utf-8")) if (golden_path and golden_path.is_file()) else None
+rep = json.loads(rep_path.read_text(encoding="utf-8")) if rep_path.is_file() else None
+prov = json.loads(prov_path.read_text(encoding="utf-8")) if prov_path.is_file() else None
+base = json.loads(base_path.read_text(encoding="utf-8"))
+
+nm_u = subprocess.check_output(["xcrun", "nm", "-u", str(cand["binary"])], text=True)
+undef = sorted({ln.strip() for ln in nm_u.splitlines() if ln.strip() and not ln.strip().endswith(":")})
+if kind == "wifi":
+    extra = sorted(set(undef) - set(base["symbols"]))
+    print(f"Undefined syms: {len(undef)} (baseline {len(base['symbols'])}, extra {len(extra)})")
+    if extra: raise SystemExit(f"ABORT: Extra undefined symbols not in Tahoe baseline: {extra}")
+else:
+    fw = src / "Contents/Resources/mtl_guc_70.bin"
+    assert fw.is_file() and hashlib.sha256(fw.read_bytes()).hexdigest() == base["guc_firmware_sha256"], f"GuC mismatch: {fw}"
+    for req in (b"xegfx_gt_min", b"xegfx_gt_act", b"mtl_guc_70.bin", b"WindowServer"):
+        assert req in cand["bytes"], f"Missing required marker {req!r}"
+    extra_u = sorted(set(undef) - set(base["undefined_symbols"]) - {"_proc_selfname"})
+    nm_gu = subprocess.check_output(["xcrun", "nm", "-gUm", str(cand["binary"])], text=True)
+    def_non_xg = sorted({m.group(1) for m in re.finditer(r"\) external (\S+)", nm_gu) if not m.group(1).startswith("_xg_")})
+    extra_d = sorted(set(def_non_xg) - set(base["defined_external_non_xg"]) - {"_sysctl__debug_xegfx_gt_min", "_sysctl__debug_xegfx_gt_act"})
+    print(f"Undefined syms: {len(undef)} (extra {len(extra_u)}); Defined non-xg: {len(def_non_xg)} (extra {len(extra_d)})")
+    if extra_u or extra_d: raise SystemExit(f"ABORT: Extra XeGfx symbols undef={extra_u} def={extra_d}")
+
+if rep is not None:
+    for label, exp, got in (("binarySHA256", rep.get("binarySHA256") or rep.get("binary_sha256"), cand["sha256"]),
+                            ("revision", rep.get("revision"), cand["rev"]),
+                            ("binaryUUID", (rep.get("binaryUUID") or rep.get("binary_uuid") or "").upper(), cand["uuid"])):
+        if exp and exp != got: raise SystemExit(f"ABORT: BUILD-REPORT {label} {exp!r} != candidate {got!r}")
+if prov is not None and (prov.get("binarySHA256") != cand["sha256"] or prov.get("binaryUUID", "").upper() != cand["uuid"]):
+    raise SystemExit("ABORT: FETCH-PROVENANCE.json does not match staged candidate binary (stale dist/)")
+
+is_golden = bool(golden and golden.get("binarySHA256") == cand["sha256"] and (not golden.get("binaryUUID") or golden["binaryUUID"].upper() == cand["uuid"]))
+print("=== Identity Matrix (running / disk / built / golden) ===")
+print(f"  running : uuid={running_uuid or '<not-loaded>'}")
+print(f"  disk    : rev={disk['rev']} uuid={disk['uuid']} sha256={disk['sha256']}" if disk else "  disk    : <absent>")
+prov_note = f" run={prov['runId']} commit={prov['headSha'][:12]}" if prov else " provenance=<local-or-missing>"
+print(f"  built   : rev={cand['rev']} uuid={cand['uuid']} sha256={cand['sha256']} [{'golden-verified' if is_golden else 'experimental-unverified'}]{prov_note}")
+if golden: print(f"  golden  : rev={golden.get('revision')} uuid={golden.get('binaryUUID')} sha256={golden.get('binarySHA256')}")
+
+errors = []
+if exp_run and (not prov or str(prov.get("runId")) != exp_run): errors.append(f"--expected-run {exp_run} mismatch")
+if exp_commit and not (prov or {}).get("headSha", "").startswith(exp_commit): errors.append(f"--expected-commit {exp_commit} mismatch")
+if exp_rev and cand["rev"] != exp_rev: errors.append(f"--expected-revision {exp_rev!r} != {cand['rev']!r}")
+if exp_uuid and not cand["uuid"].startswith(exp_uuid.upper()): errors.append(f"--expected-uuid {exp_uuid} != {cand['uuid']}")
+if exp_sha and not cand["sha256"].startswith(exp_sha.lower()): errors.append(f"--expected-sha256 {exp_sha} != {cand['sha256']}")
+if exp_run_uuid and not running_uuid.startswith(exp_run_uuid.upper()): errors.append(f"--expected-running-uuid {exp_run_uuid} != {running_uuid or '<not-loaded>'}")
+if exp_disk_sha and (not disk or not disk["sha256"].startswith(exp_disk_sha.lower())): errors.append(f"--expected-disk-sha256 {exp_disk_sha} mismatch")
+if running_uuid and disk and running_uuid != disk["uuid"] and not allow_drift:
+    errors.append(f"running/disk drift detected (running={running_uuid} != OC_ESP disk={disk['uuid']}); reboot first or pass --allow-drift")
+if golden and not is_golden: print("NOTE: candidate differs from golden verified binary (rebuilt != golden); deploying as experimental-unverified build.")
+if errors:
+    for e in errors: print(f"ABORT: {e}", file=sys.stderr)
+    raise SystemExit(1)
+PYEOF
+
+  local kext_parent="$ESP_MNT/EFI/OC/Kexts" bak_dir="$ESP_MNT/TahoeXeGfx/backups"
+  local stage_kext="$kext_parent/.staging.$kext_name.$$" prev_kext="$kext_parent/.prev.$kext_name.$$"
+  local cand_sha orig_sha="" bak_path="" swapped=0 src_kb avail_kb need_kb
+  cand_sha="$(sha256_of "$src_kext/$bin_rel")"
+  if [ -f "$dst_kext/$bin_rel" ]; then orig_sha="$(sha256_of "$dst_kext/$bin_rel")"; fi
+
+  src_kb="$(du -sk "$src_kext" | awk '{print $1}')"
+  avail_kb="$(df -Pk "$ESP_MNT" | awk 'NR==2 {print $4}')"
+  need_kb=$((src_kb * 3 + 4096))
+  [ "$avail_kb" -ge "$need_kb" ] || { echo "ABORT: Insufficient free space on $ESP_MNT (${avail_kb} KiB < ${need_kb} KiB)." >&2; exit 1; }
+
+  mkdir -p "$bak_dir"
+  if [ -d "$dst_kext" ]; then
+    if [ "$kind" = "wifi" ]; then
+      local count=0 old_bak
+      bak_path="$bak_dir/$kext_name.$(date +%Y%m%d-%H%M%S)-$$"
+      echo "Backing up existing kext -> $bak_path"
+      ditto --norsrc --noextattr "$dst_kext" "$bak_path"
+      dot_clean -m "$bak_path" 2>/dev/null || true; find "$bak_path" -name '._*' -delete 2>/dev/null || true
+      if [ -n "$orig_sha" ] && [ "$(sha256_of "$bak_path/$bin_rel")" != "$orig_sha" ]; then
+        rm -rf "$bak_path"; echo "ABORT: Backup SHA-256 verification failed!" >&2; exit 1
+      fi
+      while IFS= read -r old_bak; do
+        [ -n "$old_bak" ] || continue; count=$((count + 1)); if [ "$count" -gt 2 ]; then rm -rf "$old_bak"; fi
+      done < <(ls -1dt "$bak_dir"/"$kext_name".20* 2>/dev/null || true)
+    else
+      local bak; mkdir -p /Library/XeGfx/desktop 2>/dev/null || true
+      for bak in /Library/XeGfx/desktop/XeGfx.kext.golden-0.0.48 "$ESP_MNT/TahoeXeGfx/XeGfx.kext.golden-0.0.48"; do
+        if [ -d "$bak" ]; then continue; fi
+        if [ "${FLMH_TEST_NO_ROOT:-0}" = "1" ] && [[ "$bak" == /Library/* ]]; then continue; fi
+        echo "Backing up golden XeGfx.kext -> $bak"
+        ditto --norsrc --noextattr "$dst_kext" "$bak"; dot_clean -m "$bak" 2>/dev/null || true; bak_path="$bak"
+      done
+    fi
+  fi
+
+  rollback_swap() {
+    local rc=$?; trap - ERR INT TERM
+    rm -rf "$stage_kext" 2>/dev/null || true
+    if [ "$swapped" -eq 1 ] && [ -d "$prev_kext" ]; then
+      echo "ROLLBACK: Restoring previous $kext_name from $prev_kext ..." >&2
+      rm -rf "$dst_kext" 2>/dev/null || true
+      if mv "$prev_kext" "$dst_kext"; then
+        sync
+        if [ -n "$orig_sha" ] && [ "$(sha256_of "$dst_kext/$bin_rel" 2>/dev/null)" = "$orig_sha" ]; then
+          echo "ROLLBACK OK: Restored original $kext_name (sha256=$orig_sha)." >&2
+        else
+          echo "ROLLBACK WARNING: Restored directory but SHA mismatch; offline backup: ${bak_path:-firmware/golden/baseline-20261203}" >&2
+        fi
+      else
+        echo "ROLLBACK ERROR: Could not rename $prev_kext back; manual offline recovery from ${bak_path:-firmware/golden/baseline-20261203}" >&2
+      fi
+    fi
+    return "$rc"
+  }
+
+  rm -rf "$stage_kext" "$prev_kext"
+  echo "Staging $kext_name -> $stage_kext"
+  ditto --norsrc --noextattr "$src_kext" "$stage_kext" || { rm -rf "$stage_kext"; echo "ABORT: Staging copy failed." >&2; exit 1; }
+  dot_clean -m "$stage_kext" 2>/dev/null || true; find "$stage_kext" -name '._*' -delete 2>/dev/null || true
+  if ! codesign --verify --strict "$stage_kext" || [ "$(sha256_of "$stage_kext/$bin_rel")" != "$cand_sha" ]; then
+    rm -rf "$stage_kext"; echo "ABORT: Staged copy verification failed on $ESP_MNT." >&2; exit 1
+  fi
+
+  trap rollback_swap ERR INT TERM
+  if [ -d "$dst_kext" ]; then swapped=1; mv "$dst_kext" "$prev_kext"; fi
+  mv "$stage_kext" "$dst_kext"; sync
+
+  echo "Running pre-boot ESP invariant gate (verify-esp)..."
+  if ! cmd_verify_esp || [ "$(sha256_of "$dst_kext/$bin_rel")" != "$cand_sha" ]; then
+    echo "ABORT: Post-swap verification failed; triggering rollback." >&2
+    rollback_swap; exit 1
+  fi
+  trap - ERR INT TERM; swapped=0; rm -rf "$prev_kext"
+
+  if [ "$kind" = "wifi" ]; then
+    echo "Syncing macos ops scripts -> $ESP_MNT/TahoeXeGfx/"
+    local s base
+    for s in "$SCRIPT_DIR"/*.sh "$SCRIPT_DIR/check_invariants.py" "$SCRIPT_DIR/nvmtl-allow.txt"; do
+      [ -f "$s" ] || continue; base="$(basename "$s")"
+      case "$base" in test_*) continue ;; esac
+      cp -f "$s" "$ESP_MNT/TahoeXeGfx/$base"
+    done
+  fi
+  sync
+  echo "=== Live Deployed $kext_name Verification ==="
+  shasum -a 256 "$dst_kext/$bin_rel"
+  if [ "$kind" = "wifi" ]; then /usr/libexec/PlistBuddy -c "Print :LatitudeAWDLPrivateRevision" "$dst_kext/Contents/Info.plist" 2>/dev/null || true; fi
+  df -h "$ESP_MNT"
+  echo "DEPLOY COMPLETE. Ensure 'git push origin main' is done BEFORE 'sudo reboot'!"
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  case "${1:-}" in
+    status)       cmd_status ;;
+    logs)         cmd_logs "${2:-3}" ;;
+    stream)       cmd_stream ;;
+    mount-esp)    cmd_mount_esp ;;
+    verify-esp)   shift; cmd_verify_esp "$@" ;;
+    build-wifi)   cmd_build_wifi ;;
+    fetch-ci)     shift; cmd_fetch_ci "$@" ;;
+    deploy-wifi)  shift; deploy_kext wifi "$@" ;;
+    deploy-xegfx) shift; deploy_kext xegfx "$@" ;;
+    -h|--help)    usage; exit 0 ;;
+    *)            usage; exit 2 ;;
+  esac
+fi

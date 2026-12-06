@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""Positive and negative regression tests for macos/check_invariants.py."""
+
+from __future__ import annotations
+
+import copy
+import pathlib
+import plistlib
+import shutil
+import sys
+import tempfile
+
+HERE = pathlib.Path(__file__).resolve().parent
+REPO = HERE.parent
+sys.path.insert(0, str(HERE))
+
+import check_invariants as ci
+
+
+def _write_plist(path: pathlib.Path, cfg: dict) -> pathlib.Path:
+    path.write_bytes(plistlib.dumps(cfg))
+    return path
+
+
+def _expect_fail(errors: list[str], substr: str, case: str) -> None:
+    assert errors, f"{case}: expected failure containing {substr!r}, got PASS"
+    assert any(substr in e for e in errors), f"{case}: expected {substr!r} in {errors}"
+
+
+def _make_fake_kext(kext_dir: pathlib.Path, bundle_path: str, version: str = "2.9.2", has_exec: bool = True) -> None:
+    bdir = kext_dir / bundle_path
+    (bdir / "Contents").mkdir(parents=True, exist_ok=True)
+    plist = {"CFBundleShortVersionString": version}
+    (bdir / "Contents/Info.plist").write_bytes(plistlib.dumps(plist))
+    if has_exec:
+        exe = bdir / "Contents/MacOS/Dummy"
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_bytes(b"\x00")
+
+
+def _build_full_kext_tree(cfg: dict, kext_dir: pathlib.Path) -> None:
+    for e in cfg["Kernel"]["Add"]:
+        if not e.get("Enabled"):
+            continue
+        bp = e["BundlePath"]
+        ep = e.get("ExecutablePath", "")
+        bdir = kext_dir / bp
+        (bdir / "Contents").mkdir(parents=True, exist_ok=True)
+        ver = "2.9.2" if bp == "VoodooI2C.kext" else ("2.5.3" if bp == "IntelBTPatcher.kext" else "1.0.0")
+        (bdir / "Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": ver}))
+        if ep:
+            epath = bdir / ep
+            epath.parent.mkdir(parents=True, exist_ok=True)
+            epath.write_bytes(b"\x00")
+
+
+def main() -> int:
+    # 1. Real repository passes all checks
+    errs, _ = ci.check_repo(REPO)
+    assert not errs, f"Real repo failed check_repo: {errs}"
+
+    base_cfg = plistlib.loads((REPO / "efi_reference/OC/config.plist").read_bytes())
+    acpi_dir = REPO / "efi_reference/OC/ACPI"
+
+    with tempfile.TemporaryDirectory(prefix="flmh-inv-test-") as td:
+        tmp = pathlib.Path(td)
+        kdir = tmp / "Kexts"
+        _build_full_kext_tree(base_cfg, kdir)
+
+        # 2. Valid config with kext-dir & acpi-dir passes
+        p_ok = _write_plist(tmp / "ok.plist", base_cfg)
+        errs, _ = ci.check_plist(p_ok, acpi_dir=acpi_dir, kext_dir=kdir)
+        assert not errs, f"Valid config rejected: {errs}"
+
+        # 3. WriteFlash=True rejected
+        c = copy.deepcopy(base_cfg)
+        c["NVRAM"]["WriteFlash"] = True
+        _expect_fail(ci.check_plist(_write_plist(tmp / "wf.plist", c))[0], "WriteFlash", "WriteFlash=True")
+
+        # 4. Non-ASCII Comment rejected
+        c = copy.deepcopy(base_cfg)
+        c["Kernel"]["Add"][0]["Comment"] = "Lilu \u2014 bad dash"
+        _expect_fail(ci.check_plist(_write_plist(tmp / "ascii.plist", c))[0], "Non-ASCII", "non-ASCII comment")
+
+        # 5. Banned kexts (CpuTopologyRebuild, BTLEAdvFixup) and banned boot-args (-ctrfixcnt, -btleadv) rejected
+        for banned_k in ("CpuTopologyRebuild.kext", "BTLEAdvFixup.kext"):
+            c = copy.deepcopy(base_cfg)
+            c["Kernel"]["Add"].append({"BundlePath": banned_k, "Enabled": True, "ExecutablePath": "", "PlistPath": "Contents/Info.plist"})
+            _expect_fail(ci.check_plist(_write_plist(tmp / f"{banned_k}.plist", c), max_kexts=30)[0], banned_k, banned_k)
+        for banned_arg in ("-ctrfixcnt", "-btleadv"):
+            c = copy.deepcopy(base_cfg)
+            c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] += f" {banned_arg}"
+            _expect_fail(ci.check_plist(_write_plist(tmp / f"arg{banned_arg}.plist", c))[0], banned_arg, banned_arg)
+
+        # 6. IntelBTPatcher < 2.5.3 rejected
+        bad_kdir = tmp / "KextsOldBT"
+        shutil.copytree(kdir, bad_kdir)
+        (bad_kdir / "IntelBTPatcher.kext/Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": "2.4.0"}))
+        _expect_fail(ci.check_plist(p_ok, kext_dir=bad_kdir)[0], "< 2.5.3", "old IntelBTPatcher")
+
+        # 7. VoodooI2C invariants: order, dup VoodooInput, missing -vi2c-force-polling, missing SSDT-FTSC-OFF, version < 2.9.2
+        c = copy.deepcopy(base_cfg)
+        kadd = c["Kernel"]["Add"]
+        i_v2c = next(i for i, x in enumerate(kadd) if x["BundlePath"] == "VoodooI2C.kext")
+        i_hid = next(i for i, x in enumerate(kadd) if x["BundlePath"] == "VoodooI2CHID.kext")
+        kadd[i_v2c], kadd[i_hid] = kadd[i_hid], kadd[i_v2c]
+        _expect_fail(ci.check_plist(_write_plist(tmp / "v2c-order.plist", c))[0], "load order", "v2c order")
+
+        c = copy.deepcopy(base_cfg)
+        c["Kernel"]["Add"].append({"BundlePath": "VoodooI2C.kext/Contents/PlugIns/VoodooInput.kext", "Enabled": True, "ExecutablePath": "", "PlistPath": "Contents/Info.plist"})
+        _expect_fail(ci.check_plist(_write_plist(tmp / "v2c-dup.plist", c), max_kexts=30)[0], "exactly 1 enabled VoodooInput", "dup VoodooInput")
+
+        c = copy.deepcopy(base_cfg)
+        ba = c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"]
+        c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] = ba.replace("-vi2c-force-polling", "")
+        _expect_fail(ci.check_plist(_write_plist(tmp / "v2c-poll.plist", c))[0], "-vi2c-force-polling", "missing polling arg")
+
+        c = copy.deepcopy(base_cfg)
+        for a in c["ACPI"]["Add"]:
+            if a["Path"] == "SSDT-FTSC-OFF.aml":
+                a["Enabled"] = False
+        _expect_fail(ci.check_plist(_write_plist(tmp / "v2c-ssdt.plist", c))[0], "SSDT-FTSC-OFF.aml", "missing SSDT-FTSC-OFF")
+
+        bad_v2c_kdir = tmp / "KextsOldV2C"
+        shutil.copytree(kdir, bad_v2c_kdir)
+        (bad_v2c_kdir / "VoodooI2C.kext/Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": "2.9.1"}))
+        _expect_fail(ci.check_plist(p_ok, kext_dir=bad_v2c_kdir)[0], "< 2.9.2", "old VoodooI2C")
+
+        # 8. Core kext disabled & missing xegfx.nvram_trace=0 & kext budget exceeded
+        c = copy.deepcopy(base_cfg)
+        for k in c["Kernel"]["Add"]:
+            if k["BundlePath"] == "UEFIGraphicsFB.kext":
+                k["Enabled"] = False
+        _expect_fail(ci.check_plist(_write_plist(tmp / "no-fb.plist", c))[0], "UEFIGraphicsFB.kext", "disabled UEFIGraphicsFB")
+
+        c = copy.deepcopy(base_cfg)
+        c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] = c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"].replace("xegfx.nvram_trace=0", "")
+        _expect_fail(ci.check_plist(_write_plist(tmp / "no-nvram.plist", c))[0], "xegfx.nvram_trace=0", "missing nvram_trace=0")
+        _expect_fail(ci.check_plist(p_ok, max_kexts=10)[0], "budget exceeded", "max_kexts")
+
+        # 9. MADT bad checksum & non-ascending APIC IDs rejected
+        bad_acpi = tmp / "ACPI"
+        shutil.copytree(acpi_dir, bad_acpi)
+        madt = bytearray((bad_acpi / "APIC-FLMH-BSP0.aml").read_bytes())
+        madt[47] = 16  # flip slot 0 BSP from 32 -> 16
+        (bad_acpi / "APIC-FLMH-BSP0.aml").write_bytes(bytes(madt))
+        errs, _ = ci.check_plist(p_ok, acpi_dir=bad_acpi)
+        _expect_fail(errs, "checksum mismatch", "MADT bad checksum")
+        _expect_fail(errs, "BSP apic_id=16 != 32", "MADT bad BSP")
+
+        # 10. nvmtl-allow.txt unsafe wildcards, rules-after-wildcard, missing required entry, and live drift rejected
+        good_allow = tmp / "good-allow.txt"
+        good_allow.write_bytes((REPO / "macos/nvmtl-allow.txt").read_bytes())
+        assert not ci.check_nvmtl_allow(good_allow, live_path=good_allow)[0]
+
+        for bad_wild in ("-*", "!Foo*", "Bar*"):
+            wild_allow = tmp / f"wild-{abs(hash(bad_wild))}.txt"
+            wild_allow.write_text(good_allow.read_text().replace("\n*\n", f"\n{bad_wild}\n"), encoding="utf-8")
+            _expect_fail(ci.check_nvmtl_allow(wild_allow)[0], "Wildcard", f"nvmtl wildcard {bad_wild}")
+
+        early_wild = tmp / "early-wild-allow.txt"
+        early_wild.write_text("*\n" + good_allow.read_text().replace("\n*\n", "\n"), encoding="utf-8")
+        _expect_fail(ci.check_nvmtl_allow(early_wild)[0], "after catch-all wildcard", "wildcard before deny/!WindowServer")
+
+        late_deny = tmp / "late-deny-allow.txt"
+        late_deny.write_text(good_allow.read_text() + "-LateDaemon\n", encoding="utf-8")
+        _expect_fail(ci.check_nvmtl_allow(late_deny)[0], "after catch-all wildcard", "deny after *")
+
+        no_dock = tmp / "nodock-allow.txt"
+        no_dock.write_text(good_allow.read_text().replace("-Dock\n", ""), encoding="utf-8")
+        _expect_fail(ci.check_nvmtl_allow(no_dock)[0], "-Dock", "missing -Dock")
+        _expect_fail(ci.check_nvmtl_allow(good_allow, live_path=no_dock)[0], "differs", "live allow drift")
+
+        # 11. AuxKC exact 3 WTL kexts passes; XeGfx in /Library/Extensions or AuxKC rejected
+        ext_ok = tmp / "ExtOK"
+        ext_ok.mkdir()
+        good_km = (
+            "org.watchthelight.XeGfxAGDC\t0.1.1\t/Library/Extensions/XeGfxAGDC.kext\n"
+            "org.watchthelight.XeGfxAccel\t0.9.6\t/Library/Extensions/XeGfxAccel.kext\n"
+            "org.watchthelight.XeGfxIntelFB\t0.10.9\t/Library/Extensions/XeGfxIntelFB.kext\n"
+            "com.apple.driver.AppleMobileDevice\t4.0\t/Library/Apple/System/Library/Extensions/AppleMobileDevice.kext\n"
+        )
+        assert not ci.check_auxkc(ext_dir=ext_ok, kmutil_out=good_km)[0]
+        _expect_fail(ci.check_auxkc(ext_dir=ext_ok, kmutil_out=good_km + "org.watchthelight.XeGfx\t0.0.48\n")[0], "NEVER", "XeGfx in AuxKC")
+        (ext_ok / "XeGfx.kext").mkdir()
+        _expect_fail(ci.check_auxkc(ext_dir=ext_ok, kmutil_out=good_km)[0], "XeGfx.kext", "XeGfx in /Library/Extensions")
+
+        # 12. Static repo checks: disk0s1, spindump, hardcoded path, legacy archive, Gen3 TX regression
+        fake_repo = tmp / "fake_repo"
+        (fake_repo / "efi_reference/OC/ACPI").mkdir(parents=True)
+        shutil.copy(REPO / "efi_reference/OC/config.plist", fake_repo / "efi_reference/OC/config.plist")
+        for f in (REPO / "efi_reference/OC/ACPI").glob("*.aml"):
+            shutil.copy(f, fake_repo / "efi_reference/OC/ACPI" / f.name)
+        (fake_repo / "macos").mkdir()
+        shutil.copy(REPO / "macos/nvmtl-allow.txt", fake_repo / "macos/nvmtl-allow.txt")
+        (fake_repo / "macos/bad.sh").write_text(
+            "#!/bin/bash\n# comment about disk0s1 and spindump is fine\ndiskutil mount disk0s1\nspindump 1\necho /Us" + "ers/alice\n",
+            encoding="utf-8",
+        )
+        (fake_repo / "ci_wifi_repo/patches").mkdir(parents=True)
+        (fake_repo / "ci_wifi_repo/patches/tahoe-ax201.patch").write_text(
+            "+int getTxQueueSize() { return 256; }\n+idx = ring->cur % ring_count;\n",
+            encoding="utf-8",
+        )
+        (fake_repo / "BTLEAdvFixup-0.9.9-Tahoe.zip").write_bytes(b"x")
+        r_errs, _ = ci.check_repo(fake_repo)
+        _expect_fail(r_errs, "disk0s1", "executable disk0s1")
+        _expect_fail(r_errs, "spindump", "executable spindump")
+        _expect_fail(r_errs, "hardcoded user path", "hardcoded /Users")
+        _expect_fail(r_errs, "ring->cur % ring_count", "Gen3 ring wrap regression")
+        _expect_fail(r_errs, "getTxQueueSize()=256", "Gen3 tx queue regression")
+        _expect_fail(r_errs, "BTLEAdvFixup-0.9.9-Tahoe.zip", "legacy archive in repo")
+
+        # 13. Vendor legacy archive rejection
+        fake_vendor = tmp / "vendor"
+        (fake_vendor / "legacy").mkdir(parents=True)
+        (fake_vendor / "legacy/ForbiddenItlwm-0.7.0-beta.1-Tahoe.zip").write_bytes(b"x")
+        _expect_fail(ci.check_vendor(fake_vendor)[0], "ForbiddenItlwm", "vendor legacy archive")
+
+        # 14. Missing xegfx_gt_min boot-arg rejected; DIY scaler / NVMTL-excluded patch content rejected
+        c = copy.deepcopy(base_cfg)
+        ba = c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"]
+        c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] = ba.replace("xegfx_gt_min=1200", "")
+        _expect_fail(ci.check_plist(_write_plist(tmp / "no-gtmin.plist", c))[0], "xegfx_gt_min=1200", "missing gt_min boot-arg")
+
+        scaler_patch = tmp / "diy-scaler.patch"
+        scaler_patch.write_text(
+            "+// comment mentioning PS_CTRL is fine\n+writel(PS_WIN_SZ, size);\n",
+            encoding="utf-8",
+        )
+        sc_errs: list[str] = []
+        ci._check_patch_hacks(scaler_patch, sc_errs)
+        _expect_fail(sc_errs, "PS_WIN_SZ", "DIY scaler register in patch")
+        assert not any("PS_CTRL" in e for e in sc_errs), f"comment false positive: {sc_errs}"
+
+        nvmtl_patch = tmp / "nvmtl-bad.patch"
+        nvmtl_patch.write_text("+ctx->_optShadow = true;\n", encoding="utf-8")
+        nv_errs: list[str] = []
+        ci._check_patch_hacks(nvmtl_patch, nv_errs)
+        _expect_fail(nv_errs, "_optShadow", "excluded NVMTL experiment in patch")
+
+        # 15. AGENTS.md anti-gutting gate: tiny/gutted doc rejected, red-line anchors required
+        gutted = tmp / "AGENTS.md"
+        gutted.write_text("# AGENTS.md\n\nHackintosh repo.\n", encoding="utf-8")
+        _expect_fail(ci.check_agents_doc(gutted)[0], "suspiciously small", "gutted AGENTS.md")
+        no_redline = tmp / "AGENTS-big.md"
+        no_redline.write_text("# AGENTS.md\n\n" + "hardware notes. " * 200, encoding="utf-8")
+        _expect_fail(ci.check_agents_doc(no_redline)[0], "anchor", "AGENTS.md missing red-line anchors")
+
+    print("PASS: check_invariants.py positive + negative regression tests (15 groups)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

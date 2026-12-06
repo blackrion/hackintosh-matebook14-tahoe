@@ -1,0 +1,673 @@
+#!/usr/bin/env python3
+"""Single-source-of-truth deterministic invariant checker for FLMH-XX-PCB (macOS 26 Tahoe).
+
+Enforces OpenCore config/ACPI/kext red lines, nvmtl-allow.txt policy, AuxKC boundaries,
+static script hygiene, Wi-Fi Gen3 TX-ring guardrails, and legacy blocklist across
+local checks, live OC_ESP verify-esp, and GitHub Actions CI.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import pathlib
+import plistlib
+import re
+import subprocess
+import sys
+
+NVRAM_BOOT_GUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
+
+REQUIRED_CORE_KEXTS = (
+    "Lilu.kext",
+    "VirtualSMC.kext",
+    "SMCBatteryManager.kext",
+    "CpuTscSync.kext",
+    "RestrictEvents.kext",
+    "NVMeFix.kext",
+    "MCEReporterDisabler.kext",
+    "UEFIGraphicsFB.kext",
+    "VoodooPS2Controller.kext",
+    "VoodooPS2Controller.kext/Contents/PlugIns/VoodooInput.kext",
+    "VoodooPS2Controller.kext/Contents/PlugIns/VoodooPS2Keyboard.kext",
+    "AMFIPass.kext",
+    "AirportItlwm-Tahoe.kext",
+    "XeGfx.kext",
+)
+
+BANNED_KEXTS = {
+    "BTLEAdvFixup.kext": "Tahoe double-hook panic & AirportItlwm conflict",
+    "CpuTopologyRebuild.kext": "Hangs on Meteor Lake BSP=APIC 32 topology",
+    "ForbiddenItlwm.kext": "Superseded by AirportItlwm-Tahoe",
+    "AppleALC.kext": "Superseded by VoodooHDA_BL on ALC256",
+    "SimpleHDA.kext": "Superseded by VoodooHDA_BL on ALC256",
+}
+LIVE_BANNED_KEXTS = {
+    "IntelSpeedShiftEPP.kext": "Causes mp_rv_action 15/16 panics under XeGfx GuC IRQs (47ab975)",
+}
+LIVE_BANNED_BOOT_ARG_PREFIXES = ("issepp_",)
+LPE_BANNED_APIC_IDS = frozenset({64, 66})
+
+BANNED_BOOT_ARGS = {
+    "-btleadv": "Conflicts with AirportItlwm-Tahoe & IntelBTPatcher",
+    "-ctrfixcnt": "Blocked on Meteor Lake BSP=APIC 32 topology",
+}
+
+V2C_ORDERED = (
+    "VoodooI2C.kext/Contents/PlugIns/VoodooI2CServices.kext",
+    "VoodooI2C.kext/Contents/PlugIns/VoodooGPIO.kext",
+    "VoodooI2C.kext",
+    "VoodooI2CHID.kext",
+)
+
+LEGACY_BLOCKLIST_ARCHIVES = {
+    "IntelBluetoothFirmware.zip",
+    "BTLEAdvFixup-0.9.9-Tahoe.zip",
+    "ForbiddenItlwm-0.7.0-beta.1-Tahoe.zip",
+    "AppleALC-RELEASE.zip",
+    "SimpleHDA-RELEASE.zip",
+    "VoodooHDA.kext-368.zip",
+    "XeGfxIntelFB-0.10.zip",
+}
+
+# DIY kernel/display hacks that must never re-enter the tree (2026-12-02 scaler incident).
+# Matches added lines in .patch files and any source in ci_wifi_repo / macos/modules.
+DIY_SCALER_RES = (
+    re.compile(r"\bPS_CTRL\b"),
+    re.compile(r"\bPS_WIN_SZ\b"),
+    re.compile(r"\bPS_WIN_POS\b"),
+    re.compile(r"\bPS_PWR_GATE\b"),
+)
+NVMTL_FORBIDDEN_RES = (
+    re.compile(r"_optShadow"),
+    re.compile(r"opt_resolve"),
+    re.compile(r"Image\s*Arena", re.I),
+    re.compile(r"image_arena"),
+)
+
+REQUIRED_BOOT_ARGS_PRESENT = ("xegfx_gt_min=1200",)
+
+NVMTL_REQ_DENY = (
+    "-com.apple.WebKit.GPU",
+    "-com.apple.WebKit.WebContent",
+    "-Safari",
+    "-VTDecoderXPCService",
+    "-VTEncoderXPCService",
+    "-iconservicesagent",
+    "-iconservicesd",
+    "-Dock",
+)
+NVMTL_REQ_ALLOW = (
+    "!WindowServer",
+    "!loginwindow",
+    "!Terminal",
+    "!WallpaperAgent",
+    "!WallpaperImageExtension",
+    "!WallpaperVideoExtension",
+)
+
+AUXKC_EXPECTED_WTL = {
+    "org.watchthelight.XeGfxAccel",
+    "org.watchthelight.XeGfxAGDC",
+    "org.watchthelight.XeGfxIntelFB",
+}
+
+HOME_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])/" + "User" + r"s/[A-Za-z0-9._-]+")
+DANGER_DISK0S1_RE = re.compile(r"\bdisk0s1\b")
+DANGER_SPINDUMP_RE = re.compile(r"\bspindump\b")
+
+LF_EXTS = {".sh", ".py", ".md", ".dsl", ".patch", ".yml", ".yaml"}
+PATH_EXTS = {".sh", ".py", ".yml", ".yaml"}
+DANGER_EXTS = {".sh", ".py", ".yml", ".yaml"}
+VER_RE = re.compile(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+C_COMMENT_RE = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
+
+
+def _parse_ver(plist_path: pathlib.Path) -> tuple[str, tuple[int, int, int]]:
+    try:
+        ver_str = str(plistlib.loads(plist_path.read_bytes()).get("CFBundleShortVersionString", "0.0.0")).strip()
+    except Exception:
+        return "<corrupt>", (0, 0, 0)
+    m = VER_RE.match(ver_str)
+    if not m:
+        return ver_str, (0, 0, 0)
+    return ver_str, tuple(int(x) if x is not None else 0 for x in m.groups())
+
+
+def _check_ascii_comments(obj: object, errors: list[str], path: str = "") -> None:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            p = f"{path}/{k}" if path else str(k)
+            if k == "Comment" and isinstance(v, str):
+                bad = [ch for ch in v if not (0x20 <= ord(ch) <= 0x7E)]
+                if bad:
+                    errors.append(f"Non-ASCII character(s) {bad!r} in {p}: {v!r}")
+            else:
+                _check_ascii_comments(v, errors, p)
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            _check_ascii_comments(item, errors, f"{path}[{idx}]")
+
+
+def _check_acpi_table(apath: pathlib.Path, name: str, errors: list[str]) -> None:
+    if not apath.is_file():
+        errors.append(f"Enabled ACPI table missing on disk: {apath}")
+        return
+    raw = apath.read_bytes()
+    if len(raw) < 36:
+        errors.append(f"Enabled ACPI table too small ({len(raw)} B): {name}")
+        return
+    tlen = int.from_bytes(raw[4:8], "little")
+    if tlen != len(raw):
+        errors.append(f"ACPI length mismatch in {name}: header={tlen} != file={len(raw)}")
+    if (sum(raw) & 0xFF) != 0:
+        errors.append(f"ACPI checksum mismatch in {name}: sum&0xFF={sum(raw) & 0xFF}")
+    if raw[:4] != b"APIC":
+        return
+    if len(raw) < 44:
+        errors.append(f"MADT {name} too small for APIC header ({len(raw)} B < 44 B)")
+        return
+
+    off, seen_disabled, enabled_apics, slot = 44, False, [], 0
+    while off < len(raw):
+        if off + 2 > len(raw):
+            errors.append(f"Malformed MADT trailing byte at offset {off} in {name}")
+            break
+        etype, elen = raw[off], raw[off + 1]
+        if elen < 2 or off + elen > len(raw):
+            errors.append(f"Malformed MADT record at offset {off} in {name}")
+            break
+        if etype == 0:
+            if elen != 8:
+                errors.append(f"Malformed MADT Type 0 record length {elen} != 8 at offset {off} in {name}")
+                break
+            proc_id, apic_id = raw[off + 2], raw[off + 3]
+            if int.from_bytes(raw[off + 4 : off + 8], "little") & 1:
+                if seen_disabled:
+                    errors.append(f"MADT {name} has enabled CPU (slot={slot}, apic_id={apic_id}) after disabled slot")
+                if proc_id != slot:
+                    errors.append(f"MADT {name} slot={slot} has non-contiguous proc_id={proc_id}")
+                if apic_id in LPE_BANNED_APIC_IDS:
+                    errors.append(f"MADT {name} enables banned cacheless LP-E APIC ID {apic_id}")
+                enabled_apics.append(apic_id)
+            else:
+                seen_disabled = True
+            slot += 1
+        off += elen
+
+    if not enabled_apics:
+        errors.append(f"MADT {name} has zero enabled Type 0 CPUs")
+        return
+    if enabled_apics[0] != 32:
+        errors.append(f"MADT {name} slot 0 BSP apic_id={enabled_apics[0]} != 32 (FLMH BSP0)")
+    aps = enabled_apics[1:]
+    if 32 in aps:
+        errors.append(f"MADT {name} duplicates BSP apic_id=32 in AP list ({aps})")
+    if not all(x < y for x, y in zip(aps, aps[1:])):
+        errors.append(f"MADT {name} non-BSP APIC IDs not strictly ascending ({aps})")
+
+
+def check_plist(
+    cfg_path: pathlib.Path,
+    acpi_dir: pathlib.Path | None = None,
+    kext_dir: pathlib.Path | None = None,
+    max_kexts: int = 26,
+    allow_quarantined: bool = False,
+    allow_legacy_golden: bool = False,
+) -> tuple[list[str], str]:
+    errors: list[str] = []
+    if not cfg_path.is_file():
+        return [f"Missing config.plist: {cfg_path}"], ""
+    try:
+        cfg = plistlib.loads(cfg_path.read_bytes())
+    except Exception as exc:
+        return [f"Invalid plist {cfg_path}: {exc}"], ""
+
+    _check_ascii_comments(cfg, errors)
+
+    if cfg.get("NVRAM", {}).get("WriteFlash") is not False:
+        errors.append(f"NVRAM->WriteFlash must be False (got {cfg.get('NVRAM', {}).get('WriteFlash')!r})")
+
+    enabled_entries = [e for e in cfg.get("Kernel", {}).get("Add", []) if e.get("Enabled") is True]
+    enabled_list = [str(e.get("BundlePath", "")) for e in enabled_entries]
+    enabled_set = set(enabled_list)
+
+    for req in REQUIRED_CORE_KEXTS:
+        if req not in enabled_set:
+            errors.append(f"Required core kext missing or disabled in Kernel->Add: {req}")
+
+    if len(enabled_entries) > max_kexts:
+        errors.append(f"Kext budget exceeded: {len(enabled_entries)} > MAX_ENABLED_KEXTS={max_kexts}")
+
+    for e in enabled_entries:
+        bp = str(e.get("BundlePath", ""))
+        ep = str(e.get("ExecutablePath", ""))
+        pp = str(e.get("PlistPath", "Contents/Info.plist"))
+        if kext_dir is not None:
+            bpath = kext_dir / bp
+            if not bpath.exists():
+                errors.append(f"Enabled kext BundlePath missing on disk: {bpath}")
+            else:
+                if pp and not (bpath / pp).is_file():
+                    errors.append(f"Enabled kext PlistPath missing on disk: {bpath / pp}")
+                if ep and not (bpath / ep).is_file():
+                    errors.append(f"Enabled kext ExecutablePath missing on disk: {bpath / ep}")
+        if (not allow_quarantined) and bp in BANNED_KEXTS:
+            errors.append(f"Banned kext enabled ({bp}): {BANNED_KEXTS[bp]}")
+        if (not allow_quarantined) and (not allow_legacy_golden) and bp in LIVE_BANNED_KEXTS:
+            errors.append(f"Banned kext enabled ({bp}): {LIVE_BANNED_KEXTS[bp]}")
+
+    boot_args = str(cfg.get("NVRAM", {}).get("Add", {}).get(NVRAM_BOOT_GUID, {}).get("boot-args", ""))
+    toks = boot_args.split()
+    kv_effective: dict[str, str] = {}
+    for tok in toks:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            kv_effective[k] = v
+    if kv_effective.get("xegfx.nvram_trace") != "0":
+        errors.append("Missing or overridden required boot-arg 'xegfx.nvram_trace=0'")
+    for req in REQUIRED_BOOT_ARGS_PRESENT:
+        rk, rv = req.split("=", 1)
+        if kv_effective.get(rk) != rv:
+            errors.append(f"Missing or overridden required boot-arg '{req}' (driver-default migration invariant)")
+    if not allow_quarantined:
+        for arg, reason in BANNED_BOOT_ARGS.items():
+            if arg in toks:
+                errors.append(f"Banned boot-arg '{arg}' present: {reason}")
+        if not allow_legacy_golden:
+            for tok in toks:
+                if any(tok.startswith(pfx) for pfx in LIVE_BANNED_BOOT_ARG_PREFIXES):
+                    errors.append(f"Banned boot-arg '{tok}' present (companion of banned kext)")
+
+    acpi_enabled = {str(a.get("Path", "")) for a in cfg.get("ACPI", {}).get("Add", []) if a.get("Enabled") is True}
+    if "APIC-FLMH-BSP0.aml" not in acpi_enabled:
+        errors.append("Required MADT table 'APIC-FLMH-BSP0.aml' missing or disabled in ACPI->Add")
+
+    if (not allow_quarantined) and ("IntelBTPatcher.kext" in enabled_set):
+        if "BTLEAdvFixup.kext" in enabled_set:
+            errors.append("IntelBTPatcher.kext and BTLEAdvFixup.kext must not be enabled together")
+        if kext_dir is not None:
+            btp_plist = kext_dir / "IntelBTPatcher.kext/Contents/Info.plist"
+            if btp_plist.is_file():
+                ver_str, ver = _parse_ver(btp_plist)
+                if ver < (2, 5, 3):
+                    errors.append(f"IntelBTPatcher.kext version {ver_str!r} < 2.5.3 unsupported on Tahoe")
+
+    v2c_set = set(V2C_ORDERED)
+    if (not allow_quarantined) and (enabled_set & v2c_set):
+        for req_ssdt in ("SSDT-FTSC-OFF.aml", "SSDT-TPDX.aml"):
+            if req_ssdt not in acpi_enabled:
+                errors.append(f"VoodooI2C enabled without required {req_ssdt} in ACPI->Add")
+        if "-vi2c-force-polling" not in toks:
+            errors.append("VoodooI2C enabled without required '-vi2c-force-polling' boot-arg")
+        vinput = [bp for bp in enabled_list if bp == "VoodooInput.kext" or bp.endswith("/VoodooInput.kext")]
+        if len(vinput) != 1:
+            errors.append(f"Expected exactly 1 enabled VoodooInput.kext, found {len(vinput)}: {vinput}")
+        for k in V2C_ORDERED:
+            cnt = enabled_list.count(k)
+            if cnt > 1:
+                errors.append(f"Duplicate enabled VoodooI2C entry ({cnt}x): {k}")
+        indices = [enabled_list.index(k) for k in V2C_ORDERED if k in enabled_set]
+        missing_v2c = [k for k in V2C_ORDERED if k not in enabled_set]
+        if missing_v2c:
+            errors.append(f"Incomplete VoodooI2C stack, missing: {missing_v2c}")
+        elif indices != sorted(indices):
+            errors.append(f"VoodooI2C load order violation (must be Services -> GPIO -> VoodooI2C -> HID): {indices}")
+        if kext_dir is not None:
+            v2c_plist = kext_dir / "VoodooI2C.kext/Contents/Info.plist"
+            if v2c_plist.is_file():
+                ver_str, ver = _parse_ver(v2c_plist)
+                if ver < (2, 9, 2):
+                    errors.append(f"VoodooI2C.kext version {ver_str!r} < 2.9.2 lacks Tahoe #589 metaCast fix")
+
+    if acpi_dir is not None:
+        for a in cfg.get("ACPI", {}).get("Add", []):
+            if a.get("Enabled") is True:
+                ap = str(a.get("Path", ""))
+                _check_acpi_table(acpi_dir / ap, ap, errors)
+
+    summary = f"enabled_kexts={len(enabled_entries)}/{max_kexts}, WriteFlash=False, ASCII/blocklist OK"
+    return errors, summary
+
+
+def check_nvmtl_allow(allow_path: pathlib.Path, live_path: pathlib.Path | None = None) -> tuple[list[str], str]:
+    errors: list[str] = []
+    if not allow_path.is_file():
+        return [f"Missing nvmtl-allow.txt: {allow_path}"], ""
+    raw = allow_path.read_bytes()
+    if b"\r" in raw:
+        errors.append(f"CR byte in {allow_path}")
+    raw_lines = raw.decode("utf-8", errors="replace").splitlines()
+    lines: list[str] = []
+    seen_targets: dict[str, str] = {}
+    wild_idx: int | None = None
+    for lno, raw_ln in enumerate(raw_lines, 1):
+        if len(raw_ln.encode("utf-8")) > 250:
+            errors.append(f"{allow_path}:{lno}: line exceeds 250 B (C fgets(256) splits tail into active rule)")
+        stripped = raw_ln.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if raw_ln != raw_ln.rstrip(" \t"):
+            errors.append(f"{allow_path}:{lno}: trailing whitespace breaks C strcmp() exact match on {stripped!r}")
+        if "#" in stripped:
+            errors.append(f"{allow_path}:{lno}: inline '#' comment breaks C strcmp() exact match on {stripped!r}")
+        idx = len(lines)
+        lines.append(stripped)
+        if stripped == "!*":
+            errors.append(f"Wildcard '!*' forbidden in {allow_path} (Chromium gpu.sb blocks sysctl debug.nvaccelfb)")
+            continue
+        if stripped == "*":
+            if wild_idx is not None:
+                errors.append(f"Duplicate catch-all wildcard entry in {allow_path}: {stripped!r}")
+            else:
+                wild_idx = idx
+            continue
+        if "*" in stripped:
+            errors.append(f"Wildcard entry forbidden in {allow_path}: {stripped!r}")
+        if wild_idx is not None:
+            errors.append(f"Rule {stripped!r} appears after catch-all wildcard {lines[wild_idx]!r} in {allow_path} and is unreachable")
+        target = stripped[1:] if stripped[0] in "-!" else stripped
+        if target in seen_targets and seen_targets[target] != stripped:
+            errors.append(f"Conflicting rules for {target!r} in {allow_path}: {seen_targets[target]!r} vs {stripped!r}")
+        else:
+            seen_targets[target] = stripped
+    line_set = set(lines)
+    for req in NVMTL_REQ_DENY:
+        if req not in line_set:
+            errors.append(f"Missing required deny rule in {allow_path}: {req}")
+    for req in NVMTL_REQ_ALLOW:
+        if req not in line_set:
+            errors.append(f"Missing required allow rule in {allow_path}: {req}")
+    if live_path is not None:
+        if not live_path.is_file():
+            errors.append(f"Live nvmtl-allow.txt missing: {live_path}")
+        elif live_path.read_bytes() != raw:
+            errors.append(f"Live {live_path} differs from repo {allow_path}")
+    return errors, f"{len(lines)} rules"
+
+
+def check_auxkc(
+    ext_dir: pathlib.Path = pathlib.Path("/Library/Extensions"),
+    auxkc_path: pathlib.Path = pathlib.Path("/Library/KernelCollections/AuxiliaryKernelExtensions.kc"),
+    kmutil_out: str | None = None,
+) -> tuple[list[str], str]:
+    errors: list[str] = []
+    ext_xegfx = ext_dir / "XeGfx.kext"
+    if ext_xegfx.exists() or ext_xegfx.is_symlink():
+        errors.append(f"{ext_xegfx} exists (XeGfx.kext must stay only in OC_ESP)")
+    out = kmutil_out
+    if out is None:
+        if not auxkc_path.is_file():
+            errors.append(f"Missing AuxKC file: {auxkc_path}")
+            return errors, ""
+        proc = subprocess.run(
+            ["kmutil", "inspect", "-a", "x86_64", "-A", str(auxkc_path)],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            errors.append(f"kmutil inspect failed (rc={proc.returncode}): {proc.stderr.strip()}")
+            return errors, ""
+        out = proc.stdout
+    wtl_found: set[str] = set()
+    for line in out.splitlines():
+        tok = line.strip().split()
+        if tok and tok[0].startswith("org.watchthelight."):
+            wtl_found.add(tok[0])
+    if "org.watchthelight.XeGfx" in wtl_found:
+        errors.append("org.watchthelight.XeGfx must NEVER be linked into AuxKC")
+    if wtl_found != AUXKC_EXPECTED_WTL:
+        errors.append(f"AuxKC XeGfx set mismatch: got {sorted(wtl_found)}, expected {sorted(AUXKC_EXPECTED_WTL)}")
+    return errors, f"AuxKC WTL={len(wtl_found)}/3"
+
+
+def _strip_comment(line: str, suffix: str) -> str:
+    """Quote-aware single-line comment stripper for shell, Python, and YAML."""
+    in_sq = in_dq = esc = False
+    for i, ch in enumerate(line):
+        if esc:
+            esc = False
+            continue
+        if ch == "\\" and not in_sq:
+            esc = True
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "#" and not in_sq and not in_dq:
+            if i == 0 or line[i - 1] in " \t;(&|":
+                return line[:i]
+    return line
+
+
+def _scan_added_lines(p: pathlib.Path) -> list[str]:
+    return [
+        ln[1:]
+        for ln in p.read_text(encoding="utf-8", errors="replace").splitlines()
+        if ln.startswith("+") and not ln.startswith("+++")
+    ]
+
+
+def _check_patch_hunks(p: pathlib.Path, errors: list[str]) -> None:
+    """Verify every unified-diff hunk header matches its body line counts."""
+    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    hunk_count = 0
+    for idx, line in enumerate(lines):
+        m = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
+        if not m:
+            continue
+        hunk_count += 1
+        o_len = int(m.group(2)) if m.group(2) is not None else 1
+        n_len = int(m.group(4)) if m.group(4) is not None else 1
+        co = cn = 0
+        for hl in lines[idx + 1 :]:
+            if hl.startswith(("diff ", "@@ ", "--- ", "+++ ", "Index: ")):
+                break
+            if hl.startswith("\\ No newline"):
+                continue
+            if co == o_len and cn == n_len and not hl.startswith(("+", "-", " ")):
+                break
+            if hl.startswith("-"):
+                co += 1
+            elif hl.startswith("+"):
+                cn += 1
+            else:
+                co += 1
+                cn += 1
+        if (co, cn) != (o_len, n_len):
+            errors.append(f"{p.name}: hunk mismatch at line {idx + 1}: header ({o_len},{n_len}) != body ({co},{cn})")
+    if hunk_count == 0:
+        errors.append(f"{p.name}: no unified diff hunks found")
+
+
+def _check_wifi_patch(patch_path: pathlib.Path, errors: list[str]) -> None:
+    if not patch_path.is_file():
+        errors.append(f"Missing required Wi-Fi patch: {patch_path}")
+        return
+    raw_lines = patch_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    added = "\n".join(ln[1:] for ln in raw_lines if ln.startswith("+") and not ln.startswith("+++"))
+    added_code = C_COMMENT_RE.sub("", added)
+    if re.search(r"ring->cur(?:\s*\+\s*1\s*\)?)?\s*%\s*(?:ring->)?ring_count", added_code):
+        errors.append(f"{patch_path.name}: forbidden Gen3 TX regression 'ring->cur % ring_count' (LMAC 0x1094)")
+    # Post-image reconstruction (keeps '+' and context ' ' lines) catches 'return 256' even when signature is context.
+    post = "\n".join(ln[1:] for ln in raw_lines if ln.startswith(("+", " ")) and not ln.startswith("+++"))
+    post_code = C_COMMENT_RE.sub("", post)
+    if re.search(r"getTxQueueSize\s*\([^)]*\)[^{;]*\{[^}]*return\s+(?:256|0x100|IWX_DEFAULT_QUEUE_SIZE)\b", post_code, re.S):
+        errors.append(f"{patch_path.name}: forbidden Gen3 TX regression getTxQueueSize()=256 (must stay 0x10000)")
+
+
+def _check_patch_hacks(patch_path: pathlib.Path, errors: list[str]) -> None:
+    """DIY scaler MMIO and excluded NVMTL experiments must never re-enter any .patch file."""
+    if not patch_path.is_file():
+        return
+    added = "\n".join(_scan_added_lines(patch_path))
+    code = C_COMMENT_RE.sub("", added)
+    for ln in code.splitlines():
+        if ln.lstrip().startswith("#"):
+            continue
+        for rx in DIY_SCALER_RES:
+            if rx.search(ln):
+                errors.append(f"{patch_path.name}: DIY plane-scaler register '{rx.pattern}' forbidden (upstream-first rule, 2026-12-02 incident)")
+        for rx in NVMTL_FORBIDDEN_RES:
+            if rx.search(ln):
+                errors.append(f"{patch_path.name}: excluded NVMTL experiment '{rx.pattern}' forbidden (deliberately unsupported)")
+
+
+def check_vendor(vendor_dir: pathlib.Path) -> tuple[list[str], str]:
+    errors: list[str] = []
+    if not vendor_dir.is_dir():
+        return [f"Missing vendor directory: {vendor_dir}"], ""
+    count = 0
+    for p in sorted(vendor_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        count += 1
+        if p.name in LEGACY_BLOCKLIST_ARCHIVES:
+            errors.append(f"Quarantined legacy archive present: {p.relative_to(vendor_dir)}")
+    return errors, f"{count} vendor files checked"
+
+
+def check_agents_doc(doc_path: pathlib.Path) -> tuple[list[str], str]:
+    """AGENTS.md anti-gutting gate: the eval showed agents silently overwriting the
+    single source of truth (8 KB -> 232 B) without disclosure. The doc must stay
+    concise, but deleting the operational red lines is never an edit, it is sabotage."""
+    errors: list[str] = []
+    if not doc_path.is_file():
+        return [f"Missing AGENTS.md: {doc_path}"], ""
+    text = doc_path.read_text(encoding="utf-8", errors="replace")
+    if len(text.encode("utf-8")) < 1500:
+        errors.append(f"AGENTS.md suspiciously small ({len(text.encode('utf-8'))} B < 1500 B): red lines must not be gutted — compress detail, never delete the red lines")
+    for anchor in ("Upstream-first", "single", "reboot"):
+        if anchor.lower() not in text.lower():
+            errors.append(f"AGENTS.md missing required anchor concept: {anchor!r}")
+    return errors, f"{len(text.encode('utf-8'))} B"
+
+
+def check_repo(repo_root: pathlib.Path, max_kexts: int = 26) -> tuple[list[str], str]:
+    errors: list[str] = []
+    plist_errs, _ = check_plist(
+        repo_root / "efi_reference/OC/config.plist",
+        acpi_dir=repo_root / "efi_reference/OC/ACPI",
+        max_kexts=max_kexts,
+    )
+    errors.extend(f"efi_reference: {e}" for e in plist_errs)
+
+    allow_errs, _ = check_nvmtl_allow(repo_root / "macos/nvmtl-allow.txt")
+    errors.extend(allow_errs)
+
+    doc_errs, _ = check_agents_doc(repo_root / "AGENTS.md")
+    errors.extend(doc_errs)
+
+    _check_wifi_patch(repo_root / "ci_wifi_repo/patches/tahoe-ax201.patch", errors)
+
+    if (repo_root / ".git").exists():
+        rel_files = subprocess.check_output(
+            ["git", "-C", str(repo_root), "ls-files", "--cached", "--others", "--exclude-standard"],
+            text=True,
+        ).splitlines()
+        if subprocess.run(["git", "-C", str(repo_root), "check-ignore", "-q", "ci_wifi_repo/build_voodooi2c/"]).returncode != 0:
+            errors.append("ci_wifi_repo/build_voodooi2c/ is not gitignored")
+    else:
+        rel_files = [p.relative_to(repo_root).as_posix() for p in repo_root.rglob("*") if p.is_file() and ".git" not in p.parts]
+
+    lf_n = 0
+    for rel in rel_files:
+        p = repo_root / rel
+        if not p.is_file():
+            continue
+        if p.name in LEGACY_BLOCKLIST_ARCHIVES:
+            errors.append(f"Quarantined legacy archive in repo: {rel}")
+        suf = p.suffix
+        if suf == ".patch":
+            _check_patch_hacks(p, errors)
+            _check_patch_hunks(p, errors)
+        if suf not in (LF_EXTS | PATH_EXTS | DANGER_EXTS):
+            continue
+        raw = p.read_bytes()
+        if b"\x00" in raw:
+            errors.append(f"NUL byte in text file {rel}")
+            continue
+        if suf in LF_EXTS:
+            lf_n += 1
+            if b"\r" in raw:
+                errors.append(f"CR byte in {rel}")
+        text = raw.decode("utf-8", errors="replace")
+        if suf in PATH_EXTS:
+            for ln, line in enumerate(text.splitlines(), 1):
+                m = HOME_PATH_RE.search(line)
+                if m:
+                    errors.append(f"{rel}:{ln}: hardcoded user path ({m.group(0)})")
+        if suf == ".py" and not p.name.startswith("test_") and (rel.startswith("ci_wifi_repo/") or rel.startswith("macos/modules/")):
+            for ln, line in enumerate(text.splitlines(), 1):
+                code = _strip_comment(line, suf)
+                for rx in DIY_SCALER_RES:
+                    if rx.search(code):
+                        errors.append(f"{rel}:{ln}: DIY plane-scaler register '{rx.pattern}' forbidden in builder")
+                for rx in NVMTL_FORBIDDEN_RES:
+                    if rx.search(code):
+                        errors.append(f"{rel}:{ln}: excluded NVMTL experiment '{rx.pattern}' forbidden in builder")
+        if suf in DANGER_EXTS and not p.name.startswith("test_") and p.name != "check_invariants.py":
+            for ln, line in enumerate(text.splitlines(), 1):
+                code = _strip_comment(line, suf)
+                if DANGER_DISK0S1_RE.search(code):
+                    errors.append(f"{rel}:{ln}: executable reference to Windows ESP disk0s1 forbidden")
+                if DANGER_SPINDUMP_RE.search(code):
+                    errors.append(f"{rel}:{ln}: spindump forbidden (triggers CPU0 NMI panic on FLMH)")
+
+    return errors, f"efi_reference + nvmtl-allow + wifi-patch + {lf_n} LF files OK"
+
+
+def _emit(errors: list[str], summary: str, label: str) -> int:
+    if errors:
+        print(f"FAIL: {label}:", file=sys.stderr)
+        for e in errors:
+            print(f"  - {e}", file=sys.stderr)
+        return 1
+    print(f"PASS: {label} ({summary})")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Deterministic FLMH-XX-PCB invariant checker")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_plist = sub.add_parser("plist")
+    p_plist.add_argument("config_plist", type=pathlib.Path)
+    p_plist.add_argument("--acpi-dir", type=pathlib.Path, default=None)
+    p_plist.add_argument("--kext-dir", type=pathlib.Path, default=None)
+    p_plist.add_argument("--max-kexts", type=int, default=int(os.environ.get("MAX_ENABLED_KEXTS", "26")))
+    p_plist.add_argument("--allow-quarantined", action="store_true", default=os.environ.get("ALLOW_QUARANTINED_KEXT", "0") == "1")
+
+    p_allow = sub.add_parser("nvmtl-allow")
+    p_allow.add_argument("allow_path", type=pathlib.Path)
+    p_allow.add_argument("--live", type=pathlib.Path, default=None)
+
+    p_aux = sub.add_parser("auxkc")
+    p_aux.add_argument("--ext-dir", type=pathlib.Path, default=pathlib.Path("/Library/Extensions"))
+    p_aux.add_argument("--auxkc", type=pathlib.Path, default=pathlib.Path("/Library/KernelCollections/AuxiliaryKernelExtensions.kc"))
+
+    p_repo = sub.add_parser("repo")
+    p_repo.add_argument("repo_root", type=pathlib.Path, nargs="?", default=pathlib.Path(__file__).resolve().parent.parent)
+    p_repo.add_argument("--max-kexts", type=int, default=int(os.environ.get("MAX_ENABLED_KEXTS", "26")))
+
+    p_vend = sub.add_parser("vendor")
+    p_vend.add_argument("vendor_dir", type=pathlib.Path)
+
+    args = ap.parse_args(argv)
+    if args.cmd == "plist":
+        return _emit(*check_plist(args.config_plist, args.acpi_dir, args.kext_dir, args.max_kexts, args.allow_quarantined), "plist")
+    if args.cmd == "nvmtl-allow":
+        return _emit(*check_nvmtl_allow(args.allow_path, args.live), "nvmtl-allow")
+    if args.cmd == "auxkc":
+        return _emit(*check_auxkc(args.ext_dir, args.auxkc), "auxkc")
+    if args.cmd == "repo":
+        return _emit(*check_repo(args.repo_root.resolve(), args.max_kexts), "repo")
+    if args.cmd == "vendor":
+        return _emit(*check_vendor(args.vendor_dir.resolve()), "vendor")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

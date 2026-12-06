@@ -1,0 +1,24 @@
+name: Lint & Unit Tests (FLMH Tahoe Invariants)
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  invariants-and-tests:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run repo invariant gate, unit tests & 37-bug property proofs
+        run: |
+          python3 macos/check_invariants.py repo .
+          python3 macos/test_check_invariants.py
+          python3 macos/test_bug_properties.py
+          python3 ci_wifi_repo/test_builders.py
+          python3 macos/modules/metal-renderfix/test_nvmtl.py --ci
+          bash macos/test_gpu_boot_fuse.sh
+          bash macos/test_macos_dev_deploy.sh
+          bash macos/modules/touchpad/test_ptp_30b_layout.sh
+          python3 macos/modules/power/test_cpufriend_flmh.py

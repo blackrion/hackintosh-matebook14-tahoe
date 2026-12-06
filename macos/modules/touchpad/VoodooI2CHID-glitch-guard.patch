@@ -1,0 +1,453 @@
+diff --git a/VoodooI2CHID/VoodooI2CHIDDevice.cpp b/VoodooI2CHID/VoodooI2CHIDDevice.cpp
+index 9a4edbb..367ae53 100644
+--- a/VoodooI2CHID/VoodooI2CHIDDevice.cpp
++++ b/VoodooI2CHID/VoodooI2CHIDDevice.cpp
+@@ -9,6 +9,7 @@
+ #include <IOKit/hid/IOHIDDevice.h>
+ #include <kern/locks.h>
+ #include "VoodooI2CHIDDevice.hpp"
++#include <pexpert/pexpert.h>
+ #include "../../../VoodooI2C/VoodooI2C/VoodooI2CDevice/VoodooI2CDeviceNub.hpp"
+ 
+ #define super IOHIDDevice
+@@ -126,6 +127,92 @@ void VoodooI2CHIDDevice::getInputReport() {
+ 
+     api->readI2C(report, hid_descriptor.wMaxInputLength);
+ 
++    // <local> glitch guard: re-read a frame in which a finger jumped further than it can move, drop it if it stays bad
++    {
++        static int guard_off = -1;
++        if (guard_off < 0) {
++            char arg[8]; guard_off = PE_parse_boot_argn("-vi2c-no-glitch-guard", arg, sizeof(arg)) ? 1 : 0;
++            UInt32 v = 0; if (PE_parse_boot_argn("vi2c-glitch-step", &v, sizeof(v)) && v >= 40 && v <= 2000) gl_step = v;
++        }
++        UInt32 sz = report[0] | report[1] << 8;
++        VoodooI2CPtpLayout lay;
++        if (!guard_off && sz >= 32 && sz <= hid_descriptor.wMaxInputLength && report[2] == 4 && voodooPtpLayoutForHidLen(sz - 2, &lay)) {
++            int tries = 0;
++            bool bad = glitchSuspicious(report + 2, lay);
++            UInt8 r1[72] = {0};
++            memcpy(r1, report, sz < sizeof(r1) ? sz : sizeof(r1));
++            VoodooI2CPtpLayout lay_cur = lay;
++            while (bad && tries < 2) {
++                tries++;
++                if (api->readI2C(report, hid_descriptor.wMaxInputLength) != kIOReturnSuccess) break;
++                sz = report[0] | report[1] << 8;
++                bad = (sz >= 32 && sz <= hid_descriptor.wMaxInputLength && report[2] == 4 && voodooPtpLayoutForHidLen(sz - 2, &lay_cur))
++                    ? glitchSuspicious(report + 2, lay_cur) : false;
++                // the pad answers a re-read with the same frame (or the next one) when the move was real: a corrupted
++                // read does not repeat, so a re-read that agrees with the first read is a fast finger, not a glitch
++                if (bad && lay_cur.hid_len == lay.hid_len && glitchSimilar(r1 + 2, report + 2, lay_cur)) bad = false;
++            }
++            if (bad && gl_consec >= 3) {      // three bad frames in a row: this is the finger now, not a glitch
++                memset(gl_seen, 0, sizeof(gl_seen));
++                bad = false;
++            }
++            if (bad) {
++                gl_consec++;
++                IOFree(report, hid_descriptor.wMaxInputLength);
++                return;
++            }
++            gl_consec = 0;
++            // <local> vote: while a finger is down, a new frame is read twice. A corrupted read does not repeat: when the two
++            // reads of the same frame (same scan time) differ, a third read decides, and a frame nobody confirms is dropped.
++            // No threshold, so it also catches small corruption. Boot-arg -vi2c-no-vote turns it off.
++            if (sz >= 32 && sz <= hid_descriptor.wMaxInputLength && report[2] == 4 && voodooPtpLayoutForHidLen(sz - 2, &lay)) {
++                static int vote_off = -1;
++                if (vote_off < 0) { char arg[8]; vote_off = PE_parse_boot_argn("-vi2c-no-vote", arg, sizeof(arg)) ? 1 : 0; }
++                const UInt8* p = report + 2;
++                bool tip_down = false;
++                for (int f = 0; f < 5; f++) if ((p[1 + f * lay.stride] >> 1) & 1) tip_down = true;
++                UInt16 scan = p[lay.scan_off] | (p[lay.scan_off + 1] << 8);
++                bool vote_drop = false;
++                if (!vote_off && tip_down && !(gl_have_scan && scan == gl_last_scan)) {
++                    UInt32 maxlen = hid_descriptor.wMaxInputLength;
++                    UInt8* r2 = (UInt8*) IOMalloc(maxlen);
++                    UInt8* r3 = (UInt8*) IOMalloc(maxlen);
++                    if (r2 && r3) {
++                        memset(r2, 0, maxlen);
++                        memset(r3, 0, maxlen);
++                        bool i2c2_ok = (api->readI2C(r2, maxlen) == kIOReturnSuccess);
++                        UInt32 sz2 = i2c2_ok ? (UInt32)(r2[0] | (r2[1] << 8)) : 0;
++                        bool ok2 = i2c2_ok && sz2 == sz && r2[2] == 4;
++                        const UInt8* p2 = r2 + 2;
++                        if (ok2 && memcmp(p, p2, lay.hid_len) == 0) {
++                            // confirmed
++                        } else if (ok2 && (UInt16)(p2[lay.scan_off] | (p2[lay.scan_off + 1] << 8)) == scan) {
++                            // same frame, different bytes: one of the two reads is corrupted
++                            bool i2c3_ok = (api->readI2C(r3, maxlen) == kIOReturnSuccess);
++                            UInt32 sz3 = i2c3_ok ? (UInt32)(r3[0] | (r3[1] << 8)) : 0;
++                            bool ok3 = i2c3_ok && sz3 == sz && r3[2] == 4;
++                            if (ok3 && memcmp(p, r3 + 2, lay.hid_len) == 0) {
++                                // r2 was the corrupted one
++                            } else if (ok3 && memcmp(p2, r3 + 2, lay.hid_len) == 0) {
++                                memcpy(report, r2, sz);                 // r1 was the corrupted one
++                            } else {
++                                vote_drop = true;
++                            }
++                        }
++                    }
++                    if (r2) IOFree(r2, maxlen);
++                    if (r3) IOFree(r3, maxlen);
++                }
++                if (vote_drop) {
++                    IOFree(report, hid_descriptor.wMaxInputLength);
++                    return;
++                }
++                gl_last_scan = scan; gl_have_scan = true;
++                glitchAccept(report + 2, lay);
++            }
++        }
++    }
++
+     int return_size = report[0] | report[1] << 8;
+ 
+     if (!return_size) {
+@@ -586,25 +671,33 @@ OSString* VoodooI2CHIDDevice::newManufacturerString() const {
+ void VoodooI2CHIDDevice::simulateInterrupt(OSObject* owner, IOTimerEventSource* timer) {
++    // <local> idle poll period from boot-arg vi2c-idle-ms (default 50, 5..200)
++    static UInt32 idle_ms = 0;
++    if (!idle_ms) {
++        UInt32 v = INTERRUPT_SIMULATOR_TIMEOUT_IDLE;
++        if (PE_parse_boot_argn("vi2c-idle-ms", &v, sizeof(v)) && v >= 5 && v <= 200) idle_ms = v;
++        else idle_ms = INTERRUPT_SIMULATOR_TIMEOUT_IDLE;
++    }
++
+     AbsoluteTime prev_time = last_multi_touch_event;
+     if (awake) {
+         VoodooI2CHIDDevice::getInputReport();
+     }
+ 
+     if (last_multi_touch_event == 0) {
+-        interrupt_simulator->setTimeoutMS(INTERRUPT_SIMULATOR_TIMEOUT);
++        interrupt_simulator->setTimeoutMS(idle_ms);
+         return;
+     }
+ 
+     IOSleep(1);
+     if (last_multi_touch_event != prev_time) {
+         interrupt_simulator->setTimeoutMS(INTERRUPT_SIMULATOR_TIMEOUT_BUSY);
+         return;
+     }
+ 
+     uint64_t        nsecs;
+     AbsoluteTime    cur_time;
+     clock_get_uptime(&cur_time);
+     SUB_ABSOLUTETIME(&cur_time, &last_multi_touch_event);
+     absolutetime_to_nanoseconds(cur_time, &nsecs);
+-    interrupt_simulator->setTimeoutMS((nsecs > 1500000000) ? INTERRUPT_SIMULATOR_TIMEOUT_IDLE : INTERRUPT_SIMULATOR_TIMEOUT_BUSY);
++    interrupt_simulator->setTimeoutMS((nsecs > 1500000000) ? idle_ms : INTERRUPT_SIMULATOR_TIMEOUT_BUSY);
+ }
+ 
+@@ -661,3 +754,43 @@ void VoodooI2CHIDDevice::stopInterrupt() {
+     }
+     is_interrupt_started = false;
+ }
++
++// <local> r points at HID payload starting with Report ID 4, 5 x {flags, X u16, Y u16[, pressure u16]}.
++// Unused slots read as zero (contact id 0 with no tip): they must not reset the position kept for finger 0.
++bool VoodooI2CHIDDevice::glitchSuspicious(const UInt8* r, const VoodooI2CPtpLayout& lay) {
++    for (int f = 0; f < 5; f++) {
++        const UInt8* q = r + 1 + f * lay.stride;
++        int id = q[0] >> 4;
++        if (!((q[0] >> 1) & 1) || !gl_seen[id]) continue;
++        UInt16 x = q[1] | (q[2] << 8), y = q[3] | (q[4] << 8);
++        int dx = x > gl_x[id] ? x - gl_x[id] : gl_x[id] - x, dy = y > gl_y[id] ? y - gl_y[id] : gl_y[id] - y;
++        if ((dx > dy ? dx : dy) > (int)gl_step) return true;
++    }
++    return false;
++}
++
++void VoodooI2CHIDDevice::glitchAccept(const UInt8* r, const VoodooI2CPtpLayout& lay) {
++    bool any = false;
++    for (int f = 0; f < 5; f++) {
++        const UInt8* q = r + 1 + f * lay.stride;
++        if (!((q[0] >> 1) & 1)) continue;
++        int id = q[0] >> 4;
++        any = true;
++        gl_seen[id] = true; gl_x[id] = q[1] | (q[2] << 8); gl_y[id] = q[3] | (q[4] << 8);
++    }
++    if (!any) memset(gl_seen, 0, sizeof(gl_seen));   // nobody touching: the next touch starts fresh
++}
++
++// <local> true when every finger down in a is down in b, same contact id, within 40 units
++bool VoodooI2CHIDDevice::glitchSimilar(const UInt8* a, const UInt8* b, const VoodooI2CPtpLayout& lay) {
++    for (int f = 0; f < 5; f++) {
++        const UInt8* qa = a + 1 + f * lay.stride;
++        const UInt8* qb = b + 1 + f * lay.stride;
++        if (!((qa[0] >> 1) & 1)) continue;
++        if (!((qb[0] >> 1) & 1) || (qa[0] >> 4) != (qb[0] >> 4)) return false;
++        UInt16 xa = qa[1] | (qa[2] << 8), ya = qa[3] | (qa[4] << 8), xb = qb[1] | (qb[2] << 8), yb = qb[3] | (qb[4] << 8);
++        int dx = xa > xb ? xa - xb : xb - xa, dy = ya > yb ? ya - yb : yb - ya;
++        if (dx > 40 || dy > 40) return false;
++    }
++    return true;
++}
+diff --git a/VoodooI2CHID/VoodooI2CHIDDevice.hpp b/VoodooI2CHID/VoodooI2CHIDDevice.hpp
+index e720658..32f9357 100644
+--- a/VoodooI2CHID/VoodooI2CHIDDevice.hpp
++++ b/VoodooI2CHID/VoodooI2CHIDDevice.hpp
+@@ -21,7 +21,7 @@
+ 
+ #define INTERRUPT_SIMULATOR_TIMEOUT 5
+ #define INTERRUPT_SIMULATOR_TIMEOUT_BUSY 2
+-#define INTERRUPT_SIMULATOR_TIMEOUT_IDLE 50
++#define INTERRUPT_SIMULATOR_TIMEOUT_IDLE 50   // <local> default; boot-arg vi2c-idle-ms=N
+ 
+ #define I2C_HID_PWR_ON  0x00
+ #define I2C_HID_PWR_SLEEP 0x01
+@@ -96,7 +96,38 @@ class VoodooI2CDeviceNub;
+  */
+ 
+ 
++struct VoodooI2CPtpLayout {
++    UInt32 hid_len;    // 30 (GXTP7863) or 40 (GXTP5100) HID bytes starting at Report ID
++    UInt8  stride;     // 5 or 7 bytes per finger slot
++    UInt8  scan_off;   // 26 or 36 relative to HID report start (ID byte = 0)
++    UInt8  count_off;  // 28 or 38 relative to HID report start
++};
++
++static inline bool voodooPtpLayoutForHidLen(UInt32 hid_len, VoodooI2CPtpLayout* out) {
++    static constexpr VoodooI2CPtpLayout kLayouts[] = {
++        { 40, 7, 36, 38 },
++        { 30, 5, 26, 28 },
++    };
++    for (const auto& l : kLayouts) {
++        if (hid_len >= l.hid_len) { *out = l; return true; }
++    }
++    return false;
++}
++
+ class EXPORT VoodooI2CHIDDevice : public IOHIDDevice {
++    // <local> glitch guard (report 4 of Goodix GXTP5100 40B / GXTP7863 30B): the high byte of a coordinate is now and then read as 0, for
++    // one report. A finger cannot move > 600 of 4149 x 2147 units in one 6 ms frame: such a frame is read again, and dropped
++    // when still bad. Boot-arg -vi2c-no-glitch-guard turns it off.
++    bool gl_seen[16] = {false};
++    UInt16 gl_x[16] = {0}, gl_y[16] = {0};
++    UInt32 gl_consec = 0;
++    UInt16 gl_last_scan = 0;
++    bool gl_have_scan = false;
++    UInt32 gl_step = 160;   // step (raw units, pad 4149 x 2147) above which a frame is read again
++    bool glitchSimilar(const UInt8* a, const UInt8* b, const VoodooI2CPtpLayout& lay);
++    bool glitchSuspicious(const UInt8* r, const VoodooI2CPtpLayout& lay);
++    void glitchAccept(const UInt8* r, const VoodooI2CPtpLayout& lay);
++
+   OSDeclareDefaultStructors(VoodooI2CHIDDevice);
+ 
+  public:
+diff --git a/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.cpp b/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.cpp
+index 52b1076..3ff4220 100644
+--- a/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.cpp
++++ b/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.cpp
+@@ -12,6 +12,7 @@
+ #include <IOKit/usb/USBSpec.h>
+ #include <IOKit/bluetooth/BluetoothAssignedNumbers.h>
+ #include <IOKit/IOLib.h>
++#include <pexpert/pexpert.h>
+ 
+ #define GetReportType(type)                                             \
+ ((type <= kIOHIDElementTypeInput_ScanCodes) ? kIOHIDReportTypeInput :   \
+@@ -84,7 +85,17 @@ const char* VoodooI2CMultitouchHIDEventDriver::getProductName() {
+     return "Multitouch HID Device";
+ }
+ 
++// <local> Serialize concurrent interrupt report deliveries so shared transducer elements are never rewritten mid-parse.
+ void VoodooI2CMultitouchHIDEventDriver::handleInterruptReport(AbsoluteTime timestamp, IOMemoryDescriptor* report, IOHIDReportType report_type, UInt32 report_id) {
++    IOLock* lk = hid_lock;
++    if (lk)
++        IOLockLock(lk);
++    handleInterruptReportInner(timestamp, report, report_type, report_id);
++    if (lk)
++        IOLockUnlock(lk);
++}
++
++void VoodooI2CMultitouchHIDEventDriver::handleInterruptReportInner(AbsoluteTime timestamp, IOMemoryDescriptor* report, IOHIDReportType report_type, UInt32 report_id) {
+     // Touchpad is disabled through ApplePS2Keyboard request
+     if (ignore_all)
+         return;
+@@ -94,8 +104,33 @@ void VoodooI2CMultitouchHIDEventDriver::handleInterruptReport(AbsoluteTime times
+     uint64_t now_ns;
+     absolutetime_to_nanoseconds(now_abs, &now_ns);
+     
+-    if (report_type == kIOHIDReportTypeInput && readyForReports())
+-        clock_get_uptime(&last_multi_touch_event);
++    // <local> last_multi_touch_event drives the poll rate (VoodooI2CHIDDevice::simulateInterrupt: 2 ms while touched, 50 ms
++    // after 1.5 s of nothing). The Goodix GXTP5100 keeps answering a poll with its LAST report (same scan time, same bytes)
++    // when nobody touches it, so every poll counted as activity and the idle rate was never reached: ~180 reads/s forever,
++    // ~7,600 I2C0 interrupts/s on CPU 0. Only a report with a new scan time counts. Boot-arg -vi2c-keep-dups restores it.
++    if (report_type == kIOHIDReportTypeInput && readyForReports()) {
++        bool fresh = true;
++        VoodooI2CPtpLayout lay;
++        if (report_id == 4 && report && !dup_off && voodooPtpLayoutForHidLen((UInt32)report->getLength(), &lay)) {
++            UInt8 e[40];
++            report->readBytes(0, e, lay.hid_len);
++            bool any_tip = false;
++            for (int f = 0; f < 5; f++) {
++                if ((e[1 + f * lay.stride] >> 1) & 1) { any_tip = true; break; }
++            }
++            bool btn = (e[lay.hid_len - 1] & 1) != 0;
++            bool active = any_tip || btn;
++            UInt16 escan = e[lay.scan_off] | (e[lay.scan_off + 1] << 8);
++            bool exact_dup = (tr_frames > 0 && escan == tr_scan && memcmp(e, tr_prev, lay.hid_len) == 0);
++            // Allow lift-off transition (tr_had_input -> !active) once so busy polling lingers 1.5s,
++            // but block both exact repeats and idle empty-frame polls from starving 50ms idle backoff.
++            if (tr_frames > 0 && (exact_dup || (!active && !tr_had_input)))
++                fresh = false;
++            tr_had_input = active;
++        }
++        if (fresh)
++            clock_get_uptime(&last_multi_touch_event);
++    }
+     
+     // Ignore touchpad interaction(s) shortly after typing
+     if (now_ns - key_time < max_after_typing)
+@@ -104,6 +139,26 @@ void VoodooI2CMultitouchHIDEventDriver::handleInterruptReport(AbsoluteTime times
+     if (!readyForReports() || report_type != kIOHIDReportTypeInput)
+         return;
+ 
++    // <local> Polled Goodix pads occasionally emit frames with contact_count == 0 yet a tip switch set (X=Y=0).
++    // Drop them so the cursor never flies to the corner. Boot-arg -vi2c-keep-bogus disables this filter.
++    if (digitiser.contact_count && digitiser.contact_count->getValue() == 0 && digitiser.fingers && !bogus_off) {
++        bool tip_down = false;
++        for (unsigned i = 0; i < digitiser.fingers->getCount() && !tip_down; i++) {
++            IOHIDElement* finger = OSDynamicCast(IOHIDElement, digitiser.fingers->getObject(i));
++            OSArray* kids = finger ? finger->getChildElements() : NULL;
++            for (unsigned j = 0; kids && j < kids->getCount(); j++) {
++                IOHIDElement* e = OSDynamicCast(IOHIDElement, kids->getObject(j));
++                if (e && e->getUsagePage() == kHIDPage_Digitizer && e->getReportID() == report_id &&
++                    (e->getUsage() == kHIDUsage_Dig_TipSwitch || e->getUsage() == kHIDUsage_Dig_Touch) && e->getValue()) {
++                    tip_down = true;
++                    break;
++                }
++            }
++        }
++        if (tip_down)
++            return;
++    }
++
+     if (digitiser.contact_count && digitiser.contact_count->getValue()) {
+         digitiser.current_contact_count = digitiser.contact_count->getValue();
+         
+@@ -115,15 +170,74 @@ void VoodooI2CMultitouchHIDEventDriver::handleInterruptReport(AbsoluteTime times
+         digitiser.current_report = 1;
+     }
+ 
++    // <local> raw stream, report 4 (30B GXTP7863 / 40B GXTP5100): dedup exact repeats & derive device-clock timestamps
++    VoodooI2CPtpLayout lay;
++    if (report && voodooPtpLayoutForHidLen((UInt32)report->getLength(), &lay)) {
++        UInt8 b[40];
++        report->readBytes(0, b, lay.hid_len);
++        if (b[0] == 4) {
++            if (!tr_ptp_len) { tr_ptp_len = lay.hid_len; setProperty("PtpLayoutLen", tr_ptp_len, 32); }
++            tr_frames++;
++            UInt16 scan = b[lay.scan_off] | (b[lay.scan_off + 1] << 8);
++            // <local> polled faster than the pad scans: an exact repeat of the last report (same scan time, same bytes) is
++            // not a new touch event; macOS gets its timing from the events, so repeats upset its speed estimate.
++            // Boot-arg -vi2c-keep-dups forwards them as before.
++            bool dup = tr_frames > 1 && scan == tr_scan && memcmp(b, tr_prev, lay.hid_len) == 0;
++            tr_scan = scan;
++            memcpy(tr_prev, b, lay.hid_len);
++            if (dup && !dup_off)
++                return;
++            // <local> device clock: the pad stamps every frame (scan time, 100 us units). Events handed to macOS get
++            // poll-time + jitter otherwise (a frame is noticed 0-2 ms late); macOS derives finger speed from the gaps.
++            // tr_dev_ns follows the pad's own spacing, never later than the poll time. Boot-arg -vi2c-raw-ts keeps poll time.
++            {
++                uint64_t poll_ns; absolutetime_to_nanoseconds(timestamp, &poll_ns);
++                if (!tr_dev_valid) tr_dev_ns = poll_ns;
++                else {
++                    uint64_t d = (uint64_t)(UInt16)(scan - tr_scan_nd) * 100000ULL;
++                    if (d == 0 || d > 40000000ULL) tr_dev_ns = poll_ns;       // repeat, gap or new touch: resync
++                    else tr_dev_ns += d;
++                    if (tr_dev_ns > poll_ns) tr_dev_ns = poll_ns;
++                    if (poll_ns - tr_dev_ns > 25000000ULL) tr_dev_ns = poll_ns;
++                }
++                tr_scan_nd = scan; tr_dev_valid = true;
++                nanoseconds_to_absolutetime(tr_dev_ns, &tr_fwd_ts);
++                tr_fwd_ts_ok = true;
++            }
++        }
++    }
++
+     handleDigitizerReport(timestamp, report_id);
+ 
++    // <local> the element values are sometimes wrong: the high byte of X or Y is missing for one report (X = 66 where the
++    // report says 1345), which sends the cursor to the edge and back. Take finger coordinates directly from the raw report.
++    // Boot-arg -vi2c-no-elem-fix turns it off.
++    if (report_id == 4 && report && digitiser.transducers && !elem_fix_off && voodooPtpLayoutForHidLen((UInt32)report->getLength(), &lay)) {
++        UInt8 rb[40];
++        report->readBytes(0, rb, lay.hid_len);
++        if (rb[0] == 4) {
++            for (int f = 0; f < 5; f++) {
++                const UInt8* q = rb + 1 + f * lay.stride;
++                if (!((q[0] >> 1) & 1)) continue;
++                VoodooI2CDigitiserTransducer* tr = OSDynamicCast(VoodooI2CDigitiserTransducer, digitiser.transducers->getObject(f));
++                if (!tr) continue;
++                UInt16 rx = q[1] | (q[2] << 8), ry = q[3] | (q[4] << 8);
++                UInt16 ex = tr->coordinates.x.value(), ey = tr->coordinates.y.value();
++                if (ex != rx || ey != ry) {
++                    tr->coordinates.x.current.value = rx;
++                    tr->coordinates.y.current.value = ry;
++                }
++            }
++        }
++    }
++
+     if (digitiser.current_report == digitiser.report_count) {
+         VoodooI2CMultitouchEvent event;
+         event.contact_count = digitiser.current_contact_count;
+         event.external_buttons = digitiser.external_buttons.value();
+         event.transducers = digitiser.transducers;
+ 
+-        forwardReport(event, timestamp);
++        forwardReport(event, (tr_fwd_ts_ok && !ts_off) ? tr_fwd_ts : timestamp);
+         
+         digitiser.report_count = 1;
+         digitiser.current_report = 1;
+@@ -467,6 +581,7 @@ bool VoodooI2CMultitouchHIDEventDriver::handleStart(IOService* provider) {
+ }
+ 
+ void VoodooI2CMultitouchHIDEventDriver::handleStop(IOService* provider) {
++    if (hid_lock) { IOLockLock(hid_lock); IOLock* l = hid_lock; hid_lock = NULL; IOLockUnlock(l); IOLockFree(l); }   // <local>
+     unregisterHIDPointerNotifications();
+     OSSafeReleaseNULL(attached_hid_pointer_devices);
+     
+@@ -793,6 +908,11 @@ IOReturn VoodooI2CMultitouchHIDEventDriver::setPowerState(unsigned long whichSta
+ }
+ 
+ bool VoodooI2CMultitouchHIDEventDriver::start(IOService* provider) {
++    hid_lock = IOLockAlloc();   // <local>
++    { char arg[8]; bogus_off = PE_parse_boot_argn("-vi2c-keep-bogus", arg, sizeof(arg)); }   // <local>
++    { char arg[8]; dup_off = PE_parse_boot_argn("-vi2c-keep-dups", arg, sizeof(arg)); }   // <local>
++    { char arg[8]; ts_off = PE_parse_boot_argn("-vi2c-raw-ts", arg, sizeof(arg)); }   // <local>
++    { char arg[8]; elem_fix_off = PE_parse_boot_argn("-vi2c-no-elem-fix", arg, sizeof(arg)); }   // <local>
+     if (!super::start(provider))
+         return false;
+     
+diff --git a/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.hpp b/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.hpp
+index 60b9558..188e97e 100644
+--- a/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.hpp
++++ b/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.hpp
+@@ -62,6 +62,22 @@ enum {
+ class EXPORT VoodooI2CMultitouchHIDEventDriver : public IOHIDEventService {
+   OSDeclareDefaultStructors(VoodooI2CMultitouchHIDEventDriver);
+ 
++    bool bogus_off = false;     // <local> boot-arg -vi2c-keep-bogus
++    bool dup_off = false;       // <local> boot-arg -vi2c-keep-dups
++    bool ts_off = false;        // <local> boot-arg -vi2c-raw-ts
++    bool elem_fix_off = false;  // <local> boot-arg -vi2c-no-elem-fix
++    IOLock* hid_lock = NULL;    // <local> one report at a time
++    void handleInterruptReportInner(AbsoluteTime timestamp, IOMemoryDescriptor* report, IOHIDReportType report_type, UInt32 report_id);
++    bool tr_dev_valid = false, tr_fwd_ts_ok = false;
++    uint64_t tr_dev_ns = 0;
++    UInt16 tr_scan_nd = 0;
++    AbsoluteTime tr_fwd_ts = 0;
++    UInt32 tr_frames = 0;
++    UInt8 tr_prev[40] = {0};
++    UInt16 tr_scan = 0;
++    bool tr_had_input = false;
++    UInt32 tr_ptp_len = 0;
++
+  public:
+     struct Digitiser {
+         OSArray*           fingers = NULL;

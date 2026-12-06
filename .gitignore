@@ -1,0 +1,31 @@
+# Large upstream zips, macOS recovery BaseSystem.dmg, and local staging trees
+staging/
+staging_internal/
+staging_rescue/
+downloads/
+macos_agent_forensics/
+
+# Intermediate ACPI work artifacts & Windows iasl binary
+acpi/out/work/
+acpi/out/tools/
+
+# Local kext build trees & artifacts (reproducible via ci_wifi_repo/*.py or GitHub Actions)
+ci_wifi_repo/upstream/
+ci_wifi_repo/build_obj/
+ci_wifi_repo/build_xegfx/
+ci_wifi_repo/build_xegfx_core/
+ci_wifi_repo/build_xegfxaccel/
+ci_wifi_repo/build_libdrm/
+ci_wifi_repo/build_voodooi2c/
+ci_wifi_repo/dist/
+macos/modules/cpu-power/dist/
+
+# Python / OS / Windows script logs
+__pycache__/
+*.pyc
+.DS_Store
+diskpart_*.txt
+*_log.txt
+
+# Blinded ablation eval workspace (transient)
+eval/

@@ -1,0 +1,25 @@
+{
+  "bundleIdentifier": "org.watchthelight.XeGfxIntelFB",
+  "version": "0.10.9",
+  "pciMatch": "0x7d558086 0x7d678086",
+  "backlightPersonality": "XeGfxBacklight (APP0002)",
+  "wtlCommit": "137618a55b8ae067b44596a7fe759c25b5f1a99b",
+  "zdienosCommit": "2263537374fae99ee9fabf7ac1e2adf23033b006",
+  "sdkUsed": "/Applications/Xcode_16.4.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.5.sdk",
+  "binarySize": 100544,
+  "binarySHA256": "d50728658ed918a9726df86cae5456de5cfb06f45e90058ad5f35f6133330f91",
+  "zipSHA256": "375ebf1faba0fa7cffc0b5fc424f16722181abaaa5d08bb86fff8f310a561d0e",
+  "requiredStringsVerified": [
+    "boot vram: console",
+    "backlight: handler on",
+    "firmware framebuffer",
+    "VBL: from pipe",
+    "hw cursor waiting",
+    "aux backlight: Intel nits",
+    "backlight: offered display",
+    "hw cursor test: %s set",
+    "hw cursor off: display not as the GOP left it"
+  ],
+  "undefinedSymbolCount": 503,
+  "codesignStrictVerified": true
+}

@@ -1,0 +1,486 @@
+Subject: [PATCH] plugin: read-only BytesNoCopy SubmitAhead + descriptor-set recycle + dirty_only/bitscan fixes
+
+Pure-userspace NVMTLDriver CPU optimizations inspired by cnkzlyr/ideapad-pro-5i-tahoe 0017
+(excluding experimental _optShadow/opt_resolve):
+1. Pure read-only newBufferWithBytesNoCopy: pages (VM_PROT_READ without VM_PROT_WRITE) are
+   copied once and marked _hostRO=YES, skipping per-submit sync_in/sync_out memcpy and
+   unlocking nvmtlSubmitAhead (kill-switch: NVMTL_NO_RO_NOCOPY=1).
+2. Retired non-fetch descriptor sets are recycled through g_desc_free[1024] under g_desc_lock
+   (kill-switches: NVMTL_NO_DESC_RECYCLE=1, XEMTL_NO_DESC_RECYCLE=1, or
+   /Library/GPUBundles/.xemtl-no-desc-recycle), nvmtl_snapshot_set_c fixes the
+   (live || was) && nvmtl_dirty_only_on() dead-code bug, and nvmtl_snapshot_set_md uses a
+   4-word __builtin_ctzll bitscan instead of scanning all 193 slots linearly.
+---
+ plugin/NVMTLDevice_contract.m |  14 ++-
+ plugin/NVMTLEventSync.m       |   4 +-
+ plugin/NVMTLObjects.h         |   2 +-
+ plugin/NVMTLObjects.m         |   8 +-
+ plugin/nvmtl_vk.c             | 235 ++++++++++++++++++++++++++++--------------
+ plugin/nvmtl_vk.h             |   4 +-
+ 6 files changed, 178 insertions(+), 89 deletions(-)
+
+diff --git a/plugin/NVMTLDevice_contract.m b/plugin/NVMTLDevice_contract.m
+index dbb9903..bd43d26 100644
+--- a/plugin/NVMTLDevice_contract.m
++++ b/plugin/NVMTLDevice_contract.m
+@@ -53,7 +53,8 @@ - (id)newBufferWithBytesNoCopy:(void *)a0 length:(NSUInteger)a1 options:(NSUInte
+         b->_b = b->_shadow; memset(&b->_shadow, 0, sizeof b->_shadow);
+         return b;
+     }
+-    if (nvmtl_vk_buffer_import_host(a0, a1, &b->_b) == 0) {
++    const int imp_rc = nvmtl_vk_buffer_import_host(a0, a1, &b->_b);
++    if (imp_rc == 0) {
+         static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: IMPORTED the caller's pages (%lu bytes at %p) \u2014 zero copy", (unsigned long)a1, a0);
+         return b;
+     }
+@@ -64,8 +65,15 @@ - (id)newBufferWithBytesNoCopy:(void *)a0 length:(NSUInteger)a1 options:(NSUInte
+     }
+     memcpy(b->_b.map, a0, a1);
+     b->_hostPtr = a0; b->_hostLen = (size_t)a1;
+-    { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: COPIED %lu bytes at %p (import alignment %zu) \u2014 resynced at every submission",
+-                                          (unsigned long)a1, a0, nvmtl_vk_host_import_align()); }
++    if (imp_rc == -2 && !getenv("NVMTL_NO_RO_NOCOPY")) {
++        b->_hostRO = YES;
++        static int said_ro;
++        if (said_ro++ < 4) nvlog("newBufferWithBytesNoCopy: COPIED read-only %lu bytes at %p ONCE (no per-submit resync, SubmitAhead enabled)",
++                                 (unsigned long)a1, a0);
++    } else {
++        static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: COPIED %lu bytes at %p (import alignment %zu) \u2014 resynced at every submission",
++                                            (unsigned long)a1, a0, nvmtl_vk_host_import_align());
++    }
+     return b;
+ }
+ - (id)newBufferWithDescriptor:(id)a0 { nvlog("newBufferWithDescriptor: -> nil (not built yet)"); return nil; }
+diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
+index 647359d..8b3423b 100644
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -617,7 +617,7 @@ static void nvmtl_gsub_census(void) {
+                 !(texture->_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))) continue;
+             buffer = texture->_backBuf ?: (texture->_parent ? texture->_parent->_backBuf : nil);
+         }
+-        if (!buffer || (!buffer->_hostPtr && !buffer->_shadow.map)) continue;
++        if (!buffer || ((!buffer->_hostPtr || buffer->_hostRO) && !buffer->_shadow.map)) continue;
+         if (!copies) copies = [NSMutableSet new];
+         [copies addObject:buffer];
+     }
+@@ -630,7 +630,7 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
+     // backings once, but refresh their bytes only when it actually submits.
+     part->copyInputs = nvmtl_submission_copies(part->resources, NO);
+     for (NVMTLBuffer *buffer in part->copyInputs) {
+-        if (buffer->_hostPtr) { part->hasHostCopies = YES; break; }
++        if (buffer->_hostPtr && !buffer->_hostRO) { part->hasHostCopies = YES; break; }
+     }
+     part->copyInputsPrepared = YES;
+ }
+diff --git a/plugin/NVMTLObjects.h b/plugin/NVMTLObjects.h
+index ee95fc0..719ab1e 100644
+--- a/plugin/NVMTLObjects.h
++++ b/plugin/NVMTLObjects.h
+@@ -18,7 +18,7 @@ static inline NSMutableData *nvmtl_fc_storage(NSUInteger count) {
+ }
+ @class NVMTLHeap;
+ @interface NVMTLBuffer : NSObject <MTLBuffer> { @public nvk_buffer _b; MTLStorageMode _storage; NVMTLHeap *_heap; NSUInteger _heapOffset;
+-    void *_hostPtr; size_t _hostLen; id _hostDealloc;
++    void *_hostPtr; size_t _hostLen; id _hostDealloc; BOOL _hostRO;
+     NVMTLBuffer *_rowSource; size_t _rowSourceOff, _rowHostPitch, _rowGPUPitch, _rowBytes, _rowCount;
+     NVMTLHeap *_subHeap; NSUInteger _subCharge; BOOL _aliased;
+     nvk_buffer _shadow; int _syncOut; int _zshadow;
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 8429cc5..560fed0 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -797,7 +797,7 @@ - (IOSurfaceRef)iosurface { return NULL; }
+         if (s && !nvmtl_vk_buffer_create(n, 1, &s->_b) && s->_b.map) {
+             s->_storage = MTLStorageModeShared;
+             memcpy(s->_b.map, (char *)base + offset, n);
+-            s->_hostPtr = (char *)base + offset; s->_hostLen = n;
++            s->_hostPtr = (char *)base + offset; s->_hostLen = n; s->_hostRO = self->_hostRO;
+             NVMTLBuffer *src = self;   // the caller's bytes live as long as the stand-in does
+             s->_hostDealloc = ^(void *p, NSUInteger l) { (void)p; (void)l; (void)src; };
+             // the copy below only ever filled level 0 of slice 0, so a single-level view loses nothing
+@@ -874,7 +874,7 @@ - (IOSurfaceRef)iosurface { return NULL; }
+             NVMTLBuffer *sb = [NVMTLBuffer new];
+             if (sb && !nvmtl_vk_buffer_create((need - offset + 4095) & ~(size_t)4095, 1, &sb->_b) && sb->_b.map) {
+                 sb->_storage = MTLStorageModeShared;
+-                sb->_hostPtr = (char *)[self contents] + offset; sb->_hostLen = _b.size - offset;
++                sb->_hostPtr = (char *)[self contents] + offset; sb->_hostLen = _b.size - offset; sb->_hostRO = self->_hostRO;
+                 memcpy(sb->_b.map, sb->_hostPtr, sb->_hostLen);
+                 NVMTLBuffer *src = self;   // the caller's bytes live as long as the stand-in does
+                 sb->_hostDealloc = ^(void *p, NSUInteger l) { (void)p; (void)l; (void)src; };
+@@ -6114,7 +6114,7 @@ static void nvmtl_host_alias_free(NVMTLBuffer *b)
+ // </xegfx>
+ static void nvmtl_buffer_sync_in(NVMTLBuffer *b)
+ {
+-    if (!b || !b->_hostPtr || !b->_b.map || !b->_hostLen) return;
++    if (!b || !b->_hostPtr || b->_hostRO || !b->_b.map || !b->_hostLen) return;
+     if (!b->_hostAlias && !nvmtl_host_readable(b)) return;
+     char *host = nvmtl_host_alias(b);   // the caller's bytes through our own mapping (see above)
+     if (!host) return;
+@@ -6133,7 +6133,7 @@ static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
+             if (nvmtl_vk_copy_buffer(nvmtl_device_queue(), &b->_b, 0, &b->_shadow, 0, b->_b.size)) nvlog("commit: managed sync-out of %zu bytes FAILED", b->_b.size); }
+         return;
+     }
+-    if (!b || !b->_hostPtr || !b->_b.map || !b->_hostLen) return;
++    if (!b || !b->_hostPtr || b->_hostRO || !b->_b.map || !b->_hostLen) return;
+     if (b->_hostGone || (!b->_hostAlias && !nvmtl_host_range_ok(b->_hostPtr, b->_hostLen, VM_PROT_READ | VM_PROT_WRITE))) return;
+     char *host = nvmtl_host_alias(b);
+     if (!host || !(b->_hostAliasProt & VM_PROT_WRITE)) return;   // read-only caller pages: nothing to copy back into
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 27df60f..5f8f210 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -1450,6 +1450,22 @@ static int nvmtl_range_writable(const void *ptr, size_t size)
+     return 1;
+ }
+ 
++static int nvmtl_range_pure_readonly(const void *ptr, size_t size)
++{
++    mach_vm_address_t a = (mach_vm_address_t)(uintptr_t)ptr, end = a + size;
++    if (end < a) return 0;
++    while (a < end) {
++        mach_vm_address_t ra = a; mach_vm_size_t rs = 0; vm_region_basic_info_data_64_t info;
++        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;
++        if (mach_vm_region(mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS)
++            return 0;
++        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
++        if (ra > a || !(info.protection & VM_PROT_READ) || (info.protection & VM_PROT_WRITE) || rs == 0) return 0;
++        a = ra + rs;
++    }
++    return 1;
++}
++
+ int nvmtl_vk_buffer_import_host(void *ptr, size_t size, nvk_buffer *out)
+ {
+     if (nvmtl_vk_init()) return -1;
+@@ -1461,8 +1477,10 @@ int nvmtl_vk_buffer_import_host(void *ptr, size_t size, nvk_buffer *out)
+         return -1;
+     }
+     if (!nvmtl_range_writable(ptr, size)) {
+-        static int said; if (said++ < 4) nvlog("vk: host-pointer import refused — %p (+%zu) is not all writable memory; that buffer is COPIED", ptr, size);
+-        return -1;
++        const int ro = nvmtl_range_pure_readonly(ptr, size);
++        static int said; if (said++ < 4) nvlog("vk: host-pointer import refused — %p (+%zu) is not all writable memory (%s); that buffer is COPIED",
++                                               ptr, size, ro ? "pure read-only" : "mixed/unreadable");
++        return ro ? -2 : -1;
+     }
+     VkMemoryHostPointerPropertiesEXT mhp = { VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT, NULL, 0 };
+     if (pvkGetMemoryHostPointerPropertiesEXT(g_dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, ptr, &mhp) != VK_SUCCESS
+@@ -2982,6 +3000,21 @@ static int nvmtl_spirv_uses_set(const void *code, size_t words, uint32_t set)
+ }
+ 
+ #define NVMTL_DESC_BATCH_MAX 32
++#define NVMTL_DESC_FREE_MAX 1024
++static nvk_setref g_desc_free[NVMTL_DESC_FREE_MAX];
++static unsigned g_desc_free_n;
++static uint64_t g_desc_rec_hits, g_desc_rec_allocs;
++static int nvmtl_desc_recycle_on(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        on = !getenv("NVMTL_NO_DESC_RECYCLE")
++             && !getenv("XEMTL_NO_DESC_RECYCLE")
++             && access("/Library/GPUBundles/.xemtl-no-desc-recycle", F_OK) != 0;
++        nvlog("vk: descriptor recycle %s (pool max %u)", on ? "ON" : "OFF", (unsigned)NVMTL_DESC_FREE_MAX);
++    }
++    return on;
++}
+ static unsigned nvmtl_desc_batch(void)
+ {
+     static int n = -1;
+@@ -3014,51 +3047,74 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
+     VkDescriptorSet set = VK_NULL_HANDLE; VkDescriptorPool pool = VK_NULL_HANDLE;
+     VkResult r = VK_ERROR_OUT_OF_POOL_MEMORY;
+     if (c->ndcache) {
+-        set = (VkDescriptorSet)c->dcache[--c->ndcache];
+-        pool = (VkDescriptorPool)c->dcachepool;
++        nvk_setref ref = c->dcache[--c->ndcache];
++        set = (VkDescriptorSet)ref.set;
++        pool = (VkDescriptorPool)ref.pool;
+         r = VK_SUCCESS;
+         if (c->nsets == c->capsets) {
+             unsigned cap = c->capsets ? c->capsets * 2 : 64;
+             nvk_setref *grown = (nvk_setref *)realloc(c->sets, cap * sizeof *grown);
+             if (grown) { c->sets = grown; c->capsets = cap; }
+-            else { c->dcache[c->ndcache++] = (void *)set; c->skipped++; return VK_NULL_HANDLE; }
++            else { c->dcache[c->ndcache++] = ref; c->skipped++; return VK_NULL_HANDLE; }
+         }
+     } else {
+         pthread_mutex_lock(&g_desc_lock);
+-        if (ensure_descriptors_locked()) { pthread_mutex_unlock(&g_desc_lock); c->skipped++; return VK_NULL_HANDLE; }
+-        unsigned n = nvmtl_desc_batch();
+-        VkDescriptorSetLayout ls[NVMTL_DESC_BATCH_MAX];
+-        VkDescriptorSet got[NVMTL_DESC_BATCH_MAX];
+-        for (unsigned k = 0; k < NVMTL_DESC_BATCH_MAX; k++) ls[k] = g_setLayout;
+-        for (;;) {
+-            r = VK_ERROR_OUT_OF_POOL_MEMORY;
+-            for (unsigned k = g_ndescPools; k-- > 0 && r != VK_SUCCESS;) {
+-                VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_descPools[k], n, ls };
+-                pool = g_descPools[k]; r = pvkAllocateDescriptorSets(g_dev, &ai, got);
++        if (nvmtl_desc_recycle_on() && g_desc_free_n) {
++            unsigned take = nvmtl_desc_batch();
++            if (take > g_desc_free_n) take = g_desc_free_n;
++            if (take > NVMTL_DESC_BATCH_MAX) take = NVMTL_DESC_BATCH_MAX;
++            nvk_setref first = g_desc_free[--g_desc_free_n];
++            set = (VkDescriptorSet)first.set;
++            pool = (VkDescriptorPool)first.pool;
++            for (unsigned k = 1; k < take; k++) c->dcache[c->ndcache++] = g_desc_free[--g_desc_free_n];
++            const uint64_t prev = g_desc_rec_hits;
++            g_desc_rec_hits += take;
++            if (g_desc_rec_hits >= 64 && (prev < 64 || (g_desc_rec_hits >> 15) != (prev >> 15)))
++                nvlog("vk: descriptor recycle: %llu reused, %llu allocated (free=%u)",
++                      (unsigned long long)g_desc_rec_hits, (unsigned long long)g_desc_rec_allocs, g_desc_free_n);
++            r = VK_SUCCESS;
++        } else {
++            if (ensure_descriptors_locked()) { pthread_mutex_unlock(&g_desc_lock); c->skipped++; return VK_NULL_HANDLE; }
++            unsigned n = nvmtl_desc_batch();
++            VkDescriptorSetLayout ls[NVMTL_DESC_BATCH_MAX];
++            VkDescriptorSet got[NVMTL_DESC_BATCH_MAX];
++            for (unsigned k = 0; k < NVMTL_DESC_BATCH_MAX; k++) ls[k] = g_setLayout;
++            for (;;) {
++                r = VK_ERROR_OUT_OF_POOL_MEMORY;
++                for (unsigned k = g_ndescPools; k-- > 0 && r != VK_SUCCESS;) {
++                    VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_descPools[k], n, ls };
++                    pool = g_descPools[k]; r = pvkAllocateDescriptorSets(g_dev, &ai, got);
++                }
++                if (r != VK_SUCCESS && nvmtl_desc_pool_open() == 0) {
++                    VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_descPools[g_ndescPools - 1], n, ls };
++                    pool = g_descPools[g_ndescPools - 1]; r = pvkAllocateDescriptorSets(g_dev, &ai, got);
++                }
++                if (r == VK_SUCCESS || n == 1) break;
++                n = 1;
+             }
+-            if (r != VK_SUCCESS && nvmtl_desc_pool_open() == 0) {
+-                VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_descPools[g_ndescPools - 1], n, ls };
+-                pool = g_descPools[g_ndescPools - 1]; r = pvkAllocateDescriptorSets(g_dev, &ai, got);
++            if (r == VK_SUCCESS) {
++                set = got[0];
++                for (unsigned k = 1; k < n; k++) c->dcache[c->ndcache++] = (nvk_setref){ (void *)pool, (void *)got[k], 0 };
++                g_desc_rec_allocs += n;
+             }
+-            if (r == VK_SUCCESS || n == 1) break;
+-            n = 1;
+-        }
+-        if (r == VK_SUCCESS) {
+-            set = got[0];
+-            c->dcachepool = (void *)pool;
+-            for (unsigned k = 1; k < n; k++) c->dcache[c->ndcache++] = (void *)got[k];
+         }
+         if (r == VK_SUCCESS && c->nsets == c->capsets) {
+             unsigned cap = c->capsets ? c->capsets * 2 : 64;
+             nvk_setref *grown = (nvk_setref *)realloc(c->sets, cap * sizeof *grown);
+             if (grown) { c->sets = grown; c->capsets = cap; }
+             else {
+-                pvkFreeDescriptorSets(g_dev, pool, 1, &set);
+-                if (c->ndcache) {
+-                    VkDescriptorSet back[NVMTL_DESC_BATCH_MAX];
+-                    for (unsigned k = 0; k < c->ndcache; k++) back[k] = (VkDescriptorSet)c->dcache[k];
+-                    pvkFreeDescriptorSets(g_dev, pool, c->ndcache, back);
+-                    c->ndcache = 0; c->dcachepool = NULL;
++                if (nvmtl_desc_recycle_on() && g_desc_free_n < NVMTL_DESC_FREE_MAX)
++                    g_desc_free[g_desc_free_n++] = (nvk_setref){ (void *)pool, (void *)set, 0 };
++                else
++                    pvkFreeDescriptorSets(g_dev, pool, 1, &set);
++                while (c->ndcache) {
++                    nvk_setref back = c->dcache[--c->ndcache];
++                    if (nvmtl_desc_recycle_on() && g_desc_free_n < NVMTL_DESC_FREE_MAX)
++                        g_desc_free[g_desc_free_n++] = back;
++                    else {
++                        VkDescriptorSet ds = (VkDescriptorSet)back.set;
++                        pvkFreeDescriptorSets(g_dev, (VkDescriptorPool)back.pool, 1, &ds);
++                    }
+                 }
+                 r = VK_ERROR_OUT_OF_HOST_MEMORY;
+             }
+@@ -3069,7 +3125,7 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
+         nvlog("vk: descriptor set allocation FAILED (%d) with %u pools — this draw is SKIPPED, not recorded blind", r, g_ndescPools);
+         c->skipped++; return VK_NULL_HANDLE;
+     }
+-    c->sets[c->nsets++] = (nvk_setref){ pool, set };
++    c->sets[c->nsets++] = (nvk_setref){ pool, set, 0 };
+     VkWriteDescriptorSet w[NVMTL_NBIND];
+     VkCopyDescriptorSet cp[NVMTL_NBIND]; uint32_t ncp = 0;
+     if (!from) copym = NULL;
+@@ -3091,45 +3147,56 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
+     VkDescriptorImageInfo  dummyS = { g_dummySampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+     nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
+     uint32_t nw = 0;
+-    for (uint32_t i = 0; i < NVMTL_STEX_BASE; i++) {
+-        if (!NVMTL_E78_HAS(mask, i)) continue;
+-        VkDescriptorType ty = binding_type(i);
+-        const nvmtl_slot *sl = nvmtl_slot_checked(t ? &t->s[which][i] : NULL, which, i);
+-        const VkDescriptorBufferInfo *pb = NULL; const VkDescriptorImageInfo *pi = NULL;
+-        if (ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+-            if (i == NVMTL_ADDRESS_BINDING) pb = &addressInfo;
+-            else if (sl && sl->kind == NVMTL_SLOT_BUF && (sl->off % NVMTL_SSBO_ALIGN) == 0) {
+-                bi[i] = (VkDescriptorBufferInfo){ (VkBuffer)sl->h, sl->off, VK_WHOLE_SIZE }; pb = &bi[i];
++    for (uint32_t word = 0; word < 4; word++) {
++        const uint32_t base = word * 64;
++        if (base >= NVMTL_STEX_BASE) break;
++        uint64_t bits = mask ? mask[word] : ~0ull;
++        if (base + 64 > NVMTL_STEX_BASE) {
++            const uint32_t rem = NVMTL_STEX_BASE - base;
++            bits &= (1ull << rem) - 1ull;
++        }
++        while (bits) {
++            const uint32_t bit = (uint32_t)__builtin_ctzll(bits);
++            bits &= bits - 1ull;
++            const uint32_t i = base + bit;
++            VkDescriptorType ty = binding_type(i);
++            const nvmtl_slot *sl = nvmtl_slot_checked(t ? &t->s[which][i] : NULL, which, i);
++            const VkDescriptorBufferInfo *pb = NULL; const VkDescriptorImageInfo *pi = NULL;
++            if (ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
++                if (i == NVMTL_ADDRESS_BINDING) pb = &addressInfo;
++                else if (sl && sl->kind == NVMTL_SLOT_BUF && (sl->off % NVMTL_SSBO_ALIGN) == 0) {
++                    bi[i] = (VkDescriptorBufferInfo){ (VkBuffer)sl->h, sl->off, VK_WHOLE_SIZE }; pb = &bi[i];
++                } else {
++                    if (sl && sl->kind == NVMTL_SLOT_BUF) { static int said; if (!said++) nvlog("vk: buffer slot %u is bound at offset %zu, not a multiple of %d — reachable only through the address table", i, sl->off, NVMTL_SSBO_ALIGN); }
++                    pb = &dummyB;
++                }
++            } else if (ty == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
++                const uint32_t k = i - NVMTL_NBUF; const int wantT = tb && ((tb[k >> 6] >> (k & 63)) & 1);
++                if (wantT) {
++                    tv[i] = (VkBufferView)(sl && sl->kind == NVMTL_SLOT_TEXBUF && sl->h ? sl->h : g_dummyTexView);
++                    w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, NVMTL_BINDING_NUMBER(i), 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, NULL, NULL, &tv[i] };
++                    continue;
++                }
++                if (NVMTL_COPY_HAS(copym, i)) { cp[ncp++] = (VkCopyDescriptorSet){ VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, NULL, from, NVMTL_BINDING_NUMBER(i), 0, set, NVMTL_BINDING_NUMBER(i), 0, 1 }; continue; }
++                // A texture slot whose sampled view could not be built is recorded with a null handle. The descriptor
++                // written for it is the dummy image, never the null handle: a null view reads as zero in NVK, and a
++                // debug NVK asserts on any handle that is not a live image view.
++                if (sl && sl->kind == NVMTL_SLOT_TEX && sl->h) { ii[i] = (VkDescriptorImageInfo){ VK_NULL_HANDLE, (VkImageView)sl->h, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }; pi = &ii[i]; }
++                else {
++                    if (sl && sl->kind == NVMTL_SLOT_TEX) { static int said; if (!said++) nvlog("vk: texture slot %u is bound to a texture with no sampled view - the dummy image is bound instead (said once)", i - NVMTL_NBUF); }
++                    pi = &dummyI;
++                }
+             } else {
+-                if (sl && sl->kind == NVMTL_SLOT_BUF) { static int said; if (!said++) nvlog("vk: buffer slot %u is bound at offset %zu, not a multiple of %d — reachable only through the address table", i, sl->off, NVMTL_SSBO_ALIGN); }
+-                pb = &dummyB;
+-            }
+-        } else if (ty == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
+-            const uint32_t k = i - NVMTL_NBUF; const int wantT = tb && ((tb[k >> 6] >> (k & 63)) & 1);
+-            if (wantT) {
+-                tv[i] = (VkBufferView)(sl && sl->kind == NVMTL_SLOT_TEXBUF && sl->h ? sl->h : g_dummyTexView);
+-                w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, NVMTL_BINDING_NUMBER(i), 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, NULL, NULL, &tv[i] };
+-                continue;
+-            }
+-            if (NVMTL_COPY_HAS(copym, i)) { cp[ncp++] = (VkCopyDescriptorSet){ VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, NULL, from, NVMTL_BINDING_NUMBER(i), 0, set, NVMTL_BINDING_NUMBER(i), 0, 1 }; continue; }
+-            // A texture slot whose sampled view could not be built is recorded with a null handle. The descriptor
+-            // written for it is the dummy image, never the null handle: a null view reads as zero in NVK, and a
+-            // debug NVK asserts on any handle that is not a live image view.
+-            if (sl && sl->kind == NVMTL_SLOT_TEX && sl->h) { ii[i] = (VkDescriptorImageInfo){ VK_NULL_HANDLE, (VkImageView)sl->h, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }; pi = &ii[i]; }
+-            else {
+-                if (sl && sl->kind == NVMTL_SLOT_TEX) { static int said; if (!said++) nvlog("vk: texture slot %u is bound to a texture with no sampled view - the dummy image is bound instead (said once)", i - NVMTL_NBUF); }
+-                pi = &dummyI;
+-            }
+-        } else {
+-            if (NVMTL_COPY_HAS(copym, i)) { cp[ncp++] = (VkCopyDescriptorSet){ VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, NULL, from, NVMTL_BINDING_NUMBER(i), 0, set, NVMTL_BINDING_NUMBER(i), 0, 1 }; continue; }
+-            // Same for a sampler slot: a sampler state whose VkSampler was never created binds the dummy sampler.
+-            if (sl && sl->kind == NVMTL_SLOT_SAMP && sl->h) { ii[i] = (VkDescriptorImageInfo){ (VkSampler)sl->h, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED }; pi = &ii[i]; }
+-            else {
+-                if (sl && sl->kind == NVMTL_SLOT_SAMP) { static int said; if (!said++) nvlog("vk: sampler slot %u is bound to a sampler state with no VkSampler - the dummy sampler is bound instead (said once)", i - NVMTL_NBUF - NVMTL_NTEX); }
+-                pi = &dummyS;
++                if (NVMTL_COPY_HAS(copym, i)) { cp[ncp++] = (VkCopyDescriptorSet){ VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, NULL, from, NVMTL_BINDING_NUMBER(i), 0, set, NVMTL_BINDING_NUMBER(i), 0, 1 }; continue; }
++                // Same for a sampler slot: a sampler state whose VkSampler was never created binds the dummy sampler.
++                if (sl && sl->kind == NVMTL_SLOT_SAMP && sl->h) { ii[i] = (VkDescriptorImageInfo){ (VkSampler)sl->h, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED }; pi = &ii[i]; }
++                else {
++                    if (sl && sl->kind == NVMTL_SLOT_SAMP) { static int said; if (!said++) nvlog("vk: sampler slot %u is bound to a sampler state with no VkSampler - the dummy sampler is bound instead (said once)", i - NVMTL_NBUF - NVMTL_NTEX); }
++                    pi = &dummyS;
++                }
+             }
++            w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, NVMTL_BINDING_NUMBER(i), 0, 1, ty, pi, pb, NULL };
+         }
+-        w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, NVMTL_BINDING_NUMBER(i), 0, 1, ty, pi, pb, NULL };
+     }
+     if (stex_hi > NVMTL_NSTEX) stex_hi = NVMTL_NSTEX;
+     for (uint32_t j = 0; j < stex_hi; j++) {
+@@ -3202,7 +3269,7 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
+     for (int k = 0; k < 4; k++) m[k] = pm[k] | (live ? t->lastw[which][k] : 0);
+     if (live && t->last_hi[which] > hi) hi = t->last_hi[which];
+     VkDescriptorSet from = VK_NULL_HANDLE; uint64_t cm[4] = { 0, 0, 0, 0 };
+-    if (live && nvmtl_dirty_only_on()) {
++    if ((live || was) && nvmtl_dirty_only_on()) {
+         from = t->last[which];
+         for (int k = 0; k < 4; k++) cm[k] = t->lastw[which][k];
+         for (uint32_t j = 0; j < NVMTL_NSTEX && NVMTL_STEX_BASE + j < 256; j++) {
+@@ -3442,7 +3509,7 @@ static VkDescriptorSet nvmtl_fetch_set_make(nvk_cmdbuf *c, uint32_t mask)   // <
+         if (!grown) { pthread_mutex_lock(&g_desc_lock); pvkFreeDescriptorSets(g_dev, pool, 1, &set); pthread_mutex_unlock(&g_desc_lock); return VK_NULL_HANDLE; }
+         c->sets = grown; c->capsets = cap;
+     }
+-    c->sets[c->nsets++] = (nvk_setref){ pool, set };   // freed with the command buffer's other sets
++    c->sets[c->nsets++] = (nvk_setref){ pool, set, 1 };   // freed with the command buffer's other sets (never recycled)
+     VkDescriptorImageInfo ii[NVMTL_NCOL]; VkWriteDescriptorSet w[NVMTL_NCOL]; uint32_t nw = 0;
+     for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
+         if (!(mask & (1u << i))) continue;
+@@ -5899,20 +5966,35 @@ static void nvmtl_cmd_retire(nvk_cmdbuf *c)
+     free(c->fbs); c->fbs = NULL; c->nfb = c->capfb = 0; c->fb = NULL;
+     for (unsigned i = 0; i < c->nrv; i++) pvkDestroyImageView(g_dev, (VkImageView)c->rvs[i], NULL);
+     free(c->rvs); c->rvs = NULL; c->nrv = c->caprv = 0;
++    const int keep = nvmtl_keep_verdict(c->wseq);
++    const int can_rec = keep >= 0 && nvmtl_desc_recycle_on();
+     if (c->ndcache) {
+         pthread_mutex_lock(&g_desc_lock);
+-        VkDescriptorSet back[NVMTL_DESC_BATCH_MAX];
+-        for (unsigned i = 0; i < c->ndcache && i < NVMTL_DESC_BATCH_MAX; i++) back[i] = (VkDescriptorSet)c->dcache[i];
+-        pvkFreeDescriptorSets(g_dev, (VkDescriptorPool)c->dcachepool, c->ndcache, back);
++        for (unsigned i = 0; i < c->ndcache; i++) {
++            nvk_setref ref = c->dcache[i];
++            if (can_rec && !ref.is_fetch && g_desc_free_n < NVMTL_DESC_FREE_MAX) {
++                g_desc_free[g_desc_free_n++] = ref;
++            } else if (keep >= 0) {
++                VkDescriptorSet ds = (VkDescriptorSet)ref.set;
++                pvkFreeDescriptorSets(g_dev, (VkDescriptorPool)ref.pool, 1, &ds);
++            }
++        }
+         pthread_mutex_unlock(&g_desc_lock);
+-        c->ndcache = 0; c->dcachepool = NULL;
++        c->ndcache = 0;
+     }
+     if (c->nsets) {
+         pthread_mutex_lock(&g_desc_lock);
+         for (unsigned i = 0; i < c->nsets;) {
++            if (can_rec && !c->sets[i].is_fetch && g_desc_free_n < NVMTL_DESC_FREE_MAX) {
++                g_desc_free[g_desc_free_n++] = c->sets[i++];
++                continue;
++            }
++            if (keep < 0) { i++; continue; }
+             VkDescriptorPool p = (VkDescriptorPool)c->sets[i].pool; VkDescriptorSet run[256]; unsigned n = 0;
+-            while (i < c->nsets && c->sets[i].pool == (void *)p && n < 256) run[n++] = (VkDescriptorSet)c->sets[i++].set;
+-            pvkFreeDescriptorSets(g_dev, p, n, run);
++            while (i < c->nsets && c->sets[i].pool == (void *)p && n < 256
++                   && !(can_rec && !c->sets[i].is_fetch && g_desc_free_n < NVMTL_DESC_FREE_MAX))
++                run[n++] = (VkDescriptorSet)c->sets[i++].set;
++            if (n) pvkFreeDescriptorSets(g_dev, p, n, run);
+         }
+         pthread_mutex_unlock(&g_desc_lock);
+     }
+@@ -5920,7 +6002,6 @@ static void nvmtl_cmd_retire(nvk_cmdbuf *c)
+     c->fetch_last_set = NULL;   // <wtl> freed with the sets above
+     free(c->table); c->table = NULL;
+     nvmtl_address_page *page = c->address_pages;
+-    const int keep = nvmtl_keep_verdict(c->wseq);
+     while (page) { nvmtl_address_page *next = page->next;
+         if (keep >= 0 && !(keep > 0 && nvmtl_keep_page_push(page))) { nvmtl_vk_buffer_destroy(&page->buffer); free(page); }
+         page = next; }
+diff --git a/plugin/nvmtl_vk.h b/plugin/nvmtl_vk.h
+index 2283f17..feec9d9 100644
+--- a/plugin/nvmtl_vk.h
++++ b/plugin/nvmtl_vk.h
+@@ -44,7 +44,7 @@ void nvmtl_vk_pipeline_destroy(nvk_pipeline *p);
+ typedef struct { void *pool; nvk_buffer stage; } nvk_queue;
+ #include "nvmtl_sampler_desc.h"
+ typedef struct { void *s; int linear, repeat; float lod_min, lod_max; nvmtl_sampler_desc desc; int full_state; } nvk_sampler;
+-typedef struct { void *pool, *set; } nvk_setref;
++typedef struct { void *pool, *set; uint8_t is_fetch; } nvk_setref;
+ typedef struct {
+     uint64_t gpu_tick, uptime_ns, uncertainty_ns;
+     uint32_t valid_bits;
+@@ -64,7 +64,7 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
+                  nvk_setref *sets; unsigned nsets, capsets;
+                  void *address_pages; unsigned address_count;
+                  unsigned nobind, skipped;
+-                 void *dcache[32]; void *dcachepool; unsigned ndcache;
++                 nvk_setref dcache[32]; unsigned ndcache;
+                  unsigned in_rp, occlusion_reset; uint32_t wseq;
+                  void *fetchview[NVMTL_NCOL];   /* the open pass's colour views, read by [[color(n)]] framebuffer fetch */
+                  unsigned fetch_draw, topo;   /* the bound pipeline reads [[color(n)]] in this pass; last MTLPrimitiveType set */

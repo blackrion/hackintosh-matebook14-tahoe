@@ -1,0 +1,91 @@
+Subject: [PATCH] plugin: quiet nvlog with formatted-failure check and MESA_SHADER_CACHE conf
+
+Combines 0004 quiet nvlog + nvrm610.conf MESA_SHADER_CACHE_* allowance with 0005
+formatted-failure filtering (formats via vsnprintf before nvmtl_log_failure(b),
+avoiding g_nvlog_lock and NVLOG_VERBATIM slot burn on non-failures). Drops the
+unused 64-slot sampler cache.
+---
+diff --git a/plugin/NVMTLDevice.m b/plugin/NVMTLDevice.m
+--- a/plugin/NVMTLDevice.m
++++ b/plugin/NVMTLDevice.m
+@@ -102,7 +102,32 @@
+     }
+     return path;
+ }
++static int g_nvlog_verbose = -1;
++int nvlog_enabled(void) {
++    int v = __atomic_load_n(&g_nvlog_verbose, __ATOMIC_RELAXED);
++    if (__builtin_expect(v < 0, 0)) {
++        const char *e = getenv("NVMTL_VERBOSE");
++        v = (e && *e && *e != '0') ? 1 : 0;
++        __atomic_store_n(&g_nvlog_verbose, v, __ATOMIC_RELAXED);
++    }
++    return v;
++}
++void nvlog_recheck_env(void) {
++    __atomic_store_n(&g_nvlog_verbose, -1, __ATOMIC_RELAXED);
++}
+ void nvlog(const char *fmt, ...) {
++#if !NVMTL_RELEASE
++    if (__builtin_expect(!nvlog_enabled(), 1)) {
++        char b[512]; va_list a; va_start(a, fmt); vsnprintf(b, sizeof b, fmt, a); va_end(a);
++        if (__builtin_expect(!nvmtl_log_failure(b), 1)) return;
++        uint64_t rep; if (nvlog_dropped(fmt, &rep)) return;
++        char t[640];
++        if (rep) snprintf(t, sizeof t, "%s   [logged %llu times now]", b, (unsigned long long)rep);
++        else     snprintf(t, sizeof t, "%s", b);
++        syslog(LOG_ERR, "NullMoth: %s", t);
++        return;
++    }
++#endif
+     uint64_t rep; if (nvlog_dropped(fmt, &rep)) return;
+     char b[512]; va_list a; va_start(a, fmt); vsnprintf(b, sizeof b, fmt, a); va_end(a);
+     char t[640];
+@@ -1899,7 +1924,8 @@
+             @"lod_min_clamp":@(sd.lodMinClamp),@"lod_max_clamp":@(sd.lodMaxClamp),
+             @"border_color":(@[@"TransparentBlack",@"OpaqueBlack",@"OpaqueWhite"])[MIN((NSUInteger)sd.borderColor,2u)],
+             @"reduction":@"WeightedAverage",@"lod_bias":@0};
+-        nvlog("pixel sampler: %s",s->_pixelState.description.UTF8String);
++        if (__builtin_expect(nvlog_enabled(), 0))
++            nvlog("pixel sampler: %s",s->_pixelState.description.UTF8String);
+     }
+     int linear = (sd.minFilter == MTLSamplerMinMagFilterLinear || sd.magFilter == MTLSamplerMinMagFilterLinear);
+     int repeat = (sd.sAddressMode == MTLSamplerAddressModeRepeat);
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -12,6 +12,8 @@
+ 
+ void nvlog(const char *fmt, ...);
+ void nvlog_raw(const char *fmt, ...);
++int nvlog_enabled(void);
++void nvlog_recheck_env(void);
+ 
+ #import "NVMTLObjects.h"
+ #import <objc/runtime.h>
+@@ -121,7 +123,8 @@
+         while (end > key && (end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
+         end = val + strlen(val);
+         while (end > val && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
+-        if (strncmp(key, "NVMTL_", 6) && strncmp(key, "NVK_", 4) && strncmp(key, "NVRM_", 5) && strcmp(key, "INTEL_DEBUG")) continue;  // INTEL_DEBUG: ANV A/Bs (noccs, nofc)
++        if (strncmp(key, "NVMTL_", 6) && strncmp(key, "NVK_", 4) && strncmp(key, "NVRM_", 5) &&
++            strncmp(key, "MESA_SHADER_CACHE_", 18) && strcmp(key, "INTEL_DEBUG")) continue;  // INTEL_DEBUG: ANV A/Bs (noccs, nofc)
+         if (getenv(key)) continue;
+         if (setenv(key, val, 0) == 0) { took++;
+             int k = snprintf(recbuf + recn, sizeof recbuf - recn, "%s%s=%s", recn ? ";" : "", key, val);
+@@ -129,6 +132,7 @@
+     }
+     fclose(f);
+     if (recn) setenv("NVMTL_CONF_SET", recbuf, 1);
++    nvlog_recheck_env();
+     if (took || forgot) nvlog("conf: %u knob(s) read from /Library/GPUBundles/nvmtl/nvrm610.conf, %u inherited conf knob(s) forgotten first (the environment still wins)", took, forgot);
+ }
+ static int nvmtl_dontcare_clears(void) {
+@@ -1021,6 +1025,7 @@
+ #if NVMTL_RELEASE
+     return 0;   // the request files are refused in release builds (nvmtl_rel_access), so tracing never turns on
+ #endif
++    if (__builtin_expect(!nvlog_enabled(), 1)) return 0;
+     static uint64_t next; static int on;
+     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+     static int cap = 2500;
