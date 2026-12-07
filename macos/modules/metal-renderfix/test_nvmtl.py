@@ -103,7 +103,7 @@ def get_prepped_tree() -> Path:
     try:
         env = {**os.environ, "HACKINTOSH_ROOT": str(WORKSPACE), "WTL_DIR": str(WTL_DIR), "SAMWU_DIR": str(SAMWU_DIR)}
         subprocess.run(["bash", str(HERE / "build_nvmtl_bundle.sh"), "--prep-only", str(tmp)], env=env, check=True)
-        # Verify reverse-patch cleanliness for 0006..0014 on fresh prep
+        # Verify reverse-patch cleanliness for 0006..0015 on fresh prep
         for pname in (
             "0006-iosurface-host-cache-and-exec-qos.patch",
             "0008-compositor-fastpath-and-witness-guard.patch",
@@ -113,6 +113,7 @@ def get_prepped_tree() -> Path:
             "0012-compositor-fb-and-resset-fastpath.patch",
             "0013-compositor-ccse-standin-static-and-arc-fastpath.patch",
             "0014-intelxe-videotoolbox-registration.patch",
+            "0015-retire-keep-order-and-tiered-mem-pools.patch",
         ):
             r = subprocess.run(
                 ["patch", "--batch", "-R", "-p1", "--dry-run", "-d", str(tmp), "-i", str(HERE / pname)],
@@ -942,6 +943,148 @@ def test_0014(plug: Path) -> str:
     return "PASS: 0014 IntelXe VideoToolbox registration (GT1 gate, root-only, WindowServer exclusion, 5 FourCCs)"
 
 
+def test_0015(plug: Path) -> str:
+    vk = (plug / "nvmtl_vk.c").read_text(encoding="utf-8")
+    dev = (plug / "NVMTLDevice.m").read_text(encoding="utf-8")
+    for needle in (
+        'getenv("NVMTL_MEM_TIER")',
+        'getenv("XEMTL_MEM_TIER")',
+        'access("/Library/GPUBundles/notieredmem", F_OK) == 0',
+        "NVMTL_POOL_BLOCK_COMPACT (4u << 20)",
+        "NVMTL_POOL_MAX_COMPACT   (1u << 20)",
+        "NVMTL_POOL_KEEP_COMPACT  1u",
+        "NVMTL_BUFPARK_N_COMPACT     8u",
+        "NVMTL_BUFPARK_BYTES_COMPACT (32ull << 20)",
+        "NVMTL_BUFPARK_MAX1_COMPACT  (16ull << 20)",
+        "const size_t pool_max = nvmtl_pool_max();",
+        "nvmtl_vk_heap_create(nvmtl_pool_block(), 1, &nb->heap)",
+        "if (empties > nvmtl_pool_keep()) {",
+        "b->alloc > nvmtl_bpark_max1()",
+        "g_bpark_n >= bpark_n || g_bpark_bytes + b->alloc > bpark_bytes",
+    ):
+        assert needle in vk, f"0015 missing expected tiered pool logic in nvmtl_vk.c: {needle}"
+
+    m_retire = re.search(
+        r"static void nvmtl_cmd_retire\(nvk_cmdbuf \*c\)\n\{.*?\n\}",
+        vk,
+        re.S,
+    )
+    assert m_retire, "0015: nvmtl_cmd_retire not found"
+    body = m_retire.group(0)
+    idx_keep = body.index("const int keep = nvmtl_keep_verdict(c->wseq);")
+    idx_ts = body.index("if (keep >= 0) nvmtl_tspool_push(")
+    idx_fb = body.index("pvkDestroyFramebuffer(")
+    idx_rv = body.index("pvkDestroyImageView(")
+    assert idx_keep < idx_ts < idx_fb < idx_rv, "0015: keep verdict must precede timing_pool/FB/RV teardown"
+
+    assert "if (nvmtl_decode_is_delegated(me))" in dev[dev.index("nvmtl_intelxe_dec_register"):], \
+        "0015 missing nvmtl_decode_is_delegated guard in nvmtl_intelxe_dec_register"
+
+    src = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define POOL_BLOCK_FULL    (32u << 20)
+#define POOL_BLOCK_COMPACT (4u << 20)
+#define POOL_MAX_FULL      (4u << 20)
+#define POOL_MAX_COMPACT   (1u << 20)
+#define POOL_KEEP_FULL     2u
+#define POOL_KEEP_COMPACT  1u
+
+#define BPARK_N_FULL       32u
+#define BPARK_N_COMPACT    8u
+#define BPARK_BYTES_FULL   (256ull << 20)
+#define BPARK_BYTES_COMPACT (32ull << 20)
+#define BPARK_MAX1_FULL    (64ull << 20)
+#define BPARK_MAX1_COMPACT (16ull << 20)
+
+static int resolve_tier(const char *proc, const char *nv_env, const char *xe_env, int kill_switch) {
+    if (kill_switch) return 1;
+    const char *e = (nv_env && *nv_env) ? nv_env : xe_env;
+    if (e && !strcmp(e, "full")) return 1;
+    if (e && !strcmp(e, "compact")) return 0;
+    return (proc && !strcmp(proc, "WindowServer")) ? 1 : 0;
+}
+
+typedef struct { uint64_t alloc; int live; } fake_buf;
+typedef struct {
+    fake_buf slots[BPARK_N_FULL];
+    unsigned n;
+    uint64_t bytes;
+    unsigned evicted;
+    unsigned destroyed_direct;
+} fake_bpark;
+
+static void bpark_retire(fake_bpark *p, uint64_t alloc, int full) {
+    const unsigned max_n = full ? BPARK_N_FULL : BPARK_N_COMPACT;
+    const uint64_t max_bytes = full ? BPARK_BYTES_FULL : BPARK_BYTES_COMPACT;
+    const uint64_t max1 = full ? BPARK_MAX1_FULL : BPARK_MAX1_COMPACT;
+    if (!alloc || alloc > max1) { p->destroyed_direct++; return; }
+    while (p->n && (p->n >= max_n || p->bytes + alloc > max_bytes)) {
+        p->bytes -= p->slots[0].alloc;
+        memmove(&p->slots[0], &p->slots[1], (p->n - 1) * sizeof p->slots[0]);
+        p->n--;
+        p->evicted++;
+    }
+    p->slots[p->n++] = (fake_buf){ alloc, 1 };
+    p->bytes += alloc;
+}
+
+typedef struct { int ts_pushed, fb_destroyed, rv_destroyed; } retire_stats;
+static void sim_cmd_retire(int keep, int has_ts, unsigned nfb, unsigned nrv, retire_stats *st) {
+    if (has_ts && keep >= 0) st->ts_pushed++;
+    if (keep >= 0) st->fb_destroyed += (int)nfb;
+    if (keep >= 0) st->rv_destroyed += (int)nrv;
+}
+
+int main(void) {
+    /* 1. Tier policy selection & kill-switch precedence */
+    assert(resolve_tier("WindowServer", NULL, NULL, 0) == 1);
+    assert(resolve_tier("Google Chrome Helper (GPU)", NULL, NULL, 0) == 0);
+    assert(resolve_tier("Safari", "full", NULL, 0) == 1);
+    assert(resolve_tier("Safari", NULL, "full", 0) == 1);
+    assert(resolve_tier("WindowServer", "compact", NULL, 0) == 0);
+    assert(resolve_tier("WindowServer", "compact", NULL, 1) == 1); /* kill-switch wins */
+    assert(resolve_tier("Finder", "full", "compact", 0) == 1);     /* NVMTL_MEM_TIER wins over XEMTL_MEM_TIER */
+
+    /* 2. Compact vs full BufPark capping */
+    fake_bpark bp_c = {0};
+    bpark_retire(&bp_c, 20ull << 20, 0); /* >16 MiB compact max1 -> direct destroy */
+    assert(bp_c.destroyed_direct == 1 && bp_c.n == 0);
+    for (int i = 0; i < 12; i++) bpark_retire(&bp_c, 4ull << 20, 0);
+    assert(bp_c.n == 8 && bp_c.bytes == (32ull << 20) && bp_c.evicted == 4);
+
+    fake_bpark bp_f = {0};
+    bpark_retire(&bp_f, 20ull << 20, 1); /* <=64 MiB full max1 -> parked */
+    assert(bp_f.destroyed_direct == 0 && bp_f.n == 1 && bp_f.bytes == (20ull << 20));
+    for (int i = 0; i < 12; i++) bpark_retire(&bp_f, 4ull << 20, 1);
+    assert(bp_f.n == 13 && bp_f.evicted == 0);
+
+    /* 3. Pool tier sizing sanity */
+    assert(POOL_BLOCK_COMPACT == (4u << 20) && POOL_MAX_COMPACT == (1u << 20) && POOL_KEEP_COMPACT == 1u);
+    assert(POOL_BLOCK_FULL == (32u << 20) && POOL_MAX_FULL == (4u << 20) && POOL_KEEP_FULL == 2u);
+
+    /* 4. nvmtl_cmd_retire keep < 0 retains timing_pool, FBs, and RVs */
+    retire_stats st_neg = {0};
+    sim_cmd_retire(-1, 1, 3, 5, &st_neg);
+    assert(st_neg.ts_pushed == 0 && st_neg.fb_destroyed == 0 && st_neg.rv_destroyed == 0);
+
+    retire_stats st_ok = {0};
+    sim_cmd_retire(0, 1, 3, 5, &st_ok);
+    assert(st_ok.ts_pushed == 1 && st_ok.fb_destroyed == 3 && st_ok.rv_destroyed == 5);
+
+    puts("PASS: 0015 cmd_retire keep-order, tiered BufferPool/BufPark, and Apple sandbox VT delegation");
+    return 0;
+}
+"""
+    return cached_compile_and_run(
+        "0015", src, "c",
+        ["-O2", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined"],
+    )
+
+
 def main(argv: list[str]) -> int:
     ci_only = "--ci" in argv
     if ci_only:
@@ -958,6 +1101,7 @@ def main(argv: list[str]) -> int:
         ("0012", lambda: test_0012(plug)),
         ("0013", lambda: test_0013(plug)),
         ("0014", lambda: test_0014(plug)),
+        ("0015", lambda: test_0015(plug)),
     ]
     with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
         futs = [(name, pool.submit(fn)) for name, fn in tasks]

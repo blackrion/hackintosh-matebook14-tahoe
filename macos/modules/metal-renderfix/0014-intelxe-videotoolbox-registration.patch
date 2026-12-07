@@ -10,7 +10,7 @@ constructor.
 ---
 --- a/plugin/NVMTLDevice.m
 +++ b/plugin/NVMTLDevice.m
-@@ -465,11 +465,106 @@
+@@ -465,11 +465,110 @@
  // themselves (IOKit; nothing from the Vulkan device), as NVIDIA's own decoder is a per-process capability needing no
  // render device. So in that one process register them at load, telling Blackwell apart by the GPU's PCI device id
  // instead of the Vulkan device name.
@@ -49,6 +49,10 @@ constructor.
 +    dispatch_once(&once, ^{
 +        const char *me = getprogname();
 +        if (!me || !strcmp(me, "WindowServer")) return;
++        if (nvmtl_decode_is_delegated(me)) {
++            nvlog("intelxe-vt: %s is a sandboxed Apple process - delegating to VTDecoderXPCService", me);
++            return;
++        }
 +        if (nvmtl_intelxe_videodec_disabled()) {
 +            nvlog("intelxe-vt: videodec disabled - not registering in %s", me);
 +            return;
