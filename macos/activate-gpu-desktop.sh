@@ -275,6 +275,7 @@ do_activate() {
   [ ! -e "$EXT_XEGFX" ] || { echo "ERROR: XeGfx.kext is in /Library/Extensions! Run setup-all.sh first." >&2; exit 2; }
 
   ts="$(date +%Y%m%d-%H%M%S)"; R="$DESK/reports/activate-$ts"; mkdir -p "$R"
+  if [ "$autostart" -eq 1 ] && command -v dmesg >/dev/null 2>&1; then dmesg > "$R/early-dmesg.txt" 2>/dev/null || true; fi
   exec > >(tee "$R/activate.log") 2>&1
   echo "=== Activating XeGfx Metal Desktop @ $ts ==="
   [ -f "$LLVM_DYLIB" ] || die "Missing libLLVM.dylib in NVMTLDriver.bundle"
