@@ -122,7 +122,20 @@ constructor.
      // off the loader's thread: the registration dlopens the decoder library
      dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
          uint32_t dev = 0;
-@@ -660,6 +755,8 @@
+@@ -645,5 +744,11 @@
+         nvlog("  GPU vendor %04x (%s)", live, live == 0x1002 ? "AMD, RADV" : live == 0x8086 ? "Intel, ANV" : "NVIDIA, NVK");
+     }
+-    if (!nvmtl_process_is_allowed()) { nvlog("  not allow-listed: no device for %s", getprogname()); return nil; }
++    if (!nvmtl_process_is_allowed()) {
++        if (nvmtl_vk_vendor() == 0x8086 && nvmtl_is_decode_service(getprogname()) && !nvmtl_intelxe_videodec_disabled()) {
++            nvmtl_intelxe_dec_register();
++        }
++        nvlog("  not allow-listed: no device for %s", getprogname());
++        return nil;
++    }
+     nvlog("MTLIOAccelDevice's initWithAcceleratorPort: -> %p", (__bridge void *)self);
+     gNVMTLMainDevice = self;
+@@ -660,6 +765,8 @@
          nvmtl_nvdec_hevc_register();
          nvmtl_nvenc_hevc_register();
          nvmtl_nvencvt_register();   // last, so an opt-in external encoder registers above ours

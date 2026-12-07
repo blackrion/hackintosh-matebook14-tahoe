@@ -930,6 +930,7 @@ def test_0014(plug: Path) -> str:
         "'hev1', \"IntelXeHEVCDec_CreateInstance\"",
         "'vp09', \"IntelXeVP9Dec_CreateInstance\"",
         '} else if (nvmtl_vk_vendor() == 0x8086) {\n        nvmtl_intelxe_dec_register();',
+        'if (nvmtl_vk_vendor() == 0x8086 && nvmtl_is_decode_service(getprogname()) && !nvmtl_intelxe_videodec_disabled()) {\n            nvmtl_intelxe_dec_register();',
     ):
         assert needle in dev, f"0014 missing expected registration logic in NVMTLDevice.m: {needle}"
     m_ctor = re.search(
