@@ -1,16 +1,18 @@
-Subject: [PATCH 0018] vk: per-CB 32-entry exact-match VkDescriptorSet cache (KSLengYu v0.2 Opt 12A)
+Subject: [PATCH 0018] vk: per-CB 32-entry exact-match VkDescriptorSet cache (KSLengYu v0.2 Opt 12A + state-sync fix)
 
 Adds a 32-entry per-command-buffer exact-match descriptor set cache (scache[2][32]) in
 nvmtl_bindtable for common hi == 0 draws with <= 16 non-address active bindings.
-When compositor/UI passes alternate among recurring texture/sampler bindings (A -> B -> A),
-cache hits skip descriptor set allocation and vkUpdateDescriptorSets/template updates,
-refreshing only the dynamic address-table UBO offset when on the same address page.
+Fixes two upstream Opt 12A correctness bugs:
+1. Synchronizes t->last/last_idx/last_hi/lastw/lasttb/lastdyn/lasttab/dirty/chg on scache hit
+   so subsequent live/was/dirty-only fast paths never bind or copy from a stale descriptor set.
+2. Enforces exact non-address mask match and buffer slot size match (sl->size) to prevent
+   superset/size aliasing across alternating tiled compositor/UI draws.
 Orthogonal to 0008..0017 (clean independent reverse-apply).
 Kill-switches: /Library/GPUBundles/nosetcache or NVMTL_NO_SET_CACHE=1.
 ---
 --- a/plugin/nvmtl_vk.c
 +++ b/plugin/nvmtl_vk.c
-@@ -2593,6 +2593,21 @@
+@@ -2593,6 +2593,22 @@
                   uint64_t emb_key[2][NVMTL_EMB_KEYMAX];
                   uint32_t lastdyn[2]; void *lasttab[2]; const void *last_dt[2]; /* <dt0016> */
                   uint64_t lasttb[2][4];   /* the texel-buffer mask the last set was written with */
@@ -27,16 +29,16 @@ Kill-switches: /Library/GPUBundles/nosetcache or NVMTL_NO_SET_CACHE=1.
 +                     uint8_t slot_kind[16];
 +                     void *slot_h[16];
 +                     size_t slot_off[16];
++                     size_t slot_sz[16];
 +                 } scache[2][32];
 +                 /* </setcache0018-types> */
                   /* samplers a shader brought itself, parked in sampler slots it leaves free, and what each displaced */
                   uint32_t park_mask[2]; uint8_t park_kind[2][NVMTL_NSAMP], park_saved_kind[2][NVMTL_NSAMP];
                   void *park_h[2][NVMTL_NSAMP], *park_saved[2][NVMTL_NSAMP]; } nvmtl_bindtable;
-@@ -3984,8 +3999,59 @@
-             c->dyn_out[which] = t->lastdyn[which]; c->tab_out[which] = t->lasttab[which];
+@@ -3985,7 +4001,67 @@
              nvmtl_enc78_count(E78C_SETREUSE, 1);
              return t->last[which];
-+        }
+         }
 +    }
 +    /* <setcache0018-lookup> */
 +    static int scache_on = -1;
@@ -44,7 +46,7 @@ Kill-switches: /Library/GPUBundles/nosetcache or NVMTL_NO_SET_CACHE=1.
 +        const char *e = getenv("NVMTL_NO_SET_CACHE");
 +        scache_on = (!(e && e[0] == '1') && access("/Library/GPUBundles/nosetcache", F_OK) != 0) ? 1 : 0;
 +        if (scache_on) nvlog("vk: per-CB 32-entry descriptor set cache ON (kill-switch: /Library/GPUBundles/nosetcache or NVMTL_NO_SET_CACHE=1)");
-+    }
+     }
 +    const uint32_t nonaddr_pop = (uint32_t)(__builtin_popcountll(pm[0]) + __builtin_popcountll(pm[1]) + __builtin_popcountll(pm[2]));
 +    const int scache_ok = scache_on && hi == 0 && nonaddr_pop <= 16u
 +                          && (!NVMTL_E78_HAS(pm, NVMTL_ADDRESS_BINDING) || nvmtl_table_ubo());
@@ -57,7 +59,7 @@ Kill-switches: /Library/GPUBundles/nosetcache or NVMTL_NO_SET_CACHE=1.
 +        for (unsigned step = 0; step < nent; step++) {
 +            const typeof(t->scache[0][0]) *e = &t->scache[which][(start + 32u - step) % 32u];
 +            if (!e->set || e->set_idx >= c->nsets || (VkDescriptorSet)c->sets[e->set_idx].set != e->set) continue;
-+            if ((pm[0] & ~e->mask[0]) || (pm[1] & ~e->mask[1]) || (pm[2] & ~e->mask[2]) || (e->mask[3] & 1ull) != pm3) continue;
++            if (e->mask[0] != pm[0] || e->mask[1] != pm[1] || e->mask[2] != pm[2] || (e->mask[3] & 1ull) != pm3) continue;
 +            if (memcmp(e->tb, tb, sizeof notb) != 0) continue;
 +            if (table) {
 +                if (!e->tab || !page || (c->address_count % NVMTL_TABLES_PER_PAGE) == 0
@@ -66,10 +68,9 @@ Kill-switches: /Library/GPUBundles/nosetcache or NVMTL_NO_SET_CACHE=1.
 +            int match = 1;
 +            for (uint32_t k = 0; k < e->nslots; k++) {
 +                const uint32_t b = e->slot_idx[k];
-+                if (!((pm[b >> 6] >> (b & 63)) & 1ull)) continue;
 +                const nvmtl_slot *sl = &t->s[which][b];
 +                if (sl->kind != e->slot_kind[k] || sl->h != e->slot_h[k]
-+                    || (b < NVMTL_NBUF && sl->off != e->slot_off[k])) {
++                    || (b < NVMTL_NBUF && (sl->off != e->slot_off[k] || sl->size != e->slot_sz[k]))) {
 +                    match = 0;
 +                    break;
 +                }
@@ -84,15 +85,25 @@ Kill-switches: /Library/GPUBundles/nosetcache or NVMTL_NO_SET_CACHE=1.
 +                c->dyn_out[which] = 0;
 +                c->tab_out[which] = NULL;
 +            }
++            /* Synchronize t->last state machine so subsequent live/was/dirty-only fast paths see e->set, never stale B. */
++            t->last[which] = e->set;
++            t->last_idx[which] = e->set_idx;
++            t->last_hi[which] = 0;
++            t->dirty[which] = 0;
++            memcpy(t->lasttb[which], tb, sizeof notb);
++            t->lastdyn[which] = c->dyn_out[which];
++            t->lasttab[which] = c->tab_out[which];
++            memset(t->chg[which], 0, sizeof t->chg[which]);
++            memcpy(t->lastw[which], e->mask, sizeof e->mask);
 +            nvmtl_enc78_count(E78C_SETREUSE, 1);
 +            return e->set;
-         }
-     }
++        }
++    }
 +    /* </setcache0018-lookup> */
      uint64_t m[4];
      for (int k = 0; k < 4; k++) m[k] = pm[k] | (live ? t->lastw[which][k] : 0);
      if (live && t->last_hi[which] > hi) hi = t->last_hi[which];
-@@ -4001,6 +4067,36 @@
+@@ -4001,6 +4077,37 @@
      }
      VkDescriptorSet s = nvmtl_snapshot_set_md(c, which, hi, m, p->tbany ? tb : NULL, from, from ? cm : NULL);
      if (!s) return s;
@@ -120,6 +131,7 @@ Kill-switches: /Library/GPUBundles/nosetcache or NVMTL_NO_SET_CACHE=1.
 +                e->slot_kind[ns] = sl->kind;
 +                e->slot_h[ns] = sl->h;
 +                e->slot_off[ns] = b < NVMTL_NBUF ? sl->off : 0;
++                e->slot_sz[ns] = b < NVMTL_NBUF ? sl->size : 0;
 +                ns++;
 +            }
 +        }

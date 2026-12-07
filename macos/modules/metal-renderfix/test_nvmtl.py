@@ -1708,7 +1708,7 @@ typedef void *VkDescriptorSet;
 typedef struct {{ uint64_t offset; }} VkDescriptorBufferInfo;
 typedef struct {{ void *buf; }} nvk_buffer;
 typedef struct nvmtl_address_page {{ nvk_buffer buffer; struct nvmtl_address_page *next; }} nvmtl_address_page;
-typedef struct {{ uint8_t kind; void *h; size_t off; }} nvmtl_slot;
+typedef struct {{ uint8_t kind; void *h; size_t off; size_t size; }} nvmtl_slot;
 typedef struct {{ void *set; }} nvk_setrec;
 #define NVMTL_NBUF 32u
 #define NVMTL_NBIND 256u
@@ -1723,6 +1723,8 @@ static int nvmtl_table_ubo(void) {{ return g_table_ubo; }}
 static void nvmtl_enc78_count(int k, int n) {{ if (k == E78C_SETREUSE) g_reuse += n; }}
 typedef struct {{
     nvmtl_slot s[2][NVMTL_NBIND];
+    uint8_t dirty[2]; VkDescriptorSet last[2]; unsigned last_idx[2]; uint32_t last_hi[2]; uint64_t lastw[2][4];
+    uint64_t chg[2][4]; uint32_t lastdyn[2]; void *lasttab[2]; uint64_t lasttb[2][4];
 {m_ty.group(1)}
 }} nvmtl_bindtable;
 typedef struct {{
@@ -1759,6 +1761,9 @@ static VkDescriptorSet snapshot_with_0018(nvk_cmdbuf *c, uint32_t which, uint32_
         c->dyn_out[which] = 0; c->tab_out[which] = NULL;
     }}
 {m_in.group(1)}
+    t->last[which] = s; t->last_idx[which] = c->nsets - 1; t->last_hi[which] = hi; t->dirty[which] = 0;
+    memcpy(t->lasttb[which], tb, sizeof notb); t->lastdyn[which] = c->dyn_out[which]; t->lasttab[which] = c->tab_out[which];
+    memset(t->chg[which], 0, sizeof t->chg[which]); memcpy(t->lastw[which], m, sizeof m);
     return s;
 }}
 int main(int argc, char **argv) {{
@@ -1771,7 +1776,7 @@ int main(int argc, char **argv) {{
         }}
     }}
     nvmtl_bindtable tbl;
-    memset(&tbl, 0, offsetof(nvmtl_bindtable, scache));
+    memset(&tbl, 0, sizeof tbl);
     nvmtl_address_page pg1 = {{ {{ (void *)0xA100 }}, NULL }};
     nvmtl_address_page pg2 = {{ {{ (void *)0xA200 }}, &pg1 }};
     nvk_cmdbuf c; memset(&c, 0, sizeof c);
@@ -1779,14 +1784,15 @@ int main(int argc, char **argv) {{
     uint64_t pm[4] = {{ (1ull << 0) | (1ull << 32), 0, 0, 1ull }}; /* buf0 + tex0 + addr */
     uint64_t tb0[4] = {{ 0, 0, 0, 0 }}, tb1[4] = {{ 1ull, 0, 0, 0 }};
 
-    /* A -> B -> A alternation must hit cached A on second use */
-    tbl.s[0][0] = (nvmtl_slot){{ 1, (void *)0x101, 0 }};
-    tbl.s[0][32] = (nvmtl_slot){{ 2, (void *)0x201, 0 }};
+    /* A -> B -> A alternation must hit cached A AND synchronize t->last/dirty/chg to A */
+    tbl.s[0][0] = (nvmtl_slot){{ 1, (void *)0x101, 0, 256 }};
+    tbl.s[0][32] = (nvmtl_slot){{ 2, (void *)0x201, 0, 0 }};
     VkDescriptorSet sA = snapshot_with_0018(&c, 0, 0, pm, tb0);
-    tbl.s[0][32] = (nvmtl_slot){{ 2, (void *)0x202, 0 }};
+    tbl.s[0][32] = (nvmtl_slot){{ 2, (void *)0x202, 0, 0 }};
     VkDescriptorSet sB = snapshot_with_0018(&c, 0, 0, pm, tb0);
-    assert(sB != sA);
-    tbl.s[0][32] = (nvmtl_slot){{ 2, (void *)0x201, 0 }};
+    assert(sB != sA && tbl.last[0] == sB);
+    tbl.s[0][32] = (nvmtl_slot){{ 2, (void *)0x201, 0, 0 }};
+    tbl.dirty[0] = 1; tbl.chg[0][0] = (1ull << 32);
     VkDescriptorSet sA2 = snapshot_with_0018(&c, 0, 0, pm, tb0);
     if (argc > 1 && strcmp(argv[1], "--off") == 0) {{
         assert(sA2 != sA && g_reuse == 0);
@@ -1794,12 +1800,17 @@ int main(int argc, char **argv) {{
         return 0;
     }}
     assert(sA2 == sA && g_reuse == 1 && c.tab_out[0] == (void *)0xA100);
+    assert(tbl.last[0] == sA && tbl.dirty[0] == 0 && tbl.chg[0][0] == 0);
 
-    /* Offset change on buf0 must miss */
+    /* Offset or size change on buf0 must miss */
     tbl.s[0][0].off = 256;
     VkDescriptorSet sOff = snapshot_with_0018(&c, 0, 0, pm, tb0);
     assert(sOff != sA);
     tbl.s[0][0].off = 0;
+    tbl.s[0][0].size = 512;
+    VkDescriptorSet sSz = snapshot_with_0018(&c, 0, 0, pm, tb0);
+    assert(sSz != sA);
+    tbl.s[0][0].size = 256;
 
     /* Texel-buffer mask change must miss */
     VkDescriptorSet sTb = snapshot_with_0018(&c, 0, 0, pm, tb1);
