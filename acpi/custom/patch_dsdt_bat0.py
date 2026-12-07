@@ -15,6 +15,7 @@ PATCHES = [
     ("BAT0._BIX -> XBIX", bytes.fromhex("5f42495808"), bytes.fromhex("5842495808")),
     ("BAT0._BST -> XBST", bytes.fromhex("5f42535408"), bytes.fromhex("5842535408")),
     ("AC0._PSR  -> XPSR", bytes.fromhex("5f50535200"), bytes.fromhex("5850535200")),
+    ("HWEC.LIDV -> XLID", bytes.fromhex("141b4c49445608"), bytes.fromhex("141b584c494408")),
 ]
 
 

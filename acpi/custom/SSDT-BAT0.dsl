@@ -17,11 +17,14 @@
 //   BAT0._BIX -> XBIX
 //   BAT0._BST -> XBST
 //   AC0._PSR  -> XPSR
+//   HWEC.LIDV -> XLID
 
 DefinitionBlock ("", "SSDT", 2, "FLMH", "BAT0FIX", 0x00001001)
 {
     External (_SB_.PC00.LPCB.HWEC, DeviceObj)
     External (_SB_.PC00.LPCB.HWEC.ECAV, IntObj)
+    External (_SB_.PC00.LPCB.HWEC.LDST, FieldUnitObj)
+    External (_SB_.PC00.LPCB.HWEC.XLID, MethodObj)
     External (_SB_.PC00.LPCB.HWEC.EPWS, FieldUnitObj)
     External (_SB_.PC00.LPCB.HWEC.EB0S, FieldUnitObj)
     External (_SB_.PC00.LPCB.HWEC.B0DV, FieldUnitObj)
@@ -231,6 +234,33 @@ DefinitionBlock ("", "SSDT", 2, "FLMH", "BAT0FIX", 0x00001001)
             }
 
             Return (PKG1)
+        }
+    }
+
+    Scope (\_SB.PC00.LPCB.HWEC)
+    {
+        Method (LIDV, 0, Serialized)
+        {
+            If (!_OSI ("Darwin"))
+            {
+                If (CondRefOf (XLID))
+                {
+                    Return (XLID ())
+                }
+                Return (One)
+            }
+
+            If (ECAV)
+            {
+                If ((LDST == Zero))
+                {
+                    Return (Zero)
+                }
+                Return (One)
+            }
+
+            // Default lid open before AppleACPIEC attaches
+            Return (One)
         }
     }
 }
