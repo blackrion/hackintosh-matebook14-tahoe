@@ -839,10 +839,12 @@ def test_xegfx_media_gt1() -> str:
         drm = root / "drm"
         (wtl / "shim/include").mkdir(parents=True)
         (wtl / "shim/src/xnu").mkdir(parents=True)
+        (wtl / "shim/src/fbsd").mkdir(parents=True)
         (wtl / "xkpi/src/i915").mkdir(parents=True)
         (wtl / "xkpi/src/lkpi").mkdir(parents=True)
         (wtl / "tools").mkdir(parents=True)
         (drm / "drivers/gpu/drm/i915/gt/uc").mkdir(parents=True)
+        (drm / "drivers/gpu/drm/i915/gem").mkdir(parents=True)
 
         (wtl / "shim/include/xg_i915.h").write_text(
             "struct xg_i915_state {\n\tint\t\trender_minor;\t/* -1 without a render node */\n};\n",
@@ -928,6 +930,18 @@ def test_xegfx_media_gt1() -> str:
             "\ti915_gem_object_flush_map(guc->ads_vma->obj);\n}\n",
             encoding="utf-8",
         )
+        (wtl / "shim/src/fbsd/xg_vm.c").write_text(
+            "/* swap objects have no backing store here, so a missing page is a zero-filled one (vm_page_zero_invalid) */\n"
+            "int vm_page_grab_valid(void) { return 0; }\n",
+            encoding="utf-8",
+        )
+        (drm / "drivers/gpu/drm/i915/gem/i915_gem_shmem.c").write_text(
+            '#include "i915_drv.h"\n'
+            "int shmem_sg_alloc_table(void) {\n"
+            "\tsg = st->sgl;\n\tst->nents = 0;\n\tfor (i = 0; i < page_count; i++) {\n"
+            "\t}\n\treturn 0;\n}\n",
+            encoding="utf-8",
+        )
         xegfx_mod.patch_media_gt1(wtl, drm)
         kout = (wtl / "shim/src/xnu/xg_kext.cpp").read_text(encoding="utf-8")
         assert 'xg_nvram_u32("xegfx-media-gt", 0)' in kout
@@ -940,7 +954,9 @@ def test_xegfx_media_gt1() -> str:
         assert 'TUNABLE_INT_FETCH("xegfx.media_gt"' in (drm / "drivers/gpu/drm/i915/gt/intel_gt.c").read_text(encoding="utf-8")
         assert "drm_clflush_virt_range(slpc->vaddr" in (drm / "drivers/gpu/drm/i915/gt/uc/intel_guc_slpc.c").read_text(encoding="utf-8")
         assert "drm_clflush_virt_range(guc->ads_map.vaddr" in (drm / "drivers/gpu/drm/i915/gt/uc/intel_guc_ads.c").read_text(encoding="utf-8")
-    return "PASS: XeGfx Media GT1 (xegfx-media-gt fuse, HuC/GSC FW, real clflush, GT_MEDIA ADS/SLPC flush)"
+        assert "xg_vm_shmem_prealloc_contig" in (wtl / "shim/src/fbsd/xg_vm.c").read_text(encoding="utf-8")
+        assert "xg_vm_shmem_prealloc_contig(mapping, page_count)" in (drm / "drivers/gpu/drm/i915/gem/i915_gem_shmem.c").read_text(encoding="utf-8")
+    return "PASS: XeGfx Media GT1 (xegfx-media-gt fuse, HuC/GSC FW, 2..16pp contig WC prealloc, ADS/SLPC flush)"
 
 
 def main() -> int:
