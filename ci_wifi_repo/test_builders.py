@@ -108,6 +108,9 @@ def test_wifi_p15() -> str:
     m_fn = re.search(r"(static constexpr uint32_t kAssociatedBeaconPublishPeriod = .*?inline bool shouldPublishAssociatedBeacon\(.*?\n\})", extract("tahoe-port/Sources/Network/AirportItlwm/WCL/WCL.hpp"), re.S)
     m_per = re.search(r"(static uint32_t wclAssociatedBeaconPeriod\(\)\n\{.*?\n\})", extract("tahoe-port/Sources/Network/AirportItlwm/WCL/WCL.cpp"), re.S)
     assert m_fn and m_per
+    iwx_added = extract("tahoe-port/Sources/Network/itlwm/hal_iwx/ItlIwx.cpp")
+    m_05f8 = re.search(r"case IWX_WIDE_ID\(IWX_DATA_PATH_GROUP,\s*0xf8\):.*?break;", iwx_added, re.S)
+    assert m_05f8 and "handled = 0;" in m_05f8.group(0) and not re.search(r"\b(?:XYLog|IOLog|kprintf)\s*\(", m_05f8.group(0))
     per_body = m_per.group(1).replace("static uint32_t period = 0;", "uint32_t period = 0;")
     cpp = f"""#include <cassert>
 #include <cstdint>

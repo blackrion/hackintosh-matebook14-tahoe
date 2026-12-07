@@ -704,7 +704,18 @@ index 5ee336c..a099bc2 100644
          
          // Key callbacks run from RX input. Preserve the fork's ASYNC policy:
          // waiting here prevents this receive handler from processing the ACK.
-@@ -13817,7 +13891,7 @@ const struct iwl_cfg iwl_cfg_snj_a0_jf_b0 = {
+@@ -13248,6 +13322,10 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
+                 
+             case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_RX_NO_DATA_NOTIF):
+                 break; /* happens in monitor mode; ignore for now */
++            case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, 0xf8):
++                /* API-83 ma-b0-hr-b0 unsolicited 100 TU notification; silence default XYLog spam. */
++                handled = 0;
++                break;
+             case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_TLC_MNG_CONFIG_CMD):
+                 break;
+             case IWX_WIDE_ID(IWX_MAC_CONF_GROUP,0x09):
+@@ -13817,7 +13895,7 @@ const struct iwl_cfg iwl_cfg_snj_a0_jf_b0 = {
  
  const struct iwl_cfg iwl_cfg_ma_a0_hr_b0 = {
      .fwname = "iwlwifi-ma-a0-hr-b0-63.ucode",
@@ -713,7 +724,7 @@ index 5ee336c..a099bc2 100644
      .device_family = IWX_DEVICE_FAMILY_AX210,
      .num_rbds = IWL_NUM_RBDS_AX210_HE,
  };
-@@ -15192,7 +15266,12 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
+@@ -15192,7 +15270,12 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
          IWX_CSR_HW_REV_STEP(sc->sc_hw_rev) == IWX_SILICON_B_STEP &&
          sc->sc_cfg == &iwl_cfg_ma_a0_gf_a0) {
          sc->sc_fwname = "iwlwifi-ma-b0-gf-a0-83.ucode";
@@ -727,7 +738,7 @@ index 5ee336c..a099bc2 100644
      } else if (device == 0x7e40 && latitude_parent) {
          latitude_parent->setProperty("LatitudeWiFiFirmwareSelection", "unsupported-stepping-or-rf-kept-original");
      }
-@@ -15485,7 +15564,7 @@ int ItlIwx::latitudeAWDLCurrentChannel(const void *bytes,size_t length)
+@@ -15485,7 +15568,7 @@ int ItlIwx::latitudeAWDLCurrentChannel(const void *bytes,size_t length)
  {
      auto sc=&com;auto ic=&sc->sc_ic;auto ifp=&ic->ic_if;
      if(!bytes||sc->sc_pcitag->configRead16(kIOPCIConfigDeviceID)!=0x7e40 ||
@@ -736,7 +747,7 @@ index 5ee336c..a099bc2 100644
      if(!(ifp->if_flags&IFF_RUNNING)||!(ifp->if_flags&IFF_UP)||
         ic->ic_state!=IEEE80211_S_RUN||ic->ic_opmode!=IEEE80211_M_STA||
         sc->ns_nstate!=IEEE80211_S_RUN||!ic->ic_bss||!ic->ic_bss->ni_chan||
-@@ -15532,7 +15611,7 @@ void ItlIwx::latitudeAWDLStatus(LatitudeAWDLRadio::Status &out)
+@@ -15532,7 +15615,7 @@ void ItlIwx::latitudeAWDLStatus(LatitudeAWDLRadio::Status &out)
  {
      out={};auto sc=&com;auto ic=&sc->sc_ic;auto ifp=&ic->ic_if;
      out.device=sc->sc_pcitag->configRead16(kIOPCIConfigDeviceID);

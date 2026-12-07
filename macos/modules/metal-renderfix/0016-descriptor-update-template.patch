@@ -1,0 +1,403 @@
+Subject: [PATCH 0016] plugin: VkDescriptorUpdateTemplate fastpath and slim stack for nvmtl_snapshot_set_md
+
+Replaces per-draw VkWriteDescriptorSet/VkCopyDescriptorSet struct construction and the 56.5 KiB
+stack frame in nvmtl_snapshot_set_md with pre-compiled Vulkan 1.1 VkDescriptorUpdateTemplate plans:
+1. Optionally loads vkCreateDescriptorUpdateTemplate / vkDestroyDescriptorUpdateTemplate /
+   vkUpdateDescriptorSetWithTemplate (with KHR fallback) without breaking older ICDs;
+2. Caches immutable compiled plans in a 512-slot lock-free hash table keyed by normalized
+   (mask, tb, stex_hi, table_ubo) plus a per-bindtable 1-slot stage MRU pointer;
+3. Splits the legacy vkUpdateDescriptorSets fallback into a noinline helper and packs <=64-binding
+   draws into a 1.5 KiB L1-hot stack union array, eliminating ___chkstk_darwin page probing and
+   per-binding ANV layout lookups;
+4. Preserves all handle validation (nvmtl_slot_checked), SSBO alignment, dummy fallbacks, and
+   storage-image NULL-dummy fallback semantics.
+Kill-switches: /Library/GPUBundles/nodesctemplate, /private/tmp/xemtl-no-desc-template,
+NVMTL_NO_DESC_TEMPLATE=1, or XEMTL_NO_DESC_TEMPLATE=1.
+---
+
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -228,6 +228,11 @@
+ static int g_mutable;
+ static int g_mutable_layout;
+ static PFN_vkCreateBufferView pvkCreateBufferView; static PFN_vkDestroyBufferView pvkDestroyBufferView;
++/* <dt0016-fn> */
++static PFN_vkCreateDescriptorUpdateTemplate  pvkCreateDescriptorUpdateTemplate;
++static PFN_vkDestroyDescriptorUpdateTemplate pvkDestroyDescriptorUpdateTemplate;
++static PFN_vkUpdateDescriptorSetWithTemplate pvkUpdateDescriptorSetWithTemplate;
++/* </dt0016-fn> */
+ static void *g_dummyTexAlias, *g_dummyTexView;
+ static void nvmtl_spirv_texel_mask(const void *p, size_t n, uint64_t out[4]);
+ static int g_host_import; static size_t g_host_align;
+@@ -1160,6 +1165,17 @@
+     }
+     VKCK(drc, "vkCreateDevice");
+     DEVICE_FNS(LOAD_D)
++    /* <dt0016-load> */
++    pvkCreateDescriptorUpdateTemplate = (PFN_vkCreateDescriptorUpdateTemplate)pvkGetDeviceProcAddr(g_dev, "vkCreateDescriptorUpdateTemplate");
++    if (!pvkCreateDescriptorUpdateTemplate)
++        pvkCreateDescriptorUpdateTemplate = (PFN_vkCreateDescriptorUpdateTemplate)pvkGetDeviceProcAddr(g_dev, "vkCreateDescriptorUpdateTemplateKHR");
++    pvkDestroyDescriptorUpdateTemplate = (PFN_vkDestroyDescriptorUpdateTemplate)pvkGetDeviceProcAddr(g_dev, "vkDestroyDescriptorUpdateTemplate");
++    if (!pvkDestroyDescriptorUpdateTemplate)
++        pvkDestroyDescriptorUpdateTemplate = (PFN_vkDestroyDescriptorUpdateTemplate)pvkGetDeviceProcAddr(g_dev, "vkDestroyDescriptorUpdateTemplateKHR");
++    pvkUpdateDescriptorSetWithTemplate = (PFN_vkUpdateDescriptorSetWithTemplate)pvkGetDeviceProcAddr(g_dev, "vkUpdateDescriptorSetWithTemplate");
++    if (!pvkUpdateDescriptorSetWithTemplate)
++        pvkUpdateDescriptorSetWithTemplate = (PFN_vkUpdateDescriptorSetWithTemplate)pvkGetDeviceProcAddr(g_dev, "vkUpdateDescriptorSetWithTemplateKHR");
++    /* </dt0016-load> */
+     if (g_pstat) { p_pstat_props = (PFN_vkGetPipelineExecutablePropertiesKHR)pvkGetDeviceProcAddr(g_dev, "vkGetPipelineExecutablePropertiesKHR");
+                    p_pstat_stats = (PFN_vkGetPipelineExecutableStatisticsKHR)pvkGetDeviceProcAddr(g_dev, "vkGetPipelineExecutableStatisticsKHR");
+                    if (!p_pstat_props || !p_pstat_stats) g_pstat = 0;
+@@ -2575,7 +2591,7 @@
+                  uint8_t dirty[2]; VkDescriptorSet last[2]; unsigned last_idx[2]; uint32_t last_hi[2]; uint64_t lastw[2][4];
+                  uint64_t chg[2][4]; uint64_t texgen[2]; const void *emb_fn[2]; uint64_t emb_gen[2]; uint32_t emb_n[2];
+                  uint64_t emb_key[2][NVMTL_EMB_KEYMAX];
+-                 uint32_t lastdyn[2]; void *lasttab[2];
++                 uint32_t lastdyn[2]; void *lasttab[2]; const void *last_dt[2]; /* <dt0016> */
+                  uint64_t lasttb[2][4];   /* the texel-buffer mask the last set was written with */
+                  /* samplers a shader brought itself, parked in sampler slots it leaves free, and what each displaced */
+                  uint32_t park_mask[2]; uint8_t park_kind[2][NVMTL_NSAMP], park_saved_kind[2][NVMTL_NSAMP];
+@@ -3444,6 +3460,298 @@
+                                              VkDescriptorSet from, const uint64_t *copym);
+ static VkDescriptorSet nvmtl_snapshot_set_m(nvk_cmdbuf *c, uint32_t which, uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb)
+ { return nvmtl_snapshot_set_md(c, which, stex_hi, mask, tb, VK_NULL_HANDLE, NULL); }
++// <dt0016>
++_Static_assert(NVMTL_NBUF == 32 && NVMTL_NTEX == 128 && NVMTL_NSTEX == 128, "dt0016 mask layout");
++#define NVMTL_DT_CAP       512u
++#define NVMTL_DT_MAX_LOAD  384u
++#define NVMTL_DT_SMALL_MAX 64u
++enum {
++    NVMTL_DT_ADDR = 0,
++    NVMTL_DT_BUF,
++    NVMTL_DT_TEX,
++    NVMTL_DT_TEXBUF,
++    NVMTL_DT_SAMP,
++    NVMTL_DT_STEX,
++    NVMTL_DT_STEXBUF
++};
++typedef union {
++    VkDescriptorBufferInfo buf;
++    VkDescriptorImageInfo  img;
++    VkBufferView           bview;
++} nvmtl_dt_item;
++typedef struct {
++    uint64_t mask[4];
++    uint64_t tb[4];
++    uint16_t stex_hi;
++    uint8_t  table_ubo;
++    uint8_t  pad[5];
++} nvmtl_dt_key;
++_Static_assert(sizeof(nvmtl_dt_key) == 72 && (sizeof(nvmtl_dt_key) % sizeof(uint64_t)) == 0, "dt0016 key size");
++typedef struct {
++    nvmtl_dt_key               key;
++    VkDescriptorUpdateTemplate tmpl;
++    uint16_t                   count;
++    uint16_t                  *slots;
++    uint8_t                   *kinds;
++} nvmtl_dt_plan;
++static pthread_mutex_t g_dt_lock = PTHREAD_MUTEX_INITIALIZER;
++static _Atomic(nvmtl_dt_plan *) g_dt_cache[NVMTL_DT_CAP];
++static uint32_t g_dt_count;
++static int nvmtl_desc_template_on(void)
++{
++    static _Atomic int on = -1;
++    int v = atomic_load_explicit(&on, memory_order_acquire);
++    if (__builtin_expect(v >= 0, 1)) return v;
++    const char *e1 = getenv("NVMTL_NO_DESC_TEMPLATE");
++    const char *e2 = getenv("XEMTL_NO_DESC_TEMPLATE");
++    int en = pvkCreateDescriptorUpdateTemplate && pvkUpdateDescriptorSetWithTemplate &&
++             !(e1 && e1[0] == '1') && !(e2 && e2[0] == '1') &&
++             access("/Library/GPUBundles/nodesctemplate", F_OK) != 0 &&
++             access("/private/tmp/xemtl-no-desc-template", F_OK) != 0;
++    int exp = -1;
++    if (atomic_compare_exchange_strong_explicit(&on, &exp, en, memory_order_release, memory_order_acquire)) {
++        nvlog("vk: descriptor update templates %s (kill-switch: /Library/GPUBundles/nodesctemplate or NVMTL_NO_DESC_TEMPLATE=1)",
++              en ? "ON" : "OFF");
++        return en;
++    }
++    return exp;
++}
++static inline void nvmtl_dt_build_key(nvmtl_dt_key *out, uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb, uint8_t table_ubo)
++{
++    memset(out, 0, sizeof *out);
++    for (uint32_t word = 0; word < 4; word++) {
++        const uint32_t base = word * 64;
++        if (base >= NVMTL_STEX_BASE) break;
++        uint64_t bits = mask ? mask[word] : ~0ull;
++        if (base + 64 > NVMTL_STEX_BASE) {
++            const uint32_t rem = NVMTL_STEX_BASE - base;
++            bits &= (1ull << rem) - 1ull;
++        }
++        out->mask[word] = bits;
++    }
++    if (stex_hi > NVMTL_NSTEX) stex_hi = NVMTL_NSTEX;
++    out->stex_hi = (uint16_t)stex_hi;
++    out->table_ubo = table_ubo;
++    if (tb) {
++        const uint64_t tex0 = (out->mask[0] >> 32) | (out->mask[1] << 32);
++        const uint64_t tex1 = (out->mask[1] >> 32) | (out->mask[2] << 32);
++        const uint64_t st0 = stex_hi >= 64 ? ~0ull : (stex_hi ? ((1ull << stex_hi) - 1ull) : 0ull);
++        const uint64_t st1 = stex_hi >= 128 ? ~0ull : (stex_hi > 64 ? ((1ull << (stex_hi - 64)) - 1ull) : 0ull);
++        out->tb[0] = tb[0] & tex0;
++        out->tb[1] = tb[1] & tex1;
++        out->tb[2] = tb[2] & st0;
++        out->tb[3] = tb[3] & st1;
++    }
++}
++static inline uint32_t nvmtl_dt_hash(const nvmtl_dt_key *k)
++{
++    uint64_t h = 14695981039346656037ull;
++    const uint64_t *w = (const uint64_t *)k;
++    for (size_t i = 0; i < sizeof(*k) / sizeof(uint64_t); i++) {
++        h ^= w[i];
++        h *= 1099511628211ull;
++    }
++    h ^= h >> 33;
++    return (uint32_t)h & (NVMTL_DT_CAP - 1u);
++}
++static __attribute__((noinline)) const nvmtl_dt_plan *nvmtl_dt_get_or_create(const nvmtl_dt_key *key)
++{
++    const uint32_t h0 = nvmtl_dt_hash(key);
++    for (uint32_t probe = 0; probe < NVMTL_DT_CAP; probe++) {
++        nvmtl_dt_plan *p = atomic_load_explicit(&g_dt_cache[(h0 + probe) & (NVMTL_DT_CAP - 1u)], memory_order_acquire);
++        if (!p) break;
++        if (memcmp(&p->key, key, sizeof *key) == 0) return p;
++    }
++    pthread_mutex_lock(&g_dt_lock);
++    uint32_t empty_slot = NVMTL_DT_CAP;
++    for (uint32_t probe = 0; probe < NVMTL_DT_CAP; probe++) {
++        const uint32_t idx = (h0 + probe) & (NVMTL_DT_CAP - 1u);
++        nvmtl_dt_plan *p = atomic_load_explicit(&g_dt_cache[idx], memory_order_relaxed);
++        if (!p) { empty_slot = idx; break; }
++        if (memcmp(&p->key, key, sizeof *key) == 0) { pthread_mutex_unlock(&g_dt_lock); return p; }
++    }
++    if (empty_slot >= NVMTL_DT_CAP || g_dt_count >= NVMTL_DT_MAX_LOAD || !g_setLayout) {
++        pthread_mutex_unlock(&g_dt_lock);
++        return NULL;
++    }
++    VkDescriptorUpdateTemplateEntry ents[NVMTL_NBIND];
++    uint16_t slots[NVMTL_NBIND];
++    uint8_t  kinds[NVMTL_NBIND];
++    uint32_t n = 0;
++    for (uint32_t word = 0; word < 4; word++) {
++        const uint32_t base = word * 64;
++        if (base >= NVMTL_STEX_BASE) break;
++        uint64_t bits = key->mask[word];
++        while (bits) {
++            const uint32_t bit = (uint32_t)__builtin_ctzll(bits);
++            bits &= bits - 1ull;
++            const uint32_t i = base + bit;
++            VkDescriptorType ty = binding_type(i);
++            uint8_t kind = NVMTL_DT_BUF;
++            if (ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
++                kind = (i == NVMTL_ADDRESS_BINDING) ? NVMTL_DT_ADDR : NVMTL_DT_BUF;
++            } else if (ty == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
++                const uint32_t k = i - NVMTL_NBUF;
++                if ((key->tb[k >> 6] >> (k & 63)) & 1ull) {
++                    ty = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
++                    kind = NVMTL_DT_TEXBUF;
++                } else {
++                    kind = NVMTL_DT_TEX;
++                }
++            } else {
++                kind = NVMTL_DT_SAMP;
++            }
++            ents[n] = (VkDescriptorUpdateTemplateEntry){
++                NVMTL_BINDING_NUMBER(i), 0, 1, ty, (size_t)n * sizeof(nvmtl_dt_item), sizeof(nvmtl_dt_item)
++            };
++            slots[n] = (uint16_t)i;
++            kinds[n] = kind;
++            n++;
++        }
++    }
++    for (uint32_t j = 0; j < key->stex_hi; j++) {
++        const uint32_t i = NVMTL_STEX_BASE + j;
++        const int is_tb = (int)((key->tb[2 + (j >> 6)] >> (j & 63)) & 1ull);
++        ents[n] = (VkDescriptorUpdateTemplateEntry){
++            NVMTL_BINDING_NUMBER(i), 0, 1,
++            is_tb ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
++            (size_t)n * sizeof(nvmtl_dt_item), sizeof(nvmtl_dt_item)
++        };
++        slots[n] = (uint16_t)i;
++        kinds[n] = is_tb ? NVMTL_DT_STEXBUF : NVMTL_DT_STEX;
++        n++;
++    }
++    if (n == 0) { pthread_mutex_unlock(&g_dt_lock); return NULL; }
++    VkDescriptorUpdateTemplateCreateInfo tci = {
++        VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO, NULL, 0,
++        n, ents, VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET, g_setLayout,
++        VK_PIPELINE_BIND_POINT_GRAPHICS, VK_NULL_HANDLE, 0
++    };
++    VkDescriptorUpdateTemplate tmpl = VK_NULL_HANDLE;
++    if (pvkCreateDescriptorUpdateTemplate(g_dev, &tci, NULL, &tmpl) != VK_SUCCESS || !tmpl) {
++        pthread_mutex_unlock(&g_dt_lock);
++        return NULL;
++    }
++    const size_t plan_sz = sizeof(nvmtl_dt_plan) + (size_t)n * sizeof(uint16_t) + (size_t)n * sizeof(uint8_t);
++    nvmtl_dt_plan *plan = (nvmtl_dt_plan *)malloc(plan_sz);
++    if (!plan) {
++        if (pvkDestroyDescriptorUpdateTemplate) pvkDestroyDescriptorUpdateTemplate(g_dev, tmpl, NULL);
++        pthread_mutex_unlock(&g_dt_lock);
++        return NULL;
++    }
++    plan->key = *key;
++    plan->tmpl = tmpl;
++    plan->count = (uint16_t)n;
++    plan->slots = (uint16_t *)(plan + 1);
++    plan->kinds = (uint8_t *)(plan->slots + n);
++    memcpy(plan->slots, slots, (size_t)n * sizeof(uint16_t));
++    memcpy(plan->kinds, kinds, (size_t)n * sizeof(uint8_t));
++    atomic_store_explicit(&g_dt_cache[empty_slot], plan, memory_order_release);
++    g_dt_count++;
++    pthread_mutex_unlock(&g_dt_lock);
++    return plan;
++}
++static inline void nvmtl_dt_fill_items(nvmtl_dt_item *data, const nvmtl_dt_plan *plan, const nvmtl_bindtable *t,
++                                       uint32_t which, const VkDescriptorBufferInfo *addressInfo)
++{
++    const VkDescriptorBufferInfo dummyB = { (VkBuffer)g_dummyBuf.buf, 0, VK_WHOLE_SIZE };
++    const VkDescriptorImageInfo  dummyI = { VK_NULL_HANDLE, (VkImageView)g_dummyImg.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
++    const VkDescriptorImageInfo  dummyS = { g_dummySampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
++    const uint32_t n = plan->count;
++    const uint16_t *slots = plan->slots;
++    const uint8_t  *kinds = plan->kinds;
++    const nvmtl_slot *stage = (t && which < 2) ? t->s[which] : NULL;
++    for (uint32_t k = 0; k < n; k++) {
++        const uint32_t i = slots[k];
++        const nvmtl_slot *sl = nvmtl_slot_checked(stage ? &stage[i] : NULL, which, i);
++        switch (kinds[k]) {
++        case NVMTL_DT_ADDR:
++            data[k].buf = *addressInfo;
++            break;
++        case NVMTL_DT_BUF:
++            if (sl && sl->kind == NVMTL_SLOT_BUF && (sl->off % NVMTL_SSBO_ALIGN) == 0) {
++                data[k].buf = (VkDescriptorBufferInfo){ (VkBuffer)sl->h, sl->off, VK_WHOLE_SIZE };
++            } else {
++                if (sl && sl->kind == NVMTL_SLOT_BUF) { static int said; if (!said++) nvlog("vk: buffer slot %u is bound at offset %zu, not a multiple of %d - reachable only through the address table", i, sl->off, NVMTL_SSBO_ALIGN); }
++                data[k].buf = dummyB;
++            }
++            break;
++        case NVMTL_DT_TEX:
++            if (sl && sl->kind == NVMTL_SLOT_TEX && sl->h) {
++                data[k].img = (VkDescriptorImageInfo){ VK_NULL_HANDLE, (VkImageView)sl->h, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
++            } else {
++                if (sl && sl->kind == NVMTL_SLOT_TEX) { static int said; if (!said++) nvlog("vk: texture slot %u is bound to a texture with no sampled view - the dummy image is bound instead (said once)", i - NVMTL_NBUF); }
++                data[k].img = dummyI;
++            }
++            break;
++        case NVMTL_DT_SAMP:
++            if (sl && sl->kind == NVMTL_SLOT_SAMP && sl->h) {
++                data[k].img = (VkDescriptorImageInfo){ (VkSampler)sl->h, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
++            } else {
++                if (sl && sl->kind == NVMTL_SLOT_SAMP) { static int said; if (!said++) nvlog("vk: sampler slot %u is bound to a sampler state with no VkSampler - the dummy sampler is bound instead (said once)", i - NVMTL_NBUF - NVMTL_NTEX); }
++                data[k].img = dummyS;
++            }
++            break;
++        case NVMTL_DT_TEXBUF:
++        case NVMTL_DT_STEXBUF:
++            data[k].bview = (VkBufferView)(sl && sl->kind == NVMTL_SLOT_TEXBUF && sl->h ? sl->h : g_dummyTexView);
++            break;
++        case NVMTL_DT_STEX: {
++            const int bound = sl && sl->kind == NVMTL_SLOT_TEX && sl->h;
++            void *view = bound ? sl->h : g_dummyStex.view;
++            if (!bound) { static int said; if (!said++) nvlog("vk: storage texture %u is declared by the shader (through %u) but nothing writable is bound there - dummy", i - NVMTL_STEX_BASE, plan->key.stex_hi - 1u); }
++            data[k].img = (VkDescriptorImageInfo){ VK_NULL_HANDLE, (VkImageView)view, VK_IMAGE_LAYOUT_GENERAL };
++            break;
++        }
++        }
++    }
++}
++static __attribute__((noinline)) void nvmtl_dt_apply_large(VkDescriptorSet set, const nvmtl_dt_plan *plan,
++                                                           const nvmtl_bindtable *t, uint32_t which,
++                                                           const VkDescriptorBufferInfo *addressInfo)
++{
++    nvmtl_dt_item data[NVMTL_NBIND];
++    nvmtl_dt_fill_items(data, plan, t, which, addressInfo);
++    pvkUpdateDescriptorSetWithTemplate(g_dev, set, plan->tmpl, data);
++}
++static __attribute__((noinline)) int nvmtl_snapshot_set_template(nvk_cmdbuf *c, uint32_t which, VkDescriptorSet set,
++                                                                 uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb,
++                                                                 const VkDescriptorBufferInfo *addressInfo)
++{
++    if (!nvmtl_desc_template_on() || !g_setLayout) return 0;
++    if (stex_hi > 0 && !g_dummyStex.view) return 0;
++    nvmtl_dt_key key;
++    nvmtl_dt_build_key(&key, stex_hi, mask, tb, nvmtl_table_ubo() ? 1u : 0u);
++    if (!key.mask[0] && !key.mask[1] && !key.mask[2] && !key.mask[3] && key.stex_hi == 0) {
++        nvmtl_enc78_count(E78C_WRITES, 0);
++        return 1;
++    }
++    nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
++    const nvmtl_dt_plan *plan = NULL;
++    if (t && which < 2 && t->last_dt[which]) {
++        const nvmtl_dt_plan *mru = (const nvmtl_dt_plan *)t->last_dt[which];
++        if (memcmp(&mru->key, &key, sizeof key) == 0) plan = mru;
++    }
++    if (!plan) {
++        plan = nvmtl_dt_get_or_create(&key);
++        if (!plan) return 0;
++        if (t && which < 2) t->last_dt[which] = plan;
++    }
++    nvmtl_enc78_count(E78C_WRITES, plan->count);
++    if (__builtin_expect(plan->count <= NVMTL_DT_SMALL_MAX, 1)) {
++        nvmtl_dt_item data[NVMTL_DT_SMALL_MAX];
++        nvmtl_dt_fill_items(data, plan, t, which, addressInfo);
++        pvkUpdateDescriptorSetWithTemplate(g_dev, set, plan->tmpl, data);
++    } else {
++        nvmtl_dt_apply_large(set, plan, t, which, addressInfo);
++    }
++    return 1;
++}
++static __attribute__((noinline)) void nvmtl_snapshot_set_legacy(nvk_cmdbuf *c, uint32_t which, VkDescriptorSet set,
++                                                                uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb,
++                                                                VkDescriptorSet from, const uint64_t *copym,
++                                                                const VkDescriptorBufferInfo *addressInfoPtr);
++// </dt0016>
+ #define NVMTL_COPY_HAS(m, i) ((m) && (((m)[(i) >> 6] >> ((i) & 63)) & 1))
+ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb,
+                                              VkDescriptorSet from, const uint64_t *copym)
+@@ -3530,13 +3838,7 @@
+         c->skipped++; return VK_NULL_HANDLE;
+     }
+     c->sets[c->nsets++] = (nvk_setref){ pool, set, 0 };
+-    VkWriteDescriptorSet w[NVMTL_NBIND];
+-    VkCopyDescriptorSet cp[NVMTL_NBIND]; uint32_t ncp = 0;
+-    if (!from) copym = NULL;
+-    VkDescriptorBufferInfo bi[NVMTL_NBIND];
+-    VkDescriptorImageInfo  ii[NVMTL_NBIND];
+-    VkBufferView tv[NVMTL_NBIND];
+-    VkDescriptorBufferInfo addressInfo;
++    VkDescriptorBufferInfo addressInfo = { 0 };
+     if (!g_mutable) tb = NULL;
+     uint32_t dyn = 0; void *tab = NULL;
+     if (NVMTL_E78_HAS(mask, NVMTL_ADDRESS_BINDING)) {
+@@ -3546,6 +3848,22 @@
+         if (nvmtl_table_ubo()) { dyn = (uint32_t)addressInfo.offset; tab = (void *)addressInfo.buffer; addressInfo.offset = 0; }
+     }
+     if (which < 2) { c->dyn_out[which] = dyn; c->tab_out[which] = tab; }
++    if (!nvmtl_snapshot_set_template(c, which, set, stex_hi, mask, tb, &addressInfo))
++        nvmtl_snapshot_set_legacy(c, which, set, stex_hi, mask, tb, from, copym, &addressInfo);
++    return set;
++}
++static __attribute__((noinline)) void nvmtl_snapshot_set_legacy(nvk_cmdbuf *c, uint32_t which, VkDescriptorSet set,
++                                                                uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb,
++                                                                VkDescriptorSet from, const uint64_t *copym,
++                                                                const VkDescriptorBufferInfo *addressInfoPtr)
++{
++    VkWriteDescriptorSet w[NVMTL_NBIND];
++    VkCopyDescriptorSet cp[NVMTL_NBIND]; uint32_t ncp = 0;
++    if (!from) copym = NULL;
++    VkDescriptorBufferInfo bi[NVMTL_NBIND];
++    VkDescriptorImageInfo  ii[NVMTL_NBIND];
++    VkBufferView tv[NVMTL_NBIND];
++    const VkDescriptorBufferInfo addressInfo = *addressInfoPtr;
+     VkDescriptorBufferInfo dummyB = { (VkBuffer)g_dummyBuf.buf, 0, VK_WHOLE_SIZE };
+     VkDescriptorImageInfo  dummyI = { VK_NULL_HANDLE, (VkImageView)g_dummyImg.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+     VkDescriptorImageInfo  dummyS = { g_dummySampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+@@ -3621,7 +3939,6 @@
+     }
+     nvmtl_enc78_count(E78C_WRITES, nw);
+     pvkUpdateDescriptorSets(g_dev, nw, w, ncp, cp);
+-    return set;
+ }
+ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const nvk_pipeline *p)
+ {

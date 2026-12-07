@@ -121,6 +121,7 @@ def apply_patch():
     # Regression guard (2026-12-03 LMAC 0x1094 / 0x02FD001C): Gen3 AX201/AX210 WRPTR uses 16-bit 0x10000 ring wrap.
     assert "IWX_TFD_QUEUE_SIZE_MAX_GEN3" in iwx, "Gen3 getTxQueueSize() must keep IWX_TFD_QUEUE_SIZE_MAX_GEN3 (0x10000)"
     assert "(ring->cur + 1) % ring->ring_count" not in iwx, "Do not wrap Gen3 ring->cur by 256 (triggers LMAC 0x1094)"
+    assert "case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, 0xf8):" in iwx, "Missing 0x5f8 silent-ignore branch in iwx_rx_pkt()"
     wcl_cpp = (NET_DIR / "AirportItlwm" / "WCL" / "WCL.cpp").read_text(encoding="utf-8")
     assert "if (portAuthorized && (wclLqmBeacons % 8 == 0))" in wcl_cpp, "P1.5 single-variable guard: LqmUpdate % 8 must stay untouched"
     assert "itlwm_scanlog_full" in wcl_cpp and "itlwm_scanlog_period" in wcl_cpp, "Missing P1.5 boot-arg escape hatches"
