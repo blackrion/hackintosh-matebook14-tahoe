@@ -1493,7 +1493,60 @@ def patch_media_gt1(wtl_dir: Path, drm_dir: Path):
     )
     assert old_slpc in stxt, f"Expected slpc_shared_data_reset(slpc) anchor not found in {slpc_c}"
     slpc_c.write_text(stxt.replace(old_slpc, new_slpc, 1), encoding="utf-8")
-    print("Applied Fromnowon 0030 Media GT1 (xegfx-media-gt fuse, HuC/GSC FW, vmap WC flush, GT_MEDIA SLPC clflush).", flush=True)
+
+    # 8. shim/src/xnu/xg_vm.cpp: real x86_64 clflush+mfence in xg_vm_x_flush()
+    #    On x86_64 macOS XNU, IOFlushProcessorCache() is a no-op, leaving stale WB shmem lines
+    #    that corrupt non-snooped GT1 GuC ADS/CT reads (UKernel=0x74 illegal save/restore reg).
+    vm_cpp = wtl_dir / "shim" / "src" / "xnu" / "xg_vm.cpp"
+    vtxt = vm_cpp.read_text(encoding="utf-8")
+    old_flush = (
+        'extern "C" void\n'
+        "xg_vm_x_flush(void *va, unsigned long long len)\n"
+        "{\n"
+        "\tIOFlushProcessorCache(kernel_task, (IOVirtualAddress)va, (IOByteCount)len);\n"
+        "}\n"
+    )
+    new_flush = (
+        'extern "C" void\n'
+        "xg_vm_x_flush(void *va, unsigned long long len)\n"
+        "{\n"
+        "#if defined(__x86_64__)\n"
+        "\tif (va != nullptr && len != 0) {\n"
+        "\t\tuintptr_t a = (uintptr_t)va & ~63ull;\n"
+        "\t\tuintptr_t e = (uintptr_t)va + (uintptr_t)len;\n"
+        '\t\t__asm__ __volatile__("mfence" ::: "memory");\n'
+        "\t\tfor (; a < e; a += 64)\n"
+        '\t\t\t__asm__ __volatile__("clflush (%0)" :: "r"(a) : "memory");\n'
+        '\t\t__asm__ __volatile__("mfence" ::: "memory");\n'
+        "\t}\n"
+        "#else\n"
+        "\tIOFlushProcessorCache(kernel_task, (IOVirtualAddress)va, (IOByteCount)len);\n"
+        "#endif\n"
+        "}\n"
+    )
+    assert old_flush in vtxt, f"Expected xg_vm_x_flush body not found in {vm_cpp}"
+    vm_cpp.write_text(vtxt.replace(old_flush, new_flush, 1), encoding="utf-8")
+
+    # 9. drm-kmod drivers/gpu/drm/i915/gt/uc/intel_guc_ads.c: flush GT_MEDIA ADS after __guc_ads_init()
+    ads_c = drm_dir / "drivers" / "gpu" / "drm" / "i915" / "gt" / "uc" / "intel_guc_ads.c"
+    atxt = ads_c.read_text(encoding="utf-8")
+    old_ainc = "#include <linux/bsearch.h>\n"
+    new_ainc = "#include <drm/drm_cache.h>\n#include <linux/bsearch.h>\n"
+    assert old_ainc in atxt, f"Expected bsearch.h include not found in {ads_c}"
+    atxt = atxt.replace(old_ainc, new_ainc, 1)
+    old_aflush = "\ti915_gem_object_flush_map(guc->ads_vma->obj);\n}\n"
+    new_aflush = (
+        "\ti915_gem_object_flush_map(guc->ads_vma->obj);\n"
+        "\tif (gt->type == GT_MEDIA && !guc->ads_map.is_iomem && guc->ads_map.vaddr) {\n"
+        "\t\tdrm_clflush_virt_range(guc->ads_map.vaddr, guc->ads_vma->size);\n"
+        "\t\twmb();\n"
+        "\t}\n"
+        "}\n"
+    )
+    assert old_aflush in atxt, f"Expected __guc_ads_init flush tail not found in {ads_c}"
+    ads_c.write_text(atxt.replace(old_aflush, new_aflush, 1), encoding="utf-8")
+
+    print("Applied Fromnowon 0030 Media GT1 (xegfx-media-gt fuse, HuC/GSC FW, real x86 clflush, GT_MEDIA ADS/SLPC flush).", flush=True)
 
 
 def download_file(url: str, dst: Path):

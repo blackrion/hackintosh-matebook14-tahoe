@@ -917,6 +917,17 @@ def test_xegfx_media_gt1() -> str:
             "\treturn 0;\n}\n",
             encoding="utf-8",
         )
+        (wtl / "shim/src/xnu/xg_vm.cpp").write_text(
+            'extern "C" void\nxg_vm_x_flush(void *va, unsigned long long len)\n{\n'
+            "\tIOFlushProcessorCache(kernel_task, (IOVirtualAddress)va, (IOByteCount)len);\n}\n",
+            encoding="utf-8",
+        )
+        (drm / "drivers/gpu/drm/i915/gt/uc/intel_guc_ads.c").write_text(
+            "#include <linux/bsearch.h>\n"
+            "static void __guc_ads_init(struct intel_guc *guc) {\n"
+            "\ti915_gem_object_flush_map(guc->ads_vma->obj);\n}\n",
+            encoding="utf-8",
+        )
         xegfx_mod.patch_media_gt1(wtl, drm)
         kout = (wtl / "shim/src/xnu/xg_kext.cpp").read_text(encoding="utf-8")
         assert 'xg_nvram_u32("xegfx-media-gt", 0)' in kout
@@ -925,9 +936,11 @@ def test_xegfx_media_gt1() -> str:
         assert "media-huc-auth" in kout
         assert "mtl_huc_gsc.bin mtl_gsc_1.bin" in (wtl / "tools/link.sh").read_text(encoding="utf-8")
         assert "xg_vm_x_flush(off, ptoa(count))" in (wtl / "xkpi/src/lkpi/linux_page.c").read_text(encoding="utf-8")
+        assert 'clflush (%0)' in (wtl / "shim/src/xnu/xg_vm.cpp").read_text(encoding="utf-8")
         assert 'TUNABLE_INT_FETCH("xegfx.media_gt"' in (drm / "drivers/gpu/drm/i915/gt/intel_gt.c").read_text(encoding="utf-8")
         assert "drm_clflush_virt_range(slpc->vaddr" in (drm / "drivers/gpu/drm/i915/gt/uc/intel_guc_slpc.c").read_text(encoding="utf-8")
-    return "PASS: XeGfx Media GT1 (xegfx-media-gt fuse, HuC/GSC FW, vmap WC flush, GT_MEDIA SLPC clflush)"
+        assert "drm_clflush_virt_range(guc->ads_map.vaddr" in (drm / "drivers/gpu/drm/i915/gt/uc/intel_guc_ads.c").read_text(encoding="utf-8")
+    return "PASS: XeGfx Media GT1 (xegfx-media-gt fuse, HuC/GSC FW, real clflush, GT_MEDIA ADS/SLPC flush)"
 
 
 def main() -> int:
