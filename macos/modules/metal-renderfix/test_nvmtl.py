@@ -669,11 +669,12 @@ def test_0012(plug: Path) -> str:
         ("int8_t _staticSamplersState; int8_t _embeddedPlanState;", obj_h),
         ("if (__builtin_expect(ssSt == 1 && epSt == 1, 1))", emb_m),
         ("nvmtl_vk_parked_samplers_keep(&cb->_c, set, 0);", emb_m),
-        ("void *fb_cache; void *fb_view; void *fb_rp; uint32_t fb_w, fb_h;", vk_h),
+        ("void *fb_cache; void *fb_view; void *fb_rp; uint32_t fb_w, fb_h; void *fb_retired[8]; uint32_t fb_retired_n;", vk_h),
         ("uint32_t st_valid;", vk_h),
         ("uint32_t vtx_valid, vtx_dyn_mask;", vk_h),
-        ("if (o->fb_cache) { pvkDestroyFramebuffer(g_dev, (VkFramebuffer)o->fb_cache, NULL); o->fb_cache = NULL; }", vk_c),
-        ("i->fb_cache = NULL; i->fb_view = NULL; i->fb_rp = NULL; i->fb_w = 0; i->fb_h = 0;", vk_c),
+        ("if (o->fb_cache) { pvkDestroyFramebuffer(g_dev, (VkFramebuffer)o->fb_cache, NULL); o->fb_cache = NULL; } for (uint32_t fi = 0; fi < o->fb_retired_n; fi++) pvkDestroyFramebuffer(g_dev, (VkFramebuffer)o->fb_retired[fi], NULL); o->fb_retired_n = 0;", vk_c),
+        ("i->fb_cache = NULL; i->fb_view = NULL; i->fb_rp = NULL; i->fb_w = 0; i->fb_h = 0; i->fb_retired_n = 0;", vk_c),
+        ("if (im0->fb_cache) im0->fb_retired[im0->fb_retired_n++] = im0->fb_cache;", vk_c),
         ("nvmtl_vk_statededup_on()", vk_c),
         ("c->st_valid &= ~(1u << 0); /* patch draw overrides topology */", vk_c),
         ("c->has_sc = 0;   // <barrierregion> pass starts without explicit user scissor", vk_c),
@@ -682,7 +683,7 @@ def test_0012(plug: Path) -> str:
     ):
         assert needle in txt, f"Missing 0012 invariant: {needle}"
     assert "objc_getAssociatedObject(fn, NVMTL_SSAMP_KEY)" not in emb_m
-    assert vk_c.count("if (i->fb_cache) { pvkDestroyFramebuffer(g_dev, (VkFramebuffer)i->fb_cache, NULL); i->fb_cache = NULL; }") == 2
+    assert vk_c.count("if (i->fb_cache) { pvkDestroyFramebuffer(g_dev, (VkFramebuffer)i->fb_cache, NULL); i->fb_cache = NULL; } for (uint32_t fi = 0; fi < i->fb_retired_n; fi++) pvkDestroyFramebuffer(g_dev, (VkFramebuffer)i->fb_retired[fi], NULL); i->fb_retired_n = 0;") == 2
     m_rs = re.search(r"// <resset0012>\n(.*?)// </resset0012>", obj_m, re.S)
     assert m_rs
     src = f"""
@@ -732,6 +733,57 @@ int main(void) {{
         for (int i = 0; i < 10; i++) [rs addObject:objs[i]];
         NVMTLResSet *t2 = [rs nvmtlTakeAll]; assert(rs.count == 0 && t2.count == 10 && atomic_load(&gResRefBalance) == 10);
         [t2 removeAllObjects]; assert(t2.count == 0 && atomic_load(&gResRefBalance) == 0);
+
+        // Interleaved VkFramebuffer cache retirement lifetime check (Issue #11)
+        typedef struct {{ void *fb_cache; void *fb_view; void *fb_rp; uint32_t fb_w, fb_h; void *fb_retired[8]; uint32_t fb_retired_n; }} fb_img_t;
+        typedef struct {{ void *fbs[16]; unsigned nfb; void *used_fb; }} fb_cb_t;
+        uint8_t destroyed[32] = {{0}};
+        uint8_t *destroyed_p = destroyed;
+        __block unsigned next_fb_id = 1;
+        __block fb_img_t im = {{0}};
+        void *view0 = (void *)0x1001;
+        void (^acquire_fb)(fb_cb_t *, void *) = ^(fb_cb_t *cb, void *rp) {{
+            if (im.fb_cache && im.fb_view == view0 && im.fb_rp == rp && im.fb_w == 64 && im.fb_h == 64) {{
+                cb->used_fb = im.fb_cache; return;
+            }}
+            void *fb = (void *)(uintptr_t)(next_fb_id++);
+            cb->used_fb = fb;
+            void *retire_fb = fb;
+            if (!im.fb_cache || im.fb_retired_n < 8u) {{
+                if (im.fb_cache) im.fb_retired[im.fb_retired_n++] = im.fb_cache;
+                im.fb_cache = fb; im.fb_view = view0; im.fb_rp = rp; im.fb_w = 64; im.fb_h = 64;
+                retire_fb = NULL;
+            }}
+            if (retire_fb) cb->fbs[cb->nfb++] = retire_fb;
+        }};
+        void (^retire_cb)(fb_cb_t *) = ^(fb_cb_t *cb) {{
+            for (unsigned i = 0; i < cb->nfb; i++) {{
+                uintptr_t id = (uintptr_t)cb->fbs[i];
+                assert(id > 0 && id < 32 && destroyed_p[id] == 0);
+                destroyed_p[id] = 1;
+            }}
+            cb->nfb = 0;
+        }};
+        fb_cb_t cbA = {{0}}, cbB = {{0}};
+        acquire_fb(&cbA, (void *)0x2001); /* creates fb#1 cached */
+        acquire_fb(&cbB, (void *)0x2002); /* replaces cache with fb#2, keeps fb#1 in im.fb_retired */
+        retire_cb(&cbB);                  /* cbB retires BEFORE cbA: fb#1 MUST remain alive! */
+        assert(destroyed[(uintptr_t)cbA.used_fb] == 0);
+        retire_cb(&cbA);
+        /* Saturate 8 retired slots, then verify overflow falls back to per-CB retirement */
+        for (unsigned k = 3; k <= 12; k++) {{
+            fb_cb_t cb = {{0}};
+            acquire_fb(&cb, (void *)(uintptr_t)(0x2000 + k));
+            retire_cb(&cb);
+        }}
+        assert(im.fb_retired_n == 8u);
+        assert(destroyed[10] == 1 && destroyed[11] == 1 && destroyed[12] == 1);
+        assert(destroyed[(uintptr_t)im.fb_cache] == 0);
+        /* Image teardown destroys active + all 8 retired FBs exactly once */
+        if (im.fb_cache) {{ uintptr_t id = (uintptr_t)im.fb_cache; assert(!destroyed[id]); destroyed[id] = 1; im.fb_cache = NULL; }}
+        for (uint32_t fi = 0; fi < im.fb_retired_n; fi++) {{ uintptr_t id = (uintptr_t)im.fb_retired[fi]; assert(!destroyed[id]); destroyed[id] = 1; }}
+        im.fb_retired_n = 0;
+        for (unsigned id = 1; id < next_fb_id; id++) assert(destroyed[id] == 1);
     }}
     assert(atomic_load(&gResRefBalance) == 0);
     puts("PASS: 0012 NVMTLResSet O(1) backward-shift hash + VkFramebuffer cache"); return 0;
@@ -1383,6 +1435,9 @@ def test_0017(plug: Path) -> str:
         "/private/tmp/xemtl-no-fcwarm",
         "NVMTL_FCWARM_OFF",
         "XEMTL_FCWARM_OFF",
+        "NVMTL_FCWARM_MAX_INFLIGHT",
+        "dispatch_group_enter(g);",
+        "dispatch_group_leave(g);",
         ".fcwarm.v1",
         "if (fcCacheOn) nvmtl_fcwarm_kick(ll, airDigest, path);",
         "if (fcCacheOn && path && !hit && nvmtl_fcwarm_join(path))",
@@ -1583,7 +1638,29 @@ int main(int argc, char **argv) {{
         nvmtl_fcwarm_kick(@(airSrc), ad, nil);
         assert(atomic_load(&gTotalXlate) == 3);
 
-        /* 6. Zero leftover .tmp.* files in cache dir */
+        /* 6. Bounded join timeout (#2) and global in-flight cap (#4) + enter-before-publish (#3) */
+        assert(NVMTL_FCWARM_JOIN_SEC <= 5);
+        assert(NVMTL_FCWARM_MAX_INFLIGHT <= 16u);
+        NVMTLAirDigest *ad2 = [[NVMTLAirDigest alloc] init];
+        CC_SHA256_Init(&ad2->_ctx);
+        const char *airSrc2 = "target triple = \\"air64-apple-macosx15.0.0\\" ; flood";
+        CC_SHA256_Update(&ad2->_ctx, airSrc2, (CC_LONG)strlen(airSrc2));
+        NSMutableArray<NSString *> *floodPaths = [NSMutableArray array];
+        for (uint8_t s = 0; s < 24; s++) {{
+            NSData *fk = make_fc_key(@"fragment", 2, (uint8_t)(100 + s));
+            nvmtl_fcwarm_record(ad2, fk);
+            [floodPaths addObject:nvmtl_spvcache_path_air(ad2, fk, @"fc1")];
+        }}
+        int beforeFlood = atomic_load(&gTotalXlate);
+        nvmtl_fcwarm_kick(@(airSrc2), ad2, nil);
+        /* Immediate join on first queued path must wait for real completion (enter-before-publish) */
+        assert(nvmtl_fcwarm_join(floodPaths[0]) == YES);
+        assert(nvmtl_is_spirv([nvmtl_memo() objectForKey:floodPaths[0]]));
+        for (NSString *fp in floodPaths) {{ (void)nvmtl_fcwarm_join(fp); }}
+        int floodDone = atomic_load(&gTotalXlate) - beforeFlood;
+        assert(floodDone >= 1 && floodDone <= (int)NVMTL_FCWARM_MAX_INFLIGHT);
+
+        /* 7. Zero leftover .tmp.* files in cache dir */
         NSArray<NSString *> *entries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:gTestDir error:NULL];
         for (NSString *e in entries) {{
             assert(![e containsString:@".tmp."]);

@@ -60,7 +60,7 @@ init_case() {
   DESK="$scratch/$1"; ALLOW="$DESK/allow"; PLIST="$DESK/daemon.plist"
   mkdir -p "$DESK"; printf '!WindowServer\n' > "$ALLOW"
   tick=0 fb_mode=intel console_owner=root lw_user=root legacy_nvram='' pid_mode=steady
-  boot_args='' ggtt_val='' xeflip=0 sw_ok=1 h4_val=6 h4_delay=0 gt_min_val=1200 act_ok=1
+  boot_args='' ggtt_val='' xeflip=0 sw_ok=1 h4_val=6 h4_delay=1 gt_min_val=1200 act_ok=1
 }
 
 PIDS=()
@@ -84,7 +84,7 @@ PIDS=()
 ( init_case gpufb-wait; boot_args="xegfxaccel_gpufb=1"; fb_mode=intel-nodisplay; xeflip=1; cmd_autostart; contains "$DESK/autostart.log" 'Preflight timed out waiting for XeGfxIntelFramebuffer display0'; [ ! -e "$DESK/runs" ] && [ "$(read_pending)" = "0" ] || fail gpufb-wait ) & PIDS+=($!)
 ( init_case xeflip-noslots; ggtt_val='0 slot(s) 00000000 00000000 00000000 00000000; no free range'; ! arm_xeflip "$DESK/xf.log" || fail noslots; [ "$xeflip" = "0" ] && contains "$DESK/xf.log" 'reverted to 0' || fail noslots-rev ) & PIDS+=($!)
 ( init_case copy-mode-ok; ggtt_val='0 slot(s) 00000000 00000000 00000000 00000000; no free range'; cmd_autostart; contains "$DESK/autostart.log" 'Confirmed OK'; [ "$(read_pending)" = "0" ] && contains "$ALLOW" '!WindowServer' && [ "$xeflip" = "0" ] || fail copy-mode ) & PIDS+=($!)
-( init_case no-gtmin; sysctl() { if [ "$1" = '-w' ]; then [ "$2" = "debug.nvaccel_xeflip=1" ] && xeflip=1; return 0; fi; case "$2" in kern.safeboot|debug.nvaccel_surface_gpu_on) echo 0 ;; kern.bootargs) echo '' ;; debug.nvaccel_xeflip) echo "$xeflip" ;; debug.nvaccelfb|debug.xegfx_agdc|debug.nvaccel_iop) echo 1 ;; debug.nvaccel_iop_ok_h4) echo 10 ;; *) return 1 ;; esac; }; xeflip=1; cmd_autostart; contains "$DESK/autostart.log" 'Confirmed OK'; [ "$(read_pending)" = "0" ] && contains "$ALLOW" '!WindowServer' || fail no-gtmin ) & PIDS+=($!)
+( init_case no-gtmin; sysctl() { if [ "$1" = '-w' ]; then [ "$2" = "debug.nvaccel_xeflip=1" ] && xeflip=1; return 0; fi; case "$2" in kern.safeboot|debug.nvaccel_surface_gpu_on) echo 0 ;; kern.bootargs) echo '' ;; debug.nvaccel_xeflip) echo "$xeflip" ;; debug.nvaccelfb|debug.xegfx_agdc|debug.nvaccel_iop) echo 1 ;; debug.nvaccel_iop_ok_h4) [ "$tick" -ge 1 ] && echo 10 || echo 0 ;; *) return 1 ;; esac; }; xeflip=1; cmd_autostart; contains "$DESK/autostart.log" 'Confirmed OK'; [ "$(read_pending)" = "0" ] && contains "$ALLOW" '!WindowServer' || fail no-gtmin ) & PIDS+=($!)
 ( init_case atomic-daemon; printf 'old\n' > "$DESK/activate-gpu-desktop.sh"; printf 'stale\n' > "$DESK/autostart-stderr.log"; old_ino="$(command stat -f %i "$DESK/activate-gpu-desktop.sh")"; cmd_daemon on >/dev/null; new_ino="$(command stat -f %i "$DESK/activate-gpu-desktop.sh")"; [ "$old_ino" != "$new_ino" ] && [ ! -s "$DESK/autostart-stderr.log" ] || fail atomic-daemon ) & PIDS+=($!)
 # 19. Leading-zero xegfx_gt_min=0800 parses as decimal 800 (no false 90s disarm)
 ( init_case leading-zero-gtmin; boot_args="xegfx_gt_min=0800"; gt_min_val=800; xeflip=1; cmd_autostart; contains "$DESK/autostart.log" 'Confirmed OK'; [ "$(read_pending)" = "0" ] || fail leading-zero ) & PIDS+=($!)
@@ -151,6 +151,9 @@ run_real_activate() {
 ( run_real_activate real-14 12 1 "xegfxagdc_fbcapex=1 xegfxaccel_gpufb=1 xegfx_gt_min=1200" 1200 1
   DESK="$scratch/real-14"
   ! grep -Fq 'launchctl kickstart' "$DESK/events" 2>/dev/null && ! grep -Fq 'sysctl debug.nvaccelfb=3' "$DESK/events" 2>/dev/null || fail already-presenting
+  contains "$DESK/autostart.log" 'Static desktop unchanged (no fresh redraw observed'
+  ! grep -Fq 'Confirmed OK' "$DESK/autostart.log" || fail real-14-false-confirm
+  [ "$(read_pending)" = "0" ] && contains "$DESK/allow" '!WindowServer' || fail real-14-static-healthy
 ) & PIDS+=($!)
 ( run_real_activate real-15b 0 1 "xegfxagdc_fbcapex=1 xegfxaccel_gpufb=1 xegfx_gt_min=1200" 1200 1
   grep -Fq 'sysctl debug.nvaccelfb=3' "$scratch/real-15b/events" || fail scanout-reopen
@@ -253,7 +256,35 @@ run_real_activate() {
   [ "$tick" -lt 40 ] || fail "guard-early-exit ran $tick ticks (expected <40)"
 ) & PIDS+=($!)
 
+# 25. Stale positive iop_ok_h4 (fixed at 6, zero delta) must NOT confirm OK and must disarm (Issue #9)
+( init_case stale-h4; GUARD_TICKS=20; GUARD_TIMEOUT_IDLE=12; GUARD_TIMEOUT_MAX=22; h4_delay=0; h4_val=6; xeflip=1
+  ! cmd_autostart || fail stale-h4-should-disarm
+  ! grep -Fq 'Confirmed OK' "$DESK/autostart.log" || fail stale-h4-false-confirm
+  contains "$DESK/autostart.log" 'stale iop_ok_h4=6'
+  [ "$(read_pending)" = "1" ] && contains "$ALLOW" '-WindowServer' || fail stale-h4-not-disarmed
+) & PIDS+=($!)
+
+# 26. WindowServer PID change resets baseline so stale post-restart counter cannot confirm OK (Issue #9)
+( init_case pid-change-stale; GUARD_TICKS=20; GUARD_TIMEOUT_IDLE=12; GUARD_TIMEOUT_MAX=22; xeflip=1
+  pgrep() { [ "$tick" -ge 3 ] && echo 201 || echo 100; }
+  sysctl() {
+    if [ "$1" = '-w' ]; then return 0; fi
+    case "$2" in
+      kern.safeboot|debug.nvaccel_surface_gpu_on) echo 0 ;;
+      kern.bootargs) echo '' ;;
+      debug.nvaccel_xeflip) echo 1 ;;
+      debug.nvaccelfb|debug.xegfx_agdc|debug.nvaccel_iop) echo 1 ;;
+      debug.xegfx_gt_min) echo 1200 ;;
+      debug.nvaccel_iop_ok_h4) [ "$tick" -ge 1 ] && echo 8 || echo 0 ;;
+      *) return 1 ;;
+    esac
+  }
+  ! cmd_autostart || fail pid-change-should-disarm
+  ! grep -Fq 'Confirmed OK' "$DESK/autostart.log" || fail pid-change-false-confirm
+  [ "$(read_pending)" = "1" ] && contains "$ALLOW" '-WindowServer' || fail pid-change-not-disarmed
+) & PIDS+=($!)
+
 rc=0
 for pid in "${PIDS[@]}"; do wait "$pid" || rc=1; done
 [ "$rc" -eq 0 ] || exit 1
-echo "PASS: activate-gpu-desktop.sh core fuse, FB guard & P3 zero-flicker tests (24 scenarios)"
+echo "PASS: activate-gpu-desktop.sh core fuse, FB guard & P3 zero-flicker tests (26 scenarios)"

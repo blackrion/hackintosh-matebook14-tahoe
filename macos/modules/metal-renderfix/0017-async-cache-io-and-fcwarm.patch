@@ -79,7 +79,7 @@ XEMTL_FCWARM_OFF=1, NVMTL_CACHE_SYNC_IO=1, XEMTL_CACHE_SYNC_IO=1.
          // </wtl>
      }
      return nvmtl_air_text_made(ll);   // <wtl>
-@@ -1419,6 +1444,196 @@
+@@ -1419,6 +1444,204 @@
      return d;
  }
  
@@ -87,7 +87,8 @@ XEMTL_FCWARM_OFF=1, NVMTL_CACHE_SYNC_IO=1, XEMTL_CACHE_SYNC_IO=1.
 +#define NVMTL_FCWARM_RECORD_MS    100u
 +#define NVMTL_FCWARM_MAX_RECORDS  1024u
 +#define NVMTL_FCWARM_MAX_PER_KICK 32u
-+#define NVMTL_FCWARM_JOIN_SEC     60
++#define NVMTL_FCWARM_MAX_INFLIGHT 16u
++#define NVMTL_FCWARM_JOIN_SEC     2
 +static int nvmtl_fcwarm_on(void) {
 +    static _Atomic int on = -1;
 +    int v = atomic_load_explicit(&on, memory_order_acquire);
@@ -220,13 +221,19 @@ XEMTL_FCWARM_OFF=1, NVMTL_CACHE_SYNC_IO=1, XEMTL_CACHE_SYNC_IO=1.
 +        NSString *stage = nil; NSMutableData *packed = nil; size_t n = 0;
 +        if (!nvmtl_fcwarm_unpack(key, &stage, &packed, &n)) continue;
 +        dispatch_group_t g = dispatch_group_create();
++        dispatch_group_enter(g);
 +        os_unfair_lock_lock(&gFcWarmLock);
 +        const BOOL taken = gFcWarmInFlight[path] != nil;
-+        if (!taken) gFcWarmInFlight[path] = g;
++        const BOOL full = gFcWarmInFlight.count >= NVMTL_FCWARM_MAX_INFLIGHT;
++        if (!taken && !full) gFcWarmInFlight[path] = g;
 +        os_unfair_lock_unlock(&gFcWarmLock);
-+        if (taken) continue;
++        if (taken || full) {
++            dispatch_group_leave(g);
++            if (full) break;
++            continue;
++        }
 +        queued++;
-+        dispatch_group_async(g, nvmtl_fcwarm_queue(), ^{
++        dispatch_async(nvmtl_fcwarm_queue(), ^{
 +            @autoreleasepool {
 +                dispatch_semaphore_wait(nvmtl_fcwarm_slots(), DISPATCH_TIME_FOREVER);
 +                NSData *spv = nil;
@@ -257,6 +264,7 @@ XEMTL_FCWARM_OFF=1, NVMTL_CACHE_SYNC_IO=1, XEMTL_CACHE_SYNC_IO=1.
 +                os_unfair_lock_lock(&gFcWarmLock);
 +                [gFcWarmInFlight removeObjectForKey:path];
 +                os_unfair_lock_unlock(&gFcWarmLock);
++                dispatch_group_leave(g);
 +            }
 +        });
 +    }
@@ -276,7 +284,7 @@ XEMTL_FCWARM_OFF=1, NVMTL_CACHE_SYNC_IO=1, XEMTL_CACHE_SYNC_IO=1.
  NSData *nvmtl_translate_with_fc_cached(NSString *ll, NSString *stage, NSString *name, NSDictionary *constants,
                                         const uint32_t *idx, const uint32_t *sizes,
                                         const uint8_t *const *payloads, size_t n, NSString **err)
-@@ -1434,9 +1649,13 @@
+@@ -1434,9 +1657,13 @@
      NSString *memoKey = path ?: nvmtl_spvcache_memo_key_air(airDigest, json, @"fc1");
      uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
      const BOOL fcCacheOn = !getenv("NVMTL_FCCACHE_OFF");
@@ -290,7 +298,7 @@ XEMTL_FCWARM_OFF=1, NVMTL_CACHE_SYNC_IO=1, XEMTL_CACHE_SYNC_IO=1.
      // </wtl>
      uint32_t magic = 0;
      if (hit.length >= 20 && hit.length % 4 == 0) {
-@@ -1453,16 +1672,25 @@
+@@ -1453,16 +1680,25 @@
      }
      gFcMiss++;
      NSData *result = nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
@@ -318,7 +326,7 @@ XEMTL_FCWARM_OFF=1, NVMTL_CACHE_SYNC_IO=1, XEMTL_CACHE_SYNC_IO=1.
                gFcHit, gFcMiss, gFcStored);
      }
      nvmtl_fc_note_lookup();   // <wtl>
-@@ -1540,7 +1768,7 @@
+@@ -1540,7 +1776,7 @@
      // <wtl>
      if (path && [obj isKindOfClass:[NSDictionary class]] && [(NSDictionary *)obj count]) {
          NSData *stored = [d copy]; NSString *file = [path copy];
@@ -327,7 +335,7 @@ XEMTL_FCWARM_OFF=1, NVMTL_CACHE_SYNC_IO=1, XEMTL_CACHE_SYNC_IO=1.
      }
      // </wtl>
      if (useCache && [obj isKindOfClass:[NSDictionary class]] && [(NSDictionary *)obj count]) [nvmtl_memo() setObject:d forKey:memoKey cost:d.length];   // <wtl>
-@@ -1584,7 +1812,7 @@
+@@ -1584,7 +1820,7 @@
      // <wtl>
      if (result && path) {
          NSData *stored = [result copy]; NSString *file = [path copy];
@@ -336,7 +344,7 @@ XEMTL_FCWARM_OFF=1, NVMTL_CACHE_SYNC_IO=1, XEMTL_CACHE_SYNC_IO=1.
      }
      // </wtl>
      if (!(mn & (mn - 1))) nvlog("link cache: miss %lu B %.2f ms [%lu hit, %lu miss, %lu stored]", (unsigned long)result.length,
-@@ -2012,10 +2240,10 @@
+@@ -2012,10 +2248,10 @@
      NSData *mem=[nvmtl_memo() objectForKey:memoKey];
      if(mem){nvmtl_cache_touch(path);return mem;}
      NSData *hit=path?[NSData dataWithContentsOfFile:path]:nil;uint32_t magic=0;
@@ -349,7 +357,7 @@ XEMTL_FCWARM_OFF=1, NVMTL_CACHE_SYNC_IO=1, XEMTL_CACHE_SYNC_IO=1.
      // </wtl>
      return result;
  }
-@@ -2038,14 +2266,14 @@
+@@ -2038,14 +2274,14 @@
          NSData *mem=[nvmtl_memo() objectForKey:memoKey];
          if(mem){nvmtl_cache_touch(path);return mem;}
          NSData *hit=path?[NSData dataWithContentsOfFile:path]:nil;

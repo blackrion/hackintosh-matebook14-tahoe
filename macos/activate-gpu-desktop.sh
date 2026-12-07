@@ -195,13 +195,18 @@ PEOF
 }
 
 cmd_guard() {
-  local g="$1" autostart="${2:-0}" last starts=0 armed=0 confirmed=0 stable=0 post_ticks=0 i now h4 kv want_flip=1 want_gt
+  local g="$1" autostart="${2:-0}" base_h4="${3:-}" require_fresh="${4:-1}"
+  local last starts=0 armed=0 confirmed=0 stable=0 static_stable=0 post_ticks=0 i now h4 delta kv want_flip=1 want_gt
   case "$autostart" in 0|1) ;; *) echo "ERROR: guard autostart must be 0 or 1 (got $autostart)" >&2; return 2 ;; esac
   export PATH=/usr/bin:/bin:/usr/sbin:/sbin
   has_boot_arg -xegfxnoflip && want_flip=0
   want_gt="$(desired_gt_min)"
   last="$(ws_pid)"
-  echo "$(date +%T) guard started (WindowServer pid ${last:-none}, autostart=$autostart)" >> "$g"
+  if [ -z "$base_h4" ]; then
+    base_h4="$(sysctl -n debug.nvaccel_iop_ok_h4 2>/dev/null || echo 0)"
+  fi
+  base_h4="${base_h4:-0}"
+  echo "$(date +%T) guard started (WindowServer pid ${last:-none}, autostart=$autostart, base_h4=$base_h4, require_fresh=$require_fresh)" >> "$g"
   trap 'echo "$(date +%T) guard exiting on signal (restarts=$starts, armed=$armed, confirmed=$confirmed)" >> "$g"; exit 0' TERM INT
   for ((i = 1; i <= ${GUARD_TICKS:-600}; i++)); do
     if [ "$confirmed" -eq 1 ] && [ "$autostart" -eq 1 ]; then
@@ -210,9 +215,14 @@ cmd_guard() {
       sleep 1
     fi
     now="$(ws_pid)"
+    h4="$(sysctl -n debug.nvaccel_iop_ok_h4 2>/dev/null || echo 0)"
+    h4="${h4:-0}"
     if [ -n "$now" ] && [ "$now" != "$last" ]; then
-      if [ -n "$last" ]; then starts=$((starts + 1)); echo "$(date +%T) WindowServer restart #$starts (pid $now)" >> "$g"; fi
-      last="$now"; stable=0
+      if [ -n "$last" ]; then
+        starts=$((starts + 1))
+        echo "$(date +%T) WindowServer restart #$starts (pid $now, resetting base_h4=$h4)" >> "$g"
+      fi
+      last="$now"; base_h4="$h4"; require_fresh=1; armed=0; stable=0; static_stable=0
     fi
     if [ "$starts" -gt 2 ]; then
       echo "$(date +%T) CRASH LOOP detected" >> "$g"
@@ -227,41 +237,56 @@ cmd_guard() {
       continue
     fi
 
-    h4="$(sysctl -n debug.nvaccel_iop_ok_h4 2>/dev/null || echo 0)"
-    if [ "$armed" -eq 0 ] && [ "${h4:-0}" -gt 0 ]; then
+    delta=$((h4 - base_h4))
+    if [ "$armed" -eq 0 ] && [ "$h4" -gt 0 ] && { [ "$delta" -gt 0 ] || [ "$require_fresh" -eq 0 ]; }; then
       if [ "$want_flip" -eq 0 ] || [ "$(sysctl -n debug.nvaccel_xeflip 2>/dev/null || echo 0)" = "1" ]; then
-        echo "$(date +%T) verified pre-armed xeflip=$(sysctl -n debug.nvaccel_xeflip 2>/dev/null || echo 0) gt_min=$(sysctl -n debug.xegfx_gt_min 2>/dev/null || echo '?') (iop_ok_h4=$h4)" >> "$g"
+        echo "$(date +%T) verified pre-armed xeflip=$(sysctl -n debug.nvaccel_xeflip 2>/dev/null || echo 0) gt_min=$(sysctl -n debug.xegfx_gt_min 2>/dev/null || echo '?') (iop_ok_h4=$h4, delta=$delta)" >> "$g"
       else
         if ! arm_xeflip "$g"; then
-          want_flip=0; echo "$(date +%T) xeflip unavailable; confirming in copy mode (iop_ok_h4=$h4)" >> "$g"
+          want_flip=0; echo "$(date +%T) xeflip unavailable; confirming in copy mode (iop_ok_h4=$h4, delta=$delta)" >> "$g"
         fi
         for kv in debug.nvaccel_surface_gpu_on=0 ${want_gt:+"debug.xegfx_gt_min=$want_gt"}; do
           sysctl -n "${kv%=*}" >/dev/null 2>&1 || continue
           [ "$(sysctl -n "${kv%=*}" 2>/dev/null || echo '')" = "${kv#*=}" ] || \
             sysctl -w "$kv" >> "$g" 2>&1 || echo "$(date +%T) WARNING: sysctl -w $kv failed" >> "$g"
         done
-        [ "$want_flip" -eq 1 ] && echo "$(date +%T) armed fallback xeflip + switches without Dock/Wallpaper respawn (iop_ok_h4=$h4)" >> "$g"
+        [ "$want_flip" -eq 1 ] && echo "$(date +%T) armed fallback xeflip + switches without Dock/Wallpaper respawn (iop_ok_h4=$h4, delta=$delta)" >> "$g"
       fi
-      armed=1; stable=0
+      armed=1; stable=0; static_stable=0
       [ "$autostart" -eq 0 ] && { confirmed=1; continue; }
     fi
 
     if [ "$autostart" -eq 1 ]; then
-      if [ "$armed" -eq 1 ] && [ -n "$now" ] && [ "${h4:-0}" -gt 0 ] && gpu_switches_ok "$want_flip"; then
+      if [ "$armed" -eq 1 ] && [ -n "$now" ] && [ "$h4" -gt 0 ] && [ "$delta" -gt 0 ] && gpu_switches_ok "$want_flip"; then
         stable=$((stable + 1))
         if [ "$stable" -ge 10 ]; then
           if [ ! -e "$DESK/autostart-off" ]; then
             write_pending 0; nvram xegfx-auto-pending=0 2>/dev/null || true
-            alog "Confirmed OK (pid=$now, stable=${stable}s, iop_ok_h4=$h4, xeflip=$(sysctl -n debug.nvaccel_xeflip 2>/dev/null || echo '?'), surface_gpu_on=0, gt_min=$(sysctl -n debug.xegfx_gt_min 2>/dev/null || echo '?'))"
+            alog "Confirmed OK (pid=$now, stable=${stable}s, iop_ok_h4=$h4, delta=$delta, xeflip=$(sysctl -n debug.nvaccel_xeflip 2>/dev/null || echo '?'), surface_gpu_on=0, gt_min=$(sysctl -n debug.xegfx_gt_min 2>/dev/null || echo '?'))"
+          fi
+          confirmed=1
+        fi
+      elif [ "$require_fresh" -eq 0 ] && [ "$armed" -eq 1 ] && [ -n "$now" ] && [ "$h4" -gt 0 ] && gpu_switches_ok "$want_flip"; then
+        stable=0
+        static_stable=$((static_stable + 1))
+        if [ "$static_stable" -ge 10 ]; then
+          if [ ! -e "$DESK/autostart-off" ]; then
+            write_pending 0; nvram xegfx-auto-pending=0 2>/dev/null || true
+            alog "Static desktop unchanged (no fresh redraw observed; pid=$now, stable=${static_stable}s, iop_ok_h4=$h4, base_h4=$base_h4, xeflip=$(sysctl -n debug.nvaccel_xeflip 2>/dev/null || echo '?'))"
           fi
           confirmed=1
         fi
       else
-        stable=0
+        stable=0; static_stable=0
       fi
-      if [ "$confirmed" -eq 0 ] && { { [ "$i" -eq "${GUARD_TIMEOUT_IDLE:-90}" ] && [ "$stable" -eq 0 ]; } || [ "$i" -eq "${GUARD_TIMEOUT_MAX:-100}" ]; }; then
+      if [ "$confirmed" -eq 0 ] && { { [ "$i" -eq "${GUARD_TIMEOUT_IDLE:-90}" ] && [ "$stable" -eq 0 ] && [ "$static_stable" -eq 0 ]; } || [ "$i" -eq "${GUARD_TIMEOUT_MAX:-100}" ]; }; then
         trap - TERM INT
-        disarm_desktop 1 "GPU desktop did not confirm within ${i}s (armed=$armed, iop_ok_h4=${h4:-0})"; return 1
+        if [ "$h4" -gt 0 ] && [ "$delta" -le 0 ]; then
+          disarm_desktop 1 "GPU desktop did not confirm fresh presentment within ${i}s (stale iop_ok_h4=$h4, base_h4=$base_h4, delta=$delta)"
+        else
+          disarm_desktop 1 "GPU desktop did not confirm within ${i}s (armed=$armed, iop_ok_h4=$h4, delta=$delta)"
+        fi
+        return 1
       fi
     fi
   done
@@ -330,7 +355,9 @@ do_activate() {
   elif [ ! -f "$ALLOW" ]; then die "Missing $SCRIPT_DIR/nvmtl-allow.txt and $ALLOW"; fi
 
   h4_now="$(sysctl -n debug.nvaccel_iop_ok_h4 2>/dev/null || echo 0)"
+  local ws_restarted=1 h4_base="$h4_now"
   if [ "$autostart" -eq 1 ] && [ "${h4_now:-0}" -gt 0 ]; then
+    ws_restarted=0
     echo "WindowServer already presenting on Intel Metal (iop_ok_h4=$h4_now); skipping WindowServer restart."
     arm_xeflip || echo "WARNING: xeflip unavailable; continuing in copy mode"
   else
@@ -377,7 +404,7 @@ do_activate() {
     fi
   fi
   if [ "$autostart" -eq 1 ]; then
-    cmd_guard "$R/guard.log" 1
+    cmd_guard "$R/guard.log" 1 "$h4_base" "$ws_restarted"
   fi
 }
 

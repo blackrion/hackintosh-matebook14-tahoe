@@ -48,6 +48,7 @@ jobs:
           path: |
             ci_wifi_repo/dist/VoodooI2C-FLMH-Tahoe.zip
             ci_wifi_repo/dist/VOODOOI2C-REPORT.json
+            ci_wifi_repo/dist/VOODOOGPIO-MTL-REPORT.json
           if-no-files-found: error
 
   build-tahoe-xegfx-xenext:

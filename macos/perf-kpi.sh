@@ -9,6 +9,112 @@
 # Reports land in ~/Library/Logs/flmh-kpi/<timestamp>-<label>.txt (raw powermetrics kept next to it).
 set -uo pipefail
 export LC_ALL=C
+# Support offline parse-only testing: bash macos/perf-kpi.sh --parse <raw> <secs> <label> <m0> <m1> <f0> <f1> <kl> <kw> <ws> <kt> <gtmin> <xeflip> <flipus> <src> [meta]
+if [ "${1:-}" = "--parse" ]; then
+  shift
+  exec python3 - "$@" <<'PY'
+import math, re, sys
+(raw, secs, label, m0, m1, f0, f1, kl, kw, ws, kt, gtmin, xeflip, flipus, src) = sys.argv[1:16]
+meta = sys.argv[16] if len(sys.argv) > 16 else "n/a"
+secs = float(secs)
+t = open(raw, errors="replace").read()
+
+def num(pat, default="n/a"):
+    m = re.search(pat, t)
+    return m.group(1) if m else default
+
+pkg_w = num(r"package power \(CPUs\+GT\+SA\):\s*([\d.]+)W")
+pc = num(r"Package 0 C-state residency:\s*([\d.]+)%")
+gpu_act = num(r"GPU Active:\s*([\d.]+)%")
+cores_avg = num(r"Avg Num of Cores Active:\s*([\d.]+)")
+limits = re.findall(r"^(CPU LIMIT [A-Z_/0-9]+|GPU LIMIT [A-Z_/0-9]+)", t, re.M)
+
+cres = {int(k): float(v) for k, v in re.findall(r"Core (\d+) C-state residency:\s*([\d.]+)%", t)}
+freq = [float(x) for x in re.findall(r"CPU Average frequency as fraction of nominal: [\d.]+% \(([\d.]+) Mhz\)", t)]
+def avg(xs): return sum(xs) / len(xs) if xs else None
+def fmt_pair(a, b, a_fmt, b_fmt):
+    sa = a_fmt.format(a) if a is not None else "n/a"
+    sb = b_fmt.format(b) if b is not None else "n/a"
+    return f"{sa} / {sb}"
+
+e_cores = list(range(1, 9)); p_cores = [0] + list(range(9, max(cres) + 1 if cres else 12))
+e_idx = list(range(1, 9)); p_idx = [0] + list(range(9, 16))
+e_c6 = avg([cres[i] for i in e_cores if i in cres]); p_c6 = avg([cres[i] for i in p_cores if i in cres])
+e_mhz = avg([freq[i] for i in e_idx if i < len(freq)]); p_mhz = avg([freq[i] for i in p_idx if i < len(freq)])
+
+# Interrupts: distinguish absent/unparseable section or missing vector from an explicit 0.00 reading (Issue #8)
+def vec(name, cpu=None):
+    blocks = re.split(r"^CPU (\d+):", t, flags=re.M)
+    if len(blocks) < 3:
+        return None
+    found = False
+    tot = 0.0
+    pat = r"Vector 0x[0-9a-f]+\(" + re.escape(name) + r"\):\s*([\d.]+)"
+    for i in range(1, len(blocks) - 1, 2):
+        if cpu is not None and int(blocks[i]) != cpu:
+            continue
+        vals = re.findall(pat, blocks[i + 1])
+        if vals:
+            found = True
+            for v in vals:
+                tot += float(v)
+    return tot if found else None
+
+def vec_sum(name, cpus):
+    found = False
+    tot = 0.0
+    for c in cpus:
+        v = vec(name, c)
+        if v is not None:
+            found = True
+            tot += v
+    return tot if found else None
+
+def fmt_opt(v, spec="{:.0f}"):
+    return spec.format(v) if (v is not None and not math.isnan(v)) else "n/a"
+
+def delta_rate(a, b, spec="{:.1f}"):
+    try:
+        ia, ib = int(a), int(b)
+    except ValueError:
+        return "n/a"
+    if ib < ia:
+        return "n/a (reset)"
+    return spec.format((ib - ia) / secs)
+
+i2c = vec("I2C0"); ipi = vec("IPI"); tmr = vec("TMR"); ipi_e = vec_sum("IPI", e_idx)
+miss_str = delta_rate(m0, m1, "{:.1f}")
+fps_str = delta_rate(f0, f1, "{:.1f}")
+klm = int(kl) * 60.0 / secs if kl.isdigit() else None
+kwm = int(kw) * 60.0 / secs if kw.isdigit() else None
+
+rows = [
+    ("Package power (CPU+GT+SA)", f"{pkg_w} W" if pkg_w != "n/a" else "n/a", "idle desktop < 6 W"),
+    ("Package C-state residency", f"{pc} %" if pc != "n/a" else "n/a", "idle > 50 % (PC6+)"),
+    ("Perf limit reasons", ", ".join(limits) or "none", "none at idle"),
+    ("GPU active", f"{gpu_act} %" if gpu_act != "n/a" else "n/a", "static desktop < 15 %"),
+    ("Avg cores active", cores_avg, "idle < 2"),
+    ("E-core C6 / avg MHz", fmt_pair(e_c6, e_mhz, "{:.1f} %", "{:.0f}"), "C6 high, MHz low at idle"),
+    ("P-core C6 / avg MHz", fmt_pair(p_c6, p_mhz, "{:.1f} %", "{:.0f}"), "-"),
+    ("I2C0 trackpad IRQ/s", fmt_opt(i2c), "~0 with hands off"),
+    ("IPI/s total (E-cores)", f"{fmt_opt(ipi)} ({fmt_opt(ipi_e)})", "< 2000"),
+    ("Timer IRQ/s total", fmt_opt(tmr), "< 1500"),
+    ("WindowServer %CPU", ws, "idle < 10"),
+    ("kernel_task %CPU", kt, "idle < 5"),
+    ("xeflip flips/s (polled avg)", fps_str, "<= 120, ~0 when static"),
+    ("xeflip last flip latency", f"{flipus} us" if flipus != "n/a" else "n/a", "< 8333 (120 Hz)"),
+    ("xegfx_mem misses/s", miss_str, "0"),
+    ("Kernel log lines/min (WiFi)", f"{fmt_opt(klm)} ({fmt_opt(kwm)})", "< 100"),
+    ("gt_min / xeflip", f"{gtmin} / {xeflip}", "-"),
+    ("Build / component IDs", meta, "record for A/B"),
+]
+print(f"# FLMH KPI snapshot: label={label} window={secs:.0f}s power={src or 'n/a'}")
+w = max(len(r[0]) for r in rows)
+for k, v, tgt in rows:
+    print(f"{k:<{w}}  {v:<28}  target: {tgt}")
+PY
+fi
+
 [ "$(id -u)" -eq 0 ] || { echo "Run with sudo: sudo bash $0 [seconds] [label]" >&2; exit 2; }
 
 SECS="${1:-10}"
@@ -42,77 +148,15 @@ kwifi="$(/usr/bin/log show --start "$klog_start" --predicate 'process == "kernel
 ws_cpu="$(ps -Ao pcpu,comm | awk '/WindowServer$/{print $1; exit}')"
 kt_cpu="$(top -l 2 -s 1 -pid 0 -stats pid,cpu 2>/dev/null | tail -1 | awk '{print $2}')"   # ps cannot see pid 0
 
-python3 - "$RAW" "$SECS" "$LABEL" "${miss0:-n/a}" "${miss1:-n/a}" "$flips0" "$flips1" "$klines" "$kwifi" \
+# Collect read-only build/component identifiers so A/B snapshots remain comparable
+repo_sha="$(git -C "$(dirname "$0")/.." rev-parse --short HEAD 2>/dev/null || echo 'n/a')"
+nvmtl_bin="/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"
+nvmtl_sha="$([ -f "$nvmtl_bin" ] && shasum -a 256 "$nvmtl_bin" 2>/dev/null | cut -c1-12 || echo 'n/a')"
+comp_meta="repo=${repo_sha} nvmtl=${nvmtl_sha}"
+
+bash "$0" --parse "$RAW" "$SECS" "$LABEL" "${miss0:-n/a}" "${miss1:-n/a}" "$flips0" "$flips1" "$klines" "$kwifi" \
   "${ws_cpu:-n/a}" "${kt_cpu:-n/a}" "$(sc debug.xegfx_gt_min)" "$(sc debug.nvaccel_xeflip)" \
-  "$(sc debug.nvaccel_xeflip_flip_us)" "$(pmset -g batt | grep -o "'.*'" | head -1)" > "$REP" <<'PY'
-import re, sys
-(raw, secs, label, m0, m1, f0, f1, kl, kw, ws, kt, gtmin, xeflip, flipus, src) = sys.argv[1:16]
-secs = float(secs)
-t = open(raw, errors="replace").read()
-
-def num(pat, default="n/a"):
-    m = re.search(pat, t)
-    return m.group(1) if m else default
-
-pkg_w = num(r"package power \(CPUs\+GT\+SA\):\s*([\d.]+)W")
-pc = num(r"Package 0 C-state residency:\s*([\d.]+)%")
-gpu_act = num(r"GPU Active:\s*([\d.]+)%")
-cores_avg = num(r"Avg Num of Cores Active:\s*([\d.]+)")
-limits = re.findall(r"^(CPU LIMIT [A-Z_/0-9]+|GPU LIMIT [A-Z_/0-9]+)", t, re.M)
-
-# Per-core C6 (12 physical cores: Core 0 = P0 BSP, Core 1..8 = E-cores, Core 9..11 = P1..P3)
-# Per-thread freq (16 logical CPUs: CPU0 = P0 BSP, CPU1..8 = E-cores, CPU9..15 = P threads)
-cres = {int(k): float(v) for k, v in re.findall(r"Core (\d+) C-state residency:\s*([\d.]+)%", t)}
-freq = [float(x) for x in re.findall(r"CPU Average frequency as fraction of nominal: [\d.]+% \(([\d.]+) Mhz\)", t)]
-def avg(xs): return sum(xs) / len(xs) if xs else float("nan")
-e_cores = list(range(1, 9)); p_cores = [0] + list(range(9, max(cres) + 1 if cres else 12))
-e_idx = list(range(1, 9)); p_idx = [0] + list(range(9, 16))
-e_c6 = avg([cres[i] for i in e_cores if i in cres]); p_c6 = avg([cres[i] for i in p_cores if i in cres])
-e_mhz = avg([freq[i] for i in e_idx if i < len(freq)]); p_mhz = avg([freq[i] for i in p_idx if i < len(freq)])
-
-# Interrupts (per second, already normalised by powermetrics)
-def vec(name, cpu=None):
-    tot = 0.0
-    blocks = re.split(r"^CPU (\d+):", t, flags=re.M)
-    for i in range(1, len(blocks) - 1, 2):
-        if cpu is not None and int(blocks[i]) != cpu:
-            continue
-        for v in re.findall(r"Vector 0x[0-9a-f]+\(" + name + r"\):\s*([\d.]+)", blocks[i + 1]):
-            tot += float(v)
-    return tot
-i2c = vec("I2C0"); ipi = vec("IPI"); tmr = vec("TMR"); ipi_e = sum(vec("IPI", c) for c in e_idx)
-
-try: miss_rate = (int(m1) - int(m0)) / secs
-except ValueError: miss_rate = float("nan")
-try: fps = (int(f1) - int(f0)) / secs
-except ValueError: fps = float("nan")
-klm = int(kl) * 60.0 / secs if kl.isdigit() else float("nan")
-kwm = int(kw) * 60.0 / secs if kw.isdigit() else float("nan")
-
-rows = [
-    ("Package power (CPU+GT+SA)", f"{pkg_w} W", "idle desktop < 6 W"),
-    ("Package C-state residency", f"{pc} %", "idle > 50 % (PC6+)"),
-    ("Perf limit reasons", ", ".join(limits) or "none", "none at idle"),
-    ("GPU active", f"{gpu_act} %", "static desktop < 15 %"),
-    ("Avg cores active", cores_avg, "idle < 2"),
-    ("E-core C6 / avg MHz", f"{e_c6:.1f} % / {e_mhz:.0f}", "C6 high, MHz low at idle"),
-    ("P-core C6 / avg MHz", f"{p_c6:.1f} % / {p_mhz:.0f}", "-"),
-    ("I2C0 trackpad IRQ/s", f"{i2c:.0f}", "~0 with hands off"),
-    ("IPI/s total (E-cores)", f"{ipi:.0f} ({ipi_e:.0f})", "< 2000"),
-    ("Timer IRQ/s total", f"{tmr:.0f}", "< 1500"),
-    ("WindowServer %CPU", ws, "idle < 10"),
-    ("kernel_task %CPU", kt, "idle < 5"),
-    ("xeflip flips/s", f"{fps:.1f}", "<= 120, ~0 when static"),
-    ("xeflip last flip latency", f"{flipus} us", "< 8333 (120 Hz)"),
-    ("xegfx_mem misses/s", f"{miss_rate:.1f}", "0"),
-    ("Kernel log lines/min (WiFi)", f"{klm:.0f} ({kwm:.0f})", "< 100"),
-    ("gt_min / xeflip", f"{gtmin} / {xeflip}", "-"),
-]
-print(f"# FLMH KPI snapshot: label={label} window={secs:.0f}s power={src}")
-w = max(len(r[0]) for r in rows)
-for k, v, tgt in rows:
-    print(f"{k:<{w}}  {v:<28}  target: {tgt}")
-PY
+  "$(sc debug.nvaccel_xeflip_flip_us)" "$(pmset -g batt | grep -o "'.*'" | head -1)" "$comp_meta" > "$REP"
 
 cat "$REP"
 echo

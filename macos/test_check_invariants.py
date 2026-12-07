@@ -120,6 +120,41 @@ def main() -> int:
         c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] = " ".join(t for t in ba.split() if t != "-vi2c-force-polling")
         # Without acpi_dir (no GpioInt proof), missing -vi2c-force-polling must fail
         _expect_fail(ci.check_plist(_write_plist(tmp / "v2c-poll.plist", c))[0], "-vi2c-force-polling", "missing polling arg")
+        # With acpi_dir GpioInt but kext_dir=None, native IRQ must fail closed unless allow_missing_kext_dir=True (Issue #1)
+        p_nomtl = _write_plist(tmp / "v2c-nomtlgpio.plist", c)
+        _expect_fail(
+            ci.check_plist(p_nomtl, acpi_dir=acpi_dir, kext_dir=None)[0],
+            "-vi2c-force-polling",
+            "missing kext_dir without polling arg",
+        )
+        assert not ci.check_plist(p_nomtl, acpi_dir=acpi_dir, kext_dir=None, allow_missing_kext_dir=True)[0]
+        # With acpi_dir GpioInt + INTC1083 Info.plist but missing VoodooGPIO executable, must fail closed
+        noexec_kdir = tmp / "KextsNoGpioExec"
+        shutil.copytree(kdir, noexec_kdir)
+        (noexec_kdir / "VoodooI2C.kext/Contents/PlugIns/VoodooGPIO.kext/Contents/MacOS/VoodooGPIO").unlink()
+        _expect_fail(
+            ci.check_plist(p_nomtl, acpi_dir=acpi_dir, kext_dir=noexec_kdir)[0],
+            "-vi2c-force-polling",
+            "missing VoodooGPIO binary without polling arg",
+        )
+        # With corrupted GpioInt pin (0x0049 -> 0x0048) in SSDT-TPDX.aml, must fail closed
+        bad_pin_acpi = tmp / "ACPIBadPin"
+        shutil.copytree(acpi_dir, bad_pin_acpi)
+        tpdx_raw = bytearray((bad_pin_acpi / "SSDT-TPDX.aml").read_bytes())
+        pin_pos = tpdx_raw.find(b"\x49\x00\\_SB.GPI0")
+        assert pin_pos != -1
+        tpdx_raw[pin_pos] = 0x48
+        tpdx_raw[9] = (tpdx_raw[9] + 1) & 0xFF  # keep ACPI table checksum valid
+        (bad_pin_acpi / "SSDT-TPDX.aml").write_bytes(bytes(tpdx_raw))
+        _expect_fail(
+            ci.check_plist(p_nomtl, acpi_dir=bad_pin_acpi, kext_dir=kdir)[0],
+            "-vi2c-force-polling",
+            "wrong GpioInt pin without polling arg",
+        )
+        # With explicit -vi2c-force-polling boot-arg, kext_dir=None is allowed
+        c_poll = copy.deepcopy(base_cfg)
+        c_poll["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] += " -vi2c-force-polling"
+        assert not ci.check_plist(_write_plist(tmp / "v2c-with-poll.plist", c_poll))[0]
         # With acpi_dir GpioInt but stock VoodooGPIO lacking INTC1083, missing -vi2c-force-polling must fail
         bad_gpio_kdir = tmp / "KextsNoMtlGpio"
         shutil.copytree(kdir, bad_gpio_kdir)
@@ -127,7 +162,7 @@ def main() -> int:
             plistlib.dumps({"CFBundleShortVersionString": "1.1"})
         )
         _expect_fail(
-            ci.check_plist(_write_plist(tmp / "v2c-nomtlgpio.plist", c), acpi_dir=acpi_dir, kext_dir=bad_gpio_kdir)[0],
+            ci.check_plist(p_nomtl, acpi_dir=acpi_dir, kext_dir=bad_gpio_kdir)[0],
             "-vi2c-force-polling",
             "missing INTC1083 without polling arg",
         )

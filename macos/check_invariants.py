@@ -13,6 +13,7 @@ import os
 import pathlib
 import plistlib
 import re
+import struct
 import subprocess
 import sys
 
@@ -223,6 +224,34 @@ def _check_acpi_table(apath: pathlib.Path, name: str, errors: list[str]) -> None
         errors.append(f"MADT {name} non-BSP APIC IDs not strictly ascending ({aps})")
 
 
+def _has_valid_mtl_gpioint_aml(raw: bytes) -> bool:
+    """Verify ACPI 6.x Large Resource GpioInt (0x8c) targets \\_SB.GPI0 pin 0x0049 Level/ActiveLow."""
+    idx = raw.find(b"\x8c")
+    while idx != -1:
+        if idx + 23 <= len(raw):
+            ln, rev, ctype, gflags, iflags, _pull, _drv, _deb, pin_off, _ridx, src_off, ven_off, _ven_len = (
+                struct.unpack_from("<HBBHHBHHHBHHH", raw, idx + 1)
+            )
+            desc_end = idx + 3 + ln
+            if (
+                rev == 1
+                and ctype == 0
+                and desc_end <= len(raw)
+                and 23 <= pin_off < src_off <= ven_off <= 3 + ln
+                and (src_off - pin_off) % 2 == 0
+                and (gflags & 0x1) == 1
+                and (iflags & 0x1) == 0
+                and ((iflags >> 1) & 0x3) == 1
+            ):
+                pin_cnt = (src_off - pin_off) // 2
+                pins = struct.unpack_from(f"<{pin_cnt}H", raw, idx + pin_off)
+                src = raw[idx + src_off : idx + ven_off].split(b"\x00", 1)[0]
+                if 0x0049 in pins and src == b"\\_SB.GPI0":
+                    return True
+        idx = raw.find(b"\x8c", idx + 1)
+    return False
+
+
 def check_plist(
     cfg_path: pathlib.Path,
     acpi_dir: pathlib.Path | None = None,
@@ -230,6 +259,7 @@ def check_plist(
     max_kexts: int = 26,
     allow_quarantined: bool = False,
     allow_legacy_golden: bool = False,
+    allow_missing_kext_dir: bool = False,
 ) -> tuple[list[str], str]:
     errors: list[str] = []
     if not cfg_path.is_file():
@@ -315,26 +345,34 @@ def check_plist(
             if req_ssdt not in acpi_enabled:
                 errors.append(f"VoodooI2C enabled without required {req_ssdt} in ACPI->Add")
         if "-vi2c-force-polling" not in toks:
-            has_mtl_gpio_irq = False
-            if acpi_dir is not None:
-                tpdx_aml = acpi_dir / "SSDT-TPDX.aml"
-                if tpdx_aml.is_file():
-                    raw_tpdx = tpdx_aml.read_bytes()
-                    # GpioInt resource descriptor (0x8c) targeting \_SB.GPI0
-                    if b"\\_SB.GPI0" in raw_tpdx and b"\x8c\x20\x00\x01" in raw_tpdx:
-                        has_mtl_gpio_irq = True
-            if has_mtl_gpio_irq and kext_dir is not None:
-                gpio_plist = kext_dir / "VoodooI2C.kext/Contents/PlugIns/VoodooGPIO.kext/Contents/Info.plist"
-                if gpio_plist.is_file():
-                    ginfo = plistlib.loads(gpio_plist.read_bytes())
-                    pers = ginfo.get("IOKitPersonalities", {})
-                    has_mtl_gpio_irq = any(
-                        "INTC1083" in (p.get("IONameMatch") or [])
-                        for p in pers.values()
-                        if isinstance(p, dict)
-                    )
+            gpio_bp = "VoodooI2C.kext/Contents/PlugIns/VoodooGPIO.kext"
+            gpio_entry = next((e for e in enabled_entries if str(e.get("BundlePath", "")) == gpio_bp), None)
+            gpio_exec = str(gpio_entry.get("ExecutablePath", "")) if gpio_entry else ""
+            has_mtl_gpio_irq = bool(gpio_entry and gpio_exec)
+            if has_mtl_gpio_irq:
+                has_mtl_gpio_irq = False
+                if acpi_dir is not None:
+                    tpdx_aml = acpi_dir / "SSDT-TPDX.aml"
+                    if tpdx_aml.is_file():
+                        has_mtl_gpio_irq = _has_valid_mtl_gpioint_aml(tpdx_aml.read_bytes())
+            if has_mtl_gpio_irq:
+                if kext_dir is None:
+                    if not allow_missing_kext_dir:
+                        has_mtl_gpio_irq = False
                 else:
-                    has_mtl_gpio_irq = False
+                    gpio_root = kext_dir / gpio_bp
+                    gpio_plist = gpio_root / "Contents/Info.plist"
+                    gpio_bin = gpio_root / gpio_exec
+                    if gpio_plist.is_file() and gpio_bin.is_file() and gpio_bin.stat().st_size > 0:
+                        ginfo = plistlib.loads(gpio_plist.read_bytes())
+                        pers = ginfo.get("IOKitPersonalities", {})
+                        has_mtl_gpio_irq = any(
+                            "INTC1083" in (p.get("IONameMatch") or [])
+                            for p in pers.values()
+                            if isinstance(p, dict)
+                        )
+                    else:
+                        has_mtl_gpio_irq = False
             if not has_mtl_gpio_irq:
                 errors.append(
                     "VoodooI2C enabled without required '-vi2c-force-polling' boot-arg "
@@ -608,6 +646,7 @@ def check_repo(repo_root: pathlib.Path, max_kexts: int = 26) -> tuple[list[str],
         repo_root / "efi_reference/OC/config.plist",
         acpi_dir=repo_root / "efi_reference/OC/ACPI",
         max_kexts=max_kexts,
+        allow_missing_kext_dir=True,
     )
     errors.extend(f"efi_reference: {e}" for e in plist_errs)
 

@@ -62,8 +62,14 @@ cmd_status() {
     echo "--- $iface ---"
     ifconfig "$iface" 2>/dev/null | grep -E 'flags=|ether |inet |status:|media:' || true
   done
-  echo ""; echo "=== Battery, Trackpad & Bluetooth ==="
+  echo ""; echo "=== Battery, Power Policy, Trackpad & Bluetooth ==="
   pmset -g batt 2>/dev/null || true
+  local pm_dis pm_slp
+  pm_dis="$(pmset -g 2>/dev/null | awk '/SleepDisabled/{print $2; exit}')"
+  pm_slp="$(pmset -g 2>/dev/null | awk '$1=="sleep"{print $2; exit}')"
+  echo "  OS Sleep Policy       : SleepDisabled=${pm_dis:-unknown}, sleep=${pm_slp:-unknown} (daily policy keeps disablesleep=1)"
+  echo "  Idle Residency (PC6)  : unknown here (run 'sudo bash macos/perf-kpi.sh' to measure; idle != sleep support)"
+  echo "  Standby / Wake Resume : UNSUPPORTED (waiting on upstream XeGfx display resume; do not enable sleep)"
   ioreg -r -c VoodooI2CHIDDevice -d 1 2>/dev/null | grep -E 'VoodooI2CHIDDevice|name|Product|VendorID' | head -12 || echo "  (VoodooI2CHIDDevice not loaded)"
   ioreg -r -c IOUSBHostDevice -l 2>/dev/null | grep -E '"idVendor" = 32903|"idProduct" = 38|IntelBluetoothFirmware' | head -8 || true
   system_profiler SPBluetoothDataType 2>/dev/null | grep -E 'State:|Chipset:|Address:|Firmware Version:' | head -8 || true

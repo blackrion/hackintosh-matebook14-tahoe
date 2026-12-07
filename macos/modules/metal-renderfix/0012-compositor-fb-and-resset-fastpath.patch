@@ -500,7 +500,7 @@ WTLIntelGfx 137618a (zero _optShadow / opt_resolve / image_arena):
      pvkCmdSetDepthCompareOp(c->cb, (VkCompareOp)compare);
  }
  
-@@ -5499,23 +5515,58 @@
+@@ -5499,23 +5515,61 @@
          views[nviews++] = (VkImageView)ps->resview[i]; ps->res[i]->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
      }
      if (dres) { views[nviews++] = (VkImageView)ps->dresview; if (ps->dres) ps->dres->layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL; }
@@ -559,12 +559,15 @@ WTLIntelGfx 137618a (zero _optShadow / opt_resolve / image_arena):
 +        if (can_fb_cache) {
 +            nvk_image *im0 = ps->col[0];
 +            pthread_mutex_lock(&g_fb_cache_mu);
-+            retire_fb = (VkFramebuffer)im0->fb_cache;
-+            im0->fb_cache = (void *)fb;
-+            im0->fb_view = (void *)views[0];
-+            im0->fb_rp = fb_rp_use;
-+            im0->fb_w = ps->w;
-+            im0->fb_h = ps->h;
++            if (!im0->fb_cache || im0->fb_retired_n < 8u) {
++                if (im0->fb_cache) im0->fb_retired[im0->fb_retired_n++] = im0->fb_cache;
++                im0->fb_cache = (void *)fb;
++                im0->fb_view = (void *)views[0];
++                im0->fb_rp = fb_rp_use;
++                im0->fb_w = ps->w;
++                im0->fb_h = ps->h;
++                retire_fb = VK_NULL_HANDLE;
++            }
 +            pthread_mutex_unlock(&g_fb_cache_mu);
 +        }
 +        if (retire_fb) c->fbs[c->nfb++] = retire_fb;
@@ -723,7 +726,7 @@ WTLIntelGfx 137618a (zero _optShadow / opt_resolve / image_arena):
      if (g_state != 1 || !i || !i->img) return;
      nvmtl_vk_image_upload_barrier(i);   // an async upload must finish before we free this image's memory (#96)
      g_img_gone++;
-+    if (i->fb_cache) { pvkDestroyFramebuffer(g_dev, (VkFramebuffer)i->fb_cache, NULL); i->fb_cache = NULL; }
++    if (i->fb_cache) { pvkDestroyFramebuffer(g_dev, (VkFramebuffer)i->fb_cache, NULL); i->fb_cache = NULL; } for (uint32_t fi = 0; fi < i->fb_retired_n; fi++) pvkDestroyFramebuffer(g_dev, (VkFramebuffer)i->fb_retired[fi], NULL); i->fb_retired_n = 0;
      if (i->view) pvkDestroyImageView(g_dev, (VkImageView)i->view, NULL);
      pvkDestroyImage(g_dev, (VkImage)i->img, NULL);
      if (!i->placed && i->mem) { pvkFreeMemory(g_dev, (VkDeviceMemory)i->mem, NULL); g_alloc_bytes -= i->alloc; if (i->sysmem) { g_sys_bytes -= i->alloc; g_sys_align -= (i->alloc + 65535ull) & ~65535ull; } else { g_vram_bytes -= i->alloc; g_img_align -= (i->alloc + 65535ull) & ~65535ull; }    }
@@ -731,7 +734,7 @@ WTLIntelGfx 137618a (zero _optShadow / opt_resolve / image_arena):
      VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, img, viewType,
          (VkFormat)i->fmt, swz, { VK_IMAGE_ASPECT_COLOR_BIT, 0, i->mips ? i->mips : 1, 0, t == 7 ? 1 : i->layers } };
      if (pvkCreateImageView(g_dev, &vci, NULL, &view) != VK_SUCCESS) { pvkFreeMemory(g_dev, mem, NULL); pvkDestroyImage(g_dev, img, NULL); return -1; }
-+    if (i->fb_cache) { pvkDestroyFramebuffer(g_dev, (VkFramebuffer)i->fb_cache, NULL); i->fb_cache = NULL; }
++    if (i->fb_cache) { pvkDestroyFramebuffer(g_dev, (VkFramebuffer)i->fb_cache, NULL); i->fb_cache = NULL; } for (uint32_t fi = 0; fi < i->fb_retired_n; fi++) pvkDestroyFramebuffer(g_dev, (VkFramebuffer)i->fb_retired[fi], NULL); i->fb_retired_n = 0;
      if (i->view) pvkDestroyImageView(g_dev, (VkImageView)i->view, NULL);
      pvkDestroyImage(g_dev, (VkImage)i->img, NULL);
      if (i->mem) { pvkFreeMemory(g_dev, (VkDeviceMemory)i->mem, NULL); g_alloc_bytes -= i->alloc; if (i->sysmem) { g_sys_bytes -= i->alloc; g_sys_align -= (i->alloc + 65535ull) & ~65535ull; } else { g_vram_bytes -= i->alloc; g_img_align -= (i->alloc + 65535ull) & ~65535ull; }    }
@@ -739,7 +742,7 @@ WTLIntelGfx 137618a (zero _optShadow / opt_resolve / image_arena):
  void nvmtl_vk_image_free_backing(nvk_image *o)
  {
      if (g_state != 1 || !o || !o->img) return;
-+    if (o->fb_cache) { pvkDestroyFramebuffer(g_dev, (VkFramebuffer)o->fb_cache, NULL); o->fb_cache = NULL; }
++    if (o->fb_cache) { pvkDestroyFramebuffer(g_dev, (VkFramebuffer)o->fb_cache, NULL); o->fb_cache = NULL; } for (uint32_t fi = 0; fi < o->fb_retired_n; fi++) pvkDestroyFramebuffer(g_dev, (VkFramebuffer)o->fb_retired[fi], NULL); o->fb_retired_n = 0;
      if (o->view) pvkDestroyImageView(g_dev, (VkImageView)o->view, NULL);
      pvkDestroyImage(g_dev, (VkImage)o->img, NULL);
      if (o->mem) { pvkFreeMemory(g_dev, (VkDeviceMemory)o->mem, NULL); g_alloc_bytes -= o->alloc; if (o->sysmem) { g_sys_bytes -= o->alloc; g_sys_align -= (o->alloc + 65535ull) & ~65535ull; } else { g_vram_bytes -= o->alloc; g_img_align -= (o->alloc + 65535ull) & ~65535ull; }    }
@@ -747,7 +750,7 @@ WTLIntelGfx 137618a (zero _optShadow / opt_resolve / image_arena):
        if (to_sysmem) { g_sys_bytes += mr.size; g_sys_align += aligned; g_res2_off++; g_res2_off_b += i->alloc; }
        else { g_vram_bytes += mr.size; g_img_align += aligned; nvmtl_vk_budget_charge(mr.size); g_res2_on++; g_res2_on_b += mr.size; } }
      i->img = img; i->mem = mem; i->view = view; i->alloc = mr.size; i->sysmem = to_sysmem ? 1 : 0; i->layout = (uint32_t)was;
-+    i->fb_cache = NULL; i->fb_view = NULL; i->fb_rp = NULL; i->fb_w = 0; i->fb_h = 0;
++    i->fb_cache = NULL; i->fb_view = NULL; i->fb_rp = NULL; i->fb_w = 0; i->fb_h = 0; i->fb_retired_n = 0;
      return 0;
  fail:
      if (view) pvkDestroyImageView(g_dev, view, NULL);
@@ -815,7 +818,7 @@ WTLIntelGfx 137618a (zero _optShadow / opt_resolve / image_arena):
  typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int placed; void *pool; size_t poff; int imported; int bar1; size_t moff; int sparse, sysmem; int mtype1; /* memory type + 1 when known (imported) */ } nvk_buffer;
  #include "nvmtl_sample_positions.h"
 -typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; uint32_t layout; uint32_t mips; uint32_t fmt, bpp; uint32_t storage, mtl_type, layers; int placed; uint32_t bw, bh; uint32_t samples; uint32_t sysmem; uint32_t vkflags, usage;  uint32_t vfl;  uint64_t up_token; } nvk_image;
-+typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; uint32_t layout; uint32_t mips; uint32_t fmt, bpp; uint32_t storage, mtl_type, layers; int placed; uint32_t bw, bh; uint32_t samples; uint32_t sysmem; uint32_t vkflags, usage;  uint32_t vfl;  uint64_t up_token; void *fb_cache; void *fb_view; void *fb_rp; uint32_t fb_w, fb_h; /* <fbcache0012> */ } nvk_image;
++typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; uint32_t layout; uint32_t mips; uint32_t fmt, bpp; uint32_t storage, mtl_type, layers; int placed; uint32_t bw, bh; uint32_t samples; uint32_t sysmem; uint32_t vkflags, usage;  uint32_t vfl;  uint64_t up_token; void *fb_cache; void *fb_view; void *fb_rp; uint32_t fb_w, fb_h; void *fb_retired[8]; uint32_t fb_retired_n; /* <fbcache0012> */ } nvk_image;
  #define NVMTL_NVAR 16
  #define NVMTL_NVAR_MAX 4096
  #define NVMTL_NCOL 8

@@ -833,7 +833,41 @@ def test_xegfx_irqoff_and_v2c_lpss() -> str:
         "return kIOPMAckImplied;",
     ):
         assert needle in lpss_patch, f"Missing VoodooI2C MTL LPSS PM needle: {needle}"
-    return "PASS: XeGfx xegfx.irqoff_check=0 boot-arg + VoodooI2C MTL LPSS D3 PM patch"
+
+    # Verify VoodooI2C public builder wires & attests native Meteor Lake VoodooGPIO (INTC1083) (Issue #10)
+    import build_voodooi2c_flmh as v2c_mod
+    import plistlib as _plistlib
+
+    assert v2c_mod.MTL_GPIO_BUILDER.is_file()
+    v2c_src = (HERE / "build_voodooi2c_flmh.py").read_text(encoding="utf-8")
+    for needle in ("MTL_GPIO_BUILDER", "verify_mtl_voodoogpio_plugin", "VOODOOGPIO-MTL-REPORT.json"):
+        assert needle in v2c_src, f"build_voodooi2c_flmh.py missing {needle}"
+    with tempfile.TemporaryDirectory(prefix="ci-v2c-gpio-") as td:
+        g = Path(td) / "VoodooGPIO.kext"
+        (g / "Contents/MacOS").mkdir(parents=True)
+        (g / "Contents/MacOS/VoodooGPIO").write_bytes(b"\xcf\xfa\xed\xfeVoodooGPIOMeteorLakeP\x00GPP_C_9\x00")
+        (g / "Contents/Info.plist").write_bytes(
+            _plistlib.dumps(
+                {
+                    "IOKitPersonalities": {
+                        "VoodooGPIOMeteorLakeP": {
+                            "IOClass": "VoodooGPIOMeteorLakeP",
+                            "IONameMatch": ["INTC105E", "INTC1083"],
+                        }
+                    }
+                }
+            )
+        )
+        att = v2c_mod.verify_mtl_voodoogpio_plugin(g)
+        assert "INTC1083" in att["compatible_ids"] and len(att["binary_sha256"]) == 64
+        # Stock VoodooGPIO lacking INTC1083 must fail packaging gate
+        (g / "Contents/Info.plist").write_bytes(_plistlib.dumps({"IOKitPersonalities": {}}))
+        try:
+            v2c_mod.verify_mtl_voodoogpio_plugin(g)
+            raise AssertionError("verify_mtl_voodoogpio_plugin accepted stock VoodooGPIO without INTC1083")
+        except AssertionError as exc:
+            assert "VoodooGPIOMeteorLakeP" in str(exc)
+    return "PASS: XeGfx xegfx.irqoff_check=0 boot-arg + VoodooI2C MTL LPSS D3 PM & native VoodooGPIO packaging"
 
 
 def test_xegfx_media_gt1() -> str:

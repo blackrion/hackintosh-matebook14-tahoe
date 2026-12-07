@@ -5,30 +5,27 @@ export LC_ALL=C
 
 MODE="${1:-all}"
 case "$MODE" in all|rescue|install) ;; *) echo "Usage: sudo bash $0 [all|rescue|install]" >&2; exit 2 ;; esac
-[ "$(id -u)" -eq 0 ] || { echo "Please run with sudo: sudo bash $0 $MODE" >&2; exit 1; }
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-ESP_MNT="$(cd "$SCRIPT_DIR/.." && pwd)"
+SCRIPT_DIR="${SETUP_SCRIPT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+ESP_MNT="${SETUP_ESP_MNT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 DRIVERS_ZIP="${DRIVERS_ZIP:-$SCRIPT_DIR/xegfx-drivers-20261123-0001.zip}"
 FB0109_ZIP="${FB0109_ZIP:-$SCRIPT_DIR/XeGfxIntelFB-0.10.9-flmh.zip}"
-TS="$(date +%Y%m%d-%H%M%S)"
-REPORT="$SCRIPT_DIR/reports/setup-$TS"
-mkdir -p "$REPORT"
-exec > >(tee "$REPORT/setup.log") 2>&1
+TS="${SETUP_TS:-$(date +%Y%m%d-%H%M%S)}"
+REPORT="${SETUP_REPORT:-$SCRIPT_DIR/reports/setup-$TS}"
 
-EXT="/Library/Extensions"
-KC="/Library/KernelCollections/AuxiliaryKernelExtensions.kc"
-KB="/System/Library/KernelCollections/BootKernelExtensions.kc"
-KS="/System/Library/KernelCollections/SystemKernelExtensions.kc"
-K="/System/Library/Kernels/kernel"
-GPU="/Library/GPUBundles"
+EXT="${SETUP_EXT:-/Library/Extensions}"
+KC="${SETUP_KC:-/Library/KernelCollections/AuxiliaryKernelExtensions.kc}"
+KB="${SETUP_KB:-/System/Library/KernelCollections/BootKernelExtensions.kc}"
+KS="${SETUP_KS:-/System/Library/KernelCollections/SystemKernelExtensions.kc}"
+K="${SETUP_K:-/Library/Kernels/kernel}"
+GPU="${SETUP_GPU:-/Library/GPUBundles}"
 NVMTL="$GPU/nvmtl"
-QUAR="/Library/XeGfx/quarantine-$TS"
-STAGE="/tmp/flmh-xegfx-stage-$TS"
-
-trap 'rm -rf "$STAGE" 2>/dev/null || true' EXIT
-echo "=== MateBook 14 2024 (FLMH-XX-PCB) Tahoe XeGfx Setup ($MODE) @ $TS ==="
-echo "macOS: $(sw_vers -productVersion) ($(sw_vers -buildVersion)), safeboot=$(sysctl -n kern.safeboot 2>/dev/null || echo ?), ESP=$ESP_MNT"
+XEGFX_DIR="${SETUP_XEGFX_DIR:-/Library/XeGfx}"
+LAUNCHD_DIR="${SETUP_LAUNCHD_DIR:-/Library/LaunchDaemons}"
+QUAR="${SETUP_QUAR:-$XEGFX_DIR/quarantine-$TS}"
+STAGE="${SETUP_STAGE:-/tmp/flmh-xegfx-stage-$TS}"
+PREFLIGHT_DONE=0
+ROLLBACK_ACTIVE=0
 
 reset_fb_guard() { nvram -d xeintelfb-starts 2>/dev/null || true; nvram xeintelfb-starts=%00 2>/dev/null || true; }
 
@@ -39,27 +36,78 @@ run_kmutil_aux() {
   kmutil create -n aux --volume-root / "${karg[@]}" -B "$KB" -S "$KS" "${repos[@]}" -A "$1" -z > "$2" 2>&1
 }
 
+preflight_install() {
+  echo ""; echo "== [Preflight] Validating Archives, Layout & Allowlist (Read-Only) =="
+  local missing=0 req d f
+  for req in "$DRIVERS_ZIP" "$FB0109_ZIP" "$SCRIPT_DIR/nvmtl-allow.txt"; do
+    if [ ! -s "$req" ]; then
+      echo "ERROR: Missing or empty required input: $req" >&2
+      missing=1
+    fi
+  done
+  [ "$missing" -eq 0 ] || return 1
+
+  if [ -f "$SCRIPT_DIR/check_invariants.py" ] && command -v /usr/bin/python3 >/dev/null 2>&1; then
+    /usr/bin/python3 "$SCRIPT_DIR/check_invariants.py" nvmtl-allow "$SCRIPT_DIR/nvmtl-allow.txt" >/dev/null || {
+      echo "ERROR: nvmtl-allow.txt failed invariant validation" >&2
+      return 1
+    }
+  fi
+
+  rm -rf "$STAGE" && mkdir -p "$STAGE/fb0109"
+  ditto -x -k "$DRIVERS_ZIP" "$STAGE" || { echo "ERROR: Failed to extract $DRIVERS_ZIP" >&2; return 1; }
+  ditto -x -k "$FB0109_ZIP" "$STAGE/fb0109" || { echo "ERROR: Failed to extract $FB0109_ZIP" >&2; return 1; }
+
+  local src="$STAGE/xegfx-drivers"
+  for d in "$src/Library-Extensions/XeGfxAccel.kext" "$src/Library-Extensions/XeGfxAGDC.kext" \
+           "$STAGE/fb0109/XeGfxIntelFB.kext" "$src/Library-GPUBundles/NVMTLDriver.bundle"; do
+    [ -d "$d" ] || { echo "ERROR: Unexpected zip layout (missing directory $d)" >&2; return 1; }
+  done
+  for f in libdrm.2.dylib libvulkan_intel.dylib libnvmtl_translate.dylib; do
+    [ -s "$src/Library-GPUBundles/nvmtl/$f" ] || { echo "ERROR: Unexpected zip layout (missing $f)" >&2; return 1; }
+  done
+  PREFLIGHT_DONE=1
+  echo "Preflight OK: archives staged and verified in $STAGE (live state untouched)."
+}
+
+backup_live_state() {
+  mkdir -p "$QUAR" "$REPORT/diag"
+  if [ -f "$KC" ] && [ ! -e "$QUAR/AuxiliaryKernelExtensions.kc.before" ]; then
+    cp -p "$KC" "$QUAR/AuxiliaryKernelExtensions.kc.before"
+  fi
+  if [ -d "$NVMTL" ] && [ ! -e "$QUAR/nvmtl.before" ]; then
+    cp -Rp "$NVMTL" "$QUAR/nvmtl.before"
+  fi
+  if [ -f "$GPU/nvmtl-allow.txt" ] && [ ! -e "$QUAR/nvmtl-allow.txt.before" ]; then
+    cp -p "$GPU/nvmtl-allow.txt" "$QUAR/nvmtl-allow.txt.before"
+  fi
+  if [ ! -e "$REPORT/pmset-before.txt" ]; then
+    pmset -g custom > "$REPORT/pmset-before.txt" 2>&1 || true
+  fi
+}
+
 do_rescue() {
   echo ""; echo "== [Phase 1] Forensics & Cleaning Previous Changes =="
-  mkdir -p "$QUAR" "$REPORT/diag"
+  backup_live_state
   {
     echo "--- $EXT ---"; ls -la "$EXT" 2>&1 || true
     echo "--- $GPU ---"; ls -la "$GPU" 2>&1 || true
-    echo "--- /Library/LaunchDaemons ---"; ls -la /Library/LaunchDaemons 2>&1 || true
+    echo "--- $LAUNCHD_DIR ---"; ls -la "$LAUNCHD_DIR" 2>&1 || true
     echo "--- AuxKC (before) ---"; kmutil inspect -a x86_64 -A "$KC" 2>&1 || true
   } > "$REPORT/before-state.txt"
 
-  for f in /Library/Logs/DiagnosticReports/*.panic /Library/Logs/DiagnosticReports/Retired/*.panic /Library/Logs/DiagnosticReports/*WindowServer*.ips; do
-    if [ -e "$f" ]; then cp -p "$f" "$REPORT/diag/" 2>/dev/null || true; fi
-  done
-  if [ -f "$KC" ]; then cp -p "$KC" "$QUAR/AuxiliaryKernelExtensions.kc.before"; fi
+  if [ "$XEGFX_DIR" = "/Library/XeGfx" ]; then
+    for f in /Library/Logs/DiagnosticReports/*.panic /Library/Logs/DiagnosticReports/Retired/*.panic /Library/Logs/DiagnosticReports/*WindowServer*.ips; do
+      if [ -e "$f" ]; then cp -p "$f" "$REPORT/diag/" 2>/dev/null || true; fi
+    done
+  fi
 
   # Quarantine previous GPU/XeGfx kexts (XeGfx.kext MUST NOT be in /Library/Extensions or AuxKC!)
   for k in XeGfx.kext XeGfxAccel.kext XeGfxAGDC.kext XeGfxIntelFB.kext XgFbMove.kext NMIntelFB.kext NMXGPU.kext NMXAccel.kext; do
     if [ -e "$EXT/$k" ]; then echo "Quarantining $EXT/$k -> $QUAR/"; mv -f "$EXT/$k" "$QUAR/$k"; fi
   done
   if [ -e "$GPU/NVMTLDriver.bundle" ]; then echo "Quarantining $GPU/NVMTLDriver.bundle -> $QUAR/"; mv -f "$GPU/NVMTLDriver.bundle" "$QUAR/NVMTLDriver.bundle"; fi
-  for p in /Library/LaunchDaemons/*xegfx*.plist /Library/LaunchDaemons/*nvmtl*.plist; do
+  for p in "$LAUNCHD_DIR"/*xegfx*.plist "$LAUNCHD_DIR"/*nvmtl*.plist; do
     if [ -e "$p" ]; then echo "Unloading & quarantining LaunchDaemon $p"; launchctl bootout system "$p" 2>/dev/null || true; mv -f "$p" "$QUAR/"; fi
   done
 
@@ -110,18 +158,73 @@ install_ext_kext() {
   rm -rf "$EXT/$name" && mv -f "$EXT/$name.new" "$EXT/$name"
 }
 
-rollback_ext() { rm -rf "$EXT/XeGfxAccel.kext" "$EXT/XeGfxAGDC.kext" "$EXT/XeGfxIntelFB.kext" "$KC.flmh-new"; exit 1; }
+restore_from_quarantine() {
+  [ -d "$QUAR" ] || return 0
+  echo "Restoring previous GPU stack from $QUAR ..." >&2
+  mkdir -p "$EXT" "$GPU" "$(dirname "$KC")" "$LAUNCHD_DIR"
+  local k p
+  # Never restore banned XeGfx.kext into /Library/Extensions
+  for k in XeGfxAccel.kext XeGfxAGDC.kext XeGfxIntelFB.kext XgFbMove.kext NMIntelFB.kext NMXGPU.kext NMXAccel.kext; do
+    if [ -e "$QUAR/$k" ]; then
+      rm -rf "$EXT/$k"
+      cp -Rp "$QUAR/$k" "$EXT/$k"
+    fi
+  done
+  if [ -e "$QUAR/NVMTLDriver.bundle" ]; then
+    rm -rf "$GPU/NVMTLDriver.bundle"
+    cp -Rp "$QUAR/NVMTLDriver.bundle" "$GPU/NVMTLDriver.bundle"
+  else
+    rm -rf "$GPU/NVMTLDriver.bundle"
+  fi
+  if [ -d "$QUAR/nvmtl.before" ]; then
+    rm -rf "$NVMTL"
+    cp -Rp "$QUAR/nvmtl.before" "$NVMTL"
+  fi
+  if [ -f "$QUAR/nvmtl-allow.txt.before" ]; then
+    cp -p "$QUAR/nvmtl-allow.txt.before" "$GPU/nvmtl-allow.txt"
+  fi
+  for p in "$QUAR"/*xegfx*.plist "$QUAR"/*nvmtl*.plist; do
+    if [ -e "$p" ]; then
+      cp -p "$p" "$LAUNCHD_DIR/$(basename "$p")"
+    fi
+  done
+  if [ -f "$QUAR/AuxiliaryKernelExtensions.kc.before" ]; then
+    cp -p "$QUAR/AuxiliaryKernelExtensions.kc.before" "$KC"
+    kcditto > "$REPORT/kcditto-rollback.log" 2>&1 || true
+  fi
+  echo "Rollback restore complete (backup kept at $QUAR)." >&2
+}
+
+rollback_ext() {
+  trap - ERR
+  [ "$ROLLBACK_ACTIVE" -eq 0 ] || exit 1
+  ROLLBACK_ACTIVE=1
+  rm -rf "$EXT/XeGfxAccel.kext" "$EXT/XeGfxAGDC.kext" "$EXT/XeGfxIntelFB.kext" \
+         "$EXT/XeGfxAccel.kext.new" "$EXT/XeGfxAGDC.kext.new" "$EXT/XeGfxIntelFB.kext.new" \
+         "$GPU/NVMTLDriver.bundle.new" "$KC.flmh-new"
+  restore_from_quarantine
+  exit 1
+}
 
 do_install() {
+  [ "$PREFLIGHT_DONE" -eq 1 ] || preflight_install || return 1
+  backup_live_state
+  # In install-only mode (without prior do_rescue), snapshot live kexts & bundle before overwriting
+  local k
+  for k in XeGfxAccel.kext XeGfxAGDC.kext XeGfxIntelFB.kext; do
+    if [ -e "$EXT/$k" ] && [ ! -e "$QUAR/$k" ]; then cp -Rp "$EXT/$k" "$QUAR/$k"; fi
+  done
+  if [ -e "$GPU/NVMTLDriver.bundle" ] && [ ! -e "$QUAR/NVMTLDriver.bundle" ]; then
+    cp -Rp "$GPU/NVMTLDriver.bundle" "$QUAR/NVMTLDriver.bundle"
+  fi
+
+  trap 'rollback_ext' ERR
   echo ""; echo "== [Phase 2] Power Settings & Userland Metal/ANV Stack =="
-  [ -f "$DRIVERS_ZIP" ] && [ -f "$FB0109_ZIP" ] && [ -f "$SCRIPT_DIR/nvmtl-allow.txt" ] || { echo "ERROR: Missing driver zips or nvmtl-allow.txt" >&2; exit 1; }
   pmset -a sleep 0 disablesleep 1 hibernatemode 0 standby 0 autopoweroff 0 powernap 0
   pmset -a displaysleep 5
 
-  rm -rf "$STAGE" && mkdir -p "$STAGE/fb0109" "$NVMTL" /Library/XeGfx/desktop
-  ditto -x -k "$DRIVERS_ZIP" "$STAGE"; ditto -x -k "$FB0109_ZIP" "$STAGE/fb0109"
-  local src="$STAGE/xegfx-drivers" olddrm
-  [ -d "$src/Library-Extensions" ] && [ -d "$STAGE/fb0109/XeGfxIntelFB.kext" ] || { echo "ERROR: Unexpected zip layout" >&2; exit 1; }
+  mkdir -p "$NVMTL" "$XEGFX_DIR/desktop"
+  local src="$STAGE/xegfx-drivers" olddrm f
 
   for f in libdrm.2.dylib libvulkan_intel.dylib libnvmtl_translate.dylib; do
     ditto --norsrc --noextattr "$src/Library-GPUBundles/nvmtl/$f" "$NVMTL/$f.new"
@@ -131,7 +234,7 @@ do_install() {
       if [ -n "$olddrm" ] && [ "$olddrm" != "$NVMTL/libdrm.2.dylib" ]; then install_name_tool -change "$olddrm" "$NVMTL/libdrm.2.dylib" "$NVMTL/$f.new"; fi
     fi
     xattr -cr "$NVMTL/$f.new" 2>/dev/null || true
-    codesign -s - -f "$NVMTL/$f.new" > /dev/null 2>&1 && codesign --verify --strict "$NVMTL/$f.new" > /dev/null 2>&1
+    codesign -s - -f "$NVMTL/$f.new" > /dev/null 2>&1 && codesign --verify --strict "$NVMTL/$f.new" > /dev/null 2>&1 || rollback_ext
     chown root:wheel "$NVMTL/$f.new" && chmod 755 "$NVMTL/$f.new" && mv -f "$NVMTL/$f.new" "$NVMTL/$f"
   done
 
@@ -155,32 +258,35 @@ EOF
   find "$GPU/NVMTLDriver.bundle.new" -name '._*' -delete
   xattr -cr "$GPU/NVMTLDriver.bundle.new" 2>/dev/null || true
   chown -R root:wheel "$GPU/NVMTLDriver.bundle.new" && chmod -R u=rwX,go=rX "$GPU/NVMTLDriver.bundle.new"
-  codesign -s - -f "$GPU/NVMTLDriver.bundle.new" > "$REPORT/codesign-plugin.log" 2>&1
-  codesign --verify --strict "$GPU/NVMTLDriver.bundle.new" >> "$REPORT/codesign-plugin.log" 2>&1
+  codesign -s - -f "$GPU/NVMTLDriver.bundle.new" > "$REPORT/codesign-plugin.log" 2>&1 || rollback_ext
+  codesign --verify --strict "$GPU/NVMTLDriver.bundle.new" >> "$REPORT/codesign-plugin.log" 2>&1 || rollback_ext
   rm -rf "$GPU/NVMTLDriver.bundle" && mv -f "$GPU/NVMTLDriver.bundle.new" "$GPU/NVMTLDriver.bundle"
 
   cp -f "$SCRIPT_DIR/nvmtl-allow.txt" "$GPU/nvmtl-allow.txt"
   chown root:wheel "$GPU/nvmtl-allow.txt" && chmod 644 "$GPU/nvmtl-allow.txt"
-  rm -rf /Library/Caches/com.apple.iconservices.store /private/var/folders/*/*/*/com.apple.dock.iconcache /private/var/folders/*/*/*/com.apple.iconservices* 2>/dev/null || true
-  killall -9 iconservicesagent iconservicesd Dock 2>/dev/null || true
+  if [ "$XEGFX_DIR" = "/Library/XeGfx" ]; then
+    rm -rf /Library/Caches/com.apple.iconservices.store /private/var/folders/*/*/*/com.apple.dock.iconcache /private/var/folders/*/*/*/com.apple.iconservices* 2>/dev/null || true
+    killall -9 iconservicesagent iconservicesd Dock 2>/dev/null || true
+  fi
 
-  touch /Library/XeGfx/stage4-move-in-kext
-  echo "reader=in-process" > /Library/XeGfx/desktop/gpupass-ok
-  echo "$QUAR" > /Library/XeGfx/desktop/backup.txt
+  touch "$XEGFX_DIR/stage4-move-in-kext"
+  echo "reader=in-process" > "$XEGFX_DIR/desktop/gpupass-ok"
+  echo "$QUAR" > "$XEGFX_DIR/desktop/backup.txt"
 
   echo ""; echo "== [Phase 3] Installing AuxKC Kexts (XeGfxAccel 0.9.7, XeGfxAGDC 0.1.1, XeGfxIntelFB 0.10.9) =="
   # CRITICAL: NEVER copy XeGfx.kext into /Library/Extensions; it lives ONLY in OpenCore EFI/OC/Kexts!
-  install_ext_kext "$src/Library-Extensions/XeGfxAccel.kext" "XeGfxAccel.kext"
-  install_ext_kext "$src/Library-Extensions/XeGfxAGDC.kext" "XeGfxAGDC.kext"
-  install_ext_kext "$STAGE/fb0109/XeGfxIntelFB.kext" "XeGfxIntelFB.kext"
+  install_ext_kext "$src/Library-Extensions/XeGfxAccel.kext" "XeGfxAccel.kext" || rollback_ext
+  install_ext_kext "$src/Library-Extensions/XeGfxAGDC.kext" "XeGfxAGDC.kext" || rollback_ext
+  install_ext_kext "$STAGE/fb0109/XeGfxIntelFB.kext" "XeGfxIntelFB.kext" || rollback_ext
 
   rm -f "$KC.flmh-new"
   if ! run_kmutil_aux "$KC.flmh-new" "$REPORT/kmutil-install.log"; then
-    echo "ERROR: kmutil create FAILED! Rolling back /Library/Extensions." >&2
+    echo "ERROR: kmutil create FAILED! Rolling back GPU stack." >&2
     tail -40 "$REPORT/kmutil-install.log" >&2; rollback_ext
   fi
   local ins; ins="$(kmutil inspect -a x86_64 -A "$KC.flmh-new" 2>/dev/null)"
   printf '%s\n' "$ins" > "$REPORT/auxkc-inspect.txt"
+  local b
   for b in org.watchthelight.XeGfxAccel org.watchthelight.XeGfxAGDC org.watchthelight.XeGfxIntelFB; do
     printf '%s\n' "$ins" | grep -q "^$b[[:space:]]" || { echo "ERROR: $b missing from AuxKC! Rolling back." >&2; rollback_ext; }
   done
@@ -189,14 +295,33 @@ EOF
   fi
 
   mv -f "$KC.flmh-new" "$KC"
+  trap - ERR
   kcditto > "$REPORT/kcditto-install.log" 2>&1 || true
   reset_fb_guard
-  cp -f "$SCRIPT_DIR/activate-gpu-desktop.sh" "$SCRIPT_DIR/rollback-auxkc.sh" "$SCRIPT_DIR/macos-dev.sh" "$SCRIPT_DIR/check_invariants.py" "$SCRIPT_DIR/nvmtl-allow.txt" /Library/XeGfx/desktop/
-  chmod 755 /Library/XeGfx/desktop/*.sh && chmod 644 /Library/XeGfx/desktop/nvmtl-allow.txt /Library/XeGfx/desktop/check_invariants.py
+  local s
+  for s in activate-gpu-desktop.sh rollback-auxkc.sh macos-dev.sh check_invariants.py nvmtl-allow.txt; do
+    [ -f "$SCRIPT_DIR/$s" ] && cp -f "$SCRIPT_DIR/$s" "$XEGFX_DIR/desktop/$s"
+  done
+  chmod 755 "$XEGFX_DIR"/desktop/*.sh 2>/dev/null || true
+  chmod 644 "$XEGFX_DIR/desktop/nvmtl-allow.txt" "$XEGFX_DIR/desktop/check_invariants.py" 2>/dev/null || true
   echo "AuxKC linked & verified (XeGfxAccel 0.9.7 + XeGfxAGDC 0.1.1 + XeGfxIntelFB 0.10.9)."
 }
 
-case "$MODE" in all|rescue) do_rescue ;; esac
-case "$MODE" in all|install) do_install ;; esac
-strip_safe_mode_flag; sync
-echo ""; echo "SUCCESS! Next: sudo reboot -> log in -> sudo bash /Library/XeGfx/desktop/activate-gpu-desktop.sh (log: $REPORT/setup.log)"
+run_main() {
+  [ "$(id -u)" -eq 0 ] || { echo "Please run with sudo: sudo bash $0 $MODE" >&2; exit 1; }
+  mkdir -p "$REPORT"
+  exec > >(tee "$REPORT/setup.log") 2>&1
+  trap 'rm -rf "$STAGE" 2>/dev/null || true' EXIT
+  echo "=== MateBook 14 2024 (FLMH-XX-PCB) Tahoe XeGfx Setup ($MODE) @ $TS ==="
+  echo "macOS: $(sw_vers -productVersion) ($(sw_vers -buildVersion)), safeboot=$(sysctl -n kern.safeboot 2>/dev/null || echo ?), ESP=$ESP_MNT"
+  # Always validate archives and layout before touching live kexts, bundles, daemons, or pmset.
+  case "$MODE" in all|install) preflight_install || return 1 ;; esac
+  case "$MODE" in all|rescue) do_rescue || return 1 ;; esac
+  case "$MODE" in all|install) do_install || return 1 ;; esac
+  strip_safe_mode_flag || return 1; sync
+  echo ""; echo "SUCCESS! Next: sudo reboot -> log in -> sudo bash /Library/XeGfx/desktop/activate-gpu-desktop.sh (log: $REPORT/setup.log)"
+}
+
+if [ "${SETUP_ALL_SOURCE_ONLY:-0}" != "1" ]; then
+  run_main
+fi

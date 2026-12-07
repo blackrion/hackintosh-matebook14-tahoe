@@ -23,3 +23,8 @@ python3 macos/check_invariants.py repo .             # offline invariant gate (r
 - `acpi/` — OEM ACPI dumps (`out/dump/`) and custom Darwin-only SSDT / DSDT patch sources (`custom/`).
 
 All enforceable invariants live in `macos/check_invariants.py` and `.github/workflows/lint-and-test.yml`; the same checks run offline and in CI.
+
+## Known Boundaries
+
+- **Standby / S0ix Sleep & Display Resume**: **Unsupported** — deep CPU idle (PC6) is independent of wake/scanout restoration; keep `pmset sleep 0 disablesleep 1` until upstream `XeGfx` supports display resume.
+- **VideoToolbox Hardware Decode**: Active for GUI apps and `VTDecoderXPCService`; pure headless CLI processes that never initialize Metal may fall back to software decode.
