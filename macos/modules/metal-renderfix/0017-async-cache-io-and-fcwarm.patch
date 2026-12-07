@@ -1,0 +1,368 @@
+Subject: [PATCH 0017] plugin: sandbox-safe async cache atomic writes and 2-thread .fcwarm.v1 pre-warming
+
+Ports Fromnowon 0010 / nullmoth 2635d4f178 .fcwarm.v1 pre-warming onto WTLIntelGfx 137618a + 0007
+and hardens all async shader cache writes for macOS App Sandbox:
+1. Adds sandbox-safe same-directory .tmp.<pid>.<seq> + rename() atomic writers
+   (nvmtl_atomic_write_data / nvmtl_atomic_write_utf8) across aircache, fc1, refl1, lk1, variant1,
+   and sampler1 async cache_io writes (avoiding NSDataWritingAtomic sandbox refusals) and adds
+   async nvmtl_cache_touch() on variant1/sampler1 disk hits;
+2. Recognizes both NVMTL_CACHE_SYNC_IO=1 and XEMTL_CACHE_SYNC_IO=1 in nvmtl_cache_sync_io();
+3. Implements 2-thread QOS_CLASS_UTILITY .fcwarm.v1 background pre-warming for slow (>=100 ms)
+   fc1 specializations with bounded in-flight join, per-AIR kick cap (32), zero interior pointers
+   in packed constant buffers, @autoreleasepool cleanup, and memo+disk publishing.
+Kill-switches: /Library/GPUBundles/nofcwarm, /private/tmp/xemtl-no-fcwarm, NVMTL_FCWARM_OFF=1,
+XEMTL_FCWARM_OFF=1, NVMTL_CACHE_SYNC_IO=1, XEMTL_CACHE_SYNC_IO=1.
+---
+
+--- a/plugin/NVMTLLibraryLoad.m
++++ b/plugin/NVMTLLibraryLoad.m
+@@ -241,9 +241,16 @@
+ // caller, and so does every memo fill, so a process never reads or translates the same thing twice. NVMTL_CACHE_SYNC_IO=1
+ // (or nvrm610.conf) runs the work on the caller again, for an A/B.
+ static int nvmtl_cache_sync_io(void) {
+-    static int on = -1;
+-    if (on < 0) { const char *e = getenv("NVMTL_CACHE_SYNC_IO"); on = (e && *e && *e != '0') ? 1 : 0; }
+-    return on;
++    static _Atomic int on = -1;
++    int v = atomic_load_explicit(&on, memory_order_acquire);
++    if (__builtin_expect(v >= 0, 1)) return v;
++    const char *e = getenv("NVMTL_CACHE_SYNC_IO");
++    if (!e || !*e) e = getenv("XEMTL_CACHE_SYNC_IO");
++    int en = (e && *e && *e != '0') ? 1 : 0;
++    int exp = -1;
++    if (atomic_compare_exchange_strong_explicit(&on, &exp, en, memory_order_release, memory_order_acquire))
++        return en;
++    return exp;
+ }
+ static dispatch_queue_t gCacheIoQueue;
+ // A short-lived process (a tool, a test) can exit with writes still queued; give them up to 2 s to land.
+@@ -279,6 +286,24 @@
+     os_unfair_lock_unlock(&lock);
+     if (first) nvmtl_cache_io(^{ utimes(p.fileSystemRepresentation, NULL); });
+ }
++/* <fcwarm0017-io> Same-directory .tmp.<pid>.<seq> + rename() atomic writer (sandbox-safe, avoids NSDataWritingAtomic). */
++static BOOL nvmtl_atomic_write_data(NSData *data, NSString *file) {
++    if (!data || !file.length) return NO;
++    NSString *tmp = [file stringByAppendingFormat:@".tmp.%d.%llu", getpid(),
++                     atomic_fetch_add_explicit(&gSpvTmpSeq, 1, memory_order_relaxed)];
++    if ([data writeToFile:tmp options:0 error:nil] &&
++        rename(tmp.fileSystemRepresentation, file.fileSystemRepresentation) == 0) {
++        return YES;
++    }
++    unlink(tmp.fileSystemRepresentation);
++    return NO;
++}
++static BOOL nvmtl_atomic_write_utf8(NSString *text, NSString *file) {
++    if (!text || !file.length) return NO;
++    NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding];
++    return data ? nvmtl_atomic_write_data(data, file) : NO;
++}
++/* </fcwarm0017-io> */
+ // One line after the first 500 function-constant lookups and every 2000 after: a boot log then shows whether the
+ // process (WindowServer above all) is translating or reading. Disk hits are the hits the memo did not serve.
+ static void nvmtl_fc_note_lookup(void) {
+@@ -796,7 +821,7 @@
+     if (memoryIR.length) {
+         // <wtl>
+         NSString *text = [memoryIR copy], *file = [cache copy];
+-        nvmtl_cache_io(^{ if ([text writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:nil]) gAirStored++; });
++        nvmtl_cache_io(^{ if (nvmtl_atomic_write_utf8(text, file)) gAirStored++; });
+         // </wtl>
+         return nvmtl_air_text_made(memoryIR);   // <wtl>
+     }
+@@ -816,7 +841,7 @@
+                                   withIntermediateDirectories:YES attributes:nil error:&mkerr];
+         // <wtl>
+         NSString *text = [ll copy], *file = [cache copy];
+-        nvmtl_cache_io(^{ if ([text writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:nil]) gAirStored++; });
++        nvmtl_cache_io(^{ if (nvmtl_atomic_write_utf8(text, file)) gAirStored++; });
+         // </wtl>
+     }
+     return nvmtl_air_text_made(ll);   // <wtl>
+@@ -1419,6 +1444,196 @@
+     return d;
+ }
+ 
++// <fcwarm0017>
++#define NVMTL_FCWARM_RECORD_MS    100u
++#define NVMTL_FCWARM_MAX_RECORDS  1024u
++#define NVMTL_FCWARM_MAX_PER_KICK 32u
++#define NVMTL_FCWARM_JOIN_SEC     60
++static int nvmtl_fcwarm_on(void) {
++    static _Atomic int on = -1;
++    int v = atomic_load_explicit(&on, memory_order_acquire);
++    if (__builtin_expect(v >= 0, 1)) return v;
++    const char *e1 = getenv("NVMTL_FCWARM_OFF");
++    const char *e2 = getenv("XEMTL_FCWARM_OFF");
++    int en = !(e1 && *e1 && *e1 != '0') &&
++             !(e2 && *e2 && *e2 != '0') &&
++             access("/Library/GPUBundles/nofcwarm", F_OK) != 0 &&
++             access("/private/tmp/xemtl-no-fcwarm", F_OK) != 0;
++    int exp = -1;
++    if (atomic_compare_exchange_strong_explicit(&on, &exp, en, memory_order_release, memory_order_acquire)) {
++        nvlog("fc warm-up: %s (kill-switch: /Library/GPUBundles/nofcwarm or NVMTL_FCWARM_OFF=1)", en ? "ON (2-thread utility)" : "OFF");
++        return en;
++    }
++    return exp;
++}
++static NSString *nvmtl_fcwarm_records_path(void) {
++    NSString *d = nvmtl_spvcache_dir();
++    return d ? [d stringByAppendingPathComponent:@".fcwarm.v1"] : nil;
++}
++static NSString *nvmtl_fcwarm_air_hex(NVMTLAirDigest *ad) {
++    CC_SHA256_CTX c = ad->_ctx;
++    unsigned char h[CC_SHA256_DIGEST_LENGTH];
++    CC_SHA256_Final(h, &c);
++    char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
++    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
++    return @(hex);
++}
++static os_unfair_lock gFcWarmLock = OS_UNFAIR_LOCK_INIT;
++static NSMutableSet<NSString *> *gFcWarmRecorded;
++static NSMutableSet<NSString *> *gFcWarmKicked;
++static NSMutableDictionary<NSString *, dispatch_group_t> *gFcWarmInFlight;
++static void nvmtl_fcwarm_load_locked(NSString *file) {
++    if (gFcWarmRecorded) return;
++    gFcWarmRecorded = [NSMutableSet set];
++    gFcWarmKicked = [NSMutableSet set];
++    gFcWarmInFlight = [NSMutableDictionary dictionary];
++    NSString *text = file ? [NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:NULL] : nil;
++    for (NSString *line in [text componentsSeparatedByString:@"\n"])
++        if (line.length > 65 && [line characterAtIndex:64] == ' ' && gFcWarmRecorded.count < NVMTL_FCWARM_MAX_RECORDS)
++            [gFcWarmRecorded addObject:line];
++}
++static void nvmtl_fcwarm_record(NVMTLAirDigest *ad, NSData *key) {
++    NSString *file = nvmtl_fcwarm_records_path();
++    if (!file || !ad || !key || !nvmtl_fcwarm_on()) return;
++    NSString *line = [NSString stringWithFormat:@"%@ %@", nvmtl_fcwarm_air_hex(ad), [key base64EncodedStringWithOptions:0]];
++    os_unfair_lock_lock(&gFcWarmLock);
++    nvmtl_fcwarm_load_locked(file);
++    const BOOL fresh = ![gFcWarmRecorded containsObject:line] && gFcWarmRecorded.count < NVMTL_FCWARM_MAX_RECORDS;
++    if (fresh) [gFcWarmRecorded addObject:line];
++    os_unfair_lock_unlock(&gFcWarmLock);
++    if (!fresh) return;
++    NSData *append = [[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
++    NSString *fileCopy = [file copy];
++    nvmtl_cache_io(^{
++        int fd = open(fileCopy.fileSystemRepresentation, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
++        if (fd < 0) return;
++        if (write(fd, append.bytes, append.length) != (ssize_t)append.length)
++            nvlog("fc warm-up: record write failed: %s", strerror(errno));
++        close(fd);
++    });
++}
++/* Packs idx[n], sz[n], bytes[n][16] with zero interior pointers (8-byte aligned for any n). */
++static BOOL nvmtl_fcwarm_unpack(NSData *key, NSString **stage, NSMutableData **packed, size_t *n) {
++    NSDictionary *cfg = [NSJSONSerialization JSONObjectWithData:key options:0 error:NULL];
++    NSDictionary *fc = [cfg isKindOfClass:[NSDictionary class]] ? cfg[@"constants"] : nil;
++    NSString *st = [cfg isKindOfClass:[NSDictionary class]] ? cfg[@"stage"] : nil;
++    if (![fc isKindOfClass:[NSDictionary class]] || ![st isKindOfClass:[NSString class]] || !fc.count || fc.count > 4096) return NO;
++    const NSUInteger cap = fc.count;
++    NSMutableData *m = [NSMutableData dataWithLength:cap * (2 * sizeof(uint32_t) + 16)];
++    if (!m) return NO;
++    uint32_t *idx = (uint32_t *)m.mutableBytes;
++    uint32_t *sz = idx + cap;
++    uint8_t (*bytes)[16] = (uint8_t (*)[16])(sz + cap);
++    size_t k = 0;
++    for (NSString *ks in fc) {
++        NSArray *a = fc[ks];
++        if (![ks isKindOfClass:[NSString class]] || ![a isKindOfClass:[NSArray class]] || !a.count || a.count > 16) return NO;
++        idx[k] = (uint32_t)ks.integerValue;
++        sz[k] = (uint32_t)a.count;
++        for (NSUInteger j = 0; j < a.count; j++) {
++            if (![a[j] isKindOfClass:[NSNumber class]]) return NO;
++            bytes[k][j] = (uint8_t)[a[j] unsignedCharValue];
++        }
++        k++;
++    }
++    *stage = [st copy];
++    *packed = m;
++    *n = k;
++    return YES;
++}
++static dispatch_queue_t nvmtl_fcwarm_queue(void) {
++    static dispatch_queue_t q; static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        q = dispatch_queue_create("nvmtl.fc-warm",
++            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_UTILITY, 0));
++    });
++    return q;
++}
++static dispatch_semaphore_t nvmtl_fcwarm_slots(void) {
++    static dispatch_semaphore_t s; static dispatch_once_t once;
++    dispatch_once(&once, ^{ s = dispatch_semaphore_create(2); });
++    return s;
++}
++static void nvmtl_fcwarm_kick(NSString *ll, NVMTLAirDigest *ad, NSString *mine) {
++    NSString *file = nvmtl_fcwarm_records_path();
++    if (!file || !ll || !ad || !nvmtl_fcwarm_on()) return;
++    NSString *hex = nvmtl_fcwarm_air_hex(ad);
++    NSMutableArray<NSData *> *keys = [NSMutableArray array];
++    os_unfair_lock_lock(&gFcWarmLock);
++    nvmtl_fcwarm_load_locked(file);
++    const BOOL first = ![gFcWarmKicked containsObject:hex];
++    if (first) {
++        [gFcWarmKicked addObject:hex];
++        for (NSString *line in gFcWarmRecorded) {
++            if (![line hasPrefix:hex]) continue;
++            NSData *key = [[NSData alloc] initWithBase64EncodedString:[line substringFromIndex:65] options:0];
++            if (key) [keys addObject:key];
++            if (keys.count >= NVMTL_FCWARM_MAX_PER_KICK) break;
++        }
++    }
++    os_unfair_lock_unlock(&gFcWarmLock);
++    if (!keys.count) return;
++    NSString *llCopy = [ll copy];
++    unsigned queued = 0;
++    for (NSData *key in keys) {
++        NSString *path = nvmtl_spvcache_path_air(ad, key, @"fc1");
++        if (!path || [path isEqualToString:mine] || [[NSFileManager defaultManager] fileExistsAtPath:path]) continue;
++        NSString *stage = nil; NSMutableData *packed = nil; size_t n = 0;
++        if (!nvmtl_fcwarm_unpack(key, &stage, &packed, &n)) continue;
++        dispatch_group_t g = dispatch_group_create();
++        os_unfair_lock_lock(&gFcWarmLock);
++        const BOOL taken = gFcWarmInFlight[path] != nil;
++        if (!taken) gFcWarmInFlight[path] = g;
++        os_unfair_lock_unlock(&gFcWarmLock);
++        if (taken) continue;
++        queued++;
++        dispatch_group_async(g, nvmtl_fcwarm_queue(), ^{
++            @autoreleasepool {
++                dispatch_semaphore_wait(nvmtl_fcwarm_slots(), DISPATCH_TIME_FOREVER);
++                NSData *spv = nil;
++                NSString *e = nil;
++                if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
++                    __attribute__((objc_precise_lifetime)) NSData *keepPacked = packed;
++                    const uint32_t *idx = (const uint32_t *)keepPacked.bytes;
++                    const uint32_t *sz = idx + n;
++                    const uint8_t (*bytes)[16] = (const uint8_t (*)[16])(sz + n);
++                    const uint8_t *stackPay[64];
++                    const uint8_t **pay = n <= 64 ? stackPay : (const uint8_t **)malloc(n * sizeof *pay);
++                    if (pay) {
++                        for (size_t k = 0; k < n; k++) pay[k] = bytes[k];
++                        spv = nvmtl_translate_with_fc(llCopy, stage, idx, sz, pay, n, &e);
++                        if (pay != stackPay) free(pay);
++                    }
++                }
++                if (spv && nvmtl_is_spirv(spv)) {
++                    [nvmtl_memo() setObject:spv forKey:path cost:spv.length];
++                    if (nvmtl_atomic_write_data(spv, path)) {
++                        gFcStored++;
++                        atomic_fetch_add_explicit(&gSpvAdded, (unsigned long long)spv.length, memory_order_relaxed);
++                    }
++                } else if (!spv && e) {
++                    nvlog("fc warm-up: a recorded set no longer translates: %s", e.UTF8String);
++                }
++                dispatch_semaphore_signal(nvmtl_fcwarm_slots());
++                os_unfair_lock_lock(&gFcWarmLock);
++                [gFcWarmInFlight removeObjectForKey:path];
++                os_unfair_lock_unlock(&gFcWarmLock);
++            }
++        });
++    }
++    if (queued) nvlog("fc warm-up: %u recorded variant(s) of this function translating in the background", queued);
++}
++static BOOL nvmtl_fcwarm_join(NSString *path) {
++    if (!path || !nvmtl_fcwarm_on()) return NO;
++    os_unfair_lock_lock(&gFcWarmLock);
++    dispatch_group_t g = gFcWarmInFlight[path];
++    os_unfair_lock_unlock(&gFcWarmLock);
++    if (!g) return NO;
++    const long timedOut = dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, (int64_t)NVMTL_FCWARM_JOIN_SEC * NSEC_PER_SEC));
++    nvlog("fc warm-up: JOINED the background translation%s", timedOut ? " - it did not finish in time, translating here" : "");
++    return !timedOut;
++}
++// </fcwarm0017>
+ NSData *nvmtl_translate_with_fc_cached(NSString *ll, NSString *stage, NSString *name, NSDictionary *constants,
+                                        const uint32_t *idx, const uint32_t *sizes,
+                                        const uint8_t *const *payloads, size_t n, NSString **err)
+@@ -1434,9 +1649,13 @@
+     NSString *memoKey = path ?: nvmtl_spvcache_memo_key_air(airDigest, json, @"fc1");
+     uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+     const BOOL fcCacheOn = !getenv("NVMTL_FCCACHE_OFF");
++    if (fcCacheOn) nvmtl_fcwarm_kick(ll, airDigest, path);
+     NSData *hit = fcCacheOn ? [nvmtl_memo() objectForKey:memoKey] : nil;
+     if (hit) { gFcHit++; gFcMemoHit++; nvmtl_cache_touch(path); nvmtl_fc_note_lookup(); return hit; }   // keep the trimmer's age order (<wtl> off the caller)
+     if (fcCacheOn && path) hit = [NSData dataWithContentsOfFile:path];
++    if (fcCacheOn && path && !hit && nvmtl_fcwarm_join(path)) {
++        hit = [nvmtl_memo() objectForKey:memoKey] ?: [NSData dataWithContentsOfFile:path];
++    }
+     // </wtl>
+     uint32_t magic = 0;
+     if (hit.length >= 20 && hit.length % 4 == 0) {
+@@ -1453,16 +1672,25 @@
+     }
+     gFcMiss++;
+     NSData *result = nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
++    const uint64_t elapsed_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0;
++    if (result && fcCacheOn && path && nvmtl_fcwarm_on() &&
++        elapsed_ns >= (uint64_t)NVMTL_FCWARM_RECORD_MS * 1000000ull)
++        nvmtl_fcwarm_record(airDigest, json);
+     if (result) {
+         // <wtl>
+         if (path) {
+             NSData *stored = [result copy]; NSString *file = [path copy];
+-            nvmtl_cache_io(^{ if ([stored writeToFile:file atomically:YES]) gFcStored++; });
++            nvmtl_cache_io(^{
++                if (nvmtl_atomic_write_data(stored, file)) {
++                    gFcStored++;
++                    atomic_fetch_add_explicit(&gSpvAdded, (unsigned long long)stored.length, memory_order_relaxed);
++                }
++            });
+         }
+         // </wtl>
+         if (fcCacheOn && nvmtl_is_spirv(result)) [nvmtl_memo() setObject:result forKey:memoKey cost:result.length];   // <wtl>
+         nvlog("fc cache: miss %s %lu B %.1f ms [%lu hit, %lu miss, %lu stored]", name.UTF8String,
+-              (unsigned long)result.length, (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6,
++              (unsigned long)result.length, elapsed_ns / 1e6,
+               gFcHit, gFcMiss, gFcStored);
+     }
+     nvmtl_fc_note_lookup();   // <wtl>
+@@ -1540,7 +1768,7 @@
+     // <wtl>
+     if (path && [obj isKindOfClass:[NSDictionary class]] && [(NSDictionary *)obj count]) {
+         NSData *stored = [d copy]; NSString *file = [path copy];
+-        nvmtl_cache_io(^{ if ([stored writeToFile:file atomically:YES]) gRfStored++; });
++        nvmtl_cache_io(^{ if (nvmtl_atomic_write_data(stored, file)) gRfStored++; });
+     }
+     // </wtl>
+     if (useCache && [obj isKindOfClass:[NSDictionary class]] && [(NSDictionary *)obj count]) [nvmtl_memo() setObject:d forKey:memoKey cost:d.length];   // <wtl>
+@@ -1584,7 +1812,7 @@
+     // <wtl>
+     if (result && path) {
+         NSData *stored = [result copy]; NSString *file = [path copy];
+-        nvmtl_cache_io(^{ if ([stored writeToFile:file atomically:YES]) gLkStored++; });
++        nvmtl_cache_io(^{ if (nvmtl_atomic_write_data(stored, file)) gLkStored++; });
+     }
+     // </wtl>
+     if (!(mn & (mn - 1))) nvlog("link cache: miss %lu B %.2f ms [%lu hit, %lu miss, %lu stored]", (unsigned long)result.length,
+@@ -2012,10 +2240,10 @@
+     NSData *mem=[nvmtl_memo() objectForKey:memoKey];
+     if(mem){nvmtl_cache_touch(path);return mem;}
+     NSData *hit=path?[NSData dataWithContentsOfFile:path]:nil;uint32_t magic=0;
+-    if(hit.length>=20 && hit.length%4==0){memcpy(&magic,hit.bytes,4);if(magic==0x07230203){[nvmtl_memo() setObject:hit forKey:memoKey cost:hit.length];nvlog("variant cache: hit %s",fn->_fname.UTF8String);return hit;}}
++    if(hit.length>=20 && hit.length%4==0){memcpy(&magic,hit.bytes,4);if(magic==0x07230203){nvmtl_cache_touch(path);[nvmtl_memo() setObject:hit forKey:memoKey cost:hit.length];nvlog("variant cache: hit %s",fn->_fname.UTF8String);return hit;}}
+     NSData *result=nvmtl_translate_variant_uncached(fn,states,tgLen,err);
+     if(result){if(nvmtl_is_spirv(result))[nvmtl_memo() setObject:result forKey:memoKey cost:result.length];NSData *keep=[result copy];NSString *file=[path copy],*entry=[fn->_fname copy];
+-        nvmtl_cache_io(^{BOOL stored=file&&[keep writeToFile:file atomically:YES];nvlog("variant cache: miss %s stored=%d",entry.UTF8String,stored);});}
++        nvmtl_cache_io(^{BOOL stored=nvmtl_atomic_write_data(keep,file);nvlog("variant cache: miss %s stored=%d",entry.UTF8String,stored);});}
+     // </wtl>
+     return result;
+ }
+@@ -2038,14 +2266,14 @@
+         NSData *mem=[nvmtl_memo() objectForKey:memoKey];
+         if(mem){nvmtl_cache_touch(path);return mem;}
+         NSData *hit=path?[NSData dataWithContentsOfFile:path]:nil;
+-        if(nvmtl_is_spirv(hit)){[nvmtl_memo() setObject:hit forKey:memoKey cost:hit.length];return hit;}
++        if(nvmtl_is_spirv(hit)){nvmtl_cache_touch(path);[nvmtl_memo() setObject:hit forKey:memoKey cost:hit.length];return hit;}
+     }
+     // </wtl>
+     uint8_t *out=NULL;size_t len=0;char e[1024]={0};
+     if(xlate_sampler(fn->_air.UTF8String,fn->_stage.UTF8String,s.UTF8String,&out,&len,e,sizeof e)) {if(err)*err=@(e);return nil;}
+     // <wtl>
+     NSData *data=[NSData dataWithBytes:out length:len];xlate_free(out,len);
+-    if(memoKey && nvmtl_is_spirv(data)){[nvmtl_memo() setObject:data forKey:memoKey cost:data.length];if(path){NSData *keep=[data copy];NSString *file=[path copy];nvmtl_cache_io(^{[keep writeToFile:file atomically:YES];});}}
++    if(memoKey && nvmtl_is_spirv(data)){[nvmtl_memo() setObject:data forKey:memoKey cost:data.length];if(path){NSData *keep=[data copy];NSString *file=[path copy];nvmtl_cache_io(^{nvmtl_atomic_write_data(keep,file);});}}
+     // </wtl>
+     return data;
+ }

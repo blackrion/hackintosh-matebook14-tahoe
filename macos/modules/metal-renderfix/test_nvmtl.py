@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified fast parallel regression suite for NVMTL metal-renderfix patches (0004..0016).
+"""Unified fast parallel regression suite for NVMTL metal-renderfix patches (0004..0017).
 
 Preserves 100% of structural, reverse-patch, and C/ObjC ARC ASan/UBSan tests from the 7
 legacy shell harnesses, running --prep-only once (cached by input SHA-256) and compiling/running
@@ -103,7 +103,7 @@ def get_prepped_tree() -> Path:
     try:
         env = {**os.environ, "HACKINTOSH_ROOT": str(WORKSPACE), "WTL_DIR": str(WTL_DIR), "SAMWU_DIR": str(SAMWU_DIR)}
         subprocess.run(["bash", str(HERE / "build_nvmtl_bundle.sh"), "--prep-only", str(tmp)], env=env, check=True)
-        # Verify reverse-patch cleanliness for 0006..0015 on fresh prep
+        # Verify reverse-patch cleanliness for 0006..0017 on fresh prep
         for pname in (
             "0006-iosurface-host-cache-and-exec-qos.patch",
             "0008-compositor-fastpath-and-witness-guard.patch",
@@ -115,6 +115,7 @@ def get_prepped_tree() -> Path:
             "0014-intelxe-videotoolbox-registration.patch",
             "0015-retire-keep-order-and-tiered-mem-pools.patch",
             "0016-descriptor-update-template.patch",
+            "0017-async-cache-io-and-fcwarm.patch",
         ):
             r = subprocess.run(
                 ["patch", "--batch", "-R", "-p1", "--dry-run", "-d", str(tmp), "-i", str(HERE / pname)],
@@ -1368,6 +1369,242 @@ int main(void) {{
     )
 
 
+def test_0017(plug: Path) -> str:
+    lib = (plug / "NVMTLLibraryLoad.m").read_text(encoding="utf-8")
+    m_io = re.search(r"/\* <fcwarm0017-io>.*?\*/\n(.*?)/\* </fcwarm0017-io> \*/", lib, re.S)
+    m_fc = re.search(r"// <fcwarm0017>\n(.*?)// </fcwarm0017>", lib, re.S)
+    assert m_io, "0017: missing <fcwarm0017-io> block in NVMTLLibraryLoad.m"
+    assert m_fc, "0017: missing <fcwarm0017> block in NVMTLLibraryLoad.m"
+    for needle in (
+        "XEMTL_CACHE_SYNC_IO",
+        "nvmtl_atomic_write_data",
+        "nvmtl_atomic_write_utf8",
+        "/Library/GPUBundles/nofcwarm",
+        "/private/tmp/xemtl-no-fcwarm",
+        "NVMTL_FCWARM_OFF",
+        "XEMTL_FCWARM_OFF",
+        ".fcwarm.v1",
+        "if (fcCacheOn) nvmtl_fcwarm_kick(ll, airDigest, path);",
+        "if (fcCacheOn && path && !hit && nvmtl_fcwarm_join(path))",
+        "nvmtl_fcwarm_record(airDigest, json);",
+    ):
+        assert needle in lib, f"0017: missing expected symbol/logic in NVMTLLibraryLoad.m: {needle}"
+    assert "writeToFile:file atomically:YES" not in lib, "0017: leftover sandbox-unsafe writeToFile:file atomically:YES in NVMTLLibraryLoad.m"
+
+    io_body = m_io.group(1)
+    fc_body = m_fc.group(1)
+    src = f"""
+#import <Foundation/Foundation.h>
+#import <CommonCrypto/CommonDigest.h>
+#import <os/lock.h>
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+@interface NVMTLAirDigest : NSObject {{
+@public
+    CC_SHA256_CTX _ctx;
+}}
+@end
+@implementation NVMTLAirDigest
+@end
+
+static NSString *gTestDir = nil;
+static _Atomic unsigned long long gSpvTmpSeq = 0;
+static _Atomic unsigned long gFcStored = 0;
+static _Atomic unsigned long long gSpvAdded = 0;
+static _Atomic int gActiveXlate = 0;
+static _Atomic int gPeakXlate = 0;
+static _Atomic int gTotalXlate = 0;
+static NSCache<NSString *, NSData *> *gTestMemo = nil;
+
+static void nvlog(const char *fmt, ...) {{ (void)fmt; }}
+static NSString *nvmtl_spvcache_dir(void) {{ return gTestDir; }}
+static NSCache *nvmtl_memo(void) {{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{{ gTestMemo = [[NSCache alloc] init]; }});
+    return gTestMemo;
+}}
+static BOOL nvmtl_is_spirv(NSData *d) {{
+    if (d.length < 20 || (d.length % 4) != 0) return NO;
+    uint32_t m = 0;
+    memcpy(&m, d.bytes, 4);
+    return m == 0x07230203u;
+}}
+static void nvmtl_cache_io(dispatch_block_t blk) {{
+    if (blk) blk();
+}}
+static NSString *nvmtl_spvcache_path_air(NVMTLAirDigest *ad, NSData *key, NSString *tag) {{
+    CC_SHA256_CTX c = ad->_ctx;
+    CC_SHA256_Update(&c, key.bytes, (CC_LONG)key.length);
+    unsigned char h[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(h, &c);
+    char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
+    return [gTestDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.%@.spv", hex, tag]];
+}}
+static NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage,
+                                       const uint32_t *idx, const uint32_t *sizes,
+                                       const uint8_t *const *payloads, size_t n, NSString **err) {{
+    (void)ll; (void)stage; (void)err;
+    assert(n > 0);
+    int cur = atomic_fetch_add(&gActiveXlate, 1) + 1;
+    int prev = atomic_load(&gPeakXlate);
+    while (cur > prev && !atomic_compare_exchange_weak(&gPeakXlate, &prev, cur)) {{}}
+    /* Verify packed buffers remain intact across concurrent execution */
+    uint32_t checksum = 0;
+    for (size_t i = 0; i < n; i++) {{
+        assert(sizes[i] >= 1 && sizes[i] <= 16);
+        checksum ^= idx[i];
+        for (uint32_t j = 0; j < sizes[i]; j++) checksum = (checksum * 33u) ^ payloads[i][j];
+    }}
+    usleep(40000);
+    atomic_fetch_sub(&gActiveXlate, 1);
+    atomic_fetch_add(&gTotalXlate, 1);
+    uint32_t words[6] = {{ 0x07230203u, 0x00010500u, 0u, (uint32_t)n, checksum, 0x12345678u }};
+    return [NSData dataWithBytes:words length:sizeof words];
+}}
+
+{io_body}
+{fc_body}
+
+static NSData *make_fc_key(NSString *stage, NSUInteger count, uint8_t salt) {{
+    NSMutableDictionary *consts = [NSMutableDictionary dictionaryWithCapacity:count];
+    for (NSUInteger i = 0; i < count; i++) {{
+        consts[[NSString stringWithFormat:@"%lu", (unsigned long)(i + 1)]] = @[@((salt + i) & 0xff), @(0x11), @(0x22), @(0x33)];
+    }}
+    NSDictionary *obj = @{{ @"stage": stage, @"constants": consts }};
+    return [NSJSONSerialization dataWithJSONObject:obj options:0 error:NULL];
+}}
+
+int main(int argc, char **argv) {{
+    @autoreleasepool {{
+        if (argc > 1 && strcmp(argv[1], "--off") == 0) {{
+            setenv("NVMTL_FCWARM_OFF", "1", 1);
+            unsetenv("XEMTL_FCWARM_OFF");
+            assert(nvmtl_fcwarm_on() == 0);
+            puts("PASS: 0017 kill-switch NVMTL_FCWARM_OFF");
+            return 0;
+        }}
+        unsetenv("NVMTL_FCWARM_OFF");
+        unsetenv("XEMTL_FCWARM_OFF");
+        if (access("/Library/GPUBundles/nofcwarm", F_OK) == 0 ||
+            access("/private/tmp/xemtl-no-fcwarm", F_OK) == 0) {{
+            puts("PASS: 0017 skipped live kill-switch file present");
+            return 0;
+        }}
+        assert(nvmtl_fcwarm_on() == 1);
+
+        char tmpl[] = "/tmp/nvmtl-0017-test.XXXXXX";
+        char *td = mkdtemp(tmpl);
+        assert(td != NULL);
+        gTestDir = @(td);
+
+        /* 1. Sandbox-safe atomic writes (data + utf8 + failure cleanup) */
+        NSString *f1 = [gTestDir stringByAppendingPathComponent:@"sample.c3.spv"];
+        uint32_t spv0[5] = {{ 0x07230203u, 1u, 2u, 3u, 4u }};
+        NSData *d0 = [NSData dataWithBytes:spv0 length:sizeof spv0];
+        assert(nvmtl_atomic_write_data(d0, f1) == YES);
+        assert([[NSData dataWithContentsOfFile:f1] isEqualToData:d0]);
+        NSString *f2 = [gTestDir stringByAppendingPathComponent:@"sample.air.ll"];
+        assert(nvmtl_atomic_write_utf8(@"define void @main() {{ ret void }}", f2) == YES);
+        assert([[NSString stringWithContentsOfFile:f2 encoding:NSUTF8StringEncoding error:NULL] containsString:@"@main"]);
+        NSString *bad = [gTestDir stringByAppendingPathComponent:@"no-such-subdir/fail.spv"];
+        assert(nvmtl_atomic_write_data(d0, bad) == NO);
+
+        /* 2. nvmtl_fcwarm_unpack validation (small, >64 malloc path, invalid inputs) */
+        NSData *kSmall = make_fc_key(@"fragment", 3, 10);
+        NSString *st = nil; NSMutableData *pk = nil; size_t n = 0;
+        assert(nvmtl_fcwarm_unpack(kSmall, &st, &pk, &n) == YES);
+        assert([st isEqualToString:@"fragment"] && n == 3 && pk.length == 3 * (2 * sizeof(uint32_t) + 16));
+
+        NSData *kLarge = make_fc_key(@"compute", 70, 50);
+        assert(nvmtl_fcwarm_unpack(kLarge, &st, &pk, &n) == YES);
+        assert([st isEqualToString:@"compute"] && n == 70);
+
+        NSData *kBad1 = [@"{{invalid" dataUsingEncoding:NSUTF8StringEncoding];
+        NSData *kBad2 = [@"{{\\"stage\\":\\"vertex\\",\\"constants\\":{{}}}}" dataUsingEncoding:NSUTF8StringEncoding];
+        NSData *kBad3 = [@"{{\\"stage\\":\\"vertex\\",\\"constants\\":{{\\"1\\":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]}}}}" dataUsingEncoding:NSUTF8StringEncoding];
+        NSData *kBad4 = [@"{{\\"stage\\":\\"vertex\\",\\"constants\\":{{\\"1\\":[\\"x\\"]}}}}" dataUsingEncoding:NSUTF8StringEncoding];
+        assert(nvmtl_fcwarm_unpack(kBad1, &st, &pk, &n) == NO);
+        assert(nvmtl_fcwarm_unpack(kBad2, &st, &pk, &n) == NO);
+        assert(nvmtl_fcwarm_unpack(kBad3, &st, &pk, &n) == NO);
+        assert(nvmtl_fcwarm_unpack(kBad4, &st, &pk, &n) == NO);
+
+        /* 3. .fcwarm.v1 recording & deduplication */
+        NVMTLAirDigest *ad = [[NVMTLAirDigest alloc] init];
+        CC_SHA256_Init(&ad->_ctx);
+        const char *airSrc = "target triple = \\"air64-apple-macosx15.0.0\\"";
+        CC_SHA256_Update(&ad->_ctx, airSrc, (CC_LONG)strlen(airSrc));
+
+        NSData *k0 = make_fc_key(@"fragment", 2, 1); /* mine -> skipped */
+        NSData *k1 = make_fc_key(@"fragment", 2, 2); /* pre-existing on disk -> skipped */
+        NSData *k2 = make_fc_key(@"fragment", 4, 3); /* background warm #1 */
+        NSData *k3 = make_fc_key(@"fragment", 5, 4); /* background warm #2 */
+        NSData *k4 = make_fc_key(@"compute", 70, 5); /* background warm #3 (>64 malloc path) */
+        for (NSData *k in @[k0, k1, k2, k3, k4, k2, k3]) {{
+            nvmtl_fcwarm_record(ad, k);
+        }}
+        NSString *recTxt = [NSString stringWithContentsOfFile:nvmtl_fcwarm_records_path() encoding:NSUTF8StringEncoding error:NULL];
+        NSMutableArray *lines = [NSMutableArray array];
+        for (NSString *ln in [recTxt componentsSeparatedByString:@"\\n"]) if (ln.length) [lines addObject:ln];
+        assert(lines.count == 5); /* deduplicated */
+
+        /* Pre-seed k1 on disk so kick skips it */
+        NSString *p0 = nvmtl_spvcache_path_air(ad, k0, @"fc1");
+        NSString *p1 = nvmtl_spvcache_path_air(ad, k1, @"fc1");
+        NSString *p2 = nvmtl_spvcache_path_air(ad, k2, @"fc1");
+        NSString *p3 = nvmtl_spvcache_path_air(ad, k3, @"fc1");
+        NSString *p4 = nvmtl_spvcache_path_air(ad, k4, @"fc1");
+        assert(nvmtl_atomic_write_data(d0, p1) == YES);
+
+        /* 4. Kick 2-thread background pre-warming and join all 3 cold targets */
+        nvmtl_fcwarm_kick(@(airSrc), ad, p0);
+        assert(nvmtl_fcwarm_join(p2) == YES);
+        assert(nvmtl_is_spirv([nvmtl_memo() objectForKey:p2]));
+        assert(nvmtl_is_spirv([NSData dataWithContentsOfFile:p2]));
+        /* p3/p4 may already have completed while joining p2, so join if still in flight */
+        (void)nvmtl_fcwarm_join(p3);
+        (void)nvmtl_fcwarm_join(p4);
+        assert(nvmtl_is_spirv([nvmtl_memo() objectForKey:p3]) && nvmtl_is_spirv([NSData dataWithContentsOfFile:p3]));
+        assert(nvmtl_is_spirv([nvmtl_memo() objectForKey:p4]) && nvmtl_is_spirv([NSData dataWithContentsOfFile:p4]));
+        assert(![[NSFileManager defaultManager] fileExistsAtPath:p0]); /* mine was skipped */
+        assert(atomic_load(&gTotalXlate) == 3);
+        assert(atomic_load(&gPeakXlate) >= 1 && atomic_load(&gPeakXlate) <= 2);
+        assert(atomic_load(&gFcStored) == 3 && atomic_load(&gSpvAdded) == 3 * 24);
+
+        /* 5. Second kick for same AIR hex is a no-op */
+        nvmtl_fcwarm_kick(@(airSrc), ad, nil);
+        assert(atomic_load(&gTotalXlate) == 3);
+
+        /* 6. Zero leftover .tmp.* files in cache dir */
+        NSArray<NSString *> *entries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:gTestDir error:NULL];
+        for (NSString *e in entries) {{
+            assert(![e containsString:@".tmp."]);
+        }}
+        [[NSFileManager defaultManager] removeItemAtPath:gTestDir error:NULL];
+        puts("PASS: 0017 sandbox-safe atomic cache writes & 2-thread .fcwarm.v1 pre-warming");
+    }}
+    return 0;
+}}
+"""
+    flags = [
+        "-fobjc-arc", "-framework", "Foundation",
+        "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+        "-fsanitize=address,undefined",
+    ]
+    out_on = cached_compile_and_run("0017", src, "m", flags)
+    out_off = cached_compile_and_run("0017", src, "m", flags, run_args=["--off"])
+    assert "PASS: 0017 kill-switch" in out_off, f"0017 off-mode failed: {out_off}"
+    return f"{out_on} (+ kill-switch)"
+
+
 def main(argv: list[str]) -> int:
     ci_only = "--ci" in argv
     if ci_only:
@@ -1386,6 +1623,7 @@ def main(argv: list[str]) -> int:
         ("0014", lambda: test_0014(plug)),
         ("0015", lambda: test_0015(plug)),
         ("0016", lambda: test_0016(plug)),
+        ("0017", lambda: test_0017(plug)),
     ]
     with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
         futs = [(name, pool.submit(fn)) for name, fn in tasks]

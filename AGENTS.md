@@ -14,7 +14,7 @@ Single source of truth for agents and maintainers. Hackintosh on Core Ultra 5 12
 ## Hardware facts that determine the possible
 
 - CPU `4P+8E` 16T; LP-E cores (APIC 64,66) disabled in custom MADT, BSP=32. `CpuTopologyRebuild` hangs on this topology — do not retry it.
-- OLED `2880x1920@120Hz` driven by Intel DPCD AUX `0x340` brightness, no PWM. VideoToolbox 4-codec HW decode (H.264/HEVC/AV1/VP9) enabled via Media GT1 + Mesa ANV + `libintelxeav1dec.dylib` (NVMTL 0014); no DRM/FairPlay ever (no T2).
+- OLED `2880x1920@120Hz` driven by Intel DPCD AUX `0x340` brightness, no PWM. Graphics & boot stack on NVMTL 0016 (descriptor update template) + `INTEL_DEBUG=nofc` (hardware CCS_E / offscreen fast-clear) + `activate-gpu-desktop.sh` single-kill handoff (no double-kill WindowServer throttle) + AX201 `0x5f8` Wi-Fi log silence; VideoToolbox 4-codec HW decode (H.264/HEVC/AV1/VP9) enabled via Media GT1 + Mesa ANV + `libintelxeav1dec.dylib`; no DRM/FairPlay ever (no T2).
 - S0ix sleep only (no S3): keep `pmset sleep 0 disablesleep 1` until upstream XeGfx supports resume.
 - No SD card reader exists on this chassis (verified in OEM DSDT). Fingerprint unavailable on macOS. DMIC unsupported; 3.5mm jack has static (skipped).
 - USB-C/HDMI external video requires upstream multi-pipe KMS; the current flip-only framebuffer cannot modeset. Do not attempt it repo-side.
