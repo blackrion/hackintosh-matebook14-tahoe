@@ -1,0 +1,131 @@
+Subject: [PATCH 0018] vk: per-CB 32-entry exact-match VkDescriptorSet cache (KSLengYu v0.2 Opt 12A)
+
+Adds a 32-entry per-command-buffer exact-match descriptor set cache (scache[2][32]) in
+nvmtl_bindtable for common hi == 0 draws with <= 16 non-address active bindings.
+When compositor/UI passes alternate among recurring texture/sampler bindings (A -> B -> A),
+cache hits skip descriptor set allocation and vkUpdateDescriptorSets/template updates,
+refreshing only the dynamic address-table UBO offset when on the same address page.
+Orthogonal to 0008..0017 (clean independent reverse-apply).
+Kill-switches: /Library/GPUBundles/nosetcache or NVMTL_NO_SET_CACHE=1.
+---
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -2593,6 +2593,21 @@
+                  uint64_t emb_key[2][NVMTL_EMB_KEYMAX];
+                  uint32_t lastdyn[2]; void *lasttab[2]; const void *last_dt[2]; /* <dt0016> */
+                  uint64_t lasttb[2][4];   /* the texel-buffer mask the last set was written with */
++                 /* <setcache0018-types> */
++                 uint8_t scache_next[2], scache_n[2];
++                 struct {
++                     uint64_t mask[4];
++                     uint64_t tb[4];
++                     VkDescriptorSet set;
++                     unsigned set_idx;
++                     void *tab;
++                     uint8_t nslots;
++                     uint16_t slot_idx[16];
++                     uint8_t slot_kind[16];
++                     void *slot_h[16];
++                     size_t slot_off[16];
++                 } scache[2][32];
++                 /* </setcache0018-types> */
+                  /* samplers a shader brought itself, parked in sampler slots it leaves free, and what each displaced */
+                  uint32_t park_mask[2]; uint8_t park_kind[2][NVMTL_NSAMP], park_saved_kind[2][NVMTL_NSAMP];
+                  void *park_h[2][NVMTL_NSAMP], *park_saved[2][NVMTL_NSAMP]; } nvmtl_bindtable;
+@@ -3984,8 +3999,59 @@
+             c->dyn_out[which] = t->lastdyn[which]; c->tab_out[which] = t->lasttab[which];
+             nvmtl_enc78_count(E78C_SETREUSE, 1);
+             return t->last[which];
++        }
++    }
++    /* <setcache0018-lookup> */
++    static int scache_on = -1;
++    if (scache_on < 0) {
++        const char *e = getenv("NVMTL_NO_SET_CACHE");
++        scache_on = (!(e && e[0] == '1') && access("/Library/GPUBundles/nosetcache", F_OK) != 0) ? 1 : 0;
++        if (scache_on) nvlog("vk: per-CB 32-entry descriptor set cache ON (kill-switch: /Library/GPUBundles/nosetcache or NVMTL_NO_SET_CACHE=1)");
++    }
++    const uint32_t nonaddr_pop = (uint32_t)(__builtin_popcountll(pm[0]) + __builtin_popcountll(pm[1]) + __builtin_popcountll(pm[2]));
++    const int scache_ok = scache_on && hi == 0 && nonaddr_pop <= 16u
++                          && (!NVMTL_E78_HAS(pm, NVMTL_ADDRESS_BINDING) || nvmtl_table_ubo());
++    if (scache_ok && t->scache_n[which]) {
++        const int table = NVMTL_E78_HAS(pm, NVMTL_ADDRESS_BINDING);
++        const uint64_t pm3 = pm[3] & 1ull;
++        const nvmtl_address_page *page = (const nvmtl_address_page *)c->address_pages;
++        const unsigned nent = t->scache_n[which];
++        const unsigned start = (t->scache_next[which] + 32u - 1u) % 32u;
++        for (unsigned step = 0; step < nent; step++) {
++            const typeof(t->scache[0][0]) *e = &t->scache[which][(start + 32u - step) % 32u];
++            if (!e->set || e->set_idx >= c->nsets || (VkDescriptorSet)c->sets[e->set_idx].set != e->set) continue;
++            if ((pm[0] & ~e->mask[0]) || (pm[1] & ~e->mask[1]) || (pm[2] & ~e->mask[2]) || (e->mask[3] & 1ull) != pm3) continue;
++            if (memcmp(e->tb, tb, sizeof notb) != 0) continue;
++            if (table) {
++                if (!e->tab || !page || (c->address_count % NVMTL_TABLES_PER_PAGE) == 0
++                    || (void *)page->buffer.buf != e->tab) continue;
++            }
++            int match = 1;
++            for (uint32_t k = 0; k < e->nslots; k++) {
++                const uint32_t b = e->slot_idx[k];
++                if (!((pm[b >> 6] >> (b & 63)) & 1ull)) continue;
++                const nvmtl_slot *sl = &t->s[which][b];
++                if (sl->kind != e->slot_kind[k] || sl->h != e->slot_h[k]
++                    || (b < NVMTL_NBUF && sl->off != e->slot_off[k])) {
++                    match = 0;
++                    break;
++                }
++            }
++            if (!match) continue;
++            VkDescriptorBufferInfo ai;
++            if (table) {
++                if (nvmtl_address_snapshot(c, which, &ai)) continue;
++                c->dyn_out[which] = (uint32_t)ai.offset;
++                c->tab_out[which] = e->tab;
++            } else {
++                c->dyn_out[which] = 0;
++                c->tab_out[which] = NULL;
++            }
++            nvmtl_enc78_count(E78C_SETREUSE, 1);
++            return e->set;
+         }
+     }
++    /* </setcache0018-lookup> */
+     uint64_t m[4];
+     for (int k = 0; k < 4; k++) m[k] = pm[k] | (live ? t->lastw[which][k] : 0);
+     if (live && t->last_hi[which] > hi) hi = t->last_hi[which];
+@@ -4001,6 +4067,36 @@
+     }
+     VkDescriptorSet s = nvmtl_snapshot_set_md(c, which, hi, m, p->tbany ? tb : NULL, from, from ? cm : NULL);
+     if (!s) return s;
++    /* <setcache0018-insert> */
++    const uint32_t m_pop = (uint32_t)(__builtin_popcountll(m[0]) + __builtin_popcountll(m[1]) + __builtin_popcountll(m[2]));
++    if (scache_on && hi == 0 && m_pop <= 16u
++        && (!NVMTL_E78_HAS(m, NVMTL_ADDRESS_BINDING) || nvmtl_table_ubo())) {
++        typeof(t->scache[0][0]) *e = &t->scache[which][t->scache_next[which]];
++        t->scache_next[which] = (uint8_t)((t->scache_next[which] + 1u) % 32u);
++        if (t->scache_n[which] < 32u) t->scache_n[which]++;
++        memcpy(e->mask, m, sizeof e->mask);
++        memcpy(e->tb, tb, sizeof e->tb);
++        e->set = s;
++        e->set_idx = c->nsets - 1;
++        e->tab = c->tab_out[which];
++        uint8_t ns = 0;
++        for (uint32_t widx = 0; widx < 3; widx++) {
++            uint64_t bits = m[widx];
++            const uint32_t base = widx << 6;
++            while (bits) {
++                const uint32_t b = base + (uint32_t)__builtin_ctzll(bits);
++                bits &= bits - 1ull;
++                const nvmtl_slot *sl = &t->s[which][b];
++                e->slot_idx[ns] = (uint16_t)b;
++                e->slot_kind[ns] = sl->kind;
++                e->slot_h[ns] = sl->h;
++                e->slot_off[ns] = b < NVMTL_NBUF ? sl->off : 0;
++                ns++;
++            }
++        }
++        e->nslots = ns;
++    }
++    /* </setcache0018-insert> */
+     t->last[which] = s; t->last_idx[which] = c->nsets - 1; t->last_hi[which] = hi; t->dirty[which] = 0;
+     memcpy(t->lasttb[which], tb, sizeof notb);
+     t->lastdyn[which] = c->dyn_out[which]; t->lasttab[which] = c->tab_out[which];

@@ -33,6 +33,7 @@ UPSTREAM = ROOT / "upstream"
 NET_DIR = UPSTREAM / "tahoe-port" / "Sources" / "Network"
 SDK_DIR = UPSTREAM / "MacKernelSDK"
 PATCH_FILE = ROOT / "patches" / "tahoe-ax201.patch"
+HE_SAFETY_PATCH = ROOT / "patches" / "tahoe-ax201-he-and-cmd-safety.patch"
 FW_SRC = ROOT / "firmware" / "iwlwifi-ma-b0-hr-b0-83.ucode"
 BASELINE_SYMS_JSON = ROOT / "baseline_undef_symbols.json"
 OUT_OBJ = ROOT / "build_obj"
@@ -113,9 +114,16 @@ def stage_firmware():
 
 def apply_patch():
     assert PATCH_FILE.is_file(), f"Missing unified patch: {PATCH_FILE}"
+    assert HE_SAFETY_PATCH.is_file(), f"Missing HE/cmd safety patch: {HE_SAFETY_PATCH}"
     run(["git", "-C", str(UPSTREAM), "apply", "--check", str(PATCH_FILE)])
     run(["git", "-C", str(UPSTREAM), "apply", str(PATCH_FILE)])
+    run(["git", "-C", str(UPSTREAM), "apply", "--check", str(HE_SAFETY_PATCH)])
+    run(["git", "-C", str(UPSTREAM), "apply", str(HE_SAFETY_PATCH)])
     iwx = (NET_DIR / "itlwm" / "hal_iwx" / "ItlIwx.cpp").read_text(encoding="utf-8")
+    assert "if (my_resp != NULL && sc->sc_cmd_resp_pkt[idx] == my_resp)" in iwx, "Missing my_resp ownership guard in iwx_send_cmd()"
+    sky = (NET_DIR / "AirportItlwm" / "AirportItlwmSkywalkInterface.cpp").read_text(encoding="utf-8")
+    assert "ic->ic_curmode < IEEE80211_MODE_11AC" in sky, "Missing 11ax MCS/VHT support in Skywalk interface"
+    assert "ni_he_txrate_kbps > 0" in sky, "Missing non-zero HE rate guard in Skywalk interface"
     rem = [i + 1 for i, line in enumerate(iwx.splitlines()) if "iwlwifi-ma-b0-gf-a0-83.ucode" in line]
     assert len(rem) == 3, f"Expected exactly 3 gf-a0-83 lines (helper, pnvm, attach), got lines {rem}"
     # Regression guard (2026-12-03 LMAC 0x1094 / 0x02FD001C): Gen3 AX201/AX210 WRPTR uses 16-bit 0x10000 ring wrap.

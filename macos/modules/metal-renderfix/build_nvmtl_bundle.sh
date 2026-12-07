@@ -118,7 +118,8 @@ for P in \
   "$HERE/0014-intelxe-videotoolbox-registration.patch" \
   "$HERE/0015-retire-keep-order-and-tiered-mem-pools.patch" \
   "$HERE/0016-descriptor-update-template.patch" \
-  "$HERE/0017-async-cache-io-and-fcwarm.patch"
+  "$HERE/0017-async-cache-io-and-fcwarm.patch" \
+  "$HERE/0018-per-cb-descriptor-set-cache.patch"
 do
   patch --batch -N -p1 -d "$WORK" -i "$P" >/dev/null
 done
@@ -226,7 +227,10 @@ for NEEDLE in \
   "XEMTL_FCWARM_OFF" \
   "XEMTL_CACHE_SYNC_IO" \
   ".fcwarm.v1" \
-  "fc warm-up:"
+  "fc warm-up:" \
+  "/Library/GPUBundles/nosetcache" \
+  "NVMTL_NO_SET_CACHE" \
+  "vk: per-CB 32-entry descriptor set cache ON"
 do
   strings "$BIN" | grep -F "$NEEDLE" >/dev/null || { echo "Missing required string needle: $NEEDLE" >&2; exit 3; }
 done

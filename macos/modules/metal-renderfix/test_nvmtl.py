@@ -116,6 +116,7 @@ def get_prepped_tree() -> Path:
             "0015-retire-keep-order-and-tiered-mem-pools.patch",
             "0016-descriptor-update-template.patch",
             "0017-async-cache-io-and-fcwarm.patch",
+            "0018-per-cb-descriptor-set-cache.patch",
         ):
             r = subprocess.run(
                 ["patch", "--batch", "-R", "-p1", "--dry-run", "-d", str(tmp), "-i", str(HERE / pname)],
@@ -1682,6 +1683,150 @@ int main(int argc, char **argv) {{
     return f"{out_on} (+ kill-switch)"
 
 
+def test_0018(plug: Path) -> str:
+    vk_c = (plug / "nvmtl_vk.c").read_text(encoding="utf-8")
+    m_ty = re.search(r"/\* <setcache0018-types> \*/\n(.*?)/\* </setcache0018-types> \*/", vk_c, re.S)
+    m_lk = re.search(r"/\* <setcache0018-lookup> \*/\n(.*?)/\* </setcache0018-lookup> \*/", vk_c, re.S)
+    m_in = re.search(r"/\* <setcache0018-insert> \*/\n(.*?)/\* </setcache0018-insert> \*/", vk_c, re.S)
+    assert m_ty and m_lk and m_in, "0018: missing <setcache0018-*> blocks in nvmtl_vk.c"
+    for needle in (
+        "NVMTL_NO_SET_CACHE",
+        "/Library/GPUBundles/nosetcache",
+        "scache[2][32];",
+    ):
+        assert needle in vk_c, f"0018: missing expected invariant {needle}"
+    src = f"""
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+typedef void *VkDescriptorSet;
+typedef struct {{ uint64_t offset; }} VkDescriptorBufferInfo;
+typedef struct {{ void *buf; }} nvk_buffer;
+typedef struct nvmtl_address_page {{ nvk_buffer buffer; struct nvmtl_address_page *next; }} nvmtl_address_page;
+typedef struct {{ uint8_t kind; void *h; size_t off; }} nvmtl_slot;
+typedef struct {{ void *set; }} nvk_setrec;
+#define NVMTL_NBUF 32u
+#define NVMTL_NBIND 256u
+#define NVMTL_ADDRESS_BINDING 192u
+#define NVMTL_TABLES_PER_PAGE 256u
+#define NVMTL_E78_HAS(m, b) (((m)[(b) >> 6] >> ((b) & 63)) & 1ull)
+#define E78C_SETREUSE 1
+static int g_reuse = 0, g_alloc = 0, g_table_ubo = 1;
+static uint32_t g_next_dyn = 64;
+static void nvlog(const char *fmt, ...) {{ (void)fmt; }}
+static int nvmtl_table_ubo(void) {{ return g_table_ubo; }}
+static void nvmtl_enc78_count(int k, int n) {{ if (k == E78C_SETREUSE) g_reuse += n; }}
+typedef struct {{
+    nvmtl_slot s[2][NVMTL_NBIND];
+{m_ty.group(1)}
+}} nvmtl_bindtable;
+typedef struct {{
+    void *table;
+    void *address_pages;
+    uint32_t address_count;
+    uint32_t dyn_out[2];
+    void *tab_out[2];
+    nvk_setrec sets[128];
+    unsigned nsets;
+}} nvk_cmdbuf;
+static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBufferInfo *ai) {{
+    (void)which;
+    c->address_count++;
+    ai->offset = g_next_dyn;
+    g_next_dyn += 64;
+    return 0;
+}}
+static VkDescriptorSet snapshot_with_0018(nvk_cmdbuf *c, uint32_t which, uint32_t hi,
+                                          const uint64_t pm[4], const uint64_t tb[4]) {{
+    nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
+    static const uint64_t notb[4] = {{ 0, 0, 0, 0 }};
+{m_lk.group(1)}
+    uint64_t m[4];
+    memcpy(m, pm, sizeof m);
+    VkDescriptorSet s = (VkDescriptorSet)(uintptr_t)(0x5000 + (++g_alloc));
+    c->sets[c->nsets++].set = s;
+    if (NVMTL_E78_HAS(m, NVMTL_ADDRESS_BINDING)) {{
+        VkDescriptorBufferInfo ai;
+        nvmtl_address_snapshot(c, which, &ai);
+        c->dyn_out[which] = (uint32_t)ai.offset;
+        c->tab_out[which] = ((nvmtl_address_page *)c->address_pages)->buffer.buf;
+    }} else {{
+        c->dyn_out[which] = 0; c->tab_out[which] = NULL;
+    }}
+{m_in.group(1)}
+    return s;
+}}
+int main(int argc, char **argv) {{
+    if (argc > 1 && strcmp(argv[1], "--off") == 0) {{
+        setenv("NVMTL_NO_SET_CACHE", "1", 1);
+    }} else {{
+        unsetenv("NVMTL_NO_SET_CACHE");
+        if (access("/Library/GPUBundles/nosetcache", F_OK) == 0) {{
+            puts("PASS: 0018 skipped live kill-switch"); return 0;
+        }}
+    }}
+    nvmtl_bindtable tbl;
+    memset(&tbl, 0, offsetof(nvmtl_bindtable, scache));
+    nvmtl_address_page pg1 = {{ {{ (void *)0xA100 }}, NULL }};
+    nvmtl_address_page pg2 = {{ {{ (void *)0xA200 }}, &pg1 }};
+    nvk_cmdbuf c; memset(&c, 0, sizeof c);
+    c.table = &tbl; c.address_pages = &pg1; c.address_count = 1;
+    uint64_t pm[4] = {{ (1ull << 0) | (1ull << 32), 0, 0, 1ull }}; /* buf0 + tex0 + addr */
+    uint64_t tb0[4] = {{ 0, 0, 0, 0 }}, tb1[4] = {{ 1ull, 0, 0, 0 }};
+
+    /* A -> B -> A alternation must hit cached A on second use */
+    tbl.s[0][0] = (nvmtl_slot){{ 1, (void *)0x101, 0 }};
+    tbl.s[0][32] = (nvmtl_slot){{ 2, (void *)0x201, 0 }};
+    VkDescriptorSet sA = snapshot_with_0018(&c, 0, 0, pm, tb0);
+    tbl.s[0][32] = (nvmtl_slot){{ 2, (void *)0x202, 0 }};
+    VkDescriptorSet sB = snapshot_with_0018(&c, 0, 0, pm, tb0);
+    assert(sB != sA);
+    tbl.s[0][32] = (nvmtl_slot){{ 2, (void *)0x201, 0 }};
+    VkDescriptorSet sA2 = snapshot_with_0018(&c, 0, 0, pm, tb0);
+    if (argc > 1 && strcmp(argv[1], "--off") == 0) {{
+        assert(sA2 != sA && g_reuse == 0);
+        puts("PASS: 0018 kill-switch NVMTL_NO_SET_CACHE");
+        return 0;
+    }}
+    assert(sA2 == sA && g_reuse == 1 && c.tab_out[0] == (void *)0xA100);
+
+    /* Offset change on buf0 must miss */
+    tbl.s[0][0].off = 256;
+    VkDescriptorSet sOff = snapshot_with_0018(&c, 0, 0, pm, tb0);
+    assert(sOff != sA);
+    tbl.s[0][0].off = 0;
+
+    /* Texel-buffer mask change must miss */
+    VkDescriptorSet sTb = snapshot_with_0018(&c, 0, 0, pm, tb1);
+    assert(sTb != sA);
+
+    /* Address page flip must NOT reuse old page's descriptor set */
+    c.address_pages = &pg2;
+    VkDescriptorSet sPg2 = snapshot_with_0018(&c, 0, 0, pm, tb0);
+    assert(sPg2 != sA && c.tab_out[0] == (void *)0xA200);
+
+    /* Ring wrap past 32 entries stays in bounds (ASan verified) */
+    for (unsigned i = 0; i < 40; i++) {{
+        tbl.s[0][32].h = (void *)(uintptr_t)(0x9000 + i);
+        (void)snapshot_with_0018(&c, 0, 0, pm, tb0);
+    }}
+    assert(tbl.scache_n[0] == 32u);
+    puts("PASS: 0018 per-CB 32-entry descriptor set cache (A-B-A hit, offset/tb/page miss, ring wrap)");
+    return 0;
+}}
+"""
+    flags = ["-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-fsanitize=address,undefined"]
+    out_on = cached_compile_and_run("0018", src, "c", flags)
+    out_off = cached_compile_and_run("0018", src, "c", flags, run_args=["--off"])
+    assert "PASS: 0018 kill-switch" in out_off, f"0018 off-mode failed: {out_off}"
+    return f"{out_on} (+ kill-switch)"
+
+
 def main(argv: list[str]) -> int:
     ci_only = "--ci" in argv
     if ci_only:
@@ -1701,6 +1846,7 @@ def main(argv: list[str]) -> int:
         ("0015", lambda: test_0015(plug)),
         ("0016", lambda: test_0016(plug)),
         ("0017", lambda: test_0017(plug)),
+        ("0018", lambda: test_0018(plug)),
     ]
     with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
         futs = [(name, pool.submit(fn)) for name, fn in tasks]

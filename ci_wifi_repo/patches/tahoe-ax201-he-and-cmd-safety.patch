@@ -1,0 +1,100 @@
+Subject: [PATCH] AirportItlwm AX201: HE (Wi-Fi 6) rate/MCS reporting & iwx_send_cmd response ownership guard
+
+Backports two hardened fixes from OpenIntelWireless/itlwm PR #1078 and PR #1079 onto the Tahoe WCL port:
+1. Track my_resp ownership in ItlIwx::iwx_send_cmd() so timeout/error cleanup only frees the caller's
+   own sc_cmd_resp_pkt[idx] buffer, eliminating double-free (zfree_drop) panics on network switch.
+2. Complete 802.11ax (Wi-Fi 6 HE) reporting in AirportItlwmSkywalkInterface and AirportSTAIOCTL:
+   allow getVHT_MCS_INDEX_SET/getMCS_VHT in 11ax mode, report ni_he_txrate_kbps/1000 only when > 0,
+   and fall back cleanly to the VHT rate table before the first firmware TLC notification arrives.
+   (HE activation remains gated by boot-arg itlwm_he=1 for instant rollback.)
+---
+--- a/tahoe-port/Sources/Network/AirportItlwm/AirportItlwmSkywalkInterface.cpp
++++ b/tahoe-port/Sources/Network/AirportItlwm/AirportItlwmSkywalkInterface.cpp
+@@ -501,7 +501,7 @@
+ getVHT_MCS_INDEX_SET(struct apple80211_vht_mcs_index_set_data *data)
+ {
+     struct ieee80211com *ic = fHalService->get80211Controller();
+-    if (ic->ic_bss == NULL || ic->ic_curmode != IEEE80211_MODE_11AC) {
++    if (ic->ic_bss == NULL || ic->ic_curmode < IEEE80211_MODE_11AC) {
+         return kIOReturnError;
+     }
+     memset(data, 0, sizeof(struct apple80211_vht_mcs_index_set_data));
+@@ -514,7 +514,7 @@
+ getMCS_VHT(struct apple80211_mcs_vht_data *data)
+ {
+     struct ieee80211com *ic = fHalService->get80211Controller();
+-    if (ic->ic_bss == NULL || ic->ic_curmode != IEEE80211_MODE_11AC) {
++    if (ic->ic_bss == NULL || ic->ic_curmode < IEEE80211_MODE_11AC) {
+         return kIOReturnError;
+     }
+     memset(data, 0, sizeof(struct apple80211_mcs_vht_data));
+@@ -601,9 +601,9 @@
+         rd->version = APPLE80211_VERSION;
+         rd->num_radios = 1;
+         sgi = ieee80211_node_supports_sgi(ic->ic_bss);
+-        if (ic->ic_bss->ni_flags & IEEE80211_NODE_HE) {
++        if ((ic->ic_bss->ni_flags & IEEE80211_NODE_HE) && ic->ic_bss->ni_he_txrate_kbps > 0) {
+             rd->rate[0] = ic->ic_bss->ni_he_txrate_kbps / 1000;
+-        } else if (ic->ic_curmode == IEEE80211_MODE_11AC) {
++        } else if (ic->ic_curmode >= IEEE80211_MODE_11AC) {
+             if (sgi)
+                 index += 1;
+             nss = fHalService->getDriverInfo()->getTxNSS();
+--- a/tahoe-port/Sources/Network/AirportItlwm/AirportSTAIOCTL.cpp
++++ b/tahoe-port/Sources/Network/AirportItlwm/AirportSTAIOCTL.cpp
+@@ -481,7 +481,9 @@
+         rd->version = APPLE80211_VERSION;
+         rd->num_radios = 1;
+         sgi = ieee80211_node_supports_sgi(ic->ic_bss);
+-        if (ic->ic_curmode == IEEE80211_MODE_11AC) {
++        if ((ic->ic_bss->ni_flags & IEEE80211_NODE_HE) && ic->ic_bss->ni_he_txrate_kbps > 0) {
++            rd->rate[0] = ic->ic_bss->ni_he_txrate_kbps / 1000;
++        } else if (ic->ic_curmode >= IEEE80211_MODE_11AC) {
+             if (sgi)
+                 index += 1;
+             nss = fHalService->getDriverInfo()->getTxNSS();
+--- a/tahoe-port/Sources/Network/itlwm/hal_iwx/ItlIwx.cpp
++++ b/tahoe-port/Sources/Network/itlwm/hal_iwx/ItlIwx.cpp
+@@ -7186,6 +7186,7 @@
+     unsigned int max_chunks = 1;
+     IOPhysicalSegment seg;
+     AbsoluteTime deadline;
++    uint8_t *my_resp = NULL;
+ 
+     hcmd->resp_pkt = NULL;
+ #ifdef AIRPORT_VTD
+@@ -7226,6 +7227,7 @@
+         if (resp_buf == NULL)
+             return ENOMEM;
+         bzero(resp_buf, hcmd->resp_pkt_len);
++        my_resp = resp_buf;
+         sc->sc_cmd_resp_pkt[idx] = resp_buf;
+         sc->sc_cmd_resp_len[idx] = hcmd->resp_pkt_len;
+     } else {
+@@ -7363,16 +7365,20 @@
+             return ENXIO;
+         txdata->flags &= ~IWX_TXDATA_FLAG_CMD_WAITING;
+         if (!err) {
+-            hcmd->resp_pkt = (struct iwx_rx_packet *)sc->sc_cmd_resp_pkt[idx];
+-            sc->sc_cmd_resp_pkt[idx] = NULL;
+-            sc->sc_cmd_resp_len[idx] = 0;
++            if (my_resp != NULL && sc->sc_cmd_resp_pkt[idx] == my_resp) {
++                hcmd->resp_pkt = (struct iwx_rx_packet *)my_resp;
++                sc->sc_cmd_resp_pkt[idx] = NULL;
++                sc->sc_cmd_resp_len[idx] = 0;
++            }
+         }
+     }
+ out:
+     if (err) {
+-        ::free(sc->sc_cmd_resp_pkt[idx]);
+-        sc->sc_cmd_resp_pkt[idx] = NULL;
+-        sc->sc_cmd_resp_len[idx] = 0;
++        if (my_resp != NULL && sc->sc_cmd_resp_pkt[idx] == my_resp) {
++            ::free(my_resp);
++            sc->sc_cmd_resp_pkt[idx] = NULL;
++            sc->sc_cmd_resp_len[idx] = 0;
++        }
+     }
+     return err;
+ }

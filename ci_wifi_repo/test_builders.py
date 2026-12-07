@@ -140,6 +140,16 @@ int main() {{
     assert(!AirportWCL::shouldPublishAssociatedBeacon(true, true, 15, 16u) && AirportWCL::shouldPublishAssociatedBeacon(true, true, 16, 16u));
     std::puts("PASS: P1.5 Wi-Fi ScanResult throttle"); return 0;
 }}"""
+    he_patch = HERE / "patches" / "tahoe-ax201-he-and-cmd-safety.patch"
+    assert he_patch.is_file(), f"Missing {he_patch}"
+    he_txt = he_patch.read_text(encoding="utf-8")
+    for needle in (
+        "uint8_t *my_resp = NULL;",
+        "if (my_resp != NULL && sc->sc_cmd_resp_pkt[idx] == my_resp)",
+        "ic->ic_curmode < IEEE80211_MODE_11AC",
+        "(ic->ic_bss->ni_flags & IEEE80211_NODE_HE) && ic->ic_bss->ni_he_txrate_kbps > 0",
+    ):
+        assert needle in he_txt, f"tahoe-ax201-he-and-cmd-safety.patch missing {needle}"
     return run_native("wifi_p15", cpp, "cpp", ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
 
 
