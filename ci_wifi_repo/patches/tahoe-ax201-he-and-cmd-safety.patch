@@ -55,6 +55,16 @@ Backports two hardened fixes from OpenIntelWireless/itlwm PR #1078 and PR #1079 
              nss = fHalService->getDriverInfo()->getTxNSS();
 --- a/tahoe-port/Sources/Network/itlwm/hal_iwx/ItlIwx.cpp
 +++ b/tahoe-port/Sources/Network/itlwm/hal_iwx/ItlIwx.cpp
+@@ -4493,8 +4493,8 @@
+      * Negotiation still requires HT and QoS on the associated node. */
+     if (!sc->sc_nvm.sku_cap_11ax_enable ||
+         !(ic->ic_userflags & IEEE80211_F_HEON) ||
+         (ic->ic_userflags & IEEE80211_F_NOVHT) ||
+-        (version != 1 && version != 2))
++        (!latitude_mld(sc) && version != 1 && version != 2))
+         return;
+     unsigned rx = iwx_num_of_ant(iwx_fw_valid_rx_ant(sc));
+     unsigned tx = iwx_num_of_ant(iwx_fw_valid_tx_ant(sc));
 @@ -7186,6 +7186,7 @@
      unsigned int max_chunks = 1;
      IOPhysicalSegment seg;

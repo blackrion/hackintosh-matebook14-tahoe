@@ -121,6 +121,7 @@ def apply_patch():
     run(["git", "-C", str(UPSTREAM), "apply", str(HE_SAFETY_PATCH)])
     iwx = (NET_DIR / "itlwm" / "hal_iwx" / "ItlIwx.cpp").read_text(encoding="utf-8")
     assert "if (my_resp != NULL && sc->sc_cmd_resp_pkt[idx] == my_resp)" in iwx, "Missing my_resp ownership guard in iwx_send_cmd()"
+    assert "(!latitude_mld(sc) && version != 1 && version != 2)" in iwx, "Missing latitude_mld(sc) HE setup unlock in iwx_setup_he_rates()"
     sky = (NET_DIR / "AirportItlwm" / "AirportItlwmSkywalkInterface.cpp").read_text(encoding="utf-8")
     assert "ic->ic_curmode < IEEE80211_MODE_11AC" in sky, "Missing 11ax MCS/VHT support in Skywalk interface"
     assert "ni_he_txrate_kbps > 0" in sky, "Missing non-zero HE rate guard in Skywalk interface"

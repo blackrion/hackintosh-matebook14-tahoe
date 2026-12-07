@@ -146,6 +146,7 @@ int main() {{
     for needle in (
         "uint8_t *my_resp = NULL;",
         "if (my_resp != NULL && sc->sc_cmd_resp_pkt[idx] == my_resp)",
+        "(!latitude_mld(sc) && version != 1 && version != 2)",
         "ic->ic_curmode < IEEE80211_MODE_11AC",
         "(ic->ic_bss->ni_flags & IEEE80211_NODE_HE) && ic->ic_bss->ni_he_txrate_kbps > 0",
     ):
