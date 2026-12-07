@@ -47,7 +47,12 @@ def _build_full_kext_tree(cfg: dict, kext_dir: pathlib.Path) -> None:
         bdir = kext_dir / bp
         (bdir / "Contents").mkdir(parents=True, exist_ok=True)
         ver = "2.9.2" if bp == "VoodooI2C.kext" else ("2.5.3" if bp == "IntelBTPatcher.kext" else "1.0.0")
-        (bdir / "Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": ver}))
+        info = {"CFBundleShortVersionString": ver}
+        if bp == "VoodooI2C.kext/Contents/PlugIns/VoodooGPIO.kext":
+            info["IOKitPersonalities"] = {
+                "VoodooGPIOMeteorLakeP": {"IONameMatch": ["INTC105E", "INTC1083"]}
+            }
+        (bdir / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
         if ep:
             epath = bdir / ep
             epath.parent.mkdir(parents=True, exist_ok=True)
@@ -112,8 +117,20 @@ def main() -> int:
 
         c = copy.deepcopy(base_cfg)
         ba = c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"]
-        c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] = ba.replace("-vi2c-force-polling", "")
+        c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] = " ".join(t for t in ba.split() if t != "-vi2c-force-polling")
+        # Without acpi_dir (no GpioInt proof), missing -vi2c-force-polling must fail
         _expect_fail(ci.check_plist(_write_plist(tmp / "v2c-poll.plist", c))[0], "-vi2c-force-polling", "missing polling arg")
+        # With acpi_dir GpioInt but stock VoodooGPIO lacking INTC1083, missing -vi2c-force-polling must fail
+        bad_gpio_kdir = tmp / "KextsNoMtlGpio"
+        shutil.copytree(kdir, bad_gpio_kdir)
+        (bad_gpio_kdir / "VoodooI2C.kext/Contents/PlugIns/VoodooGPIO.kext/Contents/Info.plist").write_bytes(
+            plistlib.dumps({"CFBundleShortVersionString": "1.1"})
+        )
+        _expect_fail(
+            ci.check_plist(_write_plist(tmp / "v2c-nomtlgpio.plist", c), acpi_dir=acpi_dir, kext_dir=bad_gpio_kdir)[0],
+            "-vi2c-force-polling",
+            "missing INTC1083 without polling arg",
+        )
 
         c = copy.deepcopy(base_cfg)
         for a in c["ACPI"]["Add"]:

@@ -135,7 +135,10 @@ for e in cfg["Kernel"]["Add"]:
     bp, ep = e["BundlePath"], e.get("ExecutablePath", ""); b = kdir / bp
     (b / "Contents").mkdir(parents=True, exist_ok=True)
     ver = "2.9.2" if bp == "VoodooI2C.kext" else ("2.5.3" if bp == "IntelBTPatcher.kext" else "1.0.0")
-    (b / "Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": ver}))
+    info = {"CFBundleShortVersionString": ver}
+    if bp == "VoodooI2C.kext/Contents/PlugIns/VoodooGPIO.kext":
+        info["IOKitPersonalities"] = {"VoodooGPIOMeteorLakeP": {"IONameMatch": ["INTC105E", "INTC1083"]}}
+    (b / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
     if ep: (b / ep).parent.mkdir(parents=True, exist_ok=True); (b / ep).write_bytes(b"\x00")
 PY
   REPO_ROOT="$scratch/dirty-repo"; mkdir -p "$REPO_ROOT"

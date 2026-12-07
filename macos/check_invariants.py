@@ -315,7 +315,31 @@ def check_plist(
             if req_ssdt not in acpi_enabled:
                 errors.append(f"VoodooI2C enabled without required {req_ssdt} in ACPI->Add")
         if "-vi2c-force-polling" not in toks:
-            errors.append("VoodooI2C enabled without required '-vi2c-force-polling' boot-arg")
+            has_mtl_gpio_irq = False
+            if acpi_dir is not None:
+                tpdx_aml = acpi_dir / "SSDT-TPDX.aml"
+                if tpdx_aml.is_file():
+                    raw_tpdx = tpdx_aml.read_bytes()
+                    # GpioInt resource descriptor (0x8c) targeting \_SB.GPI0
+                    if b"\\_SB.GPI0" in raw_tpdx and b"\x8c\x20\x00\x01" in raw_tpdx:
+                        has_mtl_gpio_irq = True
+            if has_mtl_gpio_irq and kext_dir is not None:
+                gpio_plist = kext_dir / "VoodooI2C.kext/Contents/PlugIns/VoodooGPIO.kext/Contents/Info.plist"
+                if gpio_plist.is_file():
+                    ginfo = plistlib.loads(gpio_plist.read_bytes())
+                    pers = ginfo.get("IOKitPersonalities", {})
+                    has_mtl_gpio_irq = any(
+                        "INTC1083" in (p.get("IONameMatch") or [])
+                        for p in pers.values()
+                        if isinstance(p, dict)
+                    )
+                else:
+                    has_mtl_gpio_irq = False
+            if not has_mtl_gpio_irq:
+                errors.append(
+                    "VoodooI2C enabled without required '-vi2c-force-polling' boot-arg "
+                    "(or INTC1083 VoodooGPIO + SSDT-TPDX GpioInt)"
+                )
         vinput = [bp for bp in enabled_list if bp == "VoodooInput.kext" or bp.endswith("/VoodooInput.kext")]
         if len(vinput) != 1:
             errors.append(f"Expected exactly 1 enabled VoodooInput.kext, found {len(vinput)}: {vinput}")

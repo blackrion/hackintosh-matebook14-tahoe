@@ -1,16 +1,17 @@
 /*
- * SSDT-TPDX.dsl -- Expose Goodix GXTP7863 I2C0 Trackpad as a child of \_SB.PC00.I2C0 on macOS ONLY.
+ * SSDT-TPDX-GPIO.dsl -- Expose Goodix GXTP7863 I2C0 Trackpad as a child of \_SB.PC00.I2C0
+ * on macOS ONLY with native Meteor Lake INTC1083 GPIO interrupt (ACPI pin 0x0049 = GPP_C_9).
  *
  * Verified against OEM DSDT (HUAWEI MateBook 14 2024 FLMH-XX-PCB, BIOS 1.22):
- *   - OEM placed Device (TPD0) (_HID="GXTP7863", _CID="PNP0C50", HID2=1, BADR=0x5D, SPED=400kHz)
- *     directly under \_SB.PC00 instead of under \_SB.PC00.I2C0 (8086:7E78).
- *   - VoodooI2CControllerDriver::publishNubs() only iterates direct children of \_SB.PC00.I2C0
- *     in gIOACPIPlane.
+ *   - OEM Device (\_SB.PC00.TPD0): _HID="GXTP7863", _CID="PNP0C50", HID2=1, BADR=0x5D, SPED=400kHz.
+ *   - OEM TPD0._INI calls INT1 = GNUM(0x00140109):
+ *       GCOM=0 (BAR0 +0x00D10000), GGRP=2 (GPP_C, base 0x40), GNMB=9 -> ACPI pin 0x0049 (73) -> hw_pin 38 (GPP_C_9).
+ *   - OEM TPD0.SBFG descriptor: Level, ActiveLow, ExclusiveAndWake, PullDefault, "\\_SB.GPI0".
  *
- * Creating \_SB.PC00.I2C0.TPDX exclusively under _OSI("Darwin") exposes the Goodix I2C-HID
- * touchpad in clean polling mode without modifying GNVS or affecting Windows 11.
+ * Rollback: adding `-vi2c-force-polling` to OpenCore boot-args causes VoodooI2CDeviceNub to
+ * skip GpioInt before probing VoodooGPIO and immediately revert to pure polling mode.
  */
-DefinitionBlock ("", "SSDT", 2, "FLMH", "TPDX", 0x00001000)
+DefinitionBlock ("", "SSDT", 2, "FLMH", "TPDXGPIO", 0x00001000)
 {
     External (_SB_.PC00.I2C0, DeviceObj)
 
@@ -42,7 +43,16 @@ DefinitionBlock ("", "SSDT", 2, "FLMH", "TPDX", 0x00001000)
                         0x00, ResourceConsumer, , Exclusive,
                         )
                 })
-                Return (SBFB)
+                Name (SBFG, ResourceTemplate ()
+                {
+                    GpioInt (Level, ActiveLow, ExclusiveAndWake, PullDefault, 0x0000,
+                        "\\_SB.GPI0", 0x00, ResourceConsumer, ,
+                        )
+                        {   // Pin list
+                            0x0049
+                        }
+                })
+                Return (ConcatenateResTemplate (SBFB, SBFG))
             }
 
             Method (_DSM, 4, Serialized)
