@@ -1,0 +1,209 @@
+Subject: [PATCH 0031] Mesa ANV: auto-enable Vulkan Video decode on macOS when VIDEO engines exist and sanitize DPB slot indices
+
+Enables ANV_DEBUG_VIDEO_DECODE by default on macOS (__APPLE__) only when the
+kernel exposes INTEL_ENGINE_CLASS_VIDEO engines (opt-out via ANV_NO_VIDEO=1),
+and applies DPB slot key table expansion & sanitization in genX_cmd_video.c
+(upstream MIT 0106 fix) to prevent stack corruption or client hangs on streams
+whose DPB slot indices reach maxDpbSlots.
+---
+--- a/src/intel/vulkan/anv_instance.c
++++ b/src/intel/vulkan/anv_instance.c
+@@ -28,6 +28,10 @@
+ process_anv_debug_variable_once(void)
+ {
+    anv_debug = parse_debug_string(os_get_option("ANV_DEBUG"), debug_control);
++#ifdef __APPLE__
++   if (!debug_get_bool_option("ANV_NO_VIDEO", false))
++      anv_debug |= ANV_DEBUG_VIDEO_DECODE;
++#endif
+ }
+ 
+ VkResult anv_EnumerateInstanceVersion(
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -364,7 +364,13 @@
+ 
+    const bool video_encode_enabled = hw_video_encode_supported &&
+                                      ANV_DEBUG(VIDEO_ENCODE);
+-   const bool video_decode_enabled = ANV_DEBUG(VIDEO_DECODE);
++#ifdef __APPLE__
++   const bool has_vcs = device->engine_info &&
++      intel_engines_count(device->engine_info, INTEL_ENGINE_CLASS_VIDEO) > 0;
++#else
++   const bool has_vcs = true;
++#endif
++   const bool video_decode_enabled = has_vcs && ANV_DEBUG(VIDEO_DECODE);
+ 
+    if (VIDEO_CODEC_H265DEC && video_decode_enabled && !device->has_huc)
+       debug_warn_once("HuC firmware is not loaded, disabling H.265 video decoding");
+--- a/src/intel/vulkan/genX_cmd_video.c
++++ b/src/intel/vulkan/genX_cmd_video.c
+@@ -30,6 +30,10 @@
+ 
+ #include "util/vl_zscan_data.h"
+ 
++/* H.264/H.265 decode: slot indices are keys of tables this large (any
++ * uint8_t RefPicSet* entry included), whatever the session's maxDpbSlots */
++#define ANV_VIDEO_DECODE_SLOT_KEYS 256
++
+ void
+ genX(CmdBeginVideoCodingKHR)(VkCommandBuffer commandBuffer,
+                              const VkVideoBeginCodingInfoKHR *pBeginInfo)
+@@ -246,7 +250,9 @@
+ 
+    vk_video_get_h265_parameters(&vid->vk, params, frame_info, h265_pic_info, &sps, &pps);
+ 
+-   uint8_t dpb_idx[ANV_VIDEO_H265_MAX_NUM_REF_FRAME] = { 0,};
++   /* indexed by slotIndex (a key below ANV_VIDEO_DECODE_SLOT_KEYS, see
++    * anv_video_decode_sanitize) and by the RefPicSet* entries (uint8_t) */
++   uint8_t dpb_idx[ANV_VIDEO_DECODE_SLOT_KEYS] = { 0,};
+    bool is_10bit = sps->bit_depth_chroma_minus8 || sps->bit_depth_luma_minus8;
+ 
+    struct anv_address huc_second_bb = ANV_NULL_ADDRESS;
+@@ -254,7 +260,7 @@
+    for (unsigned i = 0; i < frame_info->referenceSlotCount; i++) {
+       int slot_idx = frame_info->pReferenceSlots[i].slotIndex;
+ 
+-      assert(slot_idx < ANV_VIDEO_H265_MAX_NUM_REF_FRAME);
++      assert(slot_idx < ANV_VIDEO_DECODE_SLOT_KEYS);
+ 
+       if (slot_idx < 0)
+          continue;
+@@ -279,7 +285,9 @@
+    }
+ 
+    for (unsigned i = 0; i < frame_info->referenceSlotCount; i++) {
+-      if (used_by_curr[i])
++      /* ReferencePictureAddress has 8 entries (NumPicTotalCurr <= 8 in a
++       * conforming stream): a ninth is left out, not written past them */
++      if (used_by_curr[i] && num_active_refs < ANV_VIDEO_H265_HCP_NUM_REF_FRAME)
+          hcp_ref_idx[i] = num_active_refs++;
+    }
+    assert(num_active_refs <= ANV_VIDEO_H265_HCP_NUM_REF_FRAME);
+@@ -420,7 +428,7 @@
+             anv_image_view_from_handle(frame_info->pReferenceSlots[i].pPictureResource->imageViewBinding);
+          int slot_idx = frame_info->pReferenceSlots[i].slotIndex;
+ 
+-         assert(slot_idx < ANV_VIDEO_H265_MAX_NUM_REF_FRAME);
++         assert(slot_idx < ANV_VIDEO_DECODE_SLOT_KEYS);
+ 
+          if (slot_idx < 0)
+             continue;
+@@ -744,7 +752,9 @@
+ 
+    vk_video_get_h264_parameters(&vid->vk, params, frame_info, h264_pic_info, &sps, &pps);
+ 
+-   uint8_t dpb_slots[ANV_VIDEO_H264_MAX_DPB_SLOTS] = { 0,};
++   /* indexed by slotIndex: a key below ANV_VIDEO_DECODE_SLOT_KEYS (see
++    * anv_video_decode_sanitize) */
++   uint8_t dpb_slots[ANV_VIDEO_DECODE_SLOT_KEYS] = { 0,};
+ 
+    anv_batch_emit(&cmd_buffer->batch, GENX(MI_FLUSH_DW), flush) {
+       flush.DWordLength = 2;
+@@ -836,7 +846,7 @@
+          const struct anv_image_view *ref_iv = anv_image_view_from_handle(frame_info->pReferenceSlots[i].pPictureResource->imageViewBinding);
+          int idx = frame_info->pReferenceSlots[i].slotIndex;
+ 
+-         assert(idx < ANV_VIDEO_H264_MAX_DPB_SLOTS);
++         assert(idx < ANV_VIDEO_DECODE_SLOT_KEYS);
+ 
+          if (idx < 0)
+             continue;
+@@ -3582,7 +3592,83 @@
+       flush.ImmediateData = true;
+    }
+ }
++
++#define ANV_VIDEO_DECODE_MAX_REFS 32
++
++static bool
++anv_video_decode_sanitize(const struct anv_video_session *vid,
++                          const VkVideoDecodeInfoKHR *in,
++                          VkVideoDecodeInfoKHR *out,
++                          VkVideoReferenceSlotInfoKHR *refs)
++{
++   uint32_t keys = UINT32_MAX, max_refs = ANV_VIDEO_DECODE_MAX_REFS;
+ 
++   switch (vid->vk.op) {
++   case VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR:
++      keys = ANV_VIDEO_DECODE_SLOT_KEYS;
++      max_refs = ANV_VIDEO_H264_MAX_NUM_REF_FRAME;
++      break;
++   case VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR:
++      keys = ANV_VIDEO_DECODE_SLOT_KEYS;
++      /* the HuC S2L parameters hold 15 (PicOrderCntValList): a 16-picture
++       * DPB has at most 15 references beside the current picture */
++      max_refs = ANV_VIDEO_H265_MAX_NUM_REF_FRAME - 1;
++      break;
++   case VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR:
++      keys = ANV_VIDEO_AV1_MAX_DPB_SLOTS;
++      break;
++   default:
++      break;
++   }
++
++   *out = *in;
++   uint32_t n = 0;
++   bool dropped = false, over = false;
++   for (uint32_t i = 0; i < in->referenceSlotCount; i++) {
++      const int32_t slot = in->pReferenceSlots[i].slotIndex;
++      if (slot >= 0 && (uint32_t)slot >= vid->vk.max_dpb_slots)
++         over = true;
++      if ((slot >= 0 && (uint32_t)slot >= keys) || n == max_refs) {
++         dropped = true;
++         continue;
++      }
++      refs[n++] = in->pReferenceSlots[i];
++   }
++   out->referenceSlotCount = n;
++   out->pReferenceSlots = n ? refs : NULL;
++
++   if (over || dropped ||
++       (in->pSetupReferenceSlot &&
++        in->pSetupReferenceSlot->slotIndex >= (int32_t)vid->vk.max_dpb_slots)) {
++      mesa_logw_once("anv: vkCmdDecodeVideoKHR: a DPB slot index at or above the "
++                     "session's maxDpbSlots (%u)%s", vid->vk.max_dpb_slots,
++                     dropped ? "; references the decoder cannot hold left out" :
++                               "; used as a key");
++   }
++
++   /* VP9 looks each reference name up among the reference slots; a name that
++    * is not there gave index 0xff and a read past pReferenceSlots.
++    */
++   if (vid->vk.op == VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR) {
++      const struct VkVideoDecodeVP9PictureInfoKHR *vp9_pic_info =
++         vk_find_struct_const(out->pNext, VIDEO_DECODE_VP9_PICTURE_INFO_KHR);
++      const StdVideoDecodeVP9PictureInfo *std_pic = vp9_pic_info->pStdPictureInfo;
++
++      if (!std_pic->flags.intra_only &&
++          std_pic->frame_type != STD_VIDEO_VP9_FRAME_TYPE_KEY) {
++         for (unsigned i = 0; i < 3; i++) {
++            if (anv_vp9_get_ref_idx(out, vp9_pic_info->referenceNameSlotIndices[i]) == 0xff) {
++               mesa_logw_once("anv: vkCmdDecodeVideoKHR: a VP9 reference name "
++                              "without a reference slot; frame not decoded");
++               return false;
++            }
++         }
++      }
++   }
++
++   return true;
++}
++
+ void
+ genX(CmdDecodeVideoKHR)(VkCommandBuffer commandBuffer,
+                         const VkVideoDecodeInfoKHR *frame_info)
+@@ -3592,6 +3678,13 @@
+    if (anv_batch_has_error(&cmd_buffer->batch))
+       return;
+ 
++   VkVideoReferenceSlotInfoKHR refs[ANV_VIDEO_DECODE_MAX_REFS];
++   VkVideoDecodeInfoKHR sanitized;
++   if (!anv_video_decode_sanitize(cmd_buffer->video.vid, frame_info,
++                                  &sanitized, refs))
++      return;
++   frame_info = &sanitized;
++
+    const VkVideoInlineQueryInfoKHR *inline_query =
+       vk_find_struct_const(frame_info->pNext, VIDEO_INLINE_QUERY_INFO_KHR);
+ 

@@ -1,0 +1,31 @@
+name: Build FLMH IntelXe VideoToolbox Decoders (H.264/HEVC/AV1/VP9)
+
+on:
+  push:
+    paths:
+      - "ci_wifi_repo/build_videotoolbox_flmh.py"
+      - "ci_wifi_repo/patches/videotoolbox-gen12-av1-and-64-bindings.patch"
+      - ".github/workflows/build-videotoolbox.yml"
+  workflow_dispatch:
+
+defaults:
+  run:
+    working-directory: ci_wifi_repo
+
+jobs:
+  build-tahoe-videotoolbox:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build x86_64 libintelxeav1dec + FFmpeg 9.0.2 LGPL libs + vtdec
+        run: |
+          sw_vers && xcrun clang --version && python3 --version
+          python3 build_videotoolbox_flmh.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IntelXe-VideoToolbox-FLMH
+          path: |
+            ci_wifi_repo/dist/IntelXe-VideoToolbox-FLMH.zip
+            ci_wifi_repo/dist/VIDEOTOOLBOX-REPORT.json
+          if-no-files-found: error

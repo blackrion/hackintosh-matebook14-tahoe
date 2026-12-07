@@ -1,0 +1,95 @@
+Subject: [PATCH 0032] videotoolbox: Gen12/Meteor Lake AV1 filmGrainSupport fallback and 64 session memory bindings
+
+Fixes two Gen12.7 / Meteor Lake issues in the MIT-licensed
+yusufklncc/intel-gpu-macos-driver VideoToolbox direct Vulkan Video decoder:
+1. Mesa ANV rejects AV1 filmGrainSupport=VK_TRUE on ver < 20 (returning
+   VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR / -1000023002).
+   vtdirect.c now retries with filmGrainSupport=VK_FALSE and clears
+   std_pic.flags.apply_grain when hardware film grain is unavailable;
+   intelxeav1.c sets AV_CODEC_EXPORT_DATA_FILM_GRAIN on the libavcodec
+   fallback path under the same condition.
+2. ANV on Gen12 requires 38 session memory bindings for AV1 decode, exceeding
+   vtdirect.c's fixed 32-entry arrays (causing fallback to libavcodec).
+   Expanding smem/req/bind to 64 enables full AV1 8/10-bit path=direct decode.
+---
+--- a/videotoolbox/vtdirect.c
++++ b/videotoolbox/vtdirect.c
+@@ -63,7 +63,7 @@ struct Vtd {
+ 	VkVideoDecodeH265CapabilitiesKHR h265caps; VkVideoDecodeAV1CapabilitiesKHR av1caps; VkVideoDecodeVP9CapabilitiesKHR vp9caps;
+ 	VkFormat fmt; uint32_t cw, ch;                 // the pictures' coded size (H.264: whole macroblocks; HEVC: the SPS's)
+ 	int ten;                                       // 10-bit pictures (P010)
+-	VkVideoSessionKHR session; VkDeviceMemory smem[32]; uint32_t nsmem;
++	VkVideoSessionKHR session; VkDeviceMemory smem[64]; uint32_t nsmem;
+ 	AVBufferRef *frames;
+ 	AVBufferRef *dpb_frames;                       // AV1 film grain: reference pictures apart from the output (made on first use)
+ 	VkQueue q; uint32_t qidx;
+@@ -266,6 +266,10 @@ static Vtd *open_session(Vtd *v, char *whyp, size_t whyn) {
+ 	v->dcaps = (VkVideoDecodeCapabilitiesKHR){ VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR, v->dcaps.pNext };
+ 	v->caps = (VkVideoCapabilitiesKHR){ VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR, &v->dcaps };
+ 	VkResult r = ((PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR)dev->gipa(dev->inst, "vkGetPhysicalDeviceVideoCapabilitiesKHR"))(dev->pd, &v->profile, &v->caps);
++	if (r == VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR && v->codec == CODEC_AV1 && v->av1prof.filmGrainSupport) {
++		v->av1prof.filmGrainSupport = VK_FALSE;
++		r = ((PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR)dev->gipa(dev->inst, "vkGetPhysicalDeviceVideoCapabilitiesKHR"))(dev->pd, &v->profile, &v->caps);
++	}
+ 	if (r) FAIL("vkGetPhysicalDeviceVideoCapabilitiesKHR -> %d", r);
+ 	if (!(v->dcaps.flags & VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_COINCIDE_BIT_KHR)) FAIL("the device does not decode in place (DPB_AND_OUTPUT_COINCIDE)");
+ 	if (v->cw > v->caps.maxCodedExtent.width || v->ch > v->caps.maxCodedExtent.height) FAIL("%ux%u is larger than the device decodes", v->cw, v->ch);
+@@ -300,13 +304,13 @@ static Vtd *open_session(Vtd *v, char *whyp, size_t whyn) {
+ 		FAIL("vkCreateVideoSessionKHR -> %d", r);
+ 	uint32_t nreq = 0;
+ 	v->vk.SessionReqs(dev->d, v->session, &nreq, NULL);
+-	VkVideoSessionMemoryRequirementsKHR req[32];
+-	if (nreq > 32) FAIL("%u session memory bindings", nreq);
++	VkVideoSessionMemoryRequirementsKHR req[64];
++	if (nreq > 64) FAIL("%u session memory bindings", nreq);
+ 	for (uint32_t i = 0; i < nreq; i++) req[i] = (VkVideoSessionMemoryRequirementsKHR){ VK_STRUCTURE_TYPE_VIDEO_SESSION_MEMORY_REQUIREMENTS_KHR };
+ 	v->vk.SessionReqs(dev->d, v->session, &nreq, req);
+ 	VkPhysicalDeviceMemoryProperties mp;
+ 	((PFN_vkGetPhysicalDeviceMemoryProperties)dev->gipa(dev->inst, "vkGetPhysicalDeviceMemoryProperties"))(dev->pd, &mp);
+-	VkBindVideoSessionMemoryInfoKHR bind[32];
++	VkBindVideoSessionMemoryInfoKHR bind[64];
+ 	for (uint32_t i = 0; i < nreq; i++) {
+ 		int t = -1;
+ 		for (uint32_t k = 0; k < mp.memoryTypeCount && t < 0; k++)   // device-local first, as libavutil's allocator
+@@ -717,7 +721,7 @@ static int decode_av1_frame(Vtd *v, const uint8_t *data, const Av1dFrame *F, AVF
+ 	const VkDeviceSize align = v->caps.minBitstreamBufferSizeAlignment ? v->caps.minBitstreamBufferSizeAlignment : 1;
+ 	const VkDeviceSize range = (F->size + align - 1) / align * align;
+ 	AVFrame *f = av_frame_alloc(), *d = NULL;
+-	const int grain = F->apply_grain;
++	const int grain = F->apply_grain && v->av1prof.filmGrainSupport;
+ 	if (ring_reserve(v, rg, range ? range : align) || !f || av_hwframe_get_buffer(v->frames, f, 0) < 0 ||
+ 	    (grain && (dpb_pool(v) || !(d = av_frame_alloc()) || av_hwframe_get_buffer(v->dpb_frames, d, 0) < 0))) {
+ 		av_frame_free(&f); av_frame_free(&d);
+@@ -770,8 +774,10 @@ static int decode_av1_frame(Vtd *v, const uint8_t *data, const Av1dFrame *F, AVF
+ 	for (int i = 0; i < F->nrefs; i++) bslots[i] = slots[i];
+ 	bslots[F->nrefs] = slots[F->nrefs]; bslots[F->nrefs].slotIndex = -1;   // the current picture, bound inactive
+ 	Av1dSeq seq = F->seq; av1d_seq_fix(&seq);
++	StdVideoDecodeAV1PictureInfo std_pic = F->std;
++	if (!v->av1prof.filmGrainSupport) std_pic.flags.apply_grain = 0;
+ 	VkVideoDecodeAV1InlineSessionParametersInfoKHR inl = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_INLINE_SESSION_PARAMETERS_INFO_KHR, NULL, &seq.std };
+-	VkVideoDecodeAV1PictureInfoKHR pi = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PICTURE_INFO_KHR, &inl, &F->std, { 0 }, 0, F->ntiles, offs, F->tile_size };
++	VkVideoDecodeAV1PictureInfoKHR pi = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PICTURE_INFO_KHR, &inl, &std_pic, { 0 }, 0, F->ntiles, offs, F->tile_size };
+ 	for (int i = 0; i < 7; i++) pi.referenceNameSlotIndices[i] = F->name_dpb[i];
+ 	VkVideoDecodeInfoKHR di = { VK_STRUCTURE_TYPE_VIDEO_DECODE_INFO_KHR, &pi, 0, rg->buf, 0, range, dst, &slots[F->nrefs], (uint32_t)F->nrefs, slots };
+ 	VkVideoBeginCodingInfoKHR begin = { VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR, NULL, 0, v->session, VK_NULL_HANDLE, (uint32_t)F->nrefs + 1, bslots };
+--- a/videotoolbox/intelxeav1.c
++++ b/videotoolbox/intelxeav1.c
+@@ -911,5 +911,18 @@ static int open_avcodec(Dec *s) {
+ 	s->av->extradata_size = (int)s->cfgn;
+ 	s->av->width = dim.width; s->av->height = dim.height;
+ 	s->av->pkt_timebase = (AVRational){ 1, 1000000 };
++	if (s->cid == AV_CODEC_ID_AV1) {
++		PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR caps = (PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR)G.gipa(G.inst, "vkGetPhysicalDeviceVideoCapabilitiesKHR");
++		if (caps) {
++			VkVideoDecodeAV1ProfileInfoKHR pav1 = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR, NULL, STD_VIDEO_AV1_PROFILE_MAIN, VK_TRUE };
++			VkVideoProfileInfoKHR prof = { VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR, &pav1, VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR,
++				VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR, VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR };
++			VkVideoDecodeAV1CapabilitiesKHR cav1 = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR };
++			VkVideoDecodeCapabilitiesKHR dc = { VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR, &cav1 };
++			VkVideoCapabilitiesKHR vc = { VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR, &dc };
++			if (caps(G.pd, &prof, &vc) == VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR)
++				s->av->export_side_data |= AV_CODEC_EXPORT_DATA_FILM_GRAIN;
++		}
++	}
+ 	return avcodec_open2(s->av, codec, NULL);
+ }

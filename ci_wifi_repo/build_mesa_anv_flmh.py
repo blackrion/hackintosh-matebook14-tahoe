@@ -38,6 +38,8 @@ MESA_REV = "bffd91947efc1932da99aca69fc540d6d4201b0c"
 SPIRV_LLVM_TAG = "v20.1.19"
 HOSTPTR_PATCH = ROOT / "patches" / "hostptr-mesa.patch"
 PERF_PATCH = ROOT / "patches" / "mesa-anv-perf-fastpath.patch"
+VIDEO_PATCH = ROOT / "patches" / "mesa-anv-video-decode.patch"
+VIDEO_CODECS = ("h264dec", "h265dec", "av1dec", "vp9dec")
 
 INSTALL_ID = "/Library/GPUBundles/nvmtl/libvulkan_intel.dylib"
 LIBDRM_INSTALL_ID = "/Library/GPUBundles/nvmtl/libdrm.2.dylib"
@@ -51,6 +53,8 @@ REQUIRED_STRINGS = [
     b"Mesa 26.3.0-devel",
     b"a blank object takes its place",
     b"cannot be wired, import refused",
+    b"ANV_NO_VIDEO",
+    b"a DPB slot index at or above",
 ]
 MESA_COMMON_OFF = [
     "-Dgallium-drivers=", "-Dplatforms=", "-Dtools=", "-Dvulkan-layers=",
@@ -172,7 +176,9 @@ def build_host_mesa_clc(llvm_config: Path, sdk: Path, jobs: int) -> None:
 def main() -> None:
     WORK.mkdir(parents=True, exist_ok=True)
     DIST.mkdir(parents=True, exist_ok=True)
-    assert HOSTPTR_PATCH.is_file() and PERF_PATCH.is_file(), f"Missing patches under {ROOT / 'patches'}"
+    assert HOSTPTR_PATCH.is_file() and PERF_PATCH.is_file() and VIDEO_PATCH.is_file(), (
+        f"Missing patches under {ROOT / 'patches'}"
+    )
 
     sdk = find_sdk()
     jobs = max(2, os.cpu_count() or 4)
@@ -192,6 +198,8 @@ def main() -> None:
         print(f"Applied {patch_path.name}")
     run(["patch", "--batch", "-N", "-p1", "-d", str(MESA_DIR), "-i", str(PERF_PATCH)])
     print(f"Applied {PERF_PATCH.name}")
+    run(["patch", "--batch", "-N", "-p1", "-d", str(MESA_DIR), "-i", str(VIDEO_PATCH)])
+    print(f"Applied {VIDEO_PATCH.name}")
 
     build_host_mesa_clc(llvm_config, sdk, jobs)
 
@@ -221,7 +229,7 @@ def main() -> None:
     run(["meson", "setup", str(bdir), str(MESA_DIR), "--cross-file", str(cross_ini),
          f"--prefix={TARGET_PREFIX}", "--libdir=lib", "-Dbuildtype=release", "-Db_ndebug=true",
          "-Dvulkan-drivers=intel", "-Dllvm=disabled", "-Dmesa-clc=system", "-Dprecomp-compiler=auto",
-         "-Dgbm=disabled", "-Dexpat=enabled", "-Dvideo-codecs=", *MESA_COMMON_OFF], env=env)
+         "-Dgbm=disabled", "-Dexpat=enabled", f"-Dvideo-codecs={','.join(VIDEO_CODECS)}", *MESA_COMMON_OFF], env=env)
 
     # Pass 1: discover every undefined weak entrypoint
     target_rel = "src/intel/vulkan/libvulkan_intel.dylib"
@@ -279,6 +287,7 @@ def main() -> None:
             "pass2_files_rewritten": files_touched, "pass2_flat_weak_imports": 0,
             "pass2_non_weak_binds": len(non_weak_binds), "has_chained_fixups": True,
             "exported_symbol_count": len(exports),
+            "video_codecs": list(VIDEO_CODECS),
             "required_strings_verified": [s.decode("utf-8") for s in REQUIRED_STRINGS],
         },
         banner="=== MESA-ANV-REPORT.json ===",

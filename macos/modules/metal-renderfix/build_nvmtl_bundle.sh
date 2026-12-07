@@ -1,6 +1,6 @@
 #!/bin/bash
 # Reproducible full-stack userspace builder for NVMTLDriver.bundle on WTLIntelGfx 137618a.
-# Applies samwu07/metal-stack/xeflip patches + metal-renderfix 0002..0004,0006..0013, compiles at -O2
+# Applies samwu07/metal-stack/xeflip patches + metal-renderfix 0002..0004,0006..0014, compiles at -O2
 # (NVMTL_RELEASE=0), ad-hoc signs, and verifies all expected symbols and feature strings.
 # NEVER writes to /Library/GPUBundles or modifies kernel extensions / OC_ESP.
 #
@@ -31,7 +31,7 @@ if [ "${1:-}" = "--prep-only" ]; then
   WORK="$1"
   OUT_DIR=""
 else
-  OUT_DIR="${1:-${XEGFX_OUT:-$WORKSPACE_ROOT/build/xegfx/stage-nvmtl-0013}}"
+  OUT_DIR="${1:-${XEGFX_OUT:-$WORKSPACE_ROOT/build/xegfx/stage-nvmtl-0014}}"
   case "${OUT_DIR%/}" in
     /Library/GPUBundles*|/System/*)
       echo "Refusing to write directly into system GPUBundles path: $OUT_DIR" >&2
@@ -102,7 +102,7 @@ assert txt.count(old) == 1, "Expected nvmtlRefreshSnapshotAtTextureBarrier guard
 p.write_text(txt.replace(old, new, 1), encoding="utf-8")
 PY
 
-# 3. Apply metal-renderfix local patches 0002..0004,0006..0013 (f05a26d is already in 137618a)
+# 3. Apply metal-renderfix local patches 0002..0004,0006..0014 (f05a26d is already in 137618a)
 for P in \
   "$HERE/0002-ws-high-global-priority.patch" \
   "$HERE/0003-ro-hostptr-and-desc-recycle.patch" \
@@ -114,7 +114,8 @@ for P in \
   "$HERE/0010-app-iosurface-leak-guard.patch" \
   "$HERE/0011-inpass-self-sampling.patch" \
   "$HERE/0012-compositor-fb-and-resset-fastpath.patch" \
-  "$HERE/0013-compositor-ccse-standin-static-and-arc-fastpath.patch"
+  "$HERE/0013-compositor-ccse-standin-static-and-arc-fastpath.patch" \
+  "$HERE/0014-intelxe-videotoolbox-registration.patch"
 do
   patch --batch -N -p1 -d "$WORK" -i "$P" >/dev/null
 done
@@ -197,7 +198,14 @@ for NEEDLE in \
   "NVMTL_NO_STANDIN_POOL" \
   "pooled shared buffer fastpath ON" \
   "/Library/GPUBundles/legacyfetch" \
-  "NVMTL_LEGACY_FETCH_MASK"
+  "NVMTL_LEGACY_FETCH_MASK" \
+  "/Library/GPUBundles/novideodec" \
+  "NVMTL_NO_VIDEODEC" \
+  "/Library/GPUBundles/nvmtl/libintelxeav1dec.dylib" \
+  "IntelXeAV1_CreateInstance" \
+  "IntelXeH264Dec_CreateInstance" \
+  "IntelXeHEVCDec_CreateInstance" \
+  "IntelXeVP9Dec_CreateInstance"
 do
   strings "$BIN" | grep -F "$NEEDLE" >/dev/null || { echo "Missing required string needle: $NEEDLE" >&2; exit 3; }
 done

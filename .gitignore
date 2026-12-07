@@ -17,6 +17,8 @@ ci_wifi_repo/build_xegfx_core/
 ci_wifi_repo/build_xegfxaccel/
 ci_wifi_repo/build_libdrm/
 ci_wifi_repo/build_voodooi2c/
+ci_wifi_repo/build_mesa_anv/
+ci_wifi_repo/build_videotoolbox/
 ci_wifi_repo/dist/
 macos/modules/cpu-power/dist/
 

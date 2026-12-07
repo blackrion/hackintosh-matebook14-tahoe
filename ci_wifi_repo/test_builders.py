@@ -21,6 +21,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import build_libdrm_flmh as libdrm_mod
 import build_mesa_anv_flmh as mesa_mod
+import build_videotoolbox_flmh as vt_mod
 import build_xegfx_xenext_flmh as xegfx_mod
 import build_xegfxaccel_flmh as accel_mod
 
@@ -959,6 +960,31 @@ def test_xegfx_media_gt1() -> str:
     return "PASS: XeGfx Media GT1 (xegfx-media-gt fuse, HuC/GSC FW, 2..16pp contig WC prealloc, ADS/SLPC flush)"
 
 
+def test_mesa_video_decode_and_vt_builder() -> str:
+    assert mesa_mod.VIDEO_CODECS == ("h264dec", "h265dec", "av1dec", "vp9dec")
+    assert mesa_mod.VIDEO_PATCH.is_file()
+    assert b"ANV_NO_VIDEO" in mesa_mod.REQUIRED_STRINGS
+    assert b"a DPB slot index at or above" in mesa_mod.REQUIRED_STRINGS
+    mp = mesa_mod.VIDEO_PATCH.read_text(encoding="utf-8")
+    for needle in ("ANV_DEBUG_VIDEO_DECODE", "INTEL_ENGINE_CLASS_VIDEO", "anv_video_decode_sanitize", "ANV_VIDEO_DECODE_SLOT_KEYS"):
+        assert needle in mp, f"mesa video patch missing {needle}"
+
+    assert len(vt_mod.IGPU_REV) == 40 and len(vt_mod.MESA_REV) == 40
+    assert len(vt_mod.FFMPEG_SHA256) == 64
+    assert vt_mod.ANV_PATH == "/Library/GPUBundles/nvmtl/libvulkan_intel.dylib"
+    assert vt_mod.LIBDEC_ID == "/Library/GPUBundles/nvmtl/libintelxeav1dec.dylib"
+    assert vt_mod.REQUIRED_DEC_EXPORTS == {
+        "_IntelXeAV1_CreateInstance",
+        "_IntelXeH264Dec_CreateInstance",
+        "_IntelXeHEVCDec_CreateInstance",
+        "_IntelXeVP9Dec_CreateInstance",
+    }
+    vp = vt_mod.VT_PATCH.read_text(encoding="utf-8")
+    for needle in ("smem[64]", "req[64]", "bind[64]", "v->av1prof.filmGrainSupport = VK_FALSE", "AV_CODEC_EXPORT_DATA_FILM_GRAIN"):
+        assert needle in vp, f"videotoolbox patch missing {needle}"
+    return "PASS: Mesa ANV 4-codec video decode & VideoToolbox Gen12 builder invariants"
+
+
 def main() -> int:
     suites = [
         test_wifi_p15,
@@ -973,6 +999,7 @@ def main() -> int:
         test_mesa_zero_weak,
         test_xegfx_irqoff_and_v2c_lpss,
         test_xegfx_media_gt1,
+        test_mesa_video_decode_and_vt_builder,
     ]
     with ThreadPoolExecutor(max_workers=len(suites)) as pool:
         futs = [pool.submit(fn) for fn in suites]

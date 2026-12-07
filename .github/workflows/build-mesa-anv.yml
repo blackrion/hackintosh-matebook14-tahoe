@@ -6,6 +6,7 @@ on:
       - "ci_wifi_repo/build_mesa_anv_flmh.py"
       - "ci_wifi_repo/patches/hostptr-mesa.patch"
       - "ci_wifi_repo/patches/mesa-anv-perf-fastpath.patch"
+      - "ci_wifi_repo/patches/mesa-anv-video-decode.patch"
       - ".github/workflows/build-mesa-anv.yml"
   workflow_dispatch:
 

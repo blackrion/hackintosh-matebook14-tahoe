@@ -103,7 +103,7 @@ def get_prepped_tree() -> Path:
     try:
         env = {**os.environ, "HACKINTOSH_ROOT": str(WORKSPACE), "WTL_DIR": str(WTL_DIR), "SAMWU_DIR": str(SAMWU_DIR)}
         subprocess.run(["bash", str(HERE / "build_nvmtl_bundle.sh"), "--prep-only", str(tmp)], env=env, check=True)
-        # Verify reverse-patch cleanliness for 0006..0013 on fresh prep
+        # Verify reverse-patch cleanliness for 0006..0014 on fresh prep
         for pname in (
             "0006-iosurface-host-cache-and-exec-qos.patch",
             "0008-compositor-fastpath-and-witness-guard.patch",
@@ -112,6 +112,7 @@ def get_prepped_tree() -> Path:
             "0011-inpass-self-sampling.patch",
             "0012-compositor-fb-and-resset-fastpath.patch",
             "0013-compositor-ccse-standin-static-and-arc-fastpath.patch",
+            "0014-intelxe-videotoolbox-registration.patch",
         ):
             r = subprocess.run(
                 ["patch", "--batch", "-R", "-p1", "--dry-run", "-d", str(tmp), "-i", str(HERE / pname)],
@@ -908,6 +909,39 @@ int main(void) {
     )
 
 
+def test_0014(plug: Path) -> str:
+    dev = (plug / "NVMTLDevice.m").read_text(encoding="utf-8")
+    for needle in (
+        'IOServiceMatching("XeGfxResident")',
+        'CFSTR("XeGfxGt")',
+        'if (gts >= 2 && wedged == 0) ready = true;',
+        'getenv("NVMTL_NO_VIDEODEC")',
+        'getenv("XEMTL_NO_VIDEODEC")',
+        'access("/Library/GPUBundles/novideodec", F_OK) == 0',
+        'if (!me || !strcmp(me, "WindowServer")) return;',
+        'static const char *const kLib = "/Library/GPUBundles/nvmtl/libintelxeav1dec.dylib";',
+        'nvmtl_loadable_root_only(kLib)',
+        '"VTRegisterSupplementalVideoDecoderIfAvailable"',
+        "sup('vp09')",
+        "'av01', \"IntelXeAV1_CreateInstance\"",
+        "'avc1', \"IntelXeH264Dec_CreateInstance\"",
+        "'hvc1', \"IntelXeHEVCDec_CreateInstance\"",
+        "'hev1', \"IntelXeHEVCDec_CreateInstance\"",
+        "'vp09', \"IntelXeVP9Dec_CreateInstance\"",
+        '} else if (nvmtl_vk_vendor() == 0x8086) {\n        nvmtl_intelxe_dec_register();',
+    ):
+        assert needle in dev, f"0014 missing expected registration logic in NVMTLDevice.m: {needle}"
+    m_ctor = re.search(
+        r"__attribute__\(\(constructor\)\) static void nvmtl_nvdec_in_decode_service\(void\).*?\n\}",
+        dev,
+        re.S,
+    )
+    assert m_ctor and "nvmtl_is_decode_service(me)" in m_ctor.group(0)
+    assert "nvmtl_intelxe_dec_register();" in m_ctor.group(0)
+    assert m_ctor.group(0).index("nvmtl_intelxe_dec_register();") < m_ctor.group(0).index('getenv("NVMTL_NO_NVDEC")')
+    return "PASS: 0014 IntelXe VideoToolbox registration (GT1 gate, root-only, WindowServer exclusion, 5 FourCCs)"
+
+
 def main(argv: list[str]) -> int:
     ci_only = "--ci" in argv
     if ci_only:
@@ -923,6 +957,7 @@ def main(argv: list[str]) -> int:
         ("0011", lambda: test_0011(plug)),
         ("0012", lambda: test_0012(plug)),
         ("0013", lambda: test_0013(plug)),
+        ("0014", lambda: test_0014(plug)),
     ]
     with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
         futs = [(name, pool.submit(fn)) for name, fn in tasks]
