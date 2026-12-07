@@ -138,12 +138,13 @@ do_install() {
   printf '{"file_format_version":"1.0.0","ICD":{"library_path":"/Library/GPUBundles/nvmtl/libvulkan_intel.dylib","api_version":"1.4.363"}}\n' > "$NVMTL/intel_icd.json"
   cat > "$NVMTL/nvrm610.conf" <<'EOF'
 # HUAWEI MateBook 14 2024 (FLMH-XX-PCB, 8086:7D55, 2880x1920@120 OLED)
-INTEL_DEBUG=noccs
+INTEL_DEBUG=nofc
 NVMTL_DONTCARE_CLEARS=0
 NVMTL_FBFETCH_WS=1
 NVMTL_XE_UNIFIED=1
 NVMTL_ASYNC_TEX_UPLOAD=0
 NVMTL_VERBOSE=0
+NVMTL_NO_FPS=1
 MESA_SHADER_CACHE_DISABLE=false
 MESA_SHADER_CACHE_MAX_SIZE=2G
 EOF

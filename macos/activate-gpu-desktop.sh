@@ -195,15 +195,20 @@ PEOF
 }
 
 cmd_guard() {
-  local g="$1" autostart="${2:-0}" last starts=0 armed=0 confirmed=0 stable=0 i now h4 kv want_flip=1 want_gt
+  local g="$1" autostart="${2:-0}" last starts=0 armed=0 confirmed=0 stable=0 post_ticks=0 i now h4 kv want_flip=1 want_gt
   case "$autostart" in 0|1) ;; *) echo "ERROR: guard autostart must be 0 or 1 (got $autostart)" >&2; return 2 ;; esac
   export PATH=/usr/bin:/bin:/usr/sbin:/sbin
   has_boot_arg -xegfxnoflip && want_flip=0
   want_gt="$(desired_gt_min)"
   last="$(ws_pid)"
   echo "$(date +%T) guard started (WindowServer pid ${last:-none}, autostart=$autostart)" >> "$g"
+  trap 'echo "$(date +%T) guard exiting on signal (restarts=$starts, armed=$armed, confirmed=$confirmed)" >> "$g"; exit 0' TERM INT
   for ((i = 1; i <= ${GUARD_TICKS:-600}; i++)); do
-    sleep 1
+    if [ "$confirmed" -eq 1 ] && [ "$autostart" -eq 1 ]; then
+      sleep 2
+    else
+      sleep 1
+    fi
     now="$(ws_pid)"
     if [ -n "$now" ] && [ "$now" != "$last" ]; then
       if [ -n "$last" ]; then starts=$((starts + 1)); echo "$(date +%T) WindowServer restart #$starts (pid $now)" >> "$g"; fi
@@ -211,9 +216,16 @@ cmd_guard() {
     fi
     if [ "$starts" -gt 2 ]; then
       echo "$(date +%T) CRASH LOOP detected" >> "$g"
+      trap - TERM INT
       disarm_desktop "$autostart" "WindowServer crash loop"; return 0
     fi
-    [ "$confirmed" -eq 1 ] && continue
+    if [ "$confirmed" -eq 1 ]; then
+      if [ "$autostart" -eq 1 ]; then
+        post_ticks=$((post_ticks + 1))
+        [ "$post_ticks" -ge "${GUARD_POST_CONFIRM_TICKS:-10}" ] && break
+      fi
+      continue
+    fi
 
     h4="$(sysctl -n debug.nvaccel_iop_ok_h4 2>/dev/null || echo 0)"
     if [ "$armed" -eq 0 ] && [ "${h4:-0}" -gt 0 ]; then
@@ -248,10 +260,12 @@ cmd_guard() {
         stable=0
       fi
       if [ "$confirmed" -eq 0 ] && { { [ "$i" -eq "${GUARD_TIMEOUT_IDLE:-90}" ] && [ "$stable" -eq 0 ]; } || [ "$i" -eq "${GUARD_TIMEOUT_MAX:-100}" ]; }; then
+        trap - TERM INT
         disarm_desktop 1 "GPU desktop did not confirm within ${i}s (armed=$armed, iop_ok_h4=${h4:-0})"; return 1
       fi
     fi
   done
+  trap - TERM INT
   echo "$(date +%T) guard finished cleanly (restarts=$starts, armed=$armed, confirmed=$confirmed)" >> "$g"
 }
 
@@ -264,7 +278,7 @@ do_activate() {
   exec > >(tee "$R/activate.log") 2>&1
   echo "=== Activating XeGfx Metal Desktop @ $ts ==="
   [ -f "$LLVM_DYLIB" ] || die "Missing libLLVM.dylib in NVMTLDriver.bundle"
-  loaded 'org\.watchthelight\.XeGfx' || kmutil load -b org.watchthelight.XeGfx > "$R/kmutil-load.log" 2>&1 || die "Failed to load org.watchthelight.XeGfx"
+  sysctl -n debug.xegfx_stage >/dev/null 2>&1 || loaded 'org\.watchthelight\.XeGfx' || kmutil load -b org.watchthelight.XeGfx > "$R/kmutil-load.log" 2>&1 || die "Failed to load org.watchthelight.XeGfx"
   sysctl -w debug.xegfx_wdog=60 > /dev/null 2>&1 || true
 
   done_s="$(sysctl -n debug.xegfx_stage 2>/dev/null || echo 0)"
@@ -285,7 +299,7 @@ do_activate() {
     sleep 0.05
   done
   [ "$nmx_ok" -eq 1 ] || die "NMXAccel did not attach after stage 7"
-  loaded 'org\.watchthelight\.XeGfxAGDC' || die "XeGfxAGDC is not loaded"
+  sysctl -n debug.xegfx_agdc >/dev/null 2>&1 || loaded 'org\.watchthelight\.XeGfxAGDC' || die "XeGfxAGDC is not loaded"
 
   echo "== Arming AGDC & GT floor =="
   ensure_sysctl debug.xegfx_agdc 1
@@ -344,10 +358,16 @@ do_activate() {
           sleep 0.05
         done
       fi
-      launchctl kickstart -k system/com.apple.WindowServer 2>/dev/null || killall -9 WindowServer 2>/dev/null || true
+      # Avoid `launchctl kickstart -k` right after SIGKILL: if launchd already queued or
+      # respawned WindowServer during its throttle window, `-k` kills the 0ms replacement
+      # and triggers a second full 10s ThrottleInterval penalty.
+      now="$(ws_pid)"
+      if [ -z "$now" ] || [ "$now" = "$old" ]; then
+        launchctl kickstart system/com.apple.WindowServer 2>/dev/null || true
+      fi
     fi
-    for ((i = 1; i <= 25; i++)); do
-      now="$(ws_pid)"; [ -n "$now" ] && [ "$now" != "$old" ] && break; sleep 0.2
+    for ((i = 1; i <= 100; i++)); do
+      now="$(ws_pid)"; [ -n "$now" ] && [ "$now" != "$old" ] && break; sleep 0.05
     done
     if [ "$autostart" -eq 1 ]; then
       arm_xeflip || echo "WARNING: pre-arming xeflip deferred; continuing in copy mode"

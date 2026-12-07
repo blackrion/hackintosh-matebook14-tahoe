@@ -1,5 +1,5 @@
 #!/bin/bash
-# Parallel non-destructive tests for macos/activate-gpu-desktop.sh core fuse, FB guard & P3 logic (22 scenarios).
+# Parallel non-destructive tests for macos/activate-gpu-desktop.sh core fuse, FB guard & P3 logic (24 scenarios).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 source ./activate-gpu-desktop.sh
@@ -141,8 +141,9 @@ run_real_activate() {
   ! grep -Fq 'sysctl debug.xegfx_agdc_fbcapex=' "$DESK/events" && ! grep -Fq 'sysctl debug.xegfx_gt_min=' "$DESK/events" || fail preset
   ! grep -Fq 'sysctl debug.nvaccelfb=1' "$DESK/events" && grep -Fq 'sysctl debug.nvaccelfb=3' "$DESK/events" || fail nvaccelfb3
   ln_k9="$(grep -n '^kill -9 100$' "$DESK/events" | head -1 | cut -d: -f1)"
-  ln_ws="$(grep -n '^launchctl kickstart -k system/com.apple.WindowServer$' "$DESK/events" | head -1 | cut -d: -f1)"
+  ln_ws="$(grep -n '^launchctl kickstart system/com.apple.WindowServer$' "$DESK/events" | head -1 | cut -d: -f1)"
   ln_xf="$(grep -n '^sysctl debug.nvaccel_xeflip=1$' "$DESK/events" | head -1 | cut -d: -f1)"
+  ! grep -Fq 'kickstart -k' "$DESK/events" || fail kickstart-double-kill
   [ -n "$ln_k9" ] && [ -n "$ln_ws" ] && [ -n "$ln_xf" ] && [ "$ln_k9" -lt "$ln_ws" ] && [ "$ln_ws" -lt "$ln_xf" ] || fail kickstart-order
   [ ! -e "$DESK/didRunThisBoot" ] || fail autologin-flag-not-cleared
   grep -Fq 'verified pre-armed xeflip=1' "$DESK"/reports/activate-*/guard.log || fail pre-armed-log
@@ -203,7 +204,56 @@ run_real_activate() {
   [ "$(read_pending)" = "0" ] || fail toctou-pending
 ) & PIDS+=($!)
 
+# 23. Already-respawned WindowServer after kill -9 -> skip launchctl kickstart to avoid throttle
+( unset -f do_activate; source ./activate-gpu-desktop.sh
+  date() { echo "00:00:00"; }; sleep() { tick=$((tick + 1)); }; sync() { :; }; chown() { :; }
+  init_case ws-already-respawned; GUARD_TICKS=15
+  LLVM_DYLIB="$DESK/libLLVM.dylib"; touch "$LLVM_DYLIB"; EXT_XEGFX="$DESK/no-such-xegfx.kext"
+  LOGIN_BOOT_FLAG="$DESK/didRunThisBoot"; touch "$LOGIN_BOOT_FLAG"
+  sd="$DESK/state"; mkdir -p "$sd"
+  for kv in stage=0 agdc=0 k5=0 fbcapex=1 gt_min=1200 surf_gpu=1 xeflip=0 nvaccelfb=0 iop=0 h4=0 wspid=100; do echo "${kv#*=}" > "$sd/${kv%=*}"; done
+  kmutil() { printf 'org.watchthelight.XeGfx (0.0.48)\norg.watchthelight.XeGfxAGDC (0.1.1)\n'; }
+  ioreg() { case "$*" in '-r -c NMXAccel -d 1') printf '+-o NMXAccel\n' ;; '-r -c XeGfxIntelFramebuffer -d 1'|'-r -c XeGfxIntelFramebuffer -d 2') printf '+-o .Display_boot  <class XeGfxIntelFramebuffer,>\n  +-o display0  <class IODisplayConnect,>\n' ;; esac; }
+  pgrep() { printf '%s\n' "$(< "$sd/wspid")"; }
+  kill() { [ "$1" = "-0" ] && return 1; printf 'kill %s\n' "$*" >> "$DESK/events"; echo 200 > "$sd/wspid"; echo 12 > "$sd/h4"; }
+  launchctl() { printf 'launchctl %s\n' "$*" >> "$DESK/events"; }
+  sysctl() {
+    [ "$1" = '-b' ] && return 0
+    if [ "$1" = '-w' ]; then
+      printf 'sysctl %s\n' "$2" >> "$DESK/events"
+      case "$2" in
+        debug.xegfx_stage=*) echo "${2#*=}" > "$sd/stage" ;; debug.xegfx_agdc=1) echo 1 > "$sd/agdc" ;;
+        debug.xegfx_agdc_k5=1) echo 1 > "$sd/k5" ;; debug.nvaccel_surface_gpu_on=*) echo "${2#*=}" > "$sd/surf_gpu" ;;
+        debug.nvaccel_xeflip=*) echo "${2#*=}" > "$sd/xeflip" ;; debug.nvaccelfb=3|debug.nvaccelfb=1) echo 1 > "$sd/nvaccelfb" ;;
+        debug.nvaccel_iop=*) echo "${2#*=}" > "$sd/iop" ;;
+      esac; return 0
+    fi
+    case "$2" in
+      kern.safeboot) echo 0 ;; kern.bootargs) echo "xegfx_gt_min=1200" ;;
+      debug.xegfx_stage) printf '%s\n' "$(< "$sd/stage")" ;; debug.xegfx_agdc) printf '%s\n' "$(< "$sd/agdc")" ;;
+      debug.xegfx_agdc_k5) printf '%s\n' "$(< "$sd/k5")" ;; debug.xegfx_agdc_fbcapex) echo 1 ;;
+      debug.xegfx_gt_min) echo 1200 ;; debug.nvaccel_surface_gpu_on) printf '%s\n' "$(< "$sd/surf_gpu")" ;;
+      debug.nvaccel_xeflip) printf '%s\n' "$(< "$sd/xeflip")" ;; debug.nvaccel_xeflip_ggtt) echo '4 slot(s) ad800000 c1000000 ac000000 c2800000; scratch 0' ;;
+      debug.nvaccelfb) printf '%s\n' "$(< "$sd/nvaccelfb")" ;; debug.nvaccel_iop) printf '%s\n' "$(< "$sd/iop")" ;;
+      debug.nvaccel_iop_ok_h4) printf '%s\n' "$(< "$sd/h4")" ;; *) return 1 ;;
+    esac
+  }
+  do_activate 1 >/dev/null
+  grep -Fxq 'kill -9 100' "$DESK/events" || fail respawned-no-k9
+  ! grep -Fq 'launchctl kickstart' "$DESK/events" 2>/dev/null || fail respawned-unneeded-kickstart
+  grep -Fq 'sysctl debug.nvaccel_xeflip=1' "$DESK/events" || fail respawned-no-xeflip
+  contains "$DESK/autostart.log" 'Confirmed OK'
+) & PIDS+=($!)
+
+# 24. cmd_guard exits cleanly after post-confirm backoff instead of idling for 600 ticks
+( init_case guard-early-exit; GUARD_TICKS=600; GUARD_POST_CONFIRM_TICKS=10; xeflip=1
+  cmd_autostart
+  contains "$DESK/autostart.log" 'Confirmed OK'
+  contains "$DESK/guard.log" 'guard finished cleanly (restarts=0, armed=1, confirmed=1)'
+  [ "$tick" -lt 40 ] || fail "guard-early-exit ran $tick ticks (expected <40)"
+) & PIDS+=($!)
+
 rc=0
 for pid in "${PIDS[@]}"; do wait "$pid" || rc=1; done
 [ "$rc" -eq 0 ] || exit 1
-echo "PASS: activate-gpu-desktop.sh core fuse, FB guard & P3 zero-flicker tests (22 scenarios)"
+echo "PASS: activate-gpu-desktop.sh core fuse, FB guard & P3 zero-flicker tests (24 scenarios)"
