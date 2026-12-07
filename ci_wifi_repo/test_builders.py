@@ -832,6 +832,104 @@ def test_xegfx_irqoff_and_v2c_lpss() -> str:
     return "PASS: XeGfx xegfx.irqoff_check=0 boot-arg + VoodooI2C MTL LPSS D3 PM patch"
 
 
+def test_xegfx_media_gt1() -> str:
+    with tempfile.TemporaryDirectory(prefix="ci-mediagt1-") as td:
+        root = Path(td)
+        wtl = root / "wtl"
+        drm = root / "drm"
+        (wtl / "shim/include").mkdir(parents=True)
+        (wtl / "shim/src/xnu").mkdir(parents=True)
+        (wtl / "xkpi/src/i915").mkdir(parents=True)
+        (wtl / "xkpi/src/lkpi").mkdir(parents=True)
+        (wtl / "tools").mkdir(parents=True)
+        (drm / "drivers/gpu/drm/i915/gt/uc").mkdir(parents=True)
+
+        (wtl / "shim/include/xg_i915.h").write_text(
+            "struct xg_i915_state {\n\tint\t\trender_minor;\t/* -1 without a render node */\n};\n",
+            encoding="utf-8",
+        )
+        (wtl / "xkpi/src/i915/xg_i915_exec.c").write_text(
+            '#include "gt/uc/intel_uc.h"\n'
+            "int xg_i915_state(struct xg_i915_state *st) {\n"
+            "\tmemset(st, 0, sizeof(*st));\n"
+            "\tst->render_minor = -1;\n"
+            "\tif ((i915 = xg_i915_find(&pdev)) == NULL)\n"
+            "\t\treturn (-ENODEV);\n"
+            "\tfor_each_gt(gt, i915, id) {\n"
+            "\t\tst->gts++;\n"
+            "\t\tif (intel_gt_is_wedged(gt))\n"
+            "\t\t\tst->wedged |= 1 << id;\n"
+            "\t}\n"
+            "\treturn 0;\n}\n",
+            encoding="utf-8",
+        )
+        (wtl / "shim/src/xnu/xg_kext.cpp").write_text(
+            "char xg_env[512];\n"
+            "static int xg_gt_check(void) {\n"
+            "\tOSDictionary *d = OSDictionary::withCapacity(10);\n"
+            '\t\txg_put(d, "render-minor", (uint32_t)st.render_minor);\n'
+            '\t\txg_put(d, "gtawake-gts", (uint32_t)awake);\n'
+            "\treturn 1;\n}\n"
+            "static int\nxg_run_stage(int s)\n{\n"
+            "\tif (s == 2) {\n\t\trc = 1;\n"
+            "\t} else if (s == 4 && (rc = xg_fbmove_stage4()) < 0) {\n"
+            "\t\t/* the framebuffer is in the GuC area and was not moved: i915 does not start (see xg_fbmove_stage4) */\n"
+            "\t} else {\n"
+            "\t\txg_start_stage(s);\n"
+            "\t}\n\treturn 1;\n}\n",
+            encoding="utf-8",
+        )
+        (wtl / "tools/link.sh").write_text(
+            'FWS="mtl_guc_70.bin"\n'
+            'if [ -f "$FW/mtl_guc_70.bin" ]; then\n'
+            '  cp "$FW/mtl_guc_70.bin" "$FW/LICENSE.i915" "$B/Resources/"\n'
+            'fi\n',
+            encoding="utf-8",
+        )
+        (wtl / "xkpi/src/lkpi/linux_page.c").write_text(
+            "void *\nvmap(struct page **pages, unsigned int count, unsigned long flags, int prot)\n{\n"
+            "\tunsigned long long *pa;\n\tunsigned int i;\n\tvoid *off;\n\n"
+            "\tif (count == 0)\n\t\treturn (NULL);\n"
+            "\tpa = malloc(count * sizeof(*pa), M_TEMP, M_WAITOK);\n"
+            "\tfor (i = 0; i < count; i++)\n\t\tpa[i] = VM_PAGE_TO_PHYS(pages[i]);\n"
+            "\t/* as pmap_qenter did: the pages' own memory attribute, not prot */\n"
+            "\toff = xg_vm_vmap_pa(pa, count, pages[0]->md.pat_mode);\n"
+            "\tfree(pa, M_TEMP);\n"
+            "\tif (off != NULL)\n\t\tvmmap_add(off, ptoa(count));\n"
+            "\treturn (off);\n}\n",
+            encoding="utf-8",
+        )
+        (drm / "drivers/gpu/drm/i915/gt/intel_gt.c").write_text(
+            "#include <drm/drm_managed.h>\n"
+            "int intel_gt_probe_all(void) {\n"
+            "\t\t\tif (!IS_ENABLED(CONFIG_INTEL_MEI_HDCP)) {\n"
+            "\t\t\t\tdrm_info(&i915->drm,\n"
+            '\t\t\t\t\t\t"Skipping GT1 (Standalone Media GT) - MEI driver not available on FreeBSD\\n");\n'
+            "\t\t\t\tret = 0;\n"
+            "\t\t\t\tcontinue;\n"
+            "\t\t\t}\n"
+            "\treturn 0;\n}\n",
+            encoding="utf-8",
+        )
+        (drm / "drivers/gpu/drm/i915/gt/uc/intel_guc_slpc.c").write_text(
+            "int intel_guc_slpc_enable(struct intel_guc_slpc *slpc) {\n"
+            "\tslpc_shared_data_reset(slpc);\n"
+            "\treturn 0;\n}\n",
+            encoding="utf-8",
+        )
+        xegfx_mod.patch_media_gt1(wtl, drm)
+        kout = (wtl / "shim/src/xnu/xg_kext.cpp").read_text(encoding="utf-8")
+        assert 'xg_nvram_u32("xegfx-media-gt", 0)' in kout
+        assert 'xg_nvram_put_u32("xegfx-media-gt", 2)' in kout
+        assert "OSDynamicCast(OSData" not in kout and "OSDynamicCast(OSNumber" not in kout
+        assert "media-huc-auth" in kout
+        assert "mtl_huc_gsc.bin mtl_gsc_1.bin" in (wtl / "tools/link.sh").read_text(encoding="utf-8")
+        assert "xg_vm_x_flush(off, ptoa(count))" in (wtl / "xkpi/src/lkpi/linux_page.c").read_text(encoding="utf-8")
+        assert 'TUNABLE_INT_FETCH("xegfx.media_gt"' in (drm / "drivers/gpu/drm/i915/gt/intel_gt.c").read_text(encoding="utf-8")
+        assert "drm_clflush_virt_range(slpc->vaddr" in (drm / "drivers/gpu/drm/i915/gt/uc/intel_guc_slpc.c").read_text(encoding="utf-8")
+    return "PASS: XeGfx Media GT1 (xegfx-media-gt fuse, HuC/GSC FW, vmap WC flush, GT_MEDIA SLPC clflush)"
+
+
 def main() -> int:
     suites = [
         test_wifi_p15,
@@ -845,6 +943,7 @@ def main() -> int:
         test_libdrm_xgdr,
         test_mesa_zero_weak,
         test_xegfx_irqoff_and_v2c_lpss,
+        test_xegfx_media_gt1,
     ]
     with ThreadPoolExecutor(max_workers=len(suites)) as pool:
         futs = [pool.submit(fn) for fn in suites]

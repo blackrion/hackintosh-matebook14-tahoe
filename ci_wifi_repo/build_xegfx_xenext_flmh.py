@@ -42,12 +42,19 @@ DRM_KMOD_REV = "c16de0f9fa84f70b9551f69fde837a7f3a73c0e9"
 FREEBSD_SRC_REV = "6c2e1cd39ed57f75bcc612515b70907b6f33170d"
 GUC_FW_URL = "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/f2a23165093f/i915/mtl_guc_70.bin"
 GUC_LIC_URL = "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/f2a23165093f/LICENSE.i915"
+HUC_FW_URL = "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/f2a23165093f/i915/mtl_huc_gsc.bin"
+HUC_FW_SIZE = 561152
+HUC_FW_SHA256 = "3ea23f39e946122d1446565d1a07c0866bf3e3c8819b43134925371d877ca4cd"
+GSC_FW_URL = "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/f2a23165093f/i915/mtl_gsc_1.bin"
+GSC_FW_SIZE = 1142784
+GSC_FW_SHA256 = "01e8e2bb0eae90e3b4471703bb04d1bd13adb43373480fb10be6f101b877e0f3"
 
 REQUIRED_STRINGS = [
     b"xegfx_gt_min",
     b"xegfx_gt_act",
     b"boot-arg xegfx_gt_min=%d",
     b"xegfx.irqoff_check",
+    b"xegfx-media-gt",
     b"xegfx_rpg",
     b"xegfx_slpc_mtl",
     b"xgDrmOpen",
@@ -55,6 +62,8 @@ REQUIRED_STRINGS = [
     b"xgSurfTicket",
     b"xg_iosurface",
     b"mtl_guc_70.bin",
+    b"mtl_huc_gsc.bin",
+    b"mtl_gsc_1.bin",
     b"WindowServer",
 ]
 
@@ -1141,6 +1150,352 @@ def patch_surf_ticket_xegfx(wtl_dir: Path):
     print("Applied ArrowWhatever 0028 xgSurfTicket + SURF_EXPECT IOSurface import to XeGfx core.", flush=True)
 
 
+def patch_media_gt1(wtl_dir: Path, drm_dir: Path):
+    """
+    Port Fromnowon 0030: standalone Media GT1 (VCS/VECS/GSC + HuC) behind one-shot NVRAM fuse xegfx-media-gt,
+    vmap() Write-Combining honor + initial cache flush (Wa_22016122933), GT_MEDIA SLPC shared-page clflush,
+    and embedded mtl_huc_gsc.bin + mtl_gsc_1.bin firmware. Uses zero new undefined KPI symbols.
+    """
+    # 1. shim/include/xg_i915.h: report GT1 firmware & HuC auth state
+    hdr = wtl_dir / "shim" / "include" / "xg_i915.h"
+    htxt = hdr.read_text(encoding="utf-8")
+    old_h = "\tint\t\trender_minor;\t/* -1 without a render node */\n};\n"
+    new_h = (
+        "\tint\t\trender_minor;\t/* -1 without a render node */\n"
+        "\t/* XeGfx M1: GT 1 (media), -1 when it was not brought up */\n"
+        "\tint\t\tmedia_guc_status;\n"
+        "\tint\t\tmedia_huc_status;\n"
+        "\tint\t\tmedia_gsc_status;\n"
+        "\tint\t\tmedia_guc_submission;\n"
+        "\tint\t\tmedia_huc_auth;\t/* bit 0: clear media (GuC), bit 1: PXP (GSC) */\n"
+        "};\n"
+    )
+    assert old_h in htxt, f"Expected xg_i915_state tail not found in {hdr}"
+    hdr.write_text(htxt.replace(old_h, new_h, 1), encoding="utf-8")
+
+    # 2. xkpi/src/i915/xg_i915_exec.c: populate GT1 state in xg_i915_state()
+    exec_c = wtl_dir / "xkpi" / "src" / "i915" / "xg_i915_exec.c"
+    etxt = exec_c.read_text(encoding="utf-8")
+    old_einc = '#include "gt/uc/intel_uc.h"\n'
+    new_einc = '#include "gt/uc/intel_uc.h"\n#include "gt/uc/intel_huc.h"\n'
+    assert old_einc in etxt, f"Expected intel_uc.h include not found in {exec_c}"
+    etxt = etxt.replace(old_einc, new_einc, 1)
+
+    old_eloop = (
+        "\tmemset(st, 0, sizeof(*st));\n"
+        "\tst->render_minor = -1;\n"
+        "\tif ((i915 = xg_i915_find(&pdev)) == NULL)\n"
+        "\t\treturn (-ENODEV);\n"
+        "\tfor_each_gt(gt, i915, id) {\n"
+        "\t\tst->gts++;\n"
+        "\t\tif (intel_gt_is_wedged(gt))\n"
+        "\t\t\tst->wedged |= 1 << id;\n"
+        "\t}\n"
+    )
+    new_eloop = (
+        "\tmemset(st, 0, sizeof(*st));\n"
+        "\tst->render_minor = -1;\n"
+        "\tst->media_guc_status = -1;\n"
+        "\tst->media_huc_status = -1;\n"
+        "\tst->media_gsc_status = -1;\n"
+        "\tif ((i915 = xg_i915_find(&pdev)) == NULL)\n"
+        "\t\treturn (-ENODEV);\n"
+        "\tfor_each_gt(gt, i915, id) {\n"
+        "\t\tst->gts++;\n"
+        "\t\tif (intel_gt_is_wedged(gt))\n"
+        "\t\t\tst->wedged |= 1 << id;\n"
+        "\t\tif (gt->type == GT_MEDIA) {\n"
+        "\t\t\tst->media_guc_status = __intel_uc_fw_status(&gt->uc.guc.fw);\n"
+        "\t\t\tst->media_huc_status = __intel_uc_fw_status(&gt->uc.huc.fw);\n"
+        "\t\t\tst->media_gsc_status = __intel_uc_fw_status(&gt->uc.gsc.fw);\n"
+        "\t\t\tst->media_guc_submission = intel_uc_uses_guc_submission(&gt->uc);\n"
+        "\t\t\tst->media_huc_auth = (intel_huc_is_authenticated(&gt->uc.huc, INTEL_HUC_AUTH_BY_GUC) ? 1 : 0) |\n"
+        "\t\t\t\t(intel_huc_is_authenticated(&gt->uc.huc, INTEL_HUC_AUTH_BY_GSC) ? 2 : 0);\n"
+        "\t\t}\n"
+        "\t}\n"
+    )
+    assert old_eloop in etxt, f"Expected for_each_gt loop not found in {exec_c}"
+    exec_c.write_text(etxt.replace(old_eloop, new_eloop, 1), encoding="utf-8")
+
+    # 3. shim/src/xnu/xg_kext.cpp: one-shot NVRAM fuse xegfx-media-gt + XeGfxGt media fields
+    kext_cpp = wtl_dir / "shim" / "src" / "xnu" / "xg_kext.cpp"
+    ktxt = kext_cpp.read_text(encoding="utf-8")
+
+    old_kvars = "char xg_env[512];\n"
+    new_kvars = (
+        "char xg_env[512];\n"
+        "/* XeGfx M1: NVRAM xegfx-media-gt fuse (1=one-shot->2 before GT1, 3=keep on, 0/2/absent=off) */\n"
+        "static uint32_t gMediaGate = 0xffffffffu;\n"
+        "static bool gMediaOn;\n"
+        "static void xg_media_gate(void);\n"
+    )
+    assert old_kvars in ktxt, f"Expected xg_env decl not found in {kext_cpp}"
+    ktxt = ktxt.replace(old_kvars, new_kvars, 1)
+
+    old_kdict = (
+        "\tOSDictionary *d = OSDictionary::withCapacity(10);\n"
+    )
+    new_kdict = (
+        "\tOSDictionary *d = OSDictionary::withCapacity(20);\n"
+    )
+    assert old_kdict in ktxt, f"Expected XeGfxGt OSDictionary capacity not found in {kext_cpp}"
+    ktxt = ktxt.replace(old_kdict, new_kdict, 1)
+
+    old_kpub = (
+        '\t\txg_put(d, "render-minor", (uint32_t)st.render_minor);\n'
+        '\t\txg_put(d, "gtawake-gts", (uint32_t)awake);\n'
+    )
+    new_kpub = (
+        '\t\txg_put(d, "render-minor", (uint32_t)st.render_minor);\n'
+        '\t\txg_put(d, "media-gate", gMediaGate);\n'
+        '\t\txg_put(d, "media-gt-on", gMediaOn ? 1 : 0, 8);\n'
+        '\t\txg_put(d, "media-guc-fw-status", (uint32_t)st.media_guc_status);\n'
+        '\t\txg_put(d, "media-huc-fw-status", (uint32_t)st.media_huc_status);\n'
+        '\t\txg_put(d, "media-gsc-fw-status", (uint32_t)st.media_gsc_status);\n'
+        '\t\txg_put(d, "media-guc-submission", (uint32_t)st.media_guc_submission, 8);\n'
+        '\t\txg_put(d, "media-huc-auth", (uint32_t)st.media_huc_auth, 8);\n'
+        '\t\txg_put(d, "gtawake-gts", (uint32_t)awake);\n'
+    )
+    assert old_kpub in ktxt, f"Expected XeGfxGt publish anchor not found in {kext_cpp}"
+    ktxt = ktxt.replace(old_kpub, new_kpub, 1)
+
+    old_kstage = (
+        "\t} else if (s == 4 && (rc = xg_fbmove_stage4()) < 0) {\n"
+        "\t\t/* the framebuffer is in the GuC area and was not moved: i915 does not start (see xg_fbmove_stage4) */\n"
+        "\t} else {\n"
+        "\t\txg_start_stage(s);\n"
+    )
+    new_kstage = (
+        "\t} else if (s == 4 && (rc = xg_fbmove_stage4()) < 0) {\n"
+        "\t\t/* the framebuffer is in the GuC area and was not moved: i915 does not start (see xg_fbmove_stage4) */\n"
+        "\t} else {\n"
+        "\t\tif (s == 4)\n"
+        "\t\t\txg_media_gate();\n"
+        "\t\txg_start_stage(s);\n"
+    )
+    assert old_kstage in ktxt, f"Expected xg_start_stage(s) anchor not found in {kext_cpp}"
+    ktxt = ktxt.replace(old_kstage, new_kstage, 1)
+
+    media_gate_impl = (
+        "/* XeGfx M1: zero-new-KPI-symbol NVRAM u32 helpers (uses existing OSData::withBytes / OSNumber::withNumber / safeMetaCast) */\n"
+        "static const OSMetaClass *\n"
+        "xg_osdata_mc(void)\n"
+        "{\n"
+        "\tstatic const OSMetaClass *mc = nullptr;\n"
+        "\tif (mc == nullptr) {\n"
+        "\t\tuint8_t z = 0;\n"
+        "\t\tif (OSData *tmp = OSData::withBytes(&z, 1)) {\n"
+        "\t\t\tmc = tmp->getMetaClass();\n"
+        "\t\t\ttmp->release();\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\treturn mc;\n"
+        "}\n"
+        "\n"
+        "static const OSMetaClass *\n"
+        "xg_osnum_mc(void)\n"
+        "{\n"
+        "\tstatic const OSMetaClass *mc = nullptr;\n"
+        "\tif (mc == nullptr) {\n"
+        "\t\tif (OSNumber *tmp = OSNumber::withNumber((uint64_t)0, 32)) {\n"
+        "\t\t\tmc = tmp->getMetaClass();\n"
+        "\t\t\ttmp->release();\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\treturn mc;\n"
+        "}\n"
+        "\n"
+        "static uint32_t\n"
+        "xg_nvram_u32(const char *key, uint32_t dflt)\n"
+        "{\n"
+        "\tIORegistryEntry *o = IORegistryEntry::fromPath(\"/options\", gIODTPlane);\n"
+        "\tuint32_t val = dflt;\n"
+        "\tif (o == nullptr)\n"
+        "\t\treturn dflt;\n"
+        "\tif (OSObject *v = o->copyProperty(key)) {\n"
+        "\t\tconst OSMetaClass *nmc = xg_osnum_mc();\n"
+        "\t\tconst OSMetaClass *dmc = xg_osdata_mc();\n"
+        "\t\tif (nmc && OSMetaClassBase::safeMetaCast(v, nmc)) {\n"
+        "\t\t\tval = static_cast<OSNumber *>(v)->unsigned32BitValue();\n"
+        "\t\t} else if (dmc && OSMetaClassBase::safeMetaCast(v, dmc)) {\n"
+        "\t\t\tOSData *d = static_cast<OSData *>(v);\n"
+        "\t\t\tconst uint8_t *p = (const uint8_t *)d->getBytesNoCopy();\n"
+        "\t\t\tunsigned int len = d->getLength();\n"
+        "\t\t\tif (p != nullptr && len >= 4)\n"
+        "\t\t\t\tval = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);\n"
+        "\t\t\telse if (p != nullptr && len >= 1)\n"
+        "\t\t\t\tval = p[0];\n"
+        "\t\t}\n"
+        "\t\tv->release();\n"
+        "\t}\n"
+        "\to->release();\n"
+        "\treturn val;\n"
+        "}\n"
+        "\n"
+        "static bool\n"
+        "xg_nvram_put_u32(const char *key, uint32_t val)\n"
+        "{\n"
+        "\tIORegistryEntry *o = IORegistryEntry::fromPath(\"/options\", gIODTPlane);\n"
+        "\tuint8_t b[4] = { (uint8_t)val, (uint8_t)(val >> 8), (uint8_t)(val >> 16), (uint8_t)(val >> 24) };\n"
+        "\tbool ok = false;\n"
+        "\tif (o == nullptr)\n"
+        "\t\treturn false;\n"
+        "\tif (OSData *d = OSData::withBytes(b, sizeof(b))) {\n"
+        "\t\tok = o->setProperty(key, d);\n"
+        "\t\td->release();\n"
+        "\t}\n"
+        "\tif (IODTNVRAM *nv = OSDynamicCast(IODTNVRAM, o))\n"
+        "\t\tnv->sync();\n"
+        "\to->release();\n"
+        "\treturn ok && xg_nvram_u32(key, 0xffffffffu) == val;\n"
+        "}\n"
+        "\n"
+        "static void\n"
+        "xg_media_gate(void)\n"
+        "{\n"
+        "\tuint32_t g = xg_nvram_u32(\"xegfx-media-gt\", 0);\n"
+        "\tgMediaGate = g;\n"
+        "\tif (g == 1)\n"
+        "\t\tgMediaOn = xg_nvram_put_u32(\"xegfx-media-gt\", 2);\n"
+        "\telse if (g == 3)\n"
+        "\t\tgMediaOn = true;\n"
+        "\tif (gMediaOn && !xg_env_has(\"xegfx.media_gt=1\"))\n"
+        "\t\tstrlcat(xg_env, \" xegfx.media_gt=1\", sizeof(xg_env));\n"
+        "\tIOLog(\"XeGfx M1: media GT gate %u -> %s\\n\", g, gMediaOn ? \"on\" : \"off\");\n"
+        "}\n"
+        "\n"
+    )
+    anchor_kfn = "static int\nxg_run_stage(int s)\n"
+    assert anchor_kfn in ktxt, f"Expected xg_run_stage definition not found in {kext_cpp}"
+    ktxt = ktxt.replace(anchor_kfn, media_gate_impl + anchor_kfn, 1)
+    kext_cpp.write_text(ktxt, encoding="utf-8")
+
+    # 4. tools/link.sh: embed and package mtl_huc_gsc.bin + mtl_gsc_1.bin alongside mtl_guc_70.bin
+    link_sh = wtl_dir / "tools" / "link.sh"
+    ltxt = link_sh.read_text(encoding="utf-8")
+    old_fws = 'FWS="mtl_guc_70.bin"\n'
+    new_fws = 'FWS="mtl_guc_70.bin mtl_huc_gsc.bin mtl_gsc_1.bin"\n'
+    assert old_fws in ltxt, f"Expected FWS line not found in {link_sh}"
+    ltxt = ltxt.replace(old_fws, new_fws, 1)
+    old_cp = '  cp "$FW/mtl_guc_70.bin" "$FW/LICENSE.i915" "$B/Resources/"\n'
+    new_cp = (
+        '  cp "$FW/mtl_guc_70.bin" "$FW/LICENSE.i915" "$B/Resources/"\n'
+        '  for f in mtl_huc_gsc.bin mtl_gsc_1.bin; do [ -f "$FW/$f" ] && cp "$FW/$f" "$B/Resources/"; done\n'
+    )
+    assert old_cp in ltxt, f"Expected firmware copy line not found in {link_sh}"
+    link_sh.write_text(ltxt.replace(old_cp, new_cp, 1), encoding="utf-8")
+
+    # 5. xkpi/src/lkpi/linux_page.c: honor WC + initial cache flush in vmap() for Wa_22016122933
+    lp_c = wtl_dir / "xkpi" / "src" / "lkpi" / "linux_page.c"
+    ptxt = lp_c.read_text(encoding="utf-8")
+    old_vmap = (
+        "void *\n"
+        "vmap(struct page **pages, unsigned int count, unsigned long flags, int prot)\n"
+        "{\n"
+        "\tunsigned long long *pa;\n"
+        "\tunsigned int i;\n"
+        "\tvoid *off;\n"
+        "\n"
+        "\tif (count == 0)\n"
+        "\t\treturn (NULL);\n"
+        "\tpa = malloc(count * sizeof(*pa), M_TEMP, M_WAITOK);\n"
+        "\tfor (i = 0; i < count; i++)\n"
+        "\t\tpa[i] = VM_PAGE_TO_PHYS(pages[i]);\n"
+        "\t/* as pmap_qenter did: the pages' own memory attribute, not prot */\n"
+        "\toff = xg_vm_vmap_pa(pa, count, pages[0]->md.pat_mode);\n"
+        "\tfree(pa, M_TEMP);\n"
+        "\tif (off != NULL)\n"
+        "\t\tvmmap_add(off, ptoa(count));\n"
+        "\treturn (off);\n"
+        "}\n"
+    )
+    new_vmap = (
+        "int xg_vmap_honor_wc;\n"
+        "extern void xg_vm_x_flush(void *va, unsigned long long len);\n"
+        "\n"
+        "void *\n"
+        "vmap(struct page **pages, unsigned int count, unsigned long flags, int prot)\n"
+        "{\n"
+        "\tunsigned long long *pa;\n"
+        "\tunsigned int i;\n"
+        "\tvoid *off;\n"
+        "\tint ma = count != 0 ? pages[0]->md.pat_mode : VM_MEMATTR_DEFAULT;\n"
+        "\n"
+        "\tif (count == 0)\n"
+        "\t\treturn (NULL);\n"
+        "\tif (xg_vmap_honor_wc && pgprot2cachemode(prot) == VM_MEMATTR_WRITE_COMBINING)\n"
+        "\t\tma = VM_MEMATTR_WRITE_COMBINING;\n"
+        "\tpa = malloc(count * sizeof(*pa), M_TEMP, M_WAITOK);\n"
+        "\tfor (i = 0; i < count; i++)\n"
+        "\t\tpa[i] = VM_PAGE_TO_PHYS(pages[i]);\n"
+        "\toff = xg_vm_vmap_pa(pa, count, ma);\n"
+        "\tfree(pa, M_TEMP);\n"
+        "\tif (off != NULL) {\n"
+        "\t\tif (xg_vmap_honor_wc && ma == VM_MEMATTR_WRITE_COMBINING)\n"
+        "\t\t\txg_vm_x_flush(off, ptoa(count));\n"
+        "\t\tvmmap_add(off, ptoa(count));\n"
+        "\t}\n"
+        "\treturn (off);\n"
+        "}\n"
+    )
+    assert old_vmap in ptxt, f"Expected vmap() body not found in {lp_c}"
+    lp_c.write_text(ptxt.replace(old_vmap, new_vmap, 1), encoding="utf-8")
+
+    # 6. drm-kmod drivers/gpu/drm/i915/gt/intel_gt.c: enable GT1 when xegfx.media_gt=1
+    gt_c = drm_dir / "drivers" / "gpu" / "drm" / "i915" / "gt" / "intel_gt.c"
+    gtxt = gt_c.read_text(encoding="utf-8")
+    old_ginc = "#include <drm/drm_managed.h>\n"
+    new_ginc = (
+        "#include <drm/drm_managed.h>\n"
+        "#ifdef __FreeBSD__\n"
+        "#include <sys/kernel.h>\n"
+        "extern int xg_vmap_honor_wc;\n"
+        "#endif\n"
+    )
+    assert old_ginc in gtxt, f"Expected drm_managed.h include not found in {gt_c}"
+    gtxt = gtxt.replace(old_ginc, new_ginc, 1)
+
+    old_gt1 = (
+        "\t\t\tif (!IS_ENABLED(CONFIG_INTEL_MEI_HDCP)) {\n"
+        "\t\t\t\tdrm_info(&i915->drm,\n"
+        '\t\t\t\t\t\t"Skipping GT1 (Standalone Media GT) - MEI driver not available on FreeBSD\\n");\n'
+        "\t\t\t\tret = 0;\n"
+        "\t\t\t\tcontinue;\n"
+        "\t\t\t}\n"
+    )
+    new_gt1 = (
+        "\t\t\tif (!IS_ENABLED(CONFIG_INTEL_MEI_HDCP)) {\n"
+        "\t\t\t\tint xg_media_gt = 0;\n"
+        '\t\t\t\tTUNABLE_INT_FETCH("xegfx.media_gt", &xg_media_gt);\n'
+        "\t\t\t\tif (!xg_media_gt) {\n"
+        "\t\t\t\t\tdrm_info(&i915->drm,\n"
+        '\t\t\t\t\t\t\t"Skipping GT1 (Standalone Media GT) - MEI driver not available on FreeBSD\\n");\n'
+        "\t\t\t\t\tret = 0;\n"
+        "\t\t\t\t\tcontinue;\n"
+        "\t\t\t\t}\n"
+        "\t\t\t\txg_vmap_honor_wc = 1;\n"
+        '\t\t\t\tdrm_info(&i915->drm, "XeGfx: setting up GT1 (Standalone Media GT) without MEI (xegfx.media_gt=1, vmap honours WC)\\n");\n'
+        "\t\t\t}\n"
+    )
+    assert old_gt1 in gtxt, f"Expected GT1 MEI skip block not found in {gt_c}"
+    gt_c.write_text(gtxt.replace(old_gt1, new_gt1, 1), encoding="utf-8")
+
+    # 7. drm-kmod drivers/gpu/drm/i915/gt/uc/intel_guc_slpc.c: flush GT_MEDIA SLPC shared page after reset
+    slpc_c = drm_dir / "drivers" / "gpu" / "drm" / "i915" / "gt" / "uc" / "intel_guc_slpc.c"
+    stxt = slpc_c.read_text(encoding="utf-8")
+    old_slpc = "\tslpc_shared_data_reset(slpc);\n"
+    new_slpc = (
+        "\tslpc_shared_data_reset(slpc);\n"
+        "\tif (slpc_to_gt(slpc)->type == GT_MEDIA) {\n"
+        "\t\tdrm_clflush_virt_range(slpc->vaddr, slpc->vma->size);\n"
+        "\t\twmb();\n"
+        "\t}\n"
+    )
+    assert old_slpc in stxt, f"Expected slpc_shared_data_reset(slpc) anchor not found in {slpc_c}"
+    slpc_c.write_text(stxt.replace(old_slpc, new_slpc, 1), encoding="utf-8")
+    print("Applied Fromnowon 0030 Media GT1 (xegfx-media-gt fuse, HuC/GSC FW, vmap WC flush, GT_MEDIA SLPC clflush).", flush=True)
+
+
 def download_file(url: str, dst: Path):
     dst.parent.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(url, headers={"User-Agent": "flmh-xegfx-ci"})
@@ -1166,6 +1521,7 @@ def main():
     patch_surf_ticket_xegfx(WTL_DIR)
     drm_sha = git_shallow_clone(XE_SRC / "drm-kmod", "https://github.com/freebsd/drm-kmod.git", DRM_KMOD_REV)
     patch_mtl_power_saving(WTL_DIR, XE_SRC / "drm-kmod")
+    patch_media_gt1(WTL_DIR, XE_SRC / "drm-kmod")
     fbsd_sha = git_shallow_clone(
         XE_SRC / "freebsd",
         "https://github.com/freebsd/freebsd-src.git",
@@ -1175,8 +1531,11 @@ def main():
 
     fw_dir = XE_SRC / "linux-firmware"
     fw_bin, fw_lic = fw_dir / "mtl_guc_70.bin", fw_dir / "LICENSE.i915"
+    huc_bin, gsc_bin = fw_dir / "mtl_huc_gsc.bin", fw_dir / "mtl_gsc_1.bin"
     download_file(GUC_FW_URL, fw_bin)
     download_file(GUC_LIC_URL, fw_lic)
+    download_file(HUC_FW_URL, huc_bin)
+    download_file(GSC_FW_URL, gsc_bin)
 
     fw_bytes = fw_bin.read_bytes()
     fw_sha = hashlib.sha256(fw_bytes).hexdigest()
@@ -1185,6 +1544,16 @@ def main():
     )
     assert fw_sha == baseline["guc_firmware_sha256"], (
         f"mtl_guc_70.bin SHA-256 mismatch: {fw_sha} != {baseline['guc_firmware_sha256']}"
+    )
+    huc_bytes = huc_bin.read_bytes()
+    huc_sha = hashlib.sha256(huc_bytes).hexdigest()
+    assert len(huc_bytes) == HUC_FW_SIZE and huc_sha == HUC_FW_SHA256, (
+        f"mtl_huc_gsc.bin mismatch: size={len(huc_bytes)} sha={huc_sha}"
+    )
+    gsc_bytes = gsc_bin.read_bytes()
+    gsc_sha = hashlib.sha256(gsc_bytes).hexdigest()
+    assert len(gsc_bytes) == GSC_FW_SIZE and gsc_sha == GSC_FW_SHA256, (
+        f"mtl_gsc_1.bin mismatch: size={len(gsc_bytes)} sha={gsc_sha}"
     )
 
     # harness/score.py and tools/stubs.py read ~/src/xe-src
@@ -1237,9 +1606,13 @@ def main():
         binary = kext_dir / "Contents" / "MacOS" / "XeGfx"
         plist_path = kext_dir / "Contents" / "Info.plist"
         res_fw = kext_dir / "Contents" / "Resources" / "mtl_guc_70.bin"
+        res_huc = kext_dir / "Contents" / "Resources" / "mtl_huc_gsc.bin"
+        res_gsc = kext_dir / "Contents" / "Resources" / "mtl_gsc_1.bin"
         assert binary.is_file(), f"Missing built binary: {binary}"
         assert plist_path.is_file(), f"Missing Info.plist: {plist_path}"
         assert res_fw.is_file(), f"Missing packaged GuC firmware: {res_fw}"
+        assert res_huc.is_file() and hashlib.sha256(res_huc.read_bytes()).hexdigest() == HUC_FW_SHA256
+        assert res_gsc.is_file() and hashlib.sha256(res_gsc.read_bytes()).hexdigest() == GSC_FW_SHA256
         assert hashlib.sha256(res_fw.read_bytes()).hexdigest() == baseline["guc_firmware_sha256"]
 
         codesign_bundle(kext_dir)
@@ -1275,6 +1648,10 @@ def main():
                 "binary_sha256": hashlib.sha256(bin_bytes).hexdigest(),
                 "guc_firmware_size": res_fw.stat().st_size,
                 "guc_firmware_sha256": fw_sha,
+                "huc_firmware_size": res_huc.stat().st_size,
+                "huc_firmware_sha256": huc_sha,
+                "gsc_firmware_size": res_gsc.stat().st_size,
+                "gsc_firmware_sha256": gsc_sha,
                 "undefined_count": len(undef),
                 "baseline_undefined_count": len(base_undef),
                 "expected_new_undefined": sorted(EXPECTED_NEW_UNDEFINED),
