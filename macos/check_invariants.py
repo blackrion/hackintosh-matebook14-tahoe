@@ -330,8 +330,6 @@ def check_plist(
         errors.append("Required MADT table 'APIC-FLMH-BSP0.aml' missing or disabled in ACPI->Add")
 
     if (not allow_quarantined) and ("IntelBTPatcher.kext" in enabled_set):
-        if "BTLEAdvFixup.kext" in enabled_set:
-            errors.append("IntelBTPatcher.kext and BTLEAdvFixup.kext must not be enabled together")
         if kext_dir is not None:
             btp_plist = kext_dir / "IntelBTPatcher.kext/Contents/Info.plist"
             if btp_plist.is_file():

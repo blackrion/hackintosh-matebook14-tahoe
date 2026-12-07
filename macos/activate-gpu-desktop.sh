@@ -157,12 +157,12 @@ cmd_daemon() {
   case "${1:-on}" in
     off)
       launchctl bootout system "$PLIST" 2>/dev/null || true
-      rm -f "$PLIST" "$DESK/autostart-runner.sh"
+      rm -f "$PLIST"
       mkdir -p "$DESK" && touch "$DESK/autostart-off"
       echo "Autostart disabled." ;;
     on)
       launchctl bootout system "$PLIST" 2>/dev/null || true
-      mkdir -p "$DESK"; rm -f "$DESK/autostart-off" "$DESK/autostart-runner.sh"
+      mkdir -p "$DESK"; rm -f "$DESK/autostart-off"
       if [ "$SELF" != "$DESK/activate-gpu-desktop.sh" ]; then
         atomic_install_file "$SELF" "$DESK/activate-gpu-desktop.sh" 755 || die "Failed to install $DESK/activate-gpu-desktop.sh"
       else chmod 755 "$DESK/activate-gpu-desktop.sh"; fi
@@ -250,7 +250,7 @@ cmd_guard() {
           [ "$(sysctl -n "${kv%=*}" 2>/dev/null || echo '')" = "${kv#*=}" ] || \
             sysctl -w "$kv" >> "$g" 2>&1 || echo "$(date +%T) WARNING: sysctl -w $kv failed" >> "$g"
         done
-        [ "$want_flip" -eq 1 ] && echo "$(date +%T) armed fallback xeflip + switches without Dock/Wallpaper respawn (iop_ok_h4=$h4, delta=$delta)" >> "$g"
+        [ "$want_flip" -eq 1 ] && echo "$(date +%T) armed fallback xeflip + switches (iop_ok_h4=$h4, delta=$delta)" >> "$g"
       fi
       armed=1; stable=0; static_stable=0
       [ "$autostart" -eq 0 ] && { confirmed=1; continue; }
@@ -400,7 +400,7 @@ do_activate() {
     if [ "$autostart" -eq 1 ]; then
       arm_xeflip || echo "WARNING: pre-arming xeflip deferred; continuing in copy mode"
     else
-      nohup bash "$SELF" --guard "$R/guard.log" 0 > /dev/null 2>&1 < /dev/null & disown
+      nohup bash "$SELF" --guard "$R/guard.log" 0 "$h4_base" "$ws_restarted" > /dev/null 2>&1 < /dev/null & disown
     fi
   fi
   if [ "$autostart" -eq 1 ]; then
@@ -442,7 +442,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     "")          do_activate 0 ;;
     --daemon)    cmd_daemon "${2:-on}" ;;
     --autostart) cmd_autostart ;;
-    --guard)     cmd_guard "${2:?guard log required}" "${3:-0}" ;;
+    --guard)     cmd_guard "${2:?guard log required}" "${3:-0}" "${4:-}" "${5:-1}" ;;
     *)           usage; exit 2 ;;
   esac
 fi

@@ -1,4 +1,4 @@
-name: NVMTL Patch Regression Suite (0004..0017)
+name: NVMTL Patch Regression Suite (0004..0018)
 
 on:
   push:
@@ -32,7 +32,7 @@ jobs:
           git clone --no-checkout https://github.com/samwu07/xegfx-thinkbook14plus-mtl.git "$UP/samwu07"
           git -C "$UP/samwu07" fetch --depth 1 origin "$SAMWU_COMMIT"
           git -C "$UP/samwu07" checkout --detach "$SAMWU_COMMIT"
-      - name: Run full NVMTL 0004..0017 regression suite & report revisions
+      - name: Run full NVMTL 0004..0018 regression suite & report revisions
         run: |
           set -euo pipefail
           UP="$RUNNER_TEMP/flmh-ws/upstream"

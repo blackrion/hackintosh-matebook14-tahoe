@@ -1,5 +1,5 @@
 #!/bin/bash
-# Parallel non-destructive tests for macos/activate-gpu-desktop.sh core fuse, FB guard & P3 logic (24 scenarios).
+# Parallel non-destructive tests for macos/activate-gpu-desktop.sh core fuse, FB guard & P3 logic (26 scenarios).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 source ./activate-gpu-desktop.sh
@@ -31,7 +31,6 @@ ioreg() {
 nvram() {
   [ "$*" = 'xeintelfb-starts=%00' ] && { printf 'fb-reset\n' >> "$DESK/fb-resets"; return 0; }
   [ "$*" = 'xegfx-auto-pending=0' ] && return 0
-  [ "$*" = 'xegfx-auto-pending' ] && [ -n "$legacy_nvram" ] && printf 'xegfx-auto-pending\t%s\n' "$legacy_nvram"
   return 0
 }
 pgrep() { [ "$pid_mode" = "crash" ] && echo $((100 + tick / 2)) || echo 100; }
@@ -59,16 +58,13 @@ do_activate() { printf 'run\n' >> "$DESK/runs"; [ "$act_ok" -eq 1 ] || return 1;
 init_case() {
   DESK="$scratch/$1"; ALLOW="$DESK/allow"; PLIST="$DESK/daemon.plist"
   mkdir -p "$DESK"; printf '!WindowServer\n' > "$ALLOW"
-  tick=0 fb_mode=intel console_owner=root lw_user=root legacy_nvram='' pid_mode=steady
+  tick=0 fb_mode=intel console_owner=root lw_user=root pid_mode=steady
   boot_args='' ggtt_val='' xeflip=0 sw_ok=1 h4_val=6 h4_delay=1 gt_min_val=1200 act_ok=1
 }
 
 PIDS=()
-run_bg() { ( "$@" ) & PIDS+=($!); }
 
 # 1-12, 15-20 run in parallel subshells
-run_bg bash -c 'true' # dummy init check
-PIDS=()
 
 ( init_case static-ok; cmd_autostart; contains "$DESK/autostart.log" 'Confirmed OK'; [ "$(read_pending)" = "0" ] && contains "$ALLOW" '!WindowServer' || fail static-ok ) & PIDS+=($!)
 ( init_case bad-switch; GUARD_TICKS=20; GUARD_TIMEOUT_IDLE=12; GUARD_TIMEOUT_MAX=22; sw_ok=0; ! cmd_autostart || fail bad-switch; [ "$(read_pending)" = "1" ] && contains "$ALLOW" '-WindowServer' || fail bad-switch ) & PIDS+=($!)

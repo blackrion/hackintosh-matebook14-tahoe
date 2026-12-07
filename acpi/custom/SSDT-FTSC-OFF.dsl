@@ -8,7 +8,7 @@
  * Setting TPLT = Zero exclusively under _OSI("Darwin") hides TPL1 cleanly before VoodooI2C
  * probes I2C controllers, preventing boot/shutdown hangs while leaving Windows 11 untouched.
  *
- * Opt-in table: enable in OpenCore ACPI -> Add ONLY when testing the touchpad module.
+ * Required whenever VoodooI2C is enabled in OpenCore ACPI -> Add (enforced by check_invariants.py).
  */
 DefinitionBlock ("", "SSDT", 2, "FLMH", "FTSCOFF", 0x00000001)
 {

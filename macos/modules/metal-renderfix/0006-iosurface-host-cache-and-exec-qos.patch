@@ -133,52 +133,6 @@ Kill-switches: XEMTL_NO_SURFACE_CACHE=1, NVMTL_NO_SURFACE_CACHE=1, or
      __atomic_fetch_add(&nvmtl_fl[1], clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, __ATOMIC_RELAXED);
      return r;
 
---- a/plugin/NVMTLDevice.m.orig
-+++ b/plugin/NVMTLDevice.m.orig
-@@ -102,7 +102,32 @@
-     }
-     return path;
- }
-+static int g_nvlog_verbose = -1;
-+int nvlog_enabled(void) {
-+    int v = __atomic_load_n(&g_nvlog_verbose, __ATOMIC_RELAXED);
-+    if (__builtin_expect(v < 0, 0)) {
-+        const char *e = getenv("NVMTL_VERBOSE");
-+        v = (e && *e && *e != '0') ? 1 : 0;
-+        __atomic_store_n(&g_nvlog_verbose, v, __ATOMIC_RELAXED);
-+    }
-+    return v;
-+}
-+void nvlog_recheck_env(void) {
-+    __atomic_store_n(&g_nvlog_verbose, -1, __ATOMIC_RELAXED);
-+}
- void nvlog(const char *fmt, ...) {
-+#if !NVMTL_RELEASE
-+    if (__builtin_expect(!nvlog_enabled(), 1)) {
-+        char b[512]; va_list a; va_start(a, fmt); vsnprintf(b, sizeof b, fmt, a); va_end(a);
-+        if (__builtin_expect(!nvmtl_log_failure(b), 1)) return;
-+        uint64_t rep; if (nvlog_dropped(fmt, &rep)) return;
-+        char t[640];
-+        if (rep) snprintf(t, sizeof t, "%s   [logged %llu times now]", b, (unsigned long long)rep);
-+        else     snprintf(t, sizeof t, "%s", b);
-+        syslog(LOG_ERR, "NullMoth: %s", t);
-+        return;
-+    }
-+#endif
-     uint64_t rep; if (nvlog_dropped(fmt, &rep)) return;
-     char b[512]; va_list a; va_start(a, fmt); vsnprintf(b, sizeof b, fmt, a); va_end(a);
-     char t[640];
-@@ -1937,7 +1962,8 @@
-             @"lod_min_clamp":@(sd.lodMinClamp),@"lod_max_clamp":@(sd.lodMaxClamp),
-             @"border_color":(@[@"TransparentBlack",@"OpaqueBlack",@"OpaqueWhite"])[MIN((NSUInteger)sd.borderColor,2u)],
-             @"reduction":@"WeightedAverage",@"lod_bias":@0};
--        nvlog("pixel sampler: %s",s->_pixelState.description.UTF8String);
-+        if (__builtin_expect(nvlog_enabled(), 0))
-+            nvlog("pixel sampler: %s",s->_pixelState.description.UTF8String);
-     }
-     int linear = (sd.minFilter == MTLSamplerMinMagFilterLinear || sd.magFilter == MTLSamplerMinMagFilterLinear);
-     int repeat = (sd.sAddressMode == MTLSamplerAddressModeRepeat);
-
 --- a/plugin/NVMTLEventSync.m
 +++ b/plugin/NVMTLEventSync.m
 @@ -861,7 +861,7 @@

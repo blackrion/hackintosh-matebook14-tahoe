@@ -4,7 +4,7 @@
 set -euo pipefail
 export LC_ALL=C
 
-usage() { echo "Usage: sudo bash $0 [--backup <dir>] [--keep-bootarg] [--keep-autostart-off]" >&2; }
+usage() { echo "Usage: sudo bash $0 [--backup <dir>] [--keep-bootarg]" >&2; }
 inspect_kc() { kmutil inspect -a x86_64 -A "$1" 2>/dev/null || true; }
 verify_kc_contents() {
   local ins="$1" label="$2"
@@ -14,11 +14,10 @@ verify_kc_contents() {
   printf '%s\n' "$ins" | grep -qE '^org\.watchthelight\.XeGfxAGDC[[:space:]]+0\.1\.1([[:space:]]|$)' || { echo "ABORT: $label missing XeGfxAGDC 0.1.1." >&2; return 1; }
 }
 
-KEEP_BOOTARG=0 KEEP_AUTOSTART_OFF=0 EXPLICIT_BK=""
+KEEP_BOOTARG=0 EXPLICIT_BK=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --keep-bootarg)       KEEP_BOOTARG=1; shift ;;
-    --keep-autostart-off) KEEP_AUTOSTART_OFF=1; shift ;;
     --backup)             [ $# -ge 2 ] || { echo "ERROR: --backup requires a directory" >&2; exit 2; }; EXPLICIT_BK="$2"; shift 2 ;;
     -h|--help)            usage; exit 0 ;;
     *)                    echo "ERROR: Unknown option: $1" >&2; usage; exit 2 ;;

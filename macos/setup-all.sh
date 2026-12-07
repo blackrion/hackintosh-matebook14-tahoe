@@ -269,8 +269,6 @@ EOF
     killall -9 iconservicesagent iconservicesd Dock 2>/dev/null || true
   fi
 
-  touch "$XEGFX_DIR/stage4-move-in-kext"
-  echo "reader=in-process" > "$XEGFX_DIR/desktop/gpupass-ok"
   echo "$QUAR" > "$XEGFX_DIR/desktop/backup.txt"
 
   echo ""; echo "== [Phase 3] Installing AuxKC Kexts (XeGfxAccel 0.9.7, XeGfxAGDC 0.1.1, XeGfxIntelFB 0.10.9) =="

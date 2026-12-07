@@ -318,24 +318,6 @@
 				<key>Arch</key>
 				<string>x86_64</string>
 				<key>BundlePath</key>
-				<string>IntelSpeedShiftEPP.kext</string>
-				<key>Comment</key>
-				<string>IntelSpeedShiftEPP 2.0.0 (disabled: 15s mp_rendezvous collides with XeGfx GuC causing mp_rv_action 15/16 panic, WTL #19)</string>
-				<key>Enabled</key>
-				<false/>
-				<key>ExecutablePath</key>
-				<string>Contents/MacOS/IntelSpeedShiftEPP</string>
-				<key>MaxKernel</key>
-				<string></string>
-				<key>MinKernel</key>
-				<string>20.0.0</string>
-				<key>PlistPath</key>
-				<string>Contents/Info.plist</string>
-			</dict>
-			<dict>
-				<key>Arch</key>
-				<string>x86_64</string>
-				<key>BundlePath</key>
 				<string>CpuTscSync.kext</string>
 				<key>Comment</key>
 				<string>Sync TSC across P/E/LPE cores</string>

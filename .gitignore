@@ -20,7 +20,7 @@ ci_wifi_repo/build_voodooi2c/
 ci_wifi_repo/build_mesa_anv/
 ci_wifi_repo/build_videotoolbox/
 ci_wifi_repo/dist/
-macos/modules/cpu-power/dist/
+macos/modules/power/dist/
 
 # Python / OS / Windows script logs
 __pycache__/

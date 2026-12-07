@@ -23,4 +23,5 @@ jobs:
           bash macos/test_setup_all.sh
           bash macos/test_perf_kpi.sh
           bash macos/modules/touchpad/test_ptp_30b_layout.sh
+          python3 macos/modules/touchpad/voodoogpio-mtl/test_voodoogpio_mtl.py --ssdt efi_reference/OC/ACPI/SSDT-TPDX.aml
           python3 macos/modules/power/test_cpufriend_flmh.py

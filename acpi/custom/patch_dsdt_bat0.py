@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""In-place binary rename of HWEC.BAT0._STA/_BIX/_BST and AC0._PSR inside DSDT-FLMH-SCOPE.aml
+"""In-place binary rename of HWEC.BAT0._STA/_BIX/_BST, AC0._PSR, and HWEC.LIDV inside DSDT-FLMH-SCOPE.aml
 so Darwin-only SSDT-BAT0.aml can override them cleanly without symbol collisions.
 
 OpenCore applies ACPI -> Patch BEFORE ACPI -> Add, so DSDT tables injected via ACPI -> Add

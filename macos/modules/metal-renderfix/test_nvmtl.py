@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified fast parallel regression suite for NVMTL metal-renderfix patches (0004..0017).
+"""Unified fast parallel regression suite for NVMTL metal-renderfix patches (0004..0018).
 
 Preserves 100% of structural, reverse-patch, and C/ObjC ARC ASan/UBSan tests from the 7
 legacy shell harnesses, running --prep-only once (cached by input SHA-256) and compiling/running
@@ -103,7 +103,7 @@ def get_prepped_tree() -> Path:
     try:
         env = {**os.environ, "HACKINTOSH_ROOT": str(WORKSPACE), "WTL_DIR": str(WTL_DIR), "SAMWU_DIR": str(SAMWU_DIR)}
         subprocess.run(["bash", str(HERE / "build_nvmtl_bundle.sh"), "--prep-only", str(tmp)], env=env, check=True)
-        # Verify reverse-patch cleanliness for 0006..0017 on fresh prep
+        # Verify reverse-patch cleanliness for 0006..0018 on fresh prep
         for pname in (
             "0006-iosurface-host-cache-and-exec-qos.patch",
             "0008-compositor-fastpath-and-witness-guard.patch",
