@@ -404,13 +404,15 @@ index 52b1076..3ff4220 100644
          
          digitiser.report_count = 1;
          digitiser.current_report = 1;
-@@ -467,6 +581,7 @@ bool VoodooI2CMultitouchHIDEventDriver::handleStart(IOService* provider) {
+@@ -485,8 +599,9 @@ void VoodooI2CMultitouchHIDEventDriver::handleStop(IOService* provider) {
+     OSSafeReleaseNULL(digitiser.fingers);
+ 
+     PMstop();
+     super::handleStop(provider);
++    if (hid_lock) { IOLockLock(hid_lock); IOLock* l = hid_lock; hid_lock = NULL; IOLockUnlock(l); IOLockFree(l); }   // <local>
  }
  
- void VoodooI2CMultitouchHIDEventDriver::handleStop(IOService* provider) {
-+    if (hid_lock) { IOLockLock(hid_lock); IOLock* l = hid_lock; hid_lock = NULL; IOLockUnlock(l); IOLockFree(l); }   // <local>
-     unregisterHIDPointerNotifications();
-     OSSafeReleaseNULL(attached_hid_pointer_devices);
+ UInt32 VoodooI2CMultitouchHIDEventDriver::parseElementPhysicalMax(IOHIDElement* element) {
      
 @@ -793,6 +908,11 @@ IOReturn VoodooI2CMultitouchHIDEventDriver::setPowerState(unsigned long whichSta
  }

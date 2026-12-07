@@ -928,7 +928,49 @@ def test_xegfx_media_gt1() -> str:
         (drm / "drivers/gpu/drm/i915/gt/uc/intel_guc_ads.c").write_text(
             "#include <linux/bsearch.h>\n"
             "static void __guc_ads_init(struct intel_guc *guc) {\n"
-            "\ti915_gem_object_flush_map(guc->ads_vma->obj);\n}\n",
+            "\ti915_gem_object_flush_map(guc->ads_vma->obj);\n}\n"
+            "void intel_guc_ads_init_late(struct intel_guc *guc) {\n"
+            "\tguc_init_golden_context(guc);\n}\n"
+            "static void guc_ads_private_data_reset(struct intel_guc *guc) {\n"
+            "\tiosys_map_memset(&guc->ads_map, guc_ads_private_data_offset(guc),\n"
+            "\t\t\t 0, size);\n}\n",
+            encoding="utf-8",
+        )
+        (drm / "drivers/gpu/drm/i915/gt/uc/intel_guc_ct.c").write_text(
+            '#include "i915_drv.h"\n'
+            "static int ct_write(struct intel_guc_ct *ct) {\n"
+            "\t/* now update descriptor */\n"
+            "\tWRITE_ONCE(desc->tail, tail);\n"
+            "\treturn 0;\n}\n"
+            "static bool h2g_has_room(struct intel_guc_ct *ct) {\n"
+            "\tif (atomic_read(&ctb->space) >= len_dw)\n"
+            "\t\treturn true;\n\n"
+            "\thead = READ_ONCE(desc->head);\n"
+            "\treturn true;\n}\n"
+            "static int ct_read(struct intel_guc_ct *ct) {\n"
+            "\tu32 head = ctb->head;\n"
+            "\tu32 tail = READ_ONCE(desc->tail);\n"
+            "\tu32 size = ctb->size;\n"
+            "\tu32 *cmds = ctb->cmds;\n"
+            "\ts32 available;\n"
+            "\tunsigned int len;\n"
+            "\tunsigned int i;\n"
+            "\tu32 header;\n"
+            "\theader = cmds[head];\n"
+            "\t/* now update descriptor */\n"
+            "\tWRITE_ONCE(desc->head, head);\n"
+            "\treturn 0;\n}\n",
+            encoding="utf-8",
+        )
+        (drm / "drivers/gpu/drm/i915/i915_gem.c").write_text(
+            "int i915_gem_init(struct drm_i915_private *dev_priv) {\n"
+            "\tfor_each_gt(gt, dev_priv, i) {\n"
+            "\t\tret = intel_gt_init(gt);\n"
+            "\t\tif (ret)\n"
+            "\t\t\tgoto err_unlock;\n"
+            "\t}\n"
+            "\treturn 0;\n"
+            "err_unlock:\n\treturn ret;\n}\n",
             encoding="utf-8",
         )
         (wtl / "shim/src/fbsd/xg_vm.c").write_text(
@@ -954,10 +996,15 @@ def test_xegfx_media_gt1() -> str:
         assert 'clflush (%0)' in (wtl / "shim/src/xnu/xg_vm.cpp").read_text(encoding="utf-8")
         assert 'TUNABLE_INT_FETCH("xegfx.media_gt"' in (drm / "drivers/gpu/drm/i915/gt/intel_gt.c").read_text(encoding="utf-8")
         assert "drm_clflush_virt_range(slpc->vaddr" in (drm / "drivers/gpu/drm/i915/gt/uc/intel_guc_slpc.c").read_text(encoding="utf-8")
-        assert "drm_clflush_virt_range(guc->ads_map.vaddr" in (drm / "drivers/gpu/drm/i915/gt/uc/intel_guc_ads.c").read_text(encoding="utf-8")
-        assert "xg_vm_shmem_prealloc_contig" in (wtl / "shim/src/fbsd/xg_vm.c").read_text(encoding="utf-8")
-        assert "xg_vm_shmem_prealloc_contig(mapping, page_count)" in (drm / "drivers/gpu/drm/i915/gem/i915_gem_shmem.c").read_text(encoding="utf-8")
-    return "PASS: XeGfx Media GT1 (xegfx-media-gt fuse, HuC/GSC FW, 2..16pp contig WC prealloc, ADS/SLPC flush)"
+        ads_out = (drm / "drivers/gpu/drm/i915/gt/uc/intel_guc_ads.c").read_text(encoding="utf-8")
+        assert ads_out.count("drm_clflush_virt_range") == 3
+        ct_out = (drm / "drivers/gpu/drm/i915/gt/uc/intel_guc_ct.c").read_text(encoding="utf-8")
+        assert ct_out.count("drm_clflush_virt_range") == 6
+        gem_out = (drm / "drivers/gpu/drm/i915/i915_gem.c").read_text(encoding="utf-8")
+        assert "isolating GT1, keeping GT0 desktop active" in gem_out and "dev_priv->gt[i] = NULL;" in gem_out
+        assert "XG_VM_CONTIG_MAX_PP  32" in (wtl / "shim/src/fbsd/xg_vm.c").read_text(encoding="utf-8")
+        assert "page_count <= 32" in (drm / "drivers/gpu/drm/i915/gem/i915_gem_shmem.c").read_text(encoding="utf-8")
+    return "PASS: XeGfx Media GT1 (xegfx-media-gt fuse, HuC/GSC FW, 2..32pp contig WC prealloc, ADS/SLPC/CTB clflush, non-fatal GT1 isolation)"
 
 
 def test_mesa_video_decode_and_vt_builder() -> str:

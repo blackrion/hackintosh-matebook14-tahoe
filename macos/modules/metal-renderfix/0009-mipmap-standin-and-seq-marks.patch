@@ -22,23 +22,36 @@ index 12ebb23..c6a2294 100644
  @implementation NVMTLSurfaceHolds @end
  // A texture whose part has landed while its surface is still held, published by the holder that releases it last.
  // dirtied: the commit marked its VRAM newest, so publication is bookkeeping only (nvmtlSurfaceOutDirtied:).
-@@ -160,8 +160,10 @@ static void nvmtl_ws_release(NVMTLSurfaceHolds *holds, uint32_t sid, NSMutableAr
+@@ -131,6 +131,7 @@
+ // The lock is its own, never the command-buffer class lock, and nothing that can wait for the accelerator runs under it:
+ // a page-off waiting for a mark holds the accelerator lock, and the release it waits for must always get through.
+ static NSCountedSet *nvmtl_ws_pending_holds;
++static NSCountedSet *nvmtl_ws_legacy_holds;
+ static NSMutableDictionary<NSNumber *, NSMutableArray<NVMTLDeferredPublication *> *> *nvmtl_ws_deferred;
+ static NSObject *nvmtl_ws_lock(void) {
+     static NSObject *lock; static dispatch_once_t once;
+@@ -160,8 +161,14 @@ static void nvmtl_ws_release(NVMTLSurfaceHolds *holds, uint32_t sid, NSMutableAr
          if (![holds->ids containsObject:n]) return;
          [holds->ids removeObject:n];
          [nvmtl_ws_pending_holds removeObject:n];
 +        const uint32_t seq = [holds->seqs[n] unsignedIntValue];
-+        if (seq) (void)nvmtl_vk_surface_gpu_mark3(sid, 0, seq, NULL);
++        if (seq) {
++            (void)nvmtl_vk_surface_gpu_mark3(sid, 0, seq, NULL);
++        } else {
++            [nvmtl_ws_legacy_holds removeObject:n];
++            if (![nvmtl_ws_legacy_holds countForObject:n]) nvmtl_ws_mark(sid, NO);
++        }
          if ([nvmtl_ws_pending_holds countForObject:n]) return;
 -        nvmtl_ws_mark(sid, NO);
-+        if (!seq) nvmtl_ws_mark(sid, NO);
          NSArray *waiting = nvmtl_ws_deferred[n];
          if (waiting) { [settled addObjectsFromArray:waiting]; [nvmtl_ws_deferred removeObjectForKey:n]; }
      }
-@@ -219,7 +221,16 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
+@@ -219,7 +226,18 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
      }
      @synchronized (nvmtl_ws_lock()) {
          if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
 -        for (NSNumber *n in ids) { [nvmtl_ws_pending_holds addObject:n]; nvmtl_ws_mark(n.unsignedIntValue, YES); }
++        if (!nvmtl_ws_legacy_holds) nvmtl_ws_legacy_holds = [NSCountedSet new];
 +        for (NSNumber *n in ids) {
 +            [nvmtl_ws_pending_holds addObject:n];
 +            uint32_t seq = 0;
@@ -46,6 +59,7 @@ index 12ebb23..c6a2294 100644
 +                if (!holds->seqs) holds->seqs = [NSMutableDictionary new];
 +                holds->seqs[n] = @(seq);
 +            } else {
++                [nvmtl_ws_legacy_holds addObject:n];
 +                nvmtl_ws_mark(n.unsignedIntValue, YES);
 +            }
 +        }

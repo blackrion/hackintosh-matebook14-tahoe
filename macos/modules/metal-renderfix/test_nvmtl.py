@@ -451,6 +451,7 @@ def test_0009(plug: Path) -> str:
         assert n in m_mip.group(1)
     assert "NSMutableDictionary *seqs;" in ev_src and "nvmtl_vk_surface_gpu_mark3(sid, 0, seq, NULL)" in ev_src
     assert "nvmtl_vk_surface_gpu_mark3(n.unsignedIntValue, 1, 0, &seq)" in ev_src
+    assert "nvmtl_ws_legacy_holds" in ev_src and "![nvmtl_ws_legacy_holds countForObject:n]" in ev_src
     assert "int nvmtl_vk_surface_gpu_mark3(uint32_t surfaceID, int op, uint32_t seq, uint32_t *seq_out);" in vkh_src
     src = f"""
 #include <assert.h>

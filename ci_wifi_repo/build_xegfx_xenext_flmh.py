@@ -1527,7 +1527,7 @@ def patch_media_gt1(wtl_dir: Path, drm_dir: Path):
     assert old_flush in vtxt, f"Expected xg_vm_x_flush body not found in {vm_cpp}"
     vm_cpp.write_text(vtxt.replace(old_flush, new_flush, 1), encoding="utf-8")
 
-    # 9. drm-kmod drivers/gpu/drm/i915/gt/uc/intel_guc_ads.c: flush GT_MEDIA ADS after __guc_ads_init()
+    # 9. drm-kmod drivers/gpu/drm/i915/gt/uc/intel_guc_ads.c: flush GT_MEDIA ADS after init, late init, and private reset
     ads_c = drm_dir / "drivers" / "gpu" / "drm" / "i915" / "gt" / "uc" / "intel_guc_ads.c"
     atxt = ads_c.read_text(encoding="utf-8")
     old_ainc = "#include <linux/bsearch.h>\n"
@@ -1544,23 +1544,51 @@ def patch_media_gt1(wtl_dir: Path, drm_dir: Path):
         "}\n"
     )
     assert old_aflush in atxt, f"Expected __guc_ads_init flush tail not found in {ads_c}"
-    ads_c.write_text(atxt.replace(old_aflush, new_aflush, 1), encoding="utf-8")
+    atxt = atxt.replace(old_aflush, new_aflush, 1)
+    old_alate = "\tguc_init_golden_context(guc);\n}\n"
+    new_alate = (
+        "\tguc_init_golden_context(guc);\n"
+        "\tif (guc_to_gt(guc)->type == GT_MEDIA && !guc->ads_map.is_iomem && guc->ads_map.vaddr) {\n"
+        "\t\tdrm_clflush_virt_range(guc->ads_map.vaddr, guc->ads_vma->size);\n"
+        "\t\twmb();\n"
+        "\t}\n"
+        "}\n"
+    )
+    assert old_alate in atxt, f"Expected intel_guc_ads_init_late tail not found in {ads_c}"
+    atxt = atxt.replace(old_alate, new_alate, 1)
+    old_apriv = (
+        "\tiosys_map_memset(&guc->ads_map, guc_ads_private_data_offset(guc),\n"
+        "\t\t\t 0, size);\n"
+        "}\n"
+    )
+    new_apriv = (
+        "\tiosys_map_memset(&guc->ads_map, guc_ads_private_data_offset(guc),\n"
+        "\t\t\t 0, size);\n"
+        "\tif (guc_to_gt(guc)->type == GT_MEDIA && !guc->ads_map.is_iomem && guc->ads_map.vaddr) {\n"
+        "\t\tdrm_clflush_virt_range((char *)guc->ads_map.vaddr + guc_ads_private_data_offset(guc), size);\n"
+        "\t\twmb();\n"
+        "\t}\n"
+        "}\n"
+    )
+    assert old_apriv in atxt, f"Expected guc_ads_private_data_reset tail not found in {ads_c}"
+    ads_c.write_text(atxt.replace(old_apriv, new_apriv, 1), encoding="utf-8")
 
     # 10. shim/src/fbsd/xg_vm.c + drm-kmod i915_gem_shmem.c:
     #     On Tahoe XNU, single contiguous physical runs (nr == 1) unconditionally force WC PTEs
     #     (VM_WIMG_WCOMB = 0x6 -> INTEL_PTE_PAT|INTEL_PTE_NCACHE) in _vm_fault$XNU_INTERNAL, whereas
     #     disjoint runs (nr > 1) stay WB-cached and break non-snooping GT1 GuC CT (ct->vma = 6 pp,
-    #     ETIMEDOUT -60). Preallocate 2..16-page empty shmem objects as single contiguous runs when
-    #     xg_vmap_honor_wc is active, with Fromnowon 0035 adaptive cap + 150ms slow-scan backoff.
+    #     ETIMEDOUT -60). Preallocate 2..32-page empty shmem objects as single contiguous runs when
+    #     xg_vmap_honor_wc is active, with adaptive backoff (floor 8 pp on slow scan + retry <= 8 pp).
     vm_c = wtl_dir / "shim" / "src" / "fbsd" / "xg_vm.c"
     vmctxt = vm_c.read_text(encoding="utf-8")
     old_vm_anchor = "/* swap objects have no backing store here, so a missing page is a zero-filled one (vm_page_zero_invalid) */\n"
     contig_impl = (
-        "/* XeGfx M1 + Fromnowon 0035: bounded contiguous prealloc (2..16 pp) with adaptive backoff for GT1 WC */\n"
+        "/* XeGfx M1 + Fromnowon 0035: bounded contiguous prealloc (2..32 pp) with adaptive backoff for GT1 WC */\n"
         "extern uint64_t mach_absolute_time(void);\n"
         "extern void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);\n"
-        "static int xg_vm_contig_cap = 16;\n"
+        "static int xg_vm_contig_cap = 32;\n"
         "static uint64_t xg_vm_contig_backoff_ts;\n"
+        "#define XG_VM_CONTIG_MAX_PP  32\n"
         "#define XG_VM_CONTIG_SLOW_NS 150000000ull\n"
         "#define XG_VM_CONTIG_COOL_NS 60000000000ull\n"
         "\n"
@@ -1568,7 +1596,7 @@ def patch_media_gt1(wtl_dir: Path, drm_dir: Path):
         "xg_vm_contig_cap_get(void)\n"
         "{\n"
         "\tint eff = __atomic_load_n(&xg_vm_contig_cap, __ATOMIC_ACQUIRE);\n"
-        "\tif (eff < 16) {\n"
+        "\tif (eff < XG_VM_CONTIG_MAX_PP) {\n"
         "\t\tuint64_t ts = __atomic_load_n(&xg_vm_contig_backoff_ts, __ATOMIC_ACQUIRE);\n"
         "\t\tif (ts != 0) {\n"
         "\t\t\tuint64_t now = mach_absolute_time(), elapsed_ns = 0;\n"
@@ -1578,8 +1606,8 @@ def patch_media_gt1(wtl_dir: Path, drm_dir: Path):
         "\t\t\t    __atomic_compare_exchange_n(&xg_vm_contig_backoff_ts, &ts, now, 0,\n"
         "\t\t\t    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {\n"
         "\t\t\t\tint next = (eff < 2) ? 2 : (eff << 1);\n"
-        "\t\t\t\tif (next > 16)\n"
-        "\t\t\t\t\tnext = 16;\n"
+        "\t\t\t\tif (next > XG_VM_CONTIG_MAX_PP)\n"
+        "\t\t\t\t\tnext = XG_VM_CONTIG_MAX_PP;\n"
         "\t\t\t\t__atomic_store_n(&xg_vm_contig_cap, next, __ATOMIC_RELEASE);\n"
         "\t\t\t\treturn (next);\n"
         "\t\t\t}\n"
@@ -1592,6 +1620,8 @@ def patch_media_gt1(wtl_dir: Path, drm_dir: Path):
         "xg_vm_contig_cap_backoff(u_long failed_chunk, bool is_slow)\n"
         "{\n"
         "\tint target = (failed_chunk >= 4) ? (int)(failed_chunk >> 1) : (is_slow ? 2 : 0);\n"
+        "\tif (is_slow && target < 8)\n"
+        "\t\ttarget = 8;\n"
         "\tint cur = __atomic_load_n(&xg_vm_contig_cap, __ATOMIC_ACQUIRE);\n"
         "\t__atomic_store_n(&xg_vm_contig_backoff_ts, mach_absolute_time(), __ATOMIC_RELEASE);\n"
         "\twhile (cur > target) {\n"
@@ -1624,6 +1654,8 @@ def patch_media_gt1(wtl_dir: Path, drm_dir: Path):
         "\n"
         "\tt0 = mach_absolute_time();\n"
         "\tcr = xg_vm_run_alloc(npages, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0, VM_MEMATTR_DEFAULT, XG_RUN_PAGES, NULL);\n"
+        "\tif (cr == NULL && npages <= 8)\n"
+        "\t\tcr = xg_vm_run_alloc(npages, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0, VM_MEMATTR_DEFAULT, XG_RUN_PAGES, NULL);\n"
         "\tt1 = mach_absolute_time();\n"
         "\tif (t1 > t0)\n"
         "\t\tabsolutetime_to_nanoseconds(t1 - t0, &elapsed_ns);\n"
@@ -1682,7 +1714,7 @@ def patch_media_gt1(wtl_dir: Path, drm_dir: Path):
     old_shm_loop = "\tsg = st->sgl;\n\tst->nents = 0;\n\tfor (i = 0; i < page_count; i++) {\n"
     new_shm_loop = (
         "#ifdef __FreeBSD__\n"
-        "\tif (xg_vmap_honor_wc && page_count >= 2 && page_count <= 16)\n"
+        "\tif (xg_vmap_honor_wc && page_count >= 2 && page_count <= 32)\n"
         "\t\txg_vm_shmem_prealloc_contig(mapping, page_count);\n"
         "#endif\n"
         "\tsg = st->sgl;\n"
@@ -1692,7 +1724,142 @@ def patch_media_gt1(wtl_dir: Path, drm_dir: Path):
     assert old_shm_loop in shmtxt, f"Expected shmem_sg_alloc_table loop anchor not found in {shm_c}"
     shm_c.write_text(shmtxt.replace(old_shm_loop, new_shm_loop, 1), encoding="utf-8")
 
-    print("Applied Fromnowon 0030+0035 Media GT1 (xegfx-media-gt fuse, HuC/GSC FW, contiguous 2..16pp WC prealloc, GT_MEDIA ADS/SLPC flush).", flush=True)
+    # 11. drm-kmod drivers/gpu/drm/i915/gt/uc/intel_guc_ct.c: explicit clflush on GT_MEDIA CTB
+    #     Guarantees CPU<->GuC coherence even if ct->vma falls back to non-contiguous WB pages.
+    ct_c = drm_dir / "drivers" / "gpu" / "drm" / "i915" / "gt" / "uc" / "intel_guc_ct.c"
+    cttxt = ct_c.read_text(encoding="utf-8")
+    old_ctinc = '#include "i915_drv.h"\n'
+    new_ctinc = '#include <drm/drm_cache.h>\n#include "i915_drv.h"\n'
+    assert old_ctinc in cttxt, f"Expected i915_drv.h include not found in {ct_c}"
+    cttxt = cttxt.replace(old_ctinc, new_ctinc, 1)
+
+    old_ctw = (
+        "\t/* now update descriptor */\n"
+        "\tWRITE_ONCE(desc->tail, tail);\n"
+    )
+    new_ctw = (
+        "\tif (guc_to_gt(ct_to_guc(ct))->type == GT_MEDIA) {\n"
+        "\t\tdrm_clflush_virt_range(cmds, size * sizeof(u32));\n"
+        "\t\twmb();\n"
+        "\t}\n"
+        "\n"
+        "\t/* now update descriptor */\n"
+        "\tWRITE_ONCE(desc->tail, tail);\n"
+        "\tif (guc_to_gt(ct_to_guc(ct))->type == GT_MEDIA) {\n"
+        "\t\tdrm_clflush_virt_range(desc, sizeof(*desc));\n"
+        "\t\twmb();\n"
+        "\t}\n"
+    )
+    assert old_ctw in cttxt, f"Expected ct_write desc->tail anchor not found in {ct_c}"
+    cttxt = cttxt.replace(old_ctw, new_ctw, 1)
+
+    old_ctroom = (
+        "\tif (atomic_read(&ctb->space) >= len_dw)\n"
+        "\t\treturn true;\n"
+        "\n"
+        "\thead = READ_ONCE(desc->head);\n"
+    )
+    new_ctroom = (
+        "\tif (atomic_read(&ctb->space) >= len_dw)\n"
+        "\t\treturn true;\n"
+        "\n"
+        "\tif (guc_to_gt(ct_to_guc(ct))->type == GT_MEDIA) {\n"
+        "\t\tdrm_clflush_virt_range(desc, sizeof(*desc));\n"
+        "\t\tmb();\n"
+        "\t}\n"
+        "\thead = READ_ONCE(desc->head);\n"
+    )
+    assert old_ctroom in cttxt, f"Expected h2g_has_room anchor not found in {ct_c}"
+    cttxt = cttxt.replace(old_ctroom, new_ctroom, 1)
+
+    old_ctr_head = (
+        "\tu32 head = ctb->head;\n"
+        "\tu32 tail = READ_ONCE(desc->tail);\n"
+        "\tu32 size = ctb->size;\n"
+        "\tu32 *cmds = ctb->cmds;\n"
+        "\ts32 available;\n"
+        "\tunsigned int len;\n"
+        "\tunsigned int i;\n"
+        "\tu32 header;\n"
+    )
+    new_ctr_head = (
+        "\tu32 head = ctb->head;\n"
+        "\tu32 tail;\n"
+        "\tu32 size = ctb->size;\n"
+        "\tu32 *cmds = ctb->cmds;\n"
+        "\ts32 available;\n"
+        "\tunsigned int len;\n"
+        "\tunsigned int i;\n"
+        "\tu32 header;\n"
+        "\n"
+        "\tif (guc_to_gt(ct_to_guc(ct))->type == GT_MEDIA) {\n"
+        "\t\tdrm_clflush_virt_range(desc, sizeof(*desc));\n"
+        "\t\tmb();\n"
+        "\t}\n"
+        "\ttail = READ_ONCE(desc->tail);\n"
+    )
+    assert old_ctr_head in cttxt, f"Expected ct_read header decl anchor not found in {ct_c}"
+    cttxt = cttxt.replace(old_ctr_head, new_ctr_head, 1)
+
+    old_ctr_cmds = "\theader = cmds[head];\n"
+    new_ctr_cmds = (
+        "\tif (guc_to_gt(ct_to_guc(ct))->type == GT_MEDIA) {\n"
+        "\t\tdrm_clflush_virt_range(cmds, size * sizeof(u32));\n"
+        "\t\trmb();\n"
+        "\t}\n"
+        "\theader = cmds[head];\n"
+    )
+    assert old_ctr_cmds in cttxt, f"Expected ct_read cmds[head] anchor not found in {ct_c}"
+    cttxt = cttxt.replace(old_ctr_cmds, new_ctr_cmds, 1)
+
+    old_ctr_tail = (
+        "\t/* now update descriptor */\n"
+        "\tWRITE_ONCE(desc->head, head);\n"
+    )
+    new_ctr_tail = (
+        "\t/* now update descriptor */\n"
+        "\tWRITE_ONCE(desc->head, head);\n"
+        "\tif (guc_to_gt(ct_to_guc(ct))->type == GT_MEDIA) {\n"
+        "\t\tdrm_clflush_virt_range(desc, sizeof(*desc));\n"
+        "\t\twmb();\n"
+        "\t}\n"
+    )
+    assert old_ctr_tail in cttxt, f"Expected ct_read desc->head anchor not found in {ct_c}"
+    ct_c.write_text(cttxt.replace(old_ctr_tail, new_ctr_tail, 1), encoding="utf-8")
+
+    # 12. drm-kmod drivers/gpu/drm/i915/i915_gem.c: isolate GT1 (GT_MEDIA) init failures so GT0 desktop never wedges
+    gem_c = drm_dir / "drivers" / "gpu" / "drm" / "i915" / "i915_gem.c"
+    gemtxt = gem_c.read_text(encoding="utf-8")
+    old_gem_loop = (
+        "\tfor_each_gt(gt, dev_priv, i) {\n"
+        "\t\tret = intel_gt_init(gt);\n"
+        "\t\tif (ret)\n"
+        "\t\t\tgoto err_unlock;\n"
+        "\t}\n"
+    )
+    new_gem_loop = (
+        "\tfor_each_gt(gt, dev_priv, i) {\n"
+        "\t\tret = intel_gt_init(gt);\n"
+        "\t\tif (ret) {\n"
+        "#ifdef __FreeBSD__\n"
+        "\t\t\tif (gt->type == GT_MEDIA) {\n"
+        "\t\t\t\tdrm_warn(&dev_priv->drm,\n"
+        '\t\t\t\t\t "XeGfx: GT1 (Media GT) init failed (%d) -- isolating GT1, keeping GT0 desktop active\\n",\n'
+        "\t\t\t\t\t ret);\n"
+        "\t\t\t\tintel_uc_cleanup_firmwares(&gt->uc);\n"
+        "\t\t\t\tdev_priv->gt[i] = NULL;\n"
+        "\t\t\t\tret = 0;\n"
+        "\t\t\t\tcontinue;\n"
+        "\t\t\t}\n"
+        "#endif\n"
+        "\t\t\tgoto err_unlock;\n"
+        "\t\t}\n"
+        "\t}\n"
+    )
+    assert old_gem_loop in gemtxt, f"Expected intel_gt_init loop anchor not found in {gem_c}"
+    gem_c.write_text(gemtxt.replace(old_gem_loop, new_gem_loop, 1), encoding="utf-8")
+
+    print("Applied Fromnowon 0030+0035 Media GT1 (xegfx-media-gt fuse, HuC/GSC FW, 2..32pp contig WC prealloc, ADS/SLPC/CTB clflush, non-fatal GT1 isolation).", flush=True)
 
 
 def download_file(url: str, dst: Path):
