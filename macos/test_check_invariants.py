@@ -223,17 +223,19 @@ def main() -> int:
         _expect_fail(ci.check_nvmtl_allow(no_dock)[0], "-Dock", "missing -Dock")
         _expect_fail(ci.check_nvmtl_allow(good_allow, live_path=no_dock)[0], "differs", "live allow drift")
 
-        # 11. AuxKC exact 3 WTL kexts passes; XeGfx in /Library/Extensions or AuxKC rejected
+        # 11. AuxKC exact 4 WTL kexts passes; missing XeGfxDisplay or XeGfx in /Library/Extensions or AuxKC rejected
         ext_ok = tmp / "ExtOK"
         ext_ok.mkdir()
         good_km = (
-            "org.watchthelight.XeGfxAGDC\t0.1.1\t/Library/Extensions/XeGfxAGDC.kext\n"
-            "org.watchthelight.XeGfxAccel\t0.9.6\t/Library/Extensions/XeGfxAccel.kext\n"
+            "org.watchthelight.XeGfxAGDC\t0.1\t/Library/Extensions/XeGfxAGDC.kext\n"
+            "org.watchthelight.XeGfxAccel\t0.1\t/Library/Extensions/XeGfxAccel.kext\n"
+            "org.watchthelight.XeGfxDisplay\t0.5\t/Library/Extensions/XeGfxDisplay.kext\n"
             "org.watchthelight.XeGfxIntelFB\t0.10.9\t/Library/Extensions/XeGfxIntelFB.kext\n"
             "com.apple.driver.AppleMobileDevice\t4.0\t/Library/Apple/System/Library/Extensions/AppleMobileDevice.kext\n"
         )
         assert not ci.check_auxkc(ext_dir=ext_ok, kmutil_out=good_km)[0]
-        _expect_fail(ci.check_auxkc(ext_dir=ext_ok, kmutil_out=good_km + "org.watchthelight.XeGfx\t0.0.48\n")[0], "NEVER", "XeGfx in AuxKC")
+        _expect_fail(ci.check_auxkc(ext_dir=ext_ok, kmutil_out=good_km.replace("org.watchthelight.XeGfxDisplay\t0.5\t/Library/Extensions/XeGfxDisplay.kext\n", ""))[0], "mismatch", "missing XeGfxDisplay in AuxKC")
+        _expect_fail(ci.check_auxkc(ext_dir=ext_ok, kmutil_out=good_km + "org.watchthelight.XeGfx\t0.0.44\n")[0], "NEVER", "XeGfx in AuxKC")
         (ext_ok / "XeGfx.kext").mkdir()
         _expect_fail(ci.check_auxkc(ext_dir=ext_ok, kmutil_out=good_km)[0], "XeGfx.kext", "XeGfx in /Library/Extensions")
 
@@ -269,11 +271,15 @@ def main() -> int:
         (fake_vendor / "legacy/ForbiddenItlwm-0.7.0-beta.1-Tahoe.zip").write_bytes(b"x")
         _expect_fail(ci.check_vendor(fake_vendor)[0], "ForbiddenItlwm", "vendor legacy archive")
 
-        # 14. Missing xegfx_gt_min boot-arg rejected; DIY scaler / NVMTL-excluded patch content rejected
+        # 14. Missing xegfx_gt_min or -xedisp=1 boot-arg rejected; DIY scaler / NVMTL-excluded patch content rejected
         c = copy.deepcopy(base_cfg)
         ba = c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"]
         c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] = ba.replace("xegfx_gt_min=1200", "")
         _expect_fail(ci.check_plist(_write_plist(tmp / "no-gtmin.plist", c))[0], "xegfx_gt_min=1200", "missing gt_min boot-arg")
+
+        c = copy.deepcopy(base_cfg)
+        c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] = ba.replace("-xedisp=1", "")
+        _expect_fail(ci.check_plist(_write_plist(tmp / "no-xedisp.plist", c))[0], "-xedisp=1", "missing -xedisp=1 boot-arg")
 
         scaler_patch = tmp / "diy-scaler.patch"
         scaler_patch.write_text(

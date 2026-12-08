@@ -85,7 +85,7 @@ NVMTL_FORBIDDEN_RES = (
     re.compile(r"image_arena"),
 )
 
-REQUIRED_BOOT_ARGS_PRESENT = ("xegfx_gt_min=1200",)
+REQUIRED_BOOT_ARGS_PRESENT = ("xegfx_gt_min=1200", "-xedisp=1")
 
 NVMTL_REQ_DENY = (
     "-com.apple.WebKit.GPU",
@@ -109,6 +109,7 @@ NVMTL_REQ_ALLOW = (
 AUXKC_EXPECTED_WTL = {
     "org.watchthelight.XeGfxAccel",
     "org.watchthelight.XeGfxAGDC",
+    "org.watchthelight.XeGfxDisplay",
     "org.watchthelight.XeGfxIntelFB",
 }
 
@@ -502,7 +503,7 @@ def check_auxkc(
         errors.append("org.watchthelight.XeGfx must NEVER be linked into AuxKC")
     if wtl_found != AUXKC_EXPECTED_WTL:
         errors.append(f"AuxKC XeGfx set mismatch: got {sorted(wtl_found)}, expected {sorted(AUXKC_EXPECTED_WTL)}")
-    return errors, f"AuxKC WTL={len(wtl_found)}/3"
+    return errors, f"AuxKC WTL={len(wtl_found)}/{len(AUXKC_EXPECTED_WTL)}"
 
 
 def _strip_comment(line: str, suffix: str) -> str:

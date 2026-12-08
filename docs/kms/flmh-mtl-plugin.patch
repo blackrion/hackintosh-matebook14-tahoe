@@ -1,0 +1,13 @@
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 803206b6..101b1897 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -818,7 +818,7 @@ static int nvmtl_vk_initialize(void)
+     nvlog("vk: pdev %u physical device(s) through this ICD (VkResult %d)", n, (int)er);
+     VkPhysicalDevice pds[8]; if (n > 8) n = 8; pvkEnumeratePhysicalDevices(g_inst, &n, pds); g_pdev = pds[0];
+     VkPhysicalDeviceProperties pp; pvkGetPhysicalDeviceProperties(g_pdev, &pp);
+-    if (pp.vendorID != 0x8086 || pp.deviceID != 0x7d67) { nvlog("Intel ICD returned unexpected PCI ID %04x:%04x", pp.vendorID, pp.deviceID); return -1; }
++    if (pp.vendorID != 0x8086 || (pp.deviceID != 0x7d67 && pp.deviceID != 0x7d55 && pp.deviceID != 0x7d51)) { nvlog("Intel ICD returned unexpected PCI ID %04x:%04x", pp.vendorID, pp.deviceID); return -1; }
+     snprintf(g_name, sizeof g_name, "%s", pp.deviceName);
+     g_lim = pp.limits;
+     { VkPhysicalDeviceShaderSMBuiltinsPropertiesNV sm = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV };

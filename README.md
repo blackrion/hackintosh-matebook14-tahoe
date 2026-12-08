@@ -17,7 +17,8 @@ python3 macos/check_invariants.py repo .             # offline invariant gate (r
 
 ## Layout
 
-- `efi_reference/` — golden OpenCore baseline: `config.plist` + 10 ACPI tables (kexts are NOT stored here; all are reproducible via CI).
+- `efi_reference/` — golden OpenCore baseline: `config.plist` (`-xedisp=1`, `SimpleHDA 1.0.3`, `XeGfx 0.0.44` ESP-only) + 10 ACPI tables (kexts are NOT stored here; all are reproducible via CI/local build).
+- `docs/kms/` — reproducible FLMH-XX-PCB Meteor Lake (`8086:7D55` + `EDO142` OLED) adaptation patches on top of `ArrowWhatever` (`flmh-mtl-core.patch`, `flmh-mtl-plugin.patch`).
 - `ci_wifi_repo/` — CI recipes (`build.yml`) building `AirportItlwm-Tahoe`, `XeGfx`/`XeGfxAccel`/`XeGfxIntelFB`, `VoodooI2C`, `libdrm` from pinned upstream sources.
 - `macos/` — on-device scripts: `macos-dev.sh` (entry point), `check_invariants.py`, `rollback-auxkc.sh`, `setup-all.sh`, `perf-kpi.sh`, plus modules under `macos/modules/` (`metal-renderfix`, `touchpad`, `power`).
 - `acpi/` — OEM ACPI dumps (`out/dump/`) and custom Darwin-only SSDT / DSDT patch sources (`custom/`).

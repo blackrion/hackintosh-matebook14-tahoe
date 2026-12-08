@@ -2,7 +2,7 @@
 
 Single source of truth for agents and maintainers. Hackintosh on Core Ultra 5 125H / Arc Xe-LPG `8086:7D55` / AX201, macOS Tahoe + Windows 11 dual-boot. Primary objective: **real-Mac experience parity** — current stability is a fallback baseline, not the optimal end state; actively switch to better drivers, stacks, or subsystems whenever they meaningfully close the gap to native Mac behavior (sleep/wake, display/HiDPI, Continuity/AirDrop, power/smoothness, native security), protected by upstream alignment and one-command rollback.
 
-**Machine-enforced rules live in `macos/check_invariants.py` and CI** (kext blocklist/budget/order, ACPI checksums + MADT ordering, ASCII comments, banned boot-args, banned scaler/NVMTL patch content, LF endings, hardcoded paths, `WriteFlash=False`, Wi-Fi Gen3 TX ring, `disk0s1`/`spindump` script scan, `nvmtl-allow.txt` policy, AuxKC 3-kext set, this file's integrity). Run `python3 macos/check_invariants.py repo .` before and after any change; `sudo bash macos/macos-dev.sh verify-esp` before rebooting.
+**Machine-enforced rules live in `macos/check_invariants.py` and CI** (kext blocklist/budget/order, ACPI checksums + MADT ordering, ASCII comments, banned boot-args, banned scaler/NVMTL patch content, LF endings, hardcoded paths, `WriteFlash=False`, Wi-Fi Gen3 TX ring, `disk0s1`/`spindump` script scan, `nvmtl-allow.txt` policy, AuxKC 4-kext set, this file's integrity). Run `python3 macos/check_invariants.py repo .` before and after any change; `sudo bash macos/macos-dev.sh verify-esp` before rebooting.
 
 ## Non-negotiable judgment calls (cannot be machine-checked)
 
@@ -15,11 +15,11 @@ Single source of truth for agents and maintainers. Hackintosh on Core Ultra 5 12
 ## Hardware facts that determine the possible
 
 - CPU `4P+8E` 16T; LP-E cores (APIC 64,66) disabled in custom MADT, BSP=32. `CpuTopologyRebuild` hangs on this topology — do not retry it.
-- OLED `2880x1920@120Hz` driven by Intel DPCD AUX `0x340` brightness, no PWM. Graphics, input & boot stack on NVMTL 0020 (descriptor update template + async cache I/O / `.fcwarm.v1` pre-warming + per-CB 32-entry descriptor set cache + execution-only commit wait & callback-queue TLS guard + `was` fastpath dirty-state preservation) + `INTEL_DEBUG=nofc` (hardware CCS_E / offscreen fast-clear) + native `INTC1083` GPIO touchpad IRQ (pin `0x0049`, 0 idle I2C0 IRQ/s) + `activate-gpu-desktop.sh` single-kill handoff + AX201 Wi-Fi 6 (`802.11ax` 160MHz 2401 Mbps / MCS 11 via `itlwm_he=1` + MLD HE unlock, `iwx_send_cmd` ownership guard & `0x5f8` log silence); VideoToolbox 4-codec HW decode (H.264/HEVC/AV1/VP9) enabled via Media GT1 + Mesa ANV + `libintelxeav1dec.dylib`; no DRM/FairPlay ever (no T2).
-- S0ix sleep only (no S3): keep `pmset sleep 0 disablesleep 1` until upstream XeGfx supports resume.
+- OLED `2880x1920@120Hz` (`EDO142`, DisplayID 2.0, Intel DPCD AUX `0x340` native brightness, no PWM, no DSC, single-pipe A). Graphics stack migrated to upstream **i915 KMS (`ArrowWhatever` + `Fromnowon`)**: `XeGfx 0.0.44` (ESP-only, PR#16 GGTT reloc `0x80000000`, `aux-did2`, embedded `mtl_guc_70.bin` + `mtl_dmc.bin`, `i915_enable_dpcd_backlight=3`) + `XeGfxDisplay 0.5` (AuxKC, `A1` hardware plane scaler + single-rate HiDPI fix + `C1` HW cursor) + `XeGfxAccel 0.1` + `XeGfxAGDC 0.1` + `XeMTLDriver` + **Mesa ANV `0033`** (explicit residency + SSBO/pointer push) + **`libdrm 0032`**, running zero-copy Tile4 + CCS_E/page-off + hardware colour LUT + `DisplayProductID-142` 3:2 HiDPI overrides (`1152x768`..`1800x1200` @ 120Hz) + `m4a2-bootguard` WindowServer handoff; native `INTC1083` GPIO touchpad IRQ (pin `0x0049`); AX201 Wi-Fi 6 (`802.11ax` 160MHz 2401 Mbps / MCS 11 via `itlwm_he=1`); no DRM/FairPlay ever (no T2). Reproducible FLMH diffs live in `docs/kms/`.
+- S0ix sleep only (no S3): keep `pmset sleep 0 disablesleep 1` until Phase 4 S0ix GPU PM (`xg_i915_pm.c` / sleep-blank) is ready.
 - Audio: `SimpleHDA 1.0.3` (native AppleHDA + embedded AppleALC + Apple-signed HAL plugin) on `PciRoot(0x0)/Pci(0x1F,0x3)` (`8086:7E28` spoofed to `0x7F50`, ALC256 `layout-id=56`); `VoodooHDA_BL.kext` kept disabled on disk as instant rollback. DMIC unsupported.
 - No SD card reader exists on this chassis (verified in OEM DSDT). Fingerprint unavailable on macOS.
-- USB-C/HDMI external video requires upstream multi-pipe KMS; the current flip-only framebuffer cannot modeset. Do not attempt it repo-side.
+- USB-C/HDMI external video requires upstream multi-pipe KMS expansion beyond single-panel eDP-1 (do not hand-roll).
 
 ## Layout
 
