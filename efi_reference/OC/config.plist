@@ -198,6 +198,17 @@
 				AgAAAA==
 				</data>
 			</dict>
+			<key>PciRoot(0x0)/Pci(0x1F,0x3)</key>
+			<dict>
+				<key>device-id</key>
+				<data>
+				UH8AAA==
+				</data>
+				<key>layout-id</key>
+				<data>
+				OAAAAA==
+				</data>
+			</dict>
 		</dict>
 		<key>Delete</key>
 		<dict/>
@@ -221,6 +232,24 @@
 				<string></string>
 				<key>MinKernel</key>
 				<string></string>
+				<key>PlistPath</key>
+				<string>Contents/Info.plist</string>
+			</dict>
+			<dict>
+				<key>Arch</key>
+				<string>x86_64</string>
+				<key>BundlePath</key>
+				<string>SimpleHDA.kext</string>
+				<key>Comment</key>
+				<string>SimpleHDA 1.0.3 (native AppleHDA + embedded AppleALC, MTL 8086:7E28 spoof 0x7F50 + ALC256 layout 56)</string>
+				<key>Enabled</key>
+				<true/>
+				<key>ExecutablePath</key>
+				<string>Contents/MacOS/SimpleHDA</string>
+				<key>MaxKernel</key>
+				<string></string>
+				<key>MinKernel</key>
+				<string>25.0.0</string>
 				<key>PlistPath</key>
 				<string>Contents/Info.plist</string>
 			</dict>
@@ -626,9 +655,9 @@
 				<key>BundlePath</key>
 				<string>VoodooHDA_BL.kext</string>
 				<key>Comment</key>
-				<string>VoodooHDA_BL 3.7.1 (embedded IOAudioFamily, MTL 8086:7E28 + ALC256)</string>
+				<string>VoodooHDA_BL 3.7.1 (rollback fallback; disabled while SimpleHDA 1.0.3 is active)</string>
 				<key>Enabled</key>
-				<true/>
+				<false/>
 				<key>ExecutablePath</key>
 				<string>Contents/MacOS/VoodooHDA_BL</string>
 				<key>MaxKernel</key>

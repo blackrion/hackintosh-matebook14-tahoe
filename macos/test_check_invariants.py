@@ -334,7 +334,25 @@ def main() -> int:
         _expect_fail(lk_errs, "private Notion link", "leaked Notion link")
         _expect_fail(lk_errs, "hardware MAC", "leaked MAC address")
 
-    print("PASS: check_invariants.py positive + negative regression tests (16 groups)")
+        # 17. SimpleHDA invariants: mutual exclusion with VoodooHDA_BL, Lilu load order, DisableLinkeditJettison
+        c = copy.deepcopy(base_cfg)
+        for e in c["Kernel"]["Add"]:
+            if e["BundlePath"] in ("SimpleHDA.kext", "VoodooHDA_BL.kext"):
+                e["Enabled"] = True
+        _expect_fail(ci.check_plist(_write_plist(tmp / "shda-dup.plist", c), max_kexts=30)[0], "mutually exclusive", "SimpleHDA + VoodooHDA_BL")
+
+        c = copy.deepcopy(base_cfg)
+        kadd = c["Kernel"]["Add"]
+        i_lilu = next(i for i, x in enumerate(kadd) if x["BundlePath"] == "Lilu.kext")
+        i_shda = next(i for i, x in enumerate(kadd) if x["BundlePath"] == "SimpleHDA.kext")
+        kadd[i_lilu], kadd[i_shda] = kadd[i_shda], kadd[i_lilu]
+        _expect_fail(ci.check_plist(_write_plist(tmp / "shda-order.plist", c))[0], "load after Lilu.kext", "SimpleHDA before Lilu")
+
+        c = copy.deepcopy(base_cfg)
+        c["Kernel"]["Quirks"]["DisableLinkeditJettison"] = False
+        _expect_fail(ci.check_plist(_write_plist(tmp / "shda-quirk.plist", c))[0], "DisableLinkeditJettison", "SimpleHDA without DisableLinkeditJettison")
+
+    print("PASS: check_invariants.py positive + negative regression tests (17 groups)")
     return 0
 
 

@@ -40,8 +40,7 @@ BANNED_KEXTS = {
     "BTLEAdvFixup.kext": "Tahoe double-hook panic & AirportItlwm conflict",
     "CpuTopologyRebuild.kext": "Hangs on Meteor Lake BSP=APIC 32 topology",
     "ForbiddenItlwm.kext": "Superseded by AirportItlwm-Tahoe",
-    "AppleALC.kext": "Superseded by VoodooHDA_BL on ALC256",
-    "SimpleHDA.kext": "Superseded by VoodooHDA_BL on ALC256",
+    "AppleALC.kext": "Embedded inside SimpleHDA.kext 1.0.3+; do not duplicate",
 }
 LIVE_BANNED_KEXTS = {
     "IntelSpeedShiftEPP.kext": "Causes mp_rv_action 15/16 panics under XeGfx GuC IRQs (47ab975)",
@@ -336,6 +335,14 @@ def check_plist(
                 ver_str, ver = _parse_ver(btp_plist)
                 if ver < (2, 5, 3):
                     errors.append(f"IntelBTPatcher.kext version {ver_str!r} < 2.5.3 unsupported on Tahoe")
+
+    if (not allow_quarantined) and ("SimpleHDA.kext" in enabled_set):
+        if "VoodooHDA_BL.kext" in enabled_set:
+            errors.append("SimpleHDA.kext and VoodooHDA_BL.kext are mutually exclusive; disable one")
+        if "Lilu.kext" in enabled_set and enabled_list.index("Lilu.kext") > enabled_list.index("SimpleHDA.kext"):
+            errors.append("SimpleHDA.kext must load after Lilu.kext in Kernel->Add")
+        if cfg.get("Kernel", {}).get("Quirks", {}).get("DisableLinkeditJettison") is not True:
+            errors.append("SimpleHDA.kext requires Kernel->Quirks->DisableLinkeditJettison=True")
 
     v2c_set = set(V2C_ORDERED)
     if (not allow_quarantined) and (enabled_set & v2c_set):
