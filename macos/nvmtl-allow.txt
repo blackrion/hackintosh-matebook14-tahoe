@@ -13,6 +13,7 @@
 -iconservicesagent
 -iconservicesd
 -Dock
+-SecurityAgent
 -alma-ocr
 -mediaanalysisd
 -avconferenced
