@@ -1116,9 +1116,151 @@ def test_mesa_video_decode_and_vt_builder() -> str:
     return "PASS: Mesa ANV 4-codec video decode & VideoToolbox Gen12 builder invariants"
 
 
+def test_wifi_quiet_lqm() -> str:
+    import patch_and_build_tahoe_ax201 as wifi_mod
+
+    patch_path = HERE / "patches/tahoe-ax201-quiet-lqm.patch"
+    assert patch_path.is_file(), f"Missing {patch_path}"
+    patch = patch_path.read_text(encoding="utf-8")
+    assert "\r\n" not in patch, "tahoe-ax201-quiet-lqm.patch must use LF line endings"
+    assert all(ord(c) < 128 for c in patch), "tahoe-ax201-quiet-lqm.patch must be pure ASCII"
+    assert wifi_mod.QUIET_LQM_PATCH == patch_path
+    assert b"itlwm_lqm_period" in wifi_mod.REQUIRED_MARKERS
+
+    lines = patch.splitlines()
+
+    def extract_post(suf: str) -> str:
+        out, active, in_hunk = [], False, False
+        for l in lines:
+            if l.startswith("diff --git "):
+                active = l.endswith(f" b/{suf}")
+                in_hunk = False
+                continue
+            if not active:
+                continue
+            if l.startswith("@@ "):
+                in_hunk = True
+                continue
+            if not in_hunk or l.startswith("-"):
+                continue
+            out.append(l[1:] if l.startswith(("+", " ")) else l)
+        return "\n".join(out)
+
+    wcl_hpp = extract_post("tahoe-port/Sources/Network/AirportItlwm/WCL/WCL.hpp")
+    wcl_cpp = extract_post("tahoe-port/Sources/Network/AirportItlwm/WCL/WCL.cpp")
+    sky_hpp = extract_post("tahoe-port/Sources/Network/AirportItlwm/AirportItlwmSkywalkInterface.hpp")
+
+    assert "getWCL_LOW_LATENCY_INFO_STATS(apple80211_wcl_low_latency_stats *) override;" in sky_hpp
+    assert "bzero(data, AirportWCL::kLowLatencyStatsSize);" in wcl_cpp
+    assert "AirportWCL::shouldSendLqmUpdate(" in wcl_cpp
+
+    m_head = re.search(r"(struct LqmBeaconUpdate \{.*?uint8_t beaconValid;)", wcl_hpp, re.S)
+    m_tail = re.search(r"(uint8_t tail\[2\];.*return true;)", wcl_hpp, re.S)
+    m_per = re.search(r"(static uint32_t wclLqmBeaconPeriod\(\)\n\{.*?\n\})", wcl_cpp, re.S)
+    assert m_head and m_tail and m_per, "Failed to extract LqmBeaconUpdate / wclLqmBeaconPeriod from quiet-lqm patch"
+    wcl_body = (
+        m_head.group(1)
+        + "\n    uint8_t reserved[0x1d8 - 0x31];\n    uint8_t snapshotValid;\n    uint8_t countersValid;\n    "
+        + m_tail.group(1)
+        + "\n}\n"
+    )
+    per_body = m_per.group(1).replace("static uint32_t period = 0;", "uint32_t period = 0;")
+
+    cpp = f"""#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+static bool g_has_lqm_period = false;
+static uint32_t g_lqm_period = 0;
+static bool PE_parse_boot_argn(const char *arg, void *out, int len) {{
+    if (strcmp(arg, "itlwm_lqm_period") == 0 && g_has_lqm_period && len == 4) {{
+        memcpy(out, &g_lqm_period, 4);
+        return true;
+    }}
+    return false;
+}}
+namespace AirportWCL {{
+{wcl_body}
+}}
+{per_body}
+int main() {{
+    assert(AirportWCL::kLqmBeaconUpdatePeriod == 48u);
+    assert(AirportWCL::kLowLatencyStatsSize == 0x7cu);
+    assert(wclLqmBeaconPeriod() == 48u);
+    g_has_lqm_period = true; g_lqm_period = 8u; assert(wclLqmBeaconPeriod() == 8u);
+    g_lqm_period = 0u; assert(wclLqmBeaconPeriod() == 1u);
+    assert(!AirportWCL::shouldSendLqmUpdate(false, 48, -60, -90));
+    assert(!AirportWCL::shouldSendLqmUpdate(true, 0, -60, -90));
+    assert(!AirportWCL::shouldSendLqmUpdate(true, 48, 0, 0));
+    assert(!AirportWCL::shouldSendLqmUpdate(true, 8, -60, -90));
+    assert(AirportWCL::shouldSendLqmUpdate(true, 48, -60, -90));
+    assert(AirportWCL::shouldSendLqmUpdate(true, 8, -60, -90, 8));
+    AirportWCL::LqmBeaconUpdate u{{}};
+    assert(!AirportWCL::makeBeaconUpdate(0, u, -60, -90));
+    assert(AirportWCL::makeBeaconUpdate(48, u, -60, -92));
+    assert(u.rssiValid == 1 && u.rssi == -60 && u.core0Rssi == -60 && u.core1Rssi == -60);
+    assert(u.noiseValid == 1 && u.noise == -92 && u.snrValid == 1 && u.snr == 32);
+    assert(u.receivedDelta == 48u && u.beaconValid == 1 && u.snapshotValid == 1 && u.countersValid == 1);
+    AirportWCL::LqmBeaconUpdate u2{{}};
+    assert(AirportWCL::makeBeaconUpdate(12, u2));
+    assert(u2.rssiValid == 0 && u2.noiseValid == 0 && u2.snrValid == 0 && u2.receivedDelta == 12u);
+    std::puts("PASS: AirportItlwm quiet-LQM patch (48-beacon cadence, zero-RSSI skip, 0x7c WCL_LOW_LATENCY_INFO_STATS)");
+    return 0;
+}}
+"""
+    return run_native(
+        "wifi_quiet_lqm",
+        cpp,
+        "cpp",
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"],
+    )
+
+
+def test_xegfx_kms_pg_and_mediagt() -> str:
+    patch_path = HERE / "patches/xegfx-kms-mtl-pg-and-mediagt.patch"
+    assert patch_path.is_file(), f"Missing {patch_path}"
+    patch = patch_path.read_text(encoding="utf-8")
+    assert "\r\n" not in patch, "xegfx-kms-mtl-pg-and-mediagt.patch must use LF line endings"
+    added_lines = [l for l in patch.splitlines() if l.startswith("+") and not l.startswith("+++")]
+    assert all(all(ord(c) < 128 for c in l) for l in added_lines), "xegfx-kms-mtl-pg-and-mediagt.patch added lines must be pure ASCII"
+    assert "/Users/" not in patch, "Hardcoded /Users/ path forbidden in patch"
+    assert "OSDynamicCast(OSData" not in patch and "OSDynamicCast(OSNumber" not in patch
+    for needle in (
+        "diff --git a/gpu/xegfx/shim/include/xg_i915.h b/gpu/xegfx/shim/include/xg_i915.h",
+        "diff --git a/gpu/xegfx/shim/src/xnu/xg_kext.cpp b/gpu/xegfx/shim/src/xnu/xg_kext.cpp",
+        "diff --git a/gpu/xegfx/shim/src/fbsd/xg_vm.c b/gpu/xegfx/shim/src/fbsd/xg_vm.c",
+        "diff --git a/gpu/xegfx/tools/link.sh b/gpu/xegfx/tools/link.sh",
+        "diff --git a/gpu/xkpi/src/i915/xg_i915_exec.c b/gpu/xkpi/src/i915/xg_i915_exec.c",
+        "diff --git a/gpu/xkpi/src/lkpi/linux_page.c b/gpu/xkpi/src/lkpi/linux_page.c",
+        "diff --git a/drivers/gpu/drm/i915/gt/intel_rc6.c b/drivers/gpu/drm/i915/gt/intel_rc6.c",
+        "diff --git a/drivers/gpu/drm/i915/gt/uc/intel_guc_slpc.c b/drivers/gpu/drm/i915/gt/uc/intel_guc_slpc.c",
+        "diff --git a/drivers/gpu/drm/i915/gt/intel_gt.c b/drivers/gpu/drm/i915/gt/intel_gt.c",
+        "diff --git a/drivers/gpu/drm/i915/gt/uc/intel_guc_ads.c b/drivers/gpu/drm/i915/gt/uc/intel_guc_ads.c",
+        "diff --git a/drivers/gpu/drm/i915/gt/uc/intel_guc_ct.c b/drivers/gpu/drm/i915/gt/uc/intel_guc_ct.c",
+        "diff --git a/drivers/gpu/drm/i915/i915_gem.c b/drivers/gpu/drm/i915/i915_gem.c",
+        "diff --git a/drivers/gpu/drm/i915/gem/i915_gem_shmem.c b/drivers/gpu/drm/i915/gem/i915_gem_shmem.c",
+        "xg_p11_rpg_enabled",
+        "xg_p11_slpc_mtl_enabled",
+        'PE_parse_boot_argn("xegfx_rpg"',
+        'PE_parse_boot_argn("xegfx_slpc_mtl"',
+        'xg_nvram_u32("xegfx-media-gt", 0)',
+        'xg_nvram_put_u32("xegfx-media-gt", 2)',
+        "mtl_guc_70.bin mtl_dmc.bin mtl_huc_gsc.bin mtl_gsc_1.bin",
+        "xg_vm_shmem_prealloc_contig",
+        "SLPC_PARAM_TASK_ENABLE_BALANCER",
+        "SLPC_PARAM_TASK_ENABLE_DCC",
+        "GEN9_RENDER_PG_ENABLE",
+        "isolating GT1, keeping GT0 desktop active",
+    ):
+        assert needle in patch, f"xegfx-kms-mtl-pg-and-mediagt.patch missing {needle}"
+    return "PASS: KMS XeGfx 0.0.44 MTL Render PG (9d3d9776bd3b) + SLPC Balancer/DCC (4f7fad42aa1a) + Media GT1 patch invariants"
+
+
 def main() -> int:
     suites = [
         test_wifi_p15,
+        test_wifi_quiet_lqm,
         test_xegfx_gt_min,
         test_xegfx_p11,
         test_xegfx_xgdr,
@@ -1130,6 +1272,7 @@ def main() -> int:
         test_mesa_zero_weak,
         test_xegfx_irqoff_and_v2c_lpss,
         test_xegfx_media_gt1,
+        test_xegfx_kms_pg_and_mediagt,
         test_mesa_video_decode_and_vt_builder,
     ]
     with ThreadPoolExecutor(max_workers=len(suites)) as pool:

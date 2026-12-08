@@ -271,19 +271,27 @@ def main() -> int:
         (fake_vendor / "legacy/ForbiddenItlwm-0.7.0-beta.1-Tahoe.zip").write_bytes(b"x")
         _expect_fail(ci.check_vendor(fake_vendor)[0], "ForbiddenItlwm", "vendor legacy archive")
 
-        # 14. Missing xegfx_gt_min or -xedisp=1 boot-arg rejected; legacy golden exempts -xedisp=1 only
-        c = copy.deepcopy(base_cfg)
-        ba = c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"]
-        c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] = ba.replace("xegfx_gt_min=1200", "")
-        p_nogt = _write_plist(tmp / "no-gtmin.plist", c)
-        _expect_fail(ci.check_plist(p_nogt)[0], "xegfx_gt_min=1200", "missing gt_min boot-arg")
-        _expect_fail(ci.check_plist(p_nogt, allow_legacy_golden=True)[0], "xegfx_gt_min=1200", "legacy golden missing gt_min")
+        # 14. Required KMS/Wi-Fi boot-args enforced & dead pre-KMS/polling boot-args rejected; legacy golden exempts live-only rules
+        ba = base_cfg["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"]
+        for req_arg in ci.REQUIRED_BOOT_ARGS_PRESENT:
+            c = copy.deepcopy(base_cfg)
+            c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] = " ".join(t for t in ba.split() if t != req_arg)
+            p_missing = _write_plist(tmp / f"no-{req_arg.replace('=', '_')}.plist", c)
+            _expect_fail(ci.check_plist(p_missing)[0], req_arg, f"missing {req_arg}")
+            _expect_fail(ci.check_plist(p_missing, allow_legacy_golden=True)[0], req_arg, f"legacy golden missing {req_arg}")
 
         c = copy.deepcopy(base_cfg)
-        c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] = ba.replace("-xedisp=1", "")
+        c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] = " ".join(t for t in ba.split() if t != "-xedisp=1")
         p_noxedisp = _write_plist(tmp / "no-xedisp.plist", c)
         _expect_fail(ci.check_plist(p_noxedisp, acpi_dir=acpi_dir, kext_dir=kdir)[0], "-xedisp=1", "missing -xedisp=1 boot-arg")
         assert not ci.check_plist(p_noxedisp, acpi_dir=acpi_dir, kext_dir=kdir, allow_legacy_golden=True)[0], "legacy golden should exempt -xedisp=1"
+
+        for dead_tok in ("xegfxagdc_fbcapex=1", "xegfxaccel_gpufb=1", "xegfx_gt_min=1200", "vi2c-idle-ms=100"):
+            c = copy.deepcopy(base_cfg)
+            c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] = ba + f" {dead_tok}"
+            p_dead = _write_plist(tmp / f"dead-{dead_tok.replace('=', '_')}.plist", c)
+            _expect_fail(ci.check_plist(p_dead, acpi_dir=acpi_dir, kext_dir=kdir)[0], dead_tok, f"dead boot-arg {dead_tok}")
+            assert not ci.check_plist(p_dead, acpi_dir=acpi_dir, kext_dir=kdir, allow_legacy_golden=True)[0], f"legacy golden should exempt {dead_tok}"
 
         scaler_patch = tmp / "diy-scaler.patch"
         scaler_patch.write_text(

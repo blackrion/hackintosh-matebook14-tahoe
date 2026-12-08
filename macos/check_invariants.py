@@ -46,6 +46,12 @@ LIVE_BANNED_KEXTS = {
     "IntelSpeedShiftEPP.kext": "Causes mp_rv_action 15/16 panics under XeGfx GuC IRQs (47ab975)",
 }
 LIVE_BANNED_BOOT_ARG_PREFIXES = ("issepp_",)
+LIVE_BANNED_BOOT_ARGS = {
+    "xegfxagdc_fbcapex": "Dead pre-KMS XeGfxAGDC boot-arg (unused under KMS -xedisp=1)",
+    "xegfxaccel_gpufb": "Dead pre-KMS XeGfxAccel boot-arg (unused under KMS -xedisp=1)",
+    "xegfx_gt_min": "Dead pre-KMS XeGfx SLPC boot-arg (unused under KMS XeGfx 0.0.44)",
+    "vi2c-idle-ms": "Dead VoodooI2C polling boot-arg (native GPIO IRQ active via INTC1083 + SSDT-TPDX)",
+}
 LPE_BANNED_APIC_IDS = frozenset({64, 66})
 
 BANNED_BOOT_ARGS = {
@@ -85,7 +91,12 @@ NVMTL_FORBIDDEN_RES = (
     re.compile(r"image_arena"),
 )
 
-REQUIRED_BOOT_ARGS_PRESENT = ("xegfx_gt_min=1200",)
+REQUIRED_BOOT_ARGS_PRESENT = (
+    "xegfx.nvram_trace=0",
+    "xegfx.irqoff_check=0",
+    "itlwm_mtl_internal_aux=1",
+    "itlwm_he=1",
+)
 LIVE_REQUIRED_BOOT_ARGS_PRESENT = ("-xedisp=1",)
 
 NVMTL_REQ_DENY = (
@@ -347,8 +358,6 @@ def check_plist(
         if "=" in tok:
             k, v = tok.split("=", 1)
             kv_effective[k] = v
-    if kv_effective.get("xegfx.nvram_trace") != "0":
-        errors.append("Missing or overridden required boot-arg 'xegfx.nvram_trace=0'")
     req_boot_args = (
         REQUIRED_BOOT_ARGS_PRESENT
         if allow_legacy_golden
@@ -357,15 +366,18 @@ def check_plist(
     for req in req_boot_args:
         rk, rv = req.split("=", 1)
         if kv_effective.get(rk) != rv:
-            errors.append(f"Missing or overridden required boot-arg '{req}' (driver-default migration invariant)")
+            errors.append(f"Missing or overridden required boot-arg '{req}'")
     if not allow_quarantined:
         for arg, reason in BANNED_BOOT_ARGS.items():
             if arg in toks:
                 errors.append(f"Banned boot-arg '{arg}' present: {reason}")
         if not allow_legacy_golden:
             for tok in toks:
+                tkey = tok.split("=", 1)[0]
                 if any(tok.startswith(pfx) for pfx in LIVE_BANNED_BOOT_ARG_PREFIXES):
                     errors.append(f"Banned boot-arg '{tok}' present (companion of banned kext)")
+                elif tkey in LIVE_BANNED_BOOT_ARGS:
+                    errors.append(f"Dead boot-arg '{tok}' present: {LIVE_BANNED_BOOT_ARGS[tkey]}")
 
     acpi_enabled = {str(a.get("Path", "")) for a in cfg.get("ACPI", {}).get("Add", []) if a.get("Enabled") is True}
     if "APIC-FLMH-BSP0.aml" not in acpi_enabled:

@@ -308,12 +308,13 @@ def prop_check_invariants_hardening() -> None:
         vp.write_bytes(b"not-a-plist")
         assert ci._parse_ver(vp)[1] == (0, 0, 0)
 
-        # Plist counterexamples: IntelSpeedShiftEPP, issepp_*, overridden xegfx_gt_min, missing APIC-FLMH-BSP0.aml
+        # Plist counterexamples: IntelSpeedShiftEPP, issepp_*, dead/overridden boot-args, missing APIC-FLMH-BSP0.aml
         base_cfg = plistlib.loads((REPO / "efi_reference/OC/config.plist").read_bytes())
         for label, mut, needle in (
             ("issepp_kext", lambda c: c["Kernel"]["Add"].append({"BundlePath": "IntelSpeedShiftEPP.kext", "Enabled": True, "ExecutablePath": "", "PlistPath": "Contents/Info.plist"}), "IntelSpeedShiftEPP"),
             ("issepp_arg", lambda c: c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID].__setitem__("boot-args", c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] + " issepp_ac_p=256"), "issepp_ac_p"),
-            ("gtmin_override", lambda c: c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID].__setitem__("boot-args", c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] + " xegfx_gt_min=0"), "xegfx_gt_min=1200"),
+            ("dead_gtmin", lambda c: c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID].__setitem__("boot-args", c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] + " xegfx_gt_min=1200"), "xegfx_gt_min=1200"),
+            ("irqoff_override", lambda c: c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID].__setitem__("boot-args", c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] + " xegfx.irqoff_check=1"), "xegfx.irqoff_check=0"),
             ("missing_madt", lambda c: [a.__setitem__("Enabled", False) for a in c["ACPI"]["Add"] if a.get("Path") == "APIC-FLMH-BSP0.aml"], "APIC-FLMH-BSP0.aml"),
         ):
             c = copy.deepcopy(base_cfg)

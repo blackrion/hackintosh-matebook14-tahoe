@@ -1,0 +1,678 @@
+Subject: [PATCH] KMS XeGfx 0.0.44: MTL Render PG (9d3d9776bd3b) + SLPC Balancer/DCC (4f7fad42aa1a) + Media GT1
+
+Ports Track-1 Meteor Lake power-saving and Media GT1 support onto KMS XeGfx 0.0.44
+(WTLNvidiaGfx 5a19a73 + 29 ArrowWhatever + flmh-mtl-core + fromnowon-core-flmh + shmem-multipage)
+and drm-kmod c16de0f9 (+ xegfx-drm-shmem-multipage), with zero new undefined KPI symbols:
+1. Upstream Linux 9d3d9776bd3b: restore GEN9_RENDER_PG_ENABLE on MTL (boot-arg xegfx_rpg=0 disables).
+2. Upstream Linux 4f7fad42aa1a: allow GuC SLPC Balancer & DCC on MTL+ (boot-arg xegfx_slpc_mtl=0 disables).
+3. Media GT1 (VCS/VECS/GSC + HuC) behind one-shot NVRAM fuse xegfx-media-gt (1->2 one-shot, 3 persistent,
+   0/2/absent off), embedded mtl_huc_gsc.bin + mtl_gsc_1.bin alongside mtl_guc_70.bin + mtl_dmc.bin,
+   vmap() WC honor + cache flush (Wa_22016122933), 2..32pp exact-size contiguous shmem prealloc for GT1 WC
+   (ct->vma = 6pp), GT_MEDIA ADS/SLPC/CTB explicit clflush, and non-fatal GT1 isolation.
+
+Part 1 applies (-p1) to nvgfx-core (paths under gpu/).
+Part 2 applies (-p1) to drm-kmod (paths under drivers/gpu/drm/i915/).
+---
+diff --git a/gpu/xegfx/shim/include/xg_i915.h b/gpu/xegfx/shim/include/xg_i915.h
+index 53962ed..a0bcb9b 100644
+--- a/gpu/xegfx/shim/include/xg_i915.h
++++ b/gpu/xegfx/shim/include/xg_i915.h
+@@ -19,6 +19,12 @@ struct xg_i915_state {
+ 	unsigned int	guc_ver;	/* major << 16 | minor << 8 | patch of the loaded image */
+ 	int		engines;	/* uabi engines */
+ 	int		render_minor;	/* -1 without a render node */
++	/* XeGfx M1: GT 1 (media), -1 when it was not brought up */
++	int		media_guc_status;
++	int		media_huc_status;
++	int		media_gsc_status;
++	int		media_guc_submission;
++	int		media_huc_auth;	/* bit 0: clear media (GuC), bit 1: PXP (GSC) */
+ };
+ 
+ struct xg_i915_exec {
+diff --git a/gpu/xegfx/shim/src/fbsd/xg_vm.c b/gpu/xegfx/shim/src/fbsd/xg_vm.c
+index cd34123..2e8ee32 100644
+--- a/gpu/xegfx/shim/src/fbsd/xg_vm.c
++++ b/gpu/xegfx/shim/src/fbsd/xg_vm.c
+@@ -1383,6 +1383,75 @@ xg_vm_shmem_note_4k(void)
+ 	__atomic_fetch_add(&xg_vm_sb_tier_pages[4], 1, __ATOMIC_RELAXED);
+ }
+ 
++/*
++ * XeGfx M1: exact-size single contiguous physical run prealloc (2..32 pp) for GT1 WC shmem objects
++ * (e.g. ct->vma = 6 pp, which the {512,128,16,4} ladder would otherwise split into 4+1+1 runs).
++ */
++void
++xg_vm_shmem_prealloc_contig(vm_object_t object, unsigned long npages)
++{
++	struct pctrie_iter pages;
++	struct xg_vm_run *cr;
++	uint64_t t0, t1, elapsed_ns = 0;
++	unsigned long i, inserted = 0;
++	int cap;
++
++	if (object == NULL || npages < 2 || npages > 32 || object->memattr != VM_MEMATTR_DEFAULT)
++		return;
++	xg_vm_init();
++	cap = xg_vm_contig_cap_get(__atomic_load_n(&xg_vm_shmem_contig, __ATOMIC_RELAXED));
++	if (cap < 2)
++		return;
++	VM_OBJECT_WLOCK(object);
++	if (object->resident_page_count != 0) {
++		VM_OBJECT_WUNLOCK(object);
++		return;
++	}
++	VM_OBJECT_WUNLOCK(object);
++
++	t0 = mach_absolute_time();
++	cr = xg_vm_run_alloc(npages, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0, VM_MEMATTR_DEFAULT, XG_RUN_PAGES, NULL);
++	if (cr == NULL && npages <= 8)
++		cr = xg_vm_run_alloc(npages, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0, VM_MEMATTR_DEFAULT, XG_RUN_PAGES, NULL);
++	t1 = mach_absolute_time();
++	if (t1 > t0)
++		absolutetime_to_nanoseconds(t1 - t0, &elapsed_ns);
++	if (cr == NULL) {
++		xg_vm_contig_cap_backoff(npages, false);
++		return;
++	}
++	if (elapsed_ns >= XG_VM_CONTIG_SLOW_NS)
++		xg_vm_contig_cap_backoff(npages, true);
++
++	if (cr->kva != NULL)
++		memset(cr->kva, 0, ptoa(npages));
++	else
++		for (i = 0; i < npages; i++)
++			xg_vm_zero(&cr->pages[i]);
++	for (i = 0; i < npages; i++) {
++		cr->pages[i].flags |= PG_ZERO;
++		cr->pages[i].valid = VM_PAGE_BITS_ALL;
++	}
++
++	VM_OBJECT_WLOCK(object);
++	if (object->resident_page_count == 0) {
++		vm_page_iter_init(&pages, object);
++		for (i = 0; i < npages; i++) {
++			vm_page_t m = &cr->pages[i];
++			m->busy_lock = VPB_CURTHREAD_EXCLUSIVE;
++			if (vm_page_iter_insert(m, object, (vm_pindex_t)i, &pages) != 0) {
++				m->busy_lock = VPB_UNBUSIED;
++				break;
++			}
++			atomic_store_rel_int(&m->busy_lock, VPB_UNBUSIED);
++			inserted++;
++		}
++	}
++	VM_OBJECT_WUNLOCK(object);
++	for (i = inserted; i < npages; i++)
++		xg_vm_page_release(&cr->pages[i]);
++}
++
+ /*
+  * Batch-populate and wire contiguous multi-page runs for i915 shmem objects.
+  * Returns number of wired, valid, unbusied pages written to out[0..ret-1] (<= out_cap).
+diff --git a/gpu/xegfx/shim/src/xnu/xg_kext.cpp b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+index afb57c9..f0f120f 100644
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+@@ -55,6 +55,42 @@ kern_return_t _start(kmod_info_t *ki, void *d);
+ kern_return_t _stop(kmod_info_t *ki, void *d);
+ KMOD_EXPLICIT_DECL(org.watchthelight.XeGfx, "0.0.32", _start, _stop)
+ char xg_env[512];
++/* XeGfx M1: NVRAM xegfx-media-gt fuse (1=one-shot->2 before GT1, 3=keep on, 0/2/absent=off) */
++static uint32_t gMediaGate = 0xffffffffu;
++static bool gMediaOn;
++static void xg_media_gate(void);
++
++extern "C" int
++xg_p11_rpg_enabled(void)
++{
++	static int cached = -1;
++	if (cached < 0) {
++		int en = 1;
++		if (PE_parse_boot_argn("xegfx_rpg", &en, sizeof(en)))
++			en = (en != 0);
++		else
++			en = 1;
++		cached = en;
++		IOLog("XeGfx: P1.1 MTL render-PG=%d (boot-arg xegfx_rpg)\n", en);
++	}
++	return cached;
++}
++
++extern "C" int
++xg_p11_slpc_mtl_enabled(void)
++{
++	static int cached = -1;
++	if (cached < 0) {
++		int en = 1;
++		if (PE_parse_boot_argn("xegfx_slpc_mtl", &en, sizeof(en)))
++			en = (en != 0);
++		else
++			en = 1;
++		cached = en;
++		IOLog("XeGfx: P1.1 MTL SLPC balancer/DCC=%d (boot-arg xegfx_slpc_mtl)\n", en);
++	}
++	return cached;
++}
+ int xg_progress;	/* last breadcrumb a running stage reached; the guard journals it */
+ extern unsigned int xg_pci_irqs;
+ extern "C" unsigned int xg_pci_handled;
+@@ -1317,7 +1353,7 @@ static int
+ xg_gt_check(void)
+ {
+ 	struct xg_i915_state st;
+-	OSDictionary *d = OSDictionary::withCapacity(10);
++	OSDictionary *d = OSDictionary::withCapacity(20);
+ 	int rc = xg_i915_state(&st) == 0 ? 1 : -19;
+ 
+ 	if (rc == 1 && st.wedged)
+@@ -1334,6 +1370,13 @@ xg_gt_check(void)
+ 		xg_put(d, "gsc-fw-status", (uint32_t)st.gsc_status);
+ 		xg_put(d, "engines", st.engines, 8);
+ 		xg_put(d, "render-minor", (uint32_t)st.render_minor);
++		xg_put(d, "media-gate", gMediaGate);
++		xg_put(d, "media-gt-on", gMediaOn ? 1 : 0, 8);
++		xg_put(d, "media-guc-fw-status", (uint32_t)st.media_guc_status);
++		xg_put(d, "media-huc-fw-status", (uint32_t)st.media_huc_status);
++		xg_put(d, "media-gsc-fw-status", (uint32_t)st.media_gsc_status);
++		xg_put(d, "media-guc-submission", (uint32_t)st.media_guc_submission, 8);
++		xg_put(d, "media-huc-auth", (uint32_t)st.media_huc_auth, 8);
+ 		xg_put(d, "result", (uint32_t)rc);
+ 		if (gResident)
+ 			gResident->setProperty("XeGfxGt", d);
+@@ -1472,6 +1515,93 @@ xg_fbmove_stage4(void)
+ 	return rc;
+ }
+ 
++/* XeGfx M1: zero-new-KPI-symbol NVRAM u32 helpers (uses existing OSData::withBytes / OSNumber::withNumber / safeMetaCast) */
++static const OSMetaClass *
++xg_osdata_mc(void)
++{
++	static const OSMetaClass *mc = nullptr;
++	if (mc == nullptr) {
++		uint8_t z = 0;
++		if (OSData *tmp = OSData::withBytes(&z, 1)) {
++			mc = tmp->getMetaClass();
++			tmp->release();
++		}
++	}
++	return mc;
++}
++
++static const OSMetaClass *
++xg_osnum_mc(void)
++{
++	static const OSMetaClass *mc = nullptr;
++	if (mc == nullptr) {
++		if (OSNumber *tmp = OSNumber::withNumber((uint64_t)0, 32)) {
++			mc = tmp->getMetaClass();
++			tmp->release();
++		}
++	}
++	return mc;
++}
++
++static uint32_t
++xg_nvram_u32(const char *key, uint32_t dflt)
++{
++	IORegistryEntry *o = IORegistryEntry::fromPath("/options", gIODTPlane);
++	uint32_t val = dflt;
++	if (o == nullptr)
++		return dflt;
++	if (OSObject *v = o->copyProperty(key)) {
++		const OSMetaClass *nmc = xg_osnum_mc();
++		const OSMetaClass *dmc = xg_osdata_mc();
++		if (nmc && OSMetaClassBase::safeMetaCast(v, nmc)) {
++			val = static_cast<OSNumber *>(v)->unsigned32BitValue();
++		} else if (dmc && OSMetaClassBase::safeMetaCast(v, dmc)) {
++			OSData *d = static_cast<OSData *>(v);
++			const uint8_t *p = (const uint8_t *)d->getBytesNoCopy();
++			unsigned int len = d->getLength();
++			if (p != nullptr && len >= 4)
++				val = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++			else if (p != nullptr && len >= 1)
++				val = p[0];
++		}
++		v->release();
++	}
++	o->release();
++	return val;
++}
++
++static bool
++xg_nvram_put_u32(const char *key, uint32_t val)
++{
++	IORegistryEntry *o = IORegistryEntry::fromPath("/options", gIODTPlane);
++	uint8_t b[4] = { (uint8_t)val, (uint8_t)(val >> 8), (uint8_t)(val >> 16), (uint8_t)(val >> 24) };
++	bool ok = false;
++	if (o == nullptr)
++		return false;
++	if (OSData *d = OSData::withBytes(b, sizeof(b))) {
++		ok = o->setProperty(key, d);
++		d->release();
++	}
++	if (IODTNVRAM *nv = OSDynamicCast(IODTNVRAM, o))
++		nv->sync();
++	o->release();
++	return ok && xg_nvram_u32(key, 0xffffffffu) == val;
++}
++
++static void
++xg_media_gate(void)
++{
++	uint32_t g = xg_nvram_u32("xegfx-media-gt", 0);
++	gMediaGate = g;
++	if (g == 1)
++		gMediaOn = xg_nvram_put_u32("xegfx-media-gt", 2);
++	else if (g == 3)
++		gMediaOn = true;
++	if (gMediaOn && !xg_env_has("xegfx.media_gt=1"))
++		strlcat(xg_env, " xegfx.media_gt=1", sizeof(xg_env));
++	IOLog("XeGfx M1: media GT gate %u -> %s\n", g, gMediaOn ? "on" : "off");
++}
++
+ static int
+ xg_run_stage(int s)
+ {
+@@ -1500,6 +1630,8 @@ xg_run_stage(int s)
+ 	} else if (s == 4 && (rc = xg_fbmove_stage4()) < 0) {
+ 		/* the framebuffer is in the GuC area and was not moved: i915 does not start (see xg_fbmove_stage4) */
+ 	} else {
++		if (s == 4)
++			xg_media_gate();
+ 		xg_start_stage(s);
+ 		if (s == 1 && xg_vm_vmap_selftest() != 0)
+ 			rc = -12;	/* the vmap path i915 needs from its first GGTT setup on (N-221) */
+diff --git a/gpu/xegfx/tools/link.sh b/gpu/xegfx/tools/link.sh
+index 3b7d706..9081545 100755
+--- a/gpu/xegfx/tools/link.sh
++++ b/gpu/xegfx/tools/link.sh
+@@ -19,7 +19,7 @@ for cpp in "$ROOT"/shim/src/xnu/*.cpp; do
+ done
+ # firmware linked into the binary, so no daemon round trip is needed (empty table without linux-firmware)
+ FW=${XEGFX_FW:-$HOME/src/xe-src/linux-firmware}
+-FWS="mtl_guc_70.bin mtl_dmc.bin"
++FWS="mtl_guc_70.bin mtl_dmc.bin mtl_huc_gsc.bin mtl_gsc_1.bin"
+ { printf '.section __DATA,__const\n.p2align 3\n.globl _xg_fw_embedded\n_xg_fw_embedded:\n'
+   i=0; for f in $FWS; do [ -f "$FW/$f" ] || continue
+     printf '.quad n%d, d%d, e%d - d%d\n' $i $i $i $i; i=$((i+1)); done
+@@ -40,6 +40,7 @@ if [ -f "$FW/mtl_guc_70.bin" ]; then
+   mkdir -p "$B/Resources"
+   cp "$FW/mtl_guc_70.bin" "$FW/LICENSE.i915" "$B/Resources/"
+   [ -f "$FW/mtl_dmc.bin" ] && cp "$FW/mtl_dmc.bin" "$B/Resources/"
++  for f in mtl_huc_gsc.bin mtl_gsc_1.bin; do [ -f "$FW/$f" ] && cp "$FW/$f" "$B/Resources/"; done
+ fi
+ codesign -s - -f "$ROOT/out/XeGfx.kext" >/dev/null 2>&1 || true
+ echo "XeGfx.kext $(stat -f %z "$B/MacOS/XeGfx") B"
+diff --git a/gpu/xkpi/src/i915/xg_i915_exec.c b/gpu/xkpi/src/i915/xg_i915_exec.c
+index 6b2fb96..4b42399 100644
+--- a/gpu/xkpi/src/i915/xg_i915_exec.c
++++ b/gpu/xkpi/src/i915/xg_i915_exec.c
+@@ -16,6 +16,7 @@
+ #include "gt/intel_ring.h"
+ #include "gt/intel_gt.h"
+ #include "gt/uc/intel_uc.h"
++#include "gt/uc/intel_huc.h"
+ #include "gt/intel_gtt.h"
+ #include "i915_gem_gtt.h"
+ 
+@@ -60,12 +61,23 @@ xg_i915_state(struct xg_i915_state *st)
+ 
+ 	memset(st, 0, sizeof(*st));
+ 	st->render_minor = -1;
++	st->media_guc_status = -1;
++	st->media_huc_status = -1;
++	st->media_gsc_status = -1;
+ 	if ((i915 = xg_i915_find(&pdev)) == NULL)
+ 		return (-ENODEV);
+ 	for_each_gt(gt, i915, id) {
+ 		st->gts++;
+ 		if (intel_gt_is_wedged(gt))
+ 			st->wedged |= 1 << id;
++		if (gt->type == GT_MEDIA) {
++			st->media_guc_status = __intel_uc_fw_status(&gt->uc.guc.fw);
++			st->media_huc_status = __intel_uc_fw_status(&gt->uc.huc.fw);
++			st->media_gsc_status = __intel_uc_fw_status(&gt->uc.gsc.fw);
++			st->media_guc_submission = intel_uc_uses_guc_submission(&gt->uc);
++			st->media_huc_auth = (intel_huc_is_authenticated(&gt->uc.huc, INTEL_HUC_AUTH_BY_GUC) ? 1 : 0) |
++				(intel_huc_is_authenticated(&gt->uc.huc, INTEL_HUC_AUTH_BY_GSC) ? 2 : 0);
++		}
+ 	}
+ 	gt = to_gt(i915);
+ 	st->guc_status = __intel_uc_fw_status(&gt->uc.guc.fw);
+diff --git a/gpu/xkpi/src/lkpi/linux_page.c b/gpu/xkpi/src/lkpi/linux_page.c
+index ebc8e92..6cf8ff2 100644
+--- a/gpu/xkpi/src/lkpi/linux_page.c
++++ b/gpu/xkpi/src/lkpi/linux_page.c
+@@ -460,23 +460,31 @@ linuxkpi_devm_memremap(struct device *dev, resource_size_t offset, size_t size,
+  * XeGfx: vmap() and vmap_pfn() map at an address IOKit picks (xg_vm_vmap_pa) instead of kva_alloc + pmap_qenter,
+  * whose fixed-address overlay fails on Tahoe (Legion N-221). vmmap_add keeps is_vmalloc_addr() and vunmap() working.
+  */
++int xg_vmap_honor_wc;
++extern void xg_vm_x_flush(void *va, unsigned long long len);
++
+ void *
+ vmap(struct page **pages, unsigned int count, unsigned long flags, int prot)
+ {
+ 	unsigned long long *pa;
+ 	unsigned int i;
+ 	void *off;
++	int ma = count != 0 ? pages[0]->md.pat_mode : VM_MEMATTR_DEFAULT;
+ 
+ 	if (count == 0)
+ 		return (NULL);
++	if (xg_vmap_honor_wc && pgprot2cachemode(prot) == VM_MEMATTR_WRITE_COMBINING)
++		ma = VM_MEMATTR_WRITE_COMBINING;
+ 	pa = malloc(count * sizeof(*pa), M_TEMP, M_WAITOK);
+ 	for (i = 0; i < count; i++)
+ 		pa[i] = VM_PAGE_TO_PHYS(pages[i]);
+-	/* as pmap_qenter did: the pages' own memory attribute, not prot */
+-	off = xg_vm_vmap_pa(pa, count, pages[0]->md.pat_mode);
++	off = xg_vm_vmap_pa(pa, count, ma);
+ 	free(pa, M_TEMP);
+-	if (off != NULL)
++	if (off != NULL) {
++		if (xg_vmap_honor_wc && ma == VM_MEMATTR_WRITE_COMBINING)
++			xg_vm_x_flush(off, ptoa(count));
+ 		vmmap_add(off, ptoa(count));
++	}
+ 	return (off);
+ }
+ 
+diff --git a/drivers/gpu/drm/i915/gem/i915_gem_shmem.c b/drivers/gpu/drm/i915/gem/i915_gem_shmem.c
+index 2095925..a95388a 100644
+--- a/drivers/gpu/drm/i915/gem/i915_gem_shmem.c
++++ b/drivers/gpu/drm/i915/gem/i915_gem_shmem.c
+@@ -13,6 +13,8 @@
+ #include "gem/i915_gem_region.h"
+ #include "i915_drv.h"
+ #ifdef __FreeBSD__
++extern int xg_vmap_honor_wc;
++extern void xg_vm_shmem_prealloc_contig(vm_object_t object, unsigned long npages);
+ extern unsigned long xg_vm_shmem_batch(vm_object_t object, vm_pindex_t start,
+ 				       unsigned long count, vm_page_t *out,
+ 				       unsigned long out_cap);
+@@ -122,6 +124,10 @@ int shmem_sg_alloc_table(struct drm_i915_private *i915, struct sg_table *st,
+ #endif
+ 	noreclaim |= __GFP_NORETRY | __GFP_NOWARN;
+ 
++#ifdef __FreeBSD__
++	if (xg_vmap_honor_wc && page_count >= 2 && page_count <= 32)
++		xg_vm_shmem_prealloc_contig(mapping, page_count);
++#endif
+ 	sg = st->sgl;
+ 	st->nents = 0;
+ 	for (i = 0; i < page_count; i++) {
+diff --git a/drivers/gpu/drm/i915/gt/intel_gt.c b/drivers/gpu/drm/i915/gt/intel_gt.c
+index 76ef964..33560a5 100644
+--- a/drivers/gpu/drm/i915/gt/intel_gt.c
++++ b/drivers/gpu/drm/i915/gt/intel_gt.c
+@@ -4,6 +4,10 @@
+  */
+ 
+ #include <drm/drm_managed.h>
++#ifdef __FreeBSD__
++#include <sys/kernel.h>
++extern int xg_vmap_honor_wc;
++#endif
+ #include <drm/intel/intel-gtt.h>
+ 
+ #include "gem/i915_gem_internal.h"
+@@ -968,10 +972,16 @@ int intel_gt_probe_all(struct drm_i915_private *i915)
+ 			 * which causes GuC authentication to fail on GT1.
+ 			 */
+ 			if (!IS_ENABLED(CONFIG_INTEL_MEI_HDCP)) {
+-				drm_info(&i915->drm,
+-						"Skipping GT1 (Standalone Media GT) - MEI driver not available on FreeBSD\n");
+-				ret = 0;
+-				continue;
++				int xg_media_gt = 0;
++				TUNABLE_INT_FETCH("xegfx.media_gt", &xg_media_gt);
++				if (!xg_media_gt) {
++					drm_info(&i915->drm,
++							"Skipping GT1 (Standalone Media GT) - MEI driver not available on FreeBSD\n");
++					ret = 0;
++					continue;
++				}
++				xg_vmap_honor_wc = 1;
++				drm_info(&i915->drm, "XeGfx: setting up GT1 (Standalone Media GT) without MEI (xegfx.media_gt=1, vmap honours WC)\n");
+ 			}
+ #endif
+ 
+diff --git a/drivers/gpu/drm/i915/gt/intel_rc6.c b/drivers/gpu/drm/i915/gt/intel_rc6.c
+index 9378d59..99e2eea 100644
+--- a/drivers/gpu/drm/i915/gt/intel_rc6.c
++++ b/drivers/gpu/drm/i915/gt/intel_rc6.c
+@@ -123,15 +123,18 @@ static void gen11_rc6_enable(struct intel_rc6 *rc6)
+ 	 * temporary wa and should be removed after fixing real cause
+ 	 * of forcewake timeouts.
+ 	 */
+-	if (IS_GFX_GT_IP_RANGE(gt, IP_VER(12, 70), IP_VER(12, 74)))
+-		pg_enable =
+-			GEN9_MEDIA_PG_ENABLE |
+-			GEN11_MEDIA_SAMPLER_PG_ENABLE;
+-	else
+-		pg_enable =
+-			GEN9_RENDER_PG_ENABLE |
+-			GEN9_MEDIA_PG_ENABLE |
+-			GEN11_MEDIA_SAMPLER_PG_ENABLE;
++	{
++		extern int xg_p11_rpg_enabled(void);
++		if (IS_GFX_GT_IP_RANGE(gt, IP_VER(12, 70), IP_VER(12, 74)) && !xg_p11_rpg_enabled())
++			pg_enable =
++				GEN9_MEDIA_PG_ENABLE |
++				GEN11_MEDIA_SAMPLER_PG_ENABLE;
++		else
++			pg_enable =
++				GEN9_RENDER_PG_ENABLE |
++				GEN9_MEDIA_PG_ENABLE |
++				GEN11_MEDIA_SAMPLER_PG_ENABLE;
++	}
+ 
+ 	if (GRAPHICS_VER(gt->i915) >= 12 && !IS_DG1(gt->i915)) {
+ 		for (i = 0; i < I915_MAX_VCS; i++)
+diff --git a/drivers/gpu/drm/i915/gt/uc/intel_guc_ads.c b/drivers/gpu/drm/i915/gt/uc/intel_guc_ads.c
+index 46fabbf..00504bc 100644
+--- a/drivers/gpu/drm/i915/gt/uc/intel_guc_ads.c
++++ b/drivers/gpu/drm/i915/gt/uc/intel_guc_ads.c
+@@ -3,6 +3,7 @@
+  * Copyright © 2014-2019 Intel Corporation
+  */
+ 
++#include <drm/drm_cache.h>
+ #include <linux/bsearch.h>
+ 
+ #include "gem/i915_gem_lmem.h"
+@@ -937,6 +938,10 @@ static void __guc_ads_init(struct intel_guc *guc)
+ 		       guc_ads_private_data_offset(guc));
+ 
+ 	i915_gem_object_flush_map(guc->ads_vma->obj);
++	if (gt->type == GT_MEDIA && !guc->ads_map.is_iomem && guc->ads_map.vaddr) {
++		drm_clflush_virt_range(guc->ads_map.vaddr, guc->ads_vma->size);
++		wmb();
++	}
+ }
+ 
+ /**
+@@ -1009,6 +1014,10 @@ void intel_guc_ads_init_late(struct intel_guc *guc)
+ 	 * occurs, so it can be filled in during this late init phase.
+ 	 */
+ 	guc_init_golden_context(guc);
++	if (guc_to_gt(guc)->type == GT_MEDIA && !guc->ads_map.is_iomem && guc->ads_map.vaddr) {
++		drm_clflush_virt_range(guc->ads_map.vaddr, guc->ads_vma->size);
++		wmb();
++	}
+ }
+ 
+ void intel_guc_ads_destroy(struct intel_guc *guc)
+@@ -1028,6 +1037,10 @@ static void guc_ads_private_data_reset(struct intel_guc *guc)
+ 
+ 	iosys_map_memset(&guc->ads_map, guc_ads_private_data_offset(guc),
+ 			 0, size);
++	if (guc_to_gt(guc)->type == GT_MEDIA && !guc->ads_map.is_iomem && guc->ads_map.vaddr) {
++		drm_clflush_virt_range((char *)guc->ads_map.vaddr + guc_ads_private_data_offset(guc), size);
++		wmb();
++	}
+ }
+ 
+ /**
+diff --git a/drivers/gpu/drm/i915/gt/uc/intel_guc_ct.c b/drivers/gpu/drm/i915/gt/uc/intel_guc_ct.c
+index 0d5197c..39a693f 100644
+--- a/drivers/gpu/drm/i915/gt/uc/intel_guc_ct.c
++++ b/drivers/gpu/drm/i915/gt/uc/intel_guc_ct.c
+@@ -9,6 +9,7 @@
+ #include <linux/string_helpers.h>
+ #include <linux/timekeeping.h>
+ 
++#include <drm/drm_cache.h>
+ #include "i915_drv.h"
+ #include "intel_guc_ct.h"
+ #include "intel_guc_print.h"
+@@ -508,8 +509,17 @@ static int ct_write(struct intel_guc_ct *ct,
+ 	GEM_BUG_ON(atomic_read(&ctb->space) < len + GUC_CTB_HDR_LEN);
+ 	atomic_sub(len + GUC_CTB_HDR_LEN, &ctb->space);
+ 
++	if (guc_to_gt(ct_to_guc(ct))->type == GT_MEDIA) {
++		drm_clflush_virt_range(cmds, size * sizeof(u32));
++		wmb();
++	}
++
+ 	/* now update descriptor */
+ 	WRITE_ONCE(desc->tail, tail);
++	if (guc_to_gt(ct_to_guc(ct))->type == GT_MEDIA) {
++		drm_clflush_virt_range(desc, sizeof(*desc));
++		wmb();
++	}
+ 
+ 	return 0;
+ 
+@@ -630,6 +640,10 @@ static inline bool h2g_has_room(struct intel_guc_ct *ct, u32 len_dw)
+ 	if (atomic_read(&ctb->space) >= len_dw)
+ 		return true;
+ 
++	if (guc_to_gt(ct_to_guc(ct))->type == GT_MEDIA) {
++		drm_clflush_virt_range(desc, sizeof(*desc));
++		mb();
++	}
+ 	head = READ_ONCE(desc->head);
+ 	if (unlikely(head > ctb->size)) {
+ 		CT_ERROR(ct, "Invalid head offset %u >= %u)\n",
+@@ -888,7 +902,7 @@ static int ct_read(struct intel_guc_ct *ct, struct ct_incoming_msg **msg)
+ 	struct intel_guc_ct_buffer *ctb = &ct->ctbs.recv;
+ 	struct guc_ct_buffer_desc *desc = ctb->desc;
+ 	u32 head = ctb->head;
+-	u32 tail = READ_ONCE(desc->tail);
++	u32 tail;
+ 	u32 size = ctb->size;
+ 	u32 *cmds = ctb->cmds;
+ 	s32 available;
+@@ -896,6 +910,12 @@ static int ct_read(struct intel_guc_ct *ct, struct ct_incoming_msg **msg)
+ 	unsigned int i;
+ 	u32 header;
+ 
++	if (guc_to_gt(ct_to_guc(ct))->type == GT_MEDIA) {
++		drm_clflush_virt_range(desc, sizeof(*desc));
++		mb();
++	}
++	tail = READ_ONCE(desc->tail);
++
+ 	if (unlikely(ctb->broken))
+ 		return -EPIPE;
+ 
+@@ -946,6 +966,10 @@ static int ct_read(struct intel_guc_ct *ct, struct ct_incoming_msg **msg)
+ 	CT_DEBUG(ct, "available %d (%u:%u:%u)\n", available, head, tail, size);
+ 	GEM_BUG_ON(available < 0);
+ 
++	if (guc_to_gt(ct_to_guc(ct))->type == GT_MEDIA) {
++		drm_clflush_virt_range(cmds, size * sizeof(u32));
++		rmb();
++	}
+ 	header = cmds[head];
+ 	head = (head + 1) % size;
+ 
+@@ -986,6 +1010,10 @@ static int ct_read(struct intel_guc_ct *ct, struct ct_incoming_msg **msg)
+ 
+ 	/* now update descriptor */
+ 	WRITE_ONCE(desc->head, head);
++	if (guc_to_gt(ct_to_guc(ct))->type == GT_MEDIA) {
++		drm_clflush_virt_range(desc, sizeof(*desc));
++		wmb();
++	}
+ 
+ 	intel_guc_write_barrier(ct_to_guc(ct));
+ 
+diff --git a/drivers/gpu/drm/i915/gt/uc/intel_guc_slpc.c b/drivers/gpu/drm/i915/gt/uc/intel_guc_slpc.c
+index 706fffc..2db5fd7 100644
+--- a/drivers/gpu/drm/i915/gt/uc/intel_guc_slpc.c
++++ b/drivers/gpu/drm/i915/gt/uc/intel_guc_slpc.c
+@@ -357,8 +357,12 @@ static u32 slpc_decode_max_freq(struct intel_guc_slpc *slpc)
+ 				  GT_FREQUENCY_MULTIPLIER, GEN9_FREQ_SCALER);
+ }
+ 
+-static void slpc_shared_data_reset(struct slpc_shared_data *data)
++static void slpc_shared_data_reset(struct intel_guc_slpc *slpc)
+ {
++	extern int xg_p11_slpc_mtl_enabled(void);
++	struct drm_i915_private *i915 = slpc_to_i915(slpc);
++	struct slpc_shared_data *data = slpc->vaddr;
++
+ 	memset(data, 0, sizeof(struct slpc_shared_data));
+ 
+ 	data->header.size = sizeof(struct slpc_shared_data);
+@@ -367,11 +371,13 @@ static void slpc_shared_data_reset(struct slpc_shared_data *data)
+ 	slpc_mem_set_enabled(data, SLPC_PARAM_TASK_ENABLE_GTPERF,
+ 			     SLPC_PARAM_TASK_DISABLE_GTPERF);
+ 
+-	slpc_mem_set_disabled(data, SLPC_PARAM_TASK_ENABLE_BALANCER,
+-			      SLPC_PARAM_TASK_DISABLE_BALANCER);
++	if (GRAPHICS_VER_FULL(i915) < IP_VER(12, 70) || !xg_p11_slpc_mtl_enabled()) {
++		slpc_mem_set_disabled(data, SLPC_PARAM_TASK_ENABLE_BALANCER,
++				      SLPC_PARAM_TASK_DISABLE_BALANCER);
+ 
+-	slpc_mem_set_disabled(data, SLPC_PARAM_TASK_ENABLE_DCC,
+-			      SLPC_PARAM_TASK_DISABLE_DCC);
++		slpc_mem_set_disabled(data, SLPC_PARAM_TASK_ENABLE_DCC,
++				      SLPC_PARAM_TASK_DISABLE_DCC);
++	}
+ }
+ 
+ /**
+@@ -686,7 +692,11 @@ int intel_guc_slpc_enable(struct intel_guc_slpc *slpc)
+ 
+ 	GEM_BUG_ON(!slpc->vma);
+ 
+-	slpc_shared_data_reset(slpc->vaddr);
++	slpc_shared_data_reset(slpc);
++	if (slpc_to_gt(slpc)->type == GT_MEDIA) {
++		drm_clflush_virt_range(slpc->vaddr, slpc->vma->size);
++		wmb();
++	}
+ 
+ 	ret = slpc_reset(slpc);
+ 	if (unlikely(ret < 0)) {
+diff --git a/drivers/gpu/drm/i915/i915_gem.c b/drivers/gpu/drm/i915/i915_gem.c
+index 070ab65..da3a9e8 100644
+--- a/drivers/gpu/drm/i915/i915_gem.c
++++ b/drivers/gpu/drm/i915/i915_gem.c
+@@ -1188,8 +1188,20 @@ int i915_gem_init(struct drm_i915_private *dev_priv)
+ 
+ 	for_each_gt(gt, dev_priv, i) {
+ 		ret = intel_gt_init(gt);
+-		if (ret)
++		if (ret) {
++#ifdef __FreeBSD__
++			if (gt->type == GT_MEDIA) {
++				drm_warn(&dev_priv->drm,
++					 "XeGfx: GT1 (Media GT) init failed (%d) -- isolating GT1, keeping GT0 desktop active\n",
++					 ret);
++				intel_uc_cleanup_firmwares(&gt->uc);
++				dev_priv->gt[i] = NULL;
++				ret = 0;
++				continue;
++			}
++#endif
+ 			goto err_unlock;
++		}
+ 	}
+ 
+ 	/*

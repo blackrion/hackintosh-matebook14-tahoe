@@ -34,6 +34,7 @@ NET_DIR = UPSTREAM / "tahoe-port" / "Sources" / "Network"
 SDK_DIR = UPSTREAM / "MacKernelSDK"
 PATCH_FILE = ROOT / "patches" / "tahoe-ax201.patch"
 HE_SAFETY_PATCH = ROOT / "patches" / "tahoe-ax201-he-and-cmd-safety.patch"
+QUIET_LQM_PATCH = ROOT / "patches" / "tahoe-ax201-quiet-lqm.patch"
 FW_SRC = ROOT / "firmware" / "iwlwifi-ma-b0-hr-b0-83.ucode"
 BASELINE_SYMS_JSON = ROOT / "baseline_undef_symbols.json"
 OUT_OBJ = ROOT / "build_obj"
@@ -58,6 +59,7 @@ REQUIRED_MARKERS = (
     b"pbkdf2-failed",
     b"itlwm_scanlog_full",
     b"itlwm_scanlog_period",
+    b"itlwm_lqm_period",
 )
 
 
@@ -115,10 +117,15 @@ def stage_firmware():
 def apply_patch():
     assert PATCH_FILE.is_file(), f"Missing unified patch: {PATCH_FILE}"
     assert HE_SAFETY_PATCH.is_file(), f"Missing HE/cmd safety patch: {HE_SAFETY_PATCH}"
+    assert QUIET_LQM_PATCH.is_file(), f"Missing quiet LQM patch: {QUIET_LQM_PATCH}"
     run(["git", "-C", str(UPSTREAM), "apply", "--check", str(PATCH_FILE)])
     run(["git", "-C", str(UPSTREAM), "apply", str(PATCH_FILE)])
     run(["git", "-C", str(UPSTREAM), "apply", "--check", str(HE_SAFETY_PATCH)])
     run(["git", "-C", str(UPSTREAM), "apply", str(HE_SAFETY_PATCH)])
+    wcl_pre = (NET_DIR / "AirportItlwm" / "WCL" / "WCL.cpp").read_text(encoding="utf-8")
+    assert "if (portAuthorized && (wclLqmBeacons % 8 == 0))" in wcl_pre, "P1.5 base patch guard: LqmUpdate % 8 must stay untouched in tahoe-ax201.patch"
+    run(["git", "-C", str(UPSTREAM), "apply", "--check", str(QUIET_LQM_PATCH)])
+    run(["git", "-C", str(UPSTREAM), "apply", str(QUIET_LQM_PATCH)])
     iwx = (NET_DIR / "itlwm" / "hal_iwx" / "ItlIwx.cpp").read_text(encoding="utf-8")
     assert "if (my_resp != NULL && sc->sc_cmd_resp_pkt[idx] == my_resp)" in iwx, "Missing my_resp ownership guard in iwx_send_cmd()"
     assert "(!latitude_mld(sc) && version != 1 && version != 2)" in iwx, "Missing latitude_mld(sc) HE setup unlock in iwx_setup_he_rates()"
@@ -132,9 +139,10 @@ def apply_patch():
     assert "(ring->cur + 1) % ring->ring_count" not in iwx, "Do not wrap Gen3 ring->cur by 256 (triggers LMAC 0x1094)"
     assert "case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, 0xf8):" in iwx, "Missing 0x5f8 silent-ignore branch in iwx_rx_pkt()"
     wcl_cpp = (NET_DIR / "AirportItlwm" / "WCL" / "WCL.cpp").read_text(encoding="utf-8")
-    assert "if (portAuthorized && (wclLqmBeacons % 8 == 0))" in wcl_cpp, "P1.5 single-variable guard: LqmUpdate % 8 must stay untouched"
     assert "itlwm_scanlog_full" in wcl_cpp and "itlwm_scanlog_period" in wcl_cpp, "Missing P1.5 boot-arg escape hatches"
-    print(f"Applied {PATCH_FILE.name} cleanly (remaining gf-a0-83 lines: {rem})", flush=True)
+    assert "itlwm_lqm_period" in wcl_cpp and "AirportWCL::shouldSendLqmUpdate" in wcl_cpp, "Missing quiet-LQM RSSI/cadence gate"
+    assert "getWCL_LOW_LATENCY_INFO_STATS(" in wcl_cpp and "AirportWCL::kLowLatencyStatsSize" in wcl_cpp, "Missing zeroed getWCL_LOW_LATENCY_INFO_STATS handler"
+    print(f"Applied {PATCH_FILE.name} + {HE_SAFETY_PATCH.name} + {QUIET_LQM_PATCH.name} cleanly (remaining gf-a0-83 lines: {rem})", flush=True)
 
 
 def generate_fw_binary_and_test():
@@ -397,7 +405,23 @@ int main() {
     assert(!AirportWCL::shouldPublishAssociatedBeacon(true, true, 15, 16));
     assert(AirportWCL::shouldPublishAssociatedBeacon(true, true, 16, 16));
 
-    std::puts("PASS: flmh_ax201_unit_test (fw selector + real ItlIwx Gen3 ring/WRPTR wrap + 9-entry sc_tid_data canary + WCL UTF-8/cipher10/mixed AKM + P1.5 ScanResult throttle)");
+    // Quiet LQM/RSSI + WCL_LOW_LATENCY_INFO_STATS tests
+    assert(AirportWCL::kLqmBeaconUpdatePeriod == 48u);
+    assert(AirportWCL::kLowLatencyStatsSize == 0x7cu);
+    assert(!AirportWCL::shouldSendLqmUpdate(false, 48, -58, -92));
+    assert(!AirportWCL::shouldSendLqmUpdate(true, 0, -58, -92));
+    assert(!AirportWCL::shouldSendLqmUpdate(true, 48, 0, 0));
+    assert(!AirportWCL::shouldSendLqmUpdate(true, 8, -58, -92));
+    assert(AirportWCL::shouldSendLqmUpdate(true, 48, -58, -92));
+    assert(AirportWCL::shouldSendLqmUpdate(true, 8, -58, -92, 8));
+    AirportWCL::LqmBeaconUpdate lqm{};
+    assert(!AirportWCL::makeBeaconUpdate(0, lqm, -58, -92));
+    assert(AirportWCL::makeBeaconUpdate(48, lqm, -58, -92));
+    assert(lqm.rssiValid == 1 && lqm.rssi == -58 && lqm.core0Rssi == -58 && lqm.core1Rssi == -58);
+    assert(lqm.noiseValid == 1 && lqm.noise == -92 && lqm.snrValid == 1 && lqm.snr == 34);
+    assert(lqm.receivedDelta == 48u && lqm.beaconValid == 1 && lqm.snapshotValid == 1 && lqm.countersValid == 1);
+
+    std::puts("PASS: flmh_ax201_unit_test (fw selector + real ItlIwx Gen3 ring/WRPTR wrap + 9-entry sc_tid_data canary + WCL UTF-8/cipher10/mixed AKM + P1.5 ScanResult throttle + quiet LQM)");
     return 0;
 }
 '''

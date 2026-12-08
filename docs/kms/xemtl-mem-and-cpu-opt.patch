@@ -11,9 +11,17 @@
 #     compact:   4 MiB regular block (max 1 MiB), 4 MiB x1 pool, 8 MiB bpark (4 MiB max1), 2 MiB vpool
 #   - Timed idle drain (10s default, XEMTL_BPARK_IDLE_MS override) for parked buffers in g_bpark
 #   - VkFence reuse pool (cap 32, vkResetFences, XEMTL_NO_FENCE_POOL opt-out)
-#   - IOSurface host cache (g_hc): 1024 slots, O(1) id/mem hash chains, O(1) idle LRU sweep,
-#     app idle budget raised 192 MiB/2s -> 512 MiB/6s, plus per-surface parked (VkImage, VkImageView)
+#   - IOSurface host cache (g_hc): 1024 slots, O(1) id/mem hash chains, scan-resistant 2Q SLRU
+#     (cold hits==0 vs hot hits>=1 idle lists), WindowServer idle budget 3072 MiB (hot 20s, cold 5s),
+#     app idle budget 512 MiB (hot 6s, cold 3s), runtime env overrides (XEMTL_HC_IDLE_MB, XEMTL_HC_COLD_MB,
+#     XEMTL_HC_HOT_IDLE_MS, XEMTL_HC_COLD_IDLE_MS), plus 4-way per-surface parked (VkImage, VkImageView)
 #     reuse cache (XEMTL_NO_SURF_IMGCACHE opt-out) resetting layout to PREINITIALIZED on reuse.
+#   - Integrated docs/kms/xemac-0044-mtype1.patch: track actual Vulkan memoryTypeIndex (+1) in
+#     nvk_buffer.mtype1 across all 6 buffer creation/migration paths (res3 sparse, BAR1, standard,
+#     item-7 VRAM import, res3 migrate, heap/pool-placed) for Mesa ANV buffer-backed textures.
+#   - Explicit XEMTL_NO_CENSUS=1 (and XEMTL_CENSUS_FILE=/dev/null) early-exit in nvmtl_cw_note() and
+#     commitAndWaitUntilSubmitted (zero timing/formatting/IO), plus quiet periodic "host imports so far:"
+#     logging (opt-in via XEMTL_HI_LOG=1 or XEMTL_VERBOSE=1; avoids syslog(LOG_ERR) false-positive).
 diff --git a/plugin/NVMTLObjects.h b/plugin/NVMTLObjects.h
 index 34d9e56..04ccd7e 100644
 --- a/plugin/NVMTLObjects.h
@@ -27,10 +35,28 @@ index 34d9e56..04ccd7e 100644
    uint32_t _imgGen, _t4gen;   // <wtl> §32.16: the root's image generation (bumped when it is swapped in place), and the one this texture's own views were made of
    BOOL _po, _poWant, _poDemote;   // <wtl> §36.12: the image is a private copy of WindowServer's surface, paged off to its pages on demand
 diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
-index 05eed99..3b750a3 100644
+index 05eed99..26795be 100644
 --- a/plugin/NVMTLObjects.m
 +++ b/plugin/NVMTLObjects.m
-@@ -1527,6 +1527,8 @@ - (void)dealloc {
+@@ -29,7 +29,17 @@ static int nvmtl_ws_no_wait(void) {
+ // <wtl> cw census extras: draws/host transfers from the Vulkan layer and the encoder-78 set counters
+ void nvmtl_vk_frame_counts(uint64_t out[4]);
+ static void nvmtl_census_extra(char *out, size_t n);
++static int nvmtl_no_census(void) {
++    static int off = -1;
++    if (off < 0) {
++        const char *e = getenv("XEMTL_NO_CENSUS");
++        const char *cp = getenv("XEMTL_CENSUS_FILE");
++        off = ((e && *e && *e != '0') || (cp && strcmp(cp, "/dev/null") == 0)) ? 1 : 0;
++    }
++    return off;
++}
+ static void nvmtl_cw_note(uint64_t commit_us, uint64_t wait_us, int scheduled) {
++    if (__builtin_expect(nvmtl_no_census(), 1)) return;
+     atomic_fetch_add(&nvmtl_cw_count, 1);
+     atomic_fetch_add(&nvmtl_cw_commit_us, commit_us);
+     atomic_fetch_add(&nvmtl_cw_wait_us, wait_us);
+@@ -1527,6 +1537,8 @@ - (void)dealloc {
      if (poSync) { objc_sync_exit(poSync); atomic_fetch_sub_explicit(&g_po_wb_inflight, 1, memory_order_release); }   // <wtl> §37.7 v10-wb-dec
      if (!_parent && _parkable && _subHeap && _i.img) nvmtl_heap_park(_subHeap, &_i, _pkey, _heapOffset, _pkLen);
      if (!_parent && _bparkable && _backBuf && _i.img) nvmtl_bpark_put(_backBuf, &_i, _pkey);
@@ -39,6 +65,29 @@ index 05eed99..3b750a3 100644
      if (!_parent) nvmtl_vk_image_destroy(&_i);
      if (_stTwin.img) nvmtl_vk_image_destroy(&_stTwin);
      if (!_parent && _vramOn) { nvmtl_vk_buffer_destroy(&_vramBuf); _vramOn = NO; }
+@@ -5874,15 +5886,18 @@ - (void)encodeWaitForEvent:(id<MTLEvent>)e value:(uint64_t)v { [self nvmtlRecord
+ - (BOOL)commitAndWaitUntilSubmitted {
+     static int ws = -1;
+     if (ws < 0) ws = (getprogname() && !strcmp(getprogname(), "WindowServer")) ? 1 : 0;
+-    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    const int do_census = ws && !nvmtl_no_census();
++    const uint64_t t0 = do_census ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+     [self commit];
+-    const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    const uint64_t t1 = do_census ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+     const int no_wait = nvmtl_ws_no_wait();
+     const int kernel_waits = ws && !no_wait ? nvmtl_ws_kernel_waits() : 0;
+     // nvmtl_ws_kernel_waits: the swap waits for this composite in NVAccel instead (nvmtl_ws_mark_pending at commit)
+     if (ws && !kernel_waits && !no_wait) [self waitUntilCompleted]; else [self waitUntilScheduled];
+-    const uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+-    if (ws) nvmtl_cw_note((t1 - t0) / 1000ull, (t2 - t1) / 1000ull, no_wait || kernel_waits);
++    if (do_census) {
++        const uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        nvmtl_cw_note((t1 - t0) / 1000ull, (t2 - t1) / 1000ull, no_wait || kernel_waits);
++    }
+     return self.status != MTLCommandBufferStatusError;
+ }
+ - (void)commit {
 diff --git a/plugin/XeMTLDevice.m b/plugin/XeMTLDevice.m
 index b03da09..3218bcf 100644
 --- a/plugin/XeMTLDevice.m
@@ -84,7 +133,7 @@ index b03da09..3218bcf 100644
                  return 0;
              }
 diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
-index 96d5b82..428690e 100644
+index 96d5b82..fe747d6 100644
 --- a/plugin/nvmtl_vk.c
 +++ b/plugin/nvmtl_vk.c
 @@ -1327,16 +1327,16 @@ static int nvmtl_mem_tier_full(void)
@@ -323,7 +372,76 @@ index 96d5b82..428690e 100644
      if (r != VK_SUCCESS) nvlog("residency (res3): vkQueueBindSparse(%s%s, %llu MB) -> %d", unbind_first ? "unbind + " : "",
                                 mem ? "bind" : "nothing", (unsigned long long)(size >> 20), r);
      return r == VK_SUCCESS ? 0 : -1;
-@@ -2078,11 +2219,13 @@ static VkResult nvmtl_vk_alloc_image_mem(const VkMemoryRequirements *mr, VkDevic
+@@ -1516,7 +1657,7 @@ static int nvmtl_vk_buffer_create_sparse(size_t size, nvk_buffer *out)
+         static unsigned n; if (n++ < 4) nvlog("residency (res3): a %zu-byte stable-address buffer was refused (alloc %d) - the old path", size, ar);
+         return -1;
+     }
+-    out->buf = b; out->mem = m; out->size = size; out->alloc = mr.size; out->sparse = 1; out->sysmem = sys;
++    out->buf = b; out->mem = m; out->size = size; out->alloc = mr.size; out->sparse = 1; out->sysmem = sys; out->mtype1 = (int)mai.memoryTypeIndex + 1;
+     g_alloc_bytes += mr.size; g_buf_made++; g_res3_made++;
+     if (!sys) nvmtl_vk_budget_charge(mr.size);
+     else { g_res3_madesys++; g_buf_vram_refused++;
+@@ -1574,7 +1715,7 @@ static int nvmtl_vk_buffer_create_body(size_t size, int host_visible, nvk_buffer
+         VkResult r2 = r1 == VK_SUCCESS ? pvkMapMemory(g_dev, bm, 0, VK_WHOLE_SIZE, 0, &bp) : r1;
+         VkResult r3 = r2 == VK_SUCCESS ? pvkBindBufferMemory(g_dev, out->buf, bm, 0) : r2;
+         if (r3 == VK_SUCCESS) {
+-            out->mem = bm; out->map = bp; out->alloc = mr.size; out->bar1 = 1; g_alloc_bytes += mr.size; g_bar1_bytes += mr.size; g_buf_made++;
++            out->mem = bm; out->map = bp; out->alloc = mr.size; out->bar1 = 1; out->mtype1 = bt + 1; g_alloc_bytes += mr.size; g_bar1_bytes += mr.size; g_buf_made++;
+             { static int said; if (!said++) nvlog("vk: shared buffer of %zu bytes placed in VRAM through BAR1 (type %d)", size, bt); }
+             return 0; }
+         if (bp) pvkUnmapMemory(g_dev, bm);
+@@ -1604,7 +1745,7 @@ static int nvmtl_vk_buffer_create_body(size_t size, int host_visible, nvk_buffer
+             return -1;
+         }
+     } else VKCK(nvmtl_opaque_AllocateMemory(g_dev, &mai, NULL, &out->mem), "vkAllocateMemory(buffer)");
+-    out->alloc = mr.size;
++    out->alloc = mr.size; out->mtype1 = mt + 1;
+     if (!host_visible) nvmtl_vk_budget_charge(mr.size);
+     VKCK(pvkBindBufferMemory(g_dev, out->buf, out->mem, 0), "vkBindBufferMemory");
+     if (host_visible) { VkResult mr_ = pvkMapMemory(g_dev, out->mem, 0, VK_WHOLE_SIZE, 0, &out->map); if (mr_ != VK_SUCCESS) {
+@@ -1681,22 +1822,39 @@ int nvmtl_range_is_readonly(const void *ptr, size_t size)
+ // how many there are, how big, and how many the surface cache saved (nvmtl_vk_surface_host_get).
+ static _Atomic uint64_t g_hi_n, g_hi_bytes, g_hi_big, g_hi_last;
+ static _Atomic uint64_t g_hc_hits, g_hc_misses, g_hc_evicted, g_hc_full, g_hc_sameid, g_hc_inuse;
++static _Atomic uint64_t g_hc_cold_evicted, g_hc_hot_evicted;
+ static _Atomic uint64_t g_si_ok, g_si_fail;   // <wtl> §37.17: surface imports announced to the core, and refused
+ static _Atomic uint32_t g_hc_lastid;
+ static uint64_t nvmtl_xres_stat(int k);   // <wtl> §37.19
+ static void nvmtl_xres_excl_cb(VkCommandBuffer cb);
++static int nvmtl_hi_log_on(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char *hl = getenv("XEMTL_HI_LOG");
++        if (hl && *hl) { on = (*hl != '0') ? 1 : 0; return on; }
++        const char *nc = getenv("XEMTL_NO_CENSUS");
++        const char *cf = getenv("XEMTL_CENSUS_FILE");
++        if ((nc && *nc && *nc != '0') || (cf && strcmp(cf, "/dev/null") == 0)) { on = 0; return on; }
++        const char *vb = getenv("XEMTL_VERBOSE");
++        on = ((vb && *vb && *vb != '0') || access("/private/tmp/xemtl-verbose", F_OK) == 0) ? 1 : 0;
++    }
++    return on;
++}
+ static void nvmtl_hi_note(size_t size)
+ {
+     atomic_fetch_add(&g_hi_n, 1); atomic_fetch_add(&g_hi_bytes, size);
+     if (size >= (1u << 20)) atomic_fetch_add(&g_hi_big, 1);
++    if (!nvmtl_hi_log_on()) return;
+     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), last = atomic_load(&g_hi_last);
+     if (now - last < 5000000000ull || !atomic_compare_exchange_strong(&g_hi_last, (uint64_t *)&last, now)) return;
+-    nvlog("vk: host imports so far: %llu (%llu MB, %llu of them >= 1 MB); surface cache %llu hits, %llu imports, %llu freed, %llu uncached; "
+-          "misses on a cached ID with another size %llu; %llu entries in use; last miss id %u; by surface %llu announced, %llu refused; "
++    nvlog("vk: host imports so far: %llu (%llu MB, %llu of them >= 1 MB); surface cache %llu hits, %llu imports, %llu freed (cold %llu, hot %llu), %llu uncached; "
++          "misses on a cached ID with another size %llu; %llu entries in use; last miss id %u; by surface %llu announced, %llu failed; "
+           "xres %llu marked, %llu declared, %llu left out",
+           (unsigned long long)atomic_load(&g_hi_n), (unsigned long long)(atomic_load(&g_hi_bytes) >> 20),
+           (unsigned long long)atomic_load(&g_hi_big), (unsigned long long)atomic_load(&g_hc_hits),
+           (unsigned long long)atomic_load(&g_hc_misses), (unsigned long long)atomic_load(&g_hc_evicted),
++          (unsigned long long)atomic_load(&g_hc_cold_evicted), (unsigned long long)atomic_load(&g_hc_hot_evicted),
+           (unsigned long long)atomic_load(&g_hc_full), (unsigned long long)atomic_load(&g_hc_sameid), (unsigned long long)atomic_load(&g_hc_inuse),
+           (unsigned)atomic_load(&g_hc_lastid), (unsigned long long)atomic_load(&g_si_ok), (unsigned long long)atomic_load(&g_si_fail), (unsigned long long)nvmtl_xres_stat(0), (unsigned long long)nvmtl_xres_stat(1), (unsigned long long)nvmtl_xres_stat(2));
+ }
+@@ -2078,11 +2236,13 @@ static VkResult nvmtl_vk_alloc_image_mem(const VkMemoryRequirements *mr, VkDevic
  // (they retain it), so its range is free for reuse at once.  First fit, ranges coalesce; a block with nothing live goes
  // unless it is the type's last.  /Library/GPUBundles/.xemtl-no-arena or XEMTL_NO_ARENA=1 at start: one memory per image.
  typedef struct nvmtl_arena_range { uint64_t off, size; struct nvmtl_arena_range *next; } nvmtl_arena_range;
@@ -342,7 +460,7 @@ index 96d5b82..428690e 100644
  static inline uint64_t nvmtl_arena_block(void)      { return nvmtl_mem_tier_full() ? NVMTL_ARENA_BLOCK : NVMTL_ARENA_BLOCK_COMPACT; }
  static inline uint64_t nvmtl_arena_max(void)        { return nvmtl_mem_tier_full() ? NVMTL_ARENA_MAX   : NVMTL_ARENA_MAX_COMPACT; }
  static inline unsigned nvmtl_arena_empty_keep(void) { return nvmtl_mem_tier_full() ? 1u : 0u; }
-@@ -2095,9 +2238,10 @@ static int nvmtl_arena_on(void)
+@@ -2095,9 +2255,10 @@ static int nvmtl_arena_on(void)
      if (on < 0) {
          const char *e = getenv("XEMTL_NO_ARENA");
          on = !(e && e[0] == '1') && access("/Library/GPUBundles/.xemtl-no-arena", F_OK) != 0;
@@ -355,7 +473,7 @@ index 96d5b82..428690e 100644
                nvmtl_arena_empty_keep());
      }
      return on;
-@@ -2149,9 +2293,10 @@ static int nvmtl_arena_alloc(const VkMemoryRequirements *mr, nvmtl_arena **ar, u
+@@ -2149,9 +2310,10 @@ static int nvmtl_arena_alloc(const VkMemoryRequirements *mr, nvmtl_arena **ar, u
      if (mt < 0) return -1;
      const uint64_t align = mr->alignment ? mr->alignment : 1;
      if (align & (align - 1)) return -1;
@@ -367,7 +485,7 @@ index 96d5b82..428690e 100644
          const uint64_t at = nvmtl_arena_take_locked(a, mr->size, align);
          if (at != UINT64_MAX) { g_arena_allocs++; pthread_mutex_unlock(&g_arena_mu); *ar = a; *off = at; return 0; }
      }
-@@ -2160,11 +2305,11 @@ static int nvmtl_arena_alloc(const VkMemoryRequirements *mr, nvmtl_arena **ar, u
+@@ -2160,11 +2322,11 @@ static int nvmtl_arena_alloc(const VkMemoryRequirements *mr, nvmtl_arena **ar, u
      nvmtl_arena *a = calloc(1, sizeof *a);
      nvmtl_arena_range *r = malloc(sizeof *r);
      if (!a || !r) { free(a); free(r); return -1; }
@@ -381,7 +499,7 @@ index 96d5b82..428690e 100644
      pthread_mutex_lock(&g_arena_mu);
      const uint64_t at = nvmtl_arena_take_locked(a, mr->size, align);
      a->next = g_arenas; g_arenas = a; g_arena_blocks_made++;
-@@ -2172,7 +2317,8 @@ static int nvmtl_arena_alloc(const VkMemoryRequirements *mr, nvmtl_arena **ar, u
+@@ -2172,7 +2334,8 @@ static int nvmtl_arena_alloc(const VkMemoryRequirements *mr, nvmtl_arena **ar, u
      const uint64_t made = g_arena_blocks_made, gone = g_arena_blocks_freed;
      pthread_mutex_unlock(&g_arena_mu);
      if (made <= 8 || (made & 63) == 0)
@@ -391,7 +509,7 @@ index 96d5b82..428690e 100644
      if (at == UINT64_MAX) return -1;
      *ar = a; *off = at; return 0;
  }
-@@ -2181,9 +2327,10 @@ static void nvmtl_arena_free(nvmtl_arena *a, uint64_t off, uint64_t size)
+@@ -2181,9 +2344,10 @@ static void nvmtl_arena_free(nvmtl_arena *a, uint64_t off, uint64_t size)
      VkDeviceMemory drop = VK_NULL_HANDLE;
      pthread_mutex_lock(&g_arena_mu);
      nvmtl_arena_give_locked(a, off, size); g_arena_frees++;
@@ -404,7 +522,7 @@ index 96d5b82..428690e 100644
          if (emptySame > nvmtl_arena_empty_keep()) {
              for (nvmtl_arena **pp = &g_arenas; *pp; pp = &(*pp)->next) if (*pp == a) { *pp = a->next; break; }
              drop = a->mem; g_arena_blocks_freed++;
-@@ -2219,11 +2366,11 @@ static void nvmtl_image_mem_free(nvk_image *i)
+@@ -2219,11 +2383,11 @@ static void nvmtl_image_mem_free(nvk_image *i)
  }
  void nvmtl_vk_arena_stats(char *out, size_t n)
  {
@@ -420,7 +538,16 @@ index 96d5b82..428690e 100644
               (unsigned long long)g_arena_frees, (unsigned long long)g_arena_blocks_made, (unsigned long long)g_arena_blocks_freed,
               (unsigned long long)g_arena_misses);
      pthread_mutex_unlock(&g_arena_mu);
-@@ -6994,7 +7141,8 @@ static void nvmtl_vk_zero_dummies(void)
+@@ -2919,7 +3083,7 @@ int nvmtl_vk_surface_vram(uint32_t surfaceID, uint32_t plane, size_t need, nvk_b
+         nvlog("item 7: surface %u: a buffer over the imported VRAM was refused - private", surfaceID);
+         return -1;
+     }
+-    out->buf = b; out->mem = m; out->size = need; out->alloc = 0; out->imported = 1;
++    out->buf = b; out->mem = m; out->size = need; out->alloc = 0; out->imported = 1; out->mtype1 = mt + 1;
+     g_buf_made++;
+     return 0;
+ }
+@@ -6994,7 +7158,8 @@ static void nvmtl_vk_zero_dummies(void)
      VkResult sr = nvmtl_loss_queue_submit(&zeroContext,&si,fence,0);
      if (sr != VK_SUCCESS) { nvlog("vk: dummy zero-fill FAILED — vkQueueSubmit -> %d; an unbound texture still samples uninitialised memory", sr); pvkDestroyFence(g_dev, fence, NULL); return; }
      VkResult wr = nvmtl_loss_wait(&zeroContext,2000000000ull);
@@ -430,7 +557,7 @@ index 96d5b82..428690e 100644
      if (wr != VK_SUCCESS) { nvlog("vk: dummy zero-fill did not complete — vkWaitForFences -> %d; an unbound texture may still sample uninitialised memory", wr); return; }
      nvlog("vk: dummy images ZEROED and transitioned (sampled -> SHADER_READ_ONLY_OPTIMAL%s) — a declared-but-unbound texture now reads opaque black, not uninitialised VRAM",
            g_dummyStex.view ? ", storage -> GENERAL" : "; no storage dummy");
-@@ -7574,8 +7722,8 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
+@@ -7574,8 +7739,8 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
      VkResult result = pvkEndCommandBuffer(c->cb);
      const uint64_t sB = nvmtl_perf_now();
      if (result != VK_SUCCESS) { nvmtl_cmd_retire(c); return -1; }
@@ -441,7 +568,7 @@ index 96d5b82..428690e 100644
      const uint64_t sC = nvmtl_perf_now();
      if (result != VK_SUCCESS) { nvmtl_cmd_retire(c); return -1; }
      nvmtl_prologue *const pre = &f->pre;
-@@ -7721,7 +7869,7 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
+@@ -7721,7 +7886,7 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
          pvkDestroyQueryPool(g_dev, (VkQueryPool)c->pt_pool, NULL); c->pt_pool = NULL; c->pt_n = 0;
          if (c->dt) { pvkDestroyQueryPool(g_dev, (VkQueryPool)((nvmtl_dt *)c->dt)->pool, NULL); free(c->dt); c->dt = NULL; }
      }
@@ -450,7 +577,7 @@ index 96d5b82..428690e 100644
      if (c->nsets > g_peak_sets) { g_peak_sets = c->nsets; nvlog("vk: commit high-water: %u descriptor sets = %u draws in one command buffer (%u pools open)", c->nsets, c->nsets / 2, g_ndescPools); }
      if (c->nfb > g_peak_fbs) g_peak_fbs = c->nfb;
      if (c->skipped) nvlog("vk: commit with %u draws/dispatches SKIPPED (no descriptor set could be allocated)", c->skipped);
-@@ -7770,18 +7918,25 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b)
+@@ -7770,18 +7935,25 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b)
      nvmtl_vk_xres_unmark_mem(b->mem);   // clear explicit residency before parking for internal reuse
      const uint64_t t0 = nvmtl_perf_now();
      const size_t n = b->size;
@@ -478,31 +605,97 @@ index 96d5b82..428690e 100644
      nvmtl_perf_note(NVP_BUFDEL, t0, n);
  }
  
-@@ -8318,13 +8473,16 @@ int nvmtl_vk_surface_host_import(void *base, size_t alloc, nvk_buffer *out)
+@@ -7998,7 +8170,7 @@ int nvmtl_vk_buffer_migrate(nvk_buffer *b, int to_sysmem)
+     g_alloc_bytes -= b->alloc; g_alloc_bytes += mr.size;
+     if (to_sysmem) { g_res3_off++; g_res3_off_b += b->alloc; }
+     else { nvmtl_vk_budget_charge(mr.size); g_res3_on++; g_res3_on_b += mr.size; }
+-    b->mem = nm; b->alloc = mr.size; b->sysmem = to_sysmem ? 1 : 0;
++    b->mem = nm; b->alloc = mr.size; b->sysmem = to_sysmem ? 1 : 0; b->mtype1 = mt + 1;
+     return 0;
+ }
+ 
+@@ -8318,63 +8490,365 @@ int nvmtl_vk_surface_host_import(void *base, size_t alloc, nvk_buffer *out)
  // that surface -- and so its ID -- alive, so the ID cannot name another surface while it is cached.  The GPU reaches
  // the pages through the import; the import's CPU view is the retained ref's mapping, which lives as long as the entry.
  #include <IOSurface/IOSurfaceRef.h>
 -#define NVMTL_HC_SLOTS 512
 -// <wtl> §37.18: Stage Manager + multi-window desktops keep ~290+ live IOSurfaces in WindowServer simultaneously;
 -// 512 slots prevent active-set overflow (previously 128 slots caused 98% uncached thrashing & 300+ imports/sec).
+-#define NVMTL_HC_WS_IDLE_NS 15000000000ull
+-#define NVMTL_HC_WS_IDLE_BYTES (1024ull << 20)
+-#define NVMTL_HC_APP_IDLE_NS 2000000000ull
+-#define NVMTL_HC_APP_IDLE_BYTES (192ull << 20)
+-#define NVMTL_HC_GONE 16
+-static uint64_t nvmtl_hc_idle_ns(void) {
 +#define NVMTL_HC_SLOTS 1024
 +#define NVMTL_HC_BUCKETS 2048
 +#define NVMTL_HC_MASK (NVMTL_HC_BUCKETS - 1)
-+#define NVMTL_HC_IMGS_PER_SURF 2
-+// Stage Manager + multi-window desktops + Chromium/Electron GPU processes keep hundreds of live IOSurfaces;
-+// 1024 O(1) hashed slots + 512 MiB / 6s app idle budget eliminate thrashing and O(N) lock scans.
- #define NVMTL_HC_WS_IDLE_NS 15000000000ull
- #define NVMTL_HC_WS_IDLE_BYTES (1024ull << 20)
--#define NVMTL_HC_APP_IDLE_NS 2000000000ull
--#define NVMTL_HC_APP_IDLE_BYTES (192ull << 20)
-+#define NVMTL_HC_APP_IDLE_NS 6000000000ull
-+#define NVMTL_HC_APP_IDLE_BYTES (512ull << 20)
- #define NVMTL_HC_GONE 16
- static uint64_t nvmtl_hc_idle_ns(void) {
++#define NVMTL_HC_IMGS_PER_SURF 4
++// Scan-resistant 2Q SLRU surface host cache (cold probationary vs hot protected idle lists).
++// On 2880x1920 Retina Tahoe desktops, WindowServer cycles through ~200-350 active IOSurfaces
++// (~1.3-2.5 GiB) across frames while holding only ~45-60 refs in-use at any instant; a 1024 MiB
++// single-LRU idle cap hit the classic LRU thrashing cliff (200+ imports/s & VkImage churn).
++// Cold (hits==0) one-shot/dead surfaces expire fast (5s WS, 3s app) and are always evicted
++// before hot (reused) entries whenever total idle bytes exceed the budget (3072 MiB WS, 512 MiB app),
++// while allowing a brand-new working set to warm up without premature cold thrashing.
++#define NVMTL_HC_WS_HOT_IDLE_NS    20000000000ull
++#define NVMTL_HC_WS_COLD_IDLE_NS    5000000000ull
++#define NVMTL_HC_WS_IDLE_BYTES     (3072ull << 20)
++#define NVMTL_HC_APP_HOT_IDLE_NS    6000000000ull
++#define NVMTL_HC_APP_COLD_IDLE_NS   3000000000ull
++#define NVMTL_HC_APP_IDLE_BYTES     (512ull << 20)
++#define NVMTL_HC_GONE 24
++static int nvmtl_hc_is_ws(void) {
      static int is_ws = -1;
-@@ -8336,46 +8494,250 @@ static uint64_t nvmtl_hc_idle_bytes(void) {
-     if (is_ws < 0) { const char *me = getprogname(); is_ws = (me && strcmp(me, "WindowServer") == 0); }
-     return is_ws ? NVMTL_HC_WS_IDLE_BYTES : NVMTL_HC_APP_IDLE_BYTES;
+-    if (is_ws < 0) { const char *me = getprogname(); is_ws = (me && strcmp(me, "WindowServer") == 0); }
+-    return is_ws ? NVMTL_HC_WS_IDLE_NS : NVMTL_HC_APP_IDLE_NS;
++    if (is_ws < 0) { const char *me = getprogname(); is_ws = (me && strcmp(me, "WindowServer") == 0) ? 1 : 0; }
++    return is_ws;
++}
++static uint64_t nvmtl_hc_env_u64(const char *name, uint64_t def_val, uint64_t scale) {
++    const char *e = getenv(name);
++    if (e && *e) {
++        long long v = atoll(e);
++        if (v > 0) return (uint64_t)v * scale;
++    }
++    return def_val;
++}
++static uint64_t nvmtl_hc_hot_idle_ns(void) {
++    static uint64_t val;
++    if (!val) val = nvmtl_hc_env_u64("XEMTL_HC_HOT_IDLE_MS",
++                                     nvmtl_hc_is_ws() ? NVMTL_HC_WS_HOT_IDLE_NS : NVMTL_HC_APP_HOT_IDLE_NS,
++                                     1000000ull);
++    return val;
++}
++static uint64_t nvmtl_hc_cold_idle_ns(void) {
++    static uint64_t val;
++    if (!val) val = nvmtl_hc_env_u64("XEMTL_HC_COLD_IDLE_MS",
++                                     nvmtl_hc_is_ws() ? NVMTL_HC_WS_COLD_IDLE_NS : NVMTL_HC_APP_COLD_IDLE_NS,
++                                     1000000ull);
++    return val;
+ }
+ static uint64_t nvmtl_hc_idle_bytes(void) {
+-    static int is_ws = -1;
+-    if (is_ws < 0) { const char *me = getprogname(); is_ws = (me && strcmp(me, "WindowServer") == 0); }
+-    return is_ws ? NVMTL_HC_WS_IDLE_BYTES : NVMTL_HC_APP_IDLE_BYTES;
++    static uint64_t val;
++    if (!val) val = nvmtl_hc_env_u64("XEMTL_HC_IDLE_MB",
++                                     nvmtl_hc_is_ws() ? NVMTL_HC_WS_IDLE_BYTES : NVMTL_HC_APP_IDLE_BYTES,
++                                     1ull << 20);
++    return val;
++}
++static uint64_t nvmtl_hc_cold_bytes(void) {
++    static int64_t val = -1;
++    if (val < 0) {
++        const char *e = getenv("XEMTL_HC_COLD_MB");
++        if (e && *e) {
++            long long v = atoll(e);
++            val = (v > 0) ? (int64_t)((uint64_t)v << 20) : 0;
++        } else {
++            val = 0; // 0 = no artificial sub-cap below total idle budget; cold still evicted first + fast TTL
++        }
++    }
++    return (uint64_t)val;
  }
 -typedef struct { IOSurfaceRef surf; uint32_t id; void *base; size_t alloc; nvk_buffer b; int refs; uint64_t idle; } nvmtl_hc_ent;
 +typedef struct {
@@ -517,10 +710,11 @@ index 96d5b82..428690e 100644
 +    size_t alloc;
 +    nvk_buffer b;
 +    int refs;
++    uint32_t hits;
 +    uint64_t idle;
 +    int16_t next_id, next_mem;
 +    int16_t idle_prev, idle_next;
-+    uint8_t in_idle;
++    uint8_t in_idle;   // 0 = active/free, 1 = cold idle LRU (hits == 0), 2 = hot idle LRU (hits > 0)
 +    nvmtl_hc_img_slot imgs[NVMTL_HC_IMGS_PER_SURF];
 +} nvmtl_hc_ent;
  static nvmtl_hc_ent g_hc[NVMTL_HC_SLOTS];
@@ -528,8 +722,9 @@ index 96d5b82..428690e 100644
 +static int16_t g_hc_mem_head[NVMTL_HC_BUCKETS];
 +static int16_t g_hc_free_stk[NVMTL_HC_SLOTS];
 +static unsigned g_hc_free_n;
-+static int16_t g_hc_idle_head = -1, g_hc_idle_tail = -1;
-+static uint64_t g_hc_idle_bytes_cur;
++static int16_t g_hc_cold_head = -1, g_hc_cold_tail = -1;
++static int16_t g_hc_hot_head = -1, g_hc_hot_tail = -1;
++static uint64_t g_hc_cold_bytes_cur, g_hc_hot_bytes_cur;
 +static unsigned g_hc_inuse_cur;
 +static int g_hc_inited;
  static pthread_mutex_t g_hc_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -542,8 +737,9 @@ index 96d5b82..428690e 100644
 +    for (unsigned i = 0; i < NVMTL_HC_BUCKETS; i++) { g_hc_id_head[i] = -1; g_hc_mem_head[i] = -1; }
 +    for (unsigned i = 0; i < NVMTL_HC_SLOTS; i++) g_hc_free_stk[i] = (int16_t)(NVMTL_HC_SLOTS - 1 - i);
 +    g_hc_free_n = NVMTL_HC_SLOTS;
-+    g_hc_idle_head = g_hc_idle_tail = -1;
-+    g_hc_idle_bytes_cur = 0;
++    g_hc_cold_head = g_hc_cold_tail = -1;
++    g_hc_hot_head = g_hc_hot_tail = -1;
++    g_hc_cold_bytes_cur = g_hc_hot_bytes_cur = 0;
 +    g_hc_inuse_cur = 0;
 +    g_hc_inited = 1;
 +}
@@ -551,26 +747,34 @@ index 96d5b82..428690e 100644
 +{
 +    nvmtl_hc_ent *e = &g_hc[idx];
 +    if (e->in_idle) return;
-+    e->idle_prev = g_hc_idle_tail;
++    const uint8_t q = (e->hits > 0) ? 2u : 1u;
++    int16_t *head = (q == 2u) ? &g_hc_hot_head : &g_hc_cold_head;
++    int16_t *tail = (q == 2u) ? &g_hc_hot_tail : &g_hc_cold_tail;
++    uint64_t *bytes = (q == 2u) ? &g_hc_hot_bytes_cur : &g_hc_cold_bytes_cur;
++    e->idle_prev = *tail;
 +    e->idle_next = -1;
-+    if (g_hc_idle_tail >= 0) g_hc[g_hc_idle_tail].idle_next = idx;
-+    else g_hc_idle_head = idx;
-+    g_hc_idle_tail = idx;
-+    e->in_idle = 1;
-+    g_hc_idle_bytes_cur += e->alloc;
++    if (*tail >= 0) g_hc[*tail].idle_next = idx;
++    else *head = idx;
++    *tail = idx;
++    e->in_idle = q;
++    *bytes += e->alloc;
 +}
 +static void nvmtl_hc_idle_unlink_locked(int16_t idx)
 +{
 +    nvmtl_hc_ent *e = &g_hc[idx];
 +    if (!e->in_idle) return;
++    const uint8_t q = e->in_idle;
++    int16_t *head = (q == 2u) ? &g_hc_hot_head : &g_hc_cold_head;
++    int16_t *tail = (q == 2u) ? &g_hc_hot_tail : &g_hc_cold_tail;
++    uint64_t *bytes = (q == 2u) ? &g_hc_hot_bytes_cur : &g_hc_cold_bytes_cur;
 +    if (e->idle_prev >= 0) g_hc[e->idle_prev].idle_next = e->idle_next;
-+    else g_hc_idle_head = e->idle_next;
++    else *head = e->idle_next;
 +    if (e->idle_next >= 0) g_hc[e->idle_next].idle_prev = e->idle_prev;
-+    else g_hc_idle_tail = e->idle_prev;
++    else *tail = e->idle_prev;
 +    e->idle_prev = e->idle_next = -1;
 +    e->in_idle = 0;
-+    if (g_hc_idle_bytes_cur >= e->alloc) g_hc_idle_bytes_cur -= e->alloc;
-+    else g_hc_idle_bytes_cur = 0;
++    if (*bytes >= e->alloc) *bytes -= e->alloc;
++    else *bytes = 0;
 +}
 +static void nvmtl_hc_hash_insert_locked(int16_t idx)
 +{
@@ -597,9 +801,11 @@ index 96d5b82..428690e 100644
 +}
 +static void nvmtl_hc_evict_slot_locked(int16_t idx, nvmtl_hc_ent *out)
 +{
++    const uint8_t was_q = g_hc[idx].in_idle;
 +    nvmtl_hc_idle_unlink_locked(idx);
 +    nvmtl_hc_hash_remove_locked(idx);
 +    *out = g_hc[idx];
++    out->in_idle = was_q;
 +    memset(&g_hc[idx], 0, sizeof g_hc[idx]);
 +    g_hc[idx].next_id = g_hc[idx].next_mem = g_hc[idx].idle_prev = g_hc[idx].idle_next = -1;
 +    g_hc_free_stk[g_hc_free_n++] = idx;
@@ -611,9 +817,12 @@ index 96d5b82..428690e 100644
          const char *e = getenv("XEMTL_NO_SURFACE_CACHE");
          on = !(e && e[0] == '1');
 -        nvlog("vk: surface host imports %s (XEMTL_NO_SURFACE_CACHE=%s)", on ? "shared per IOSurface" : "made per texture", e ? e : "unset");
-+        nvlog("vk: surface host imports %s (slots=%u, app_idle=%llu MiB/%llus, XEMTL_NO_SURFACE_CACHE=%s)",
-+              on ? "shared per IOSurface (O(1) hash)" : "made per texture", NVMTL_HC_SLOTS,
-+              (unsigned long long)(NVMTL_HC_APP_IDLE_BYTES >> 20), (unsigned long long)(NVMTL_HC_APP_IDLE_NS / 1000000000ull),
++        nvlog("vk: surface host imports %s (slots=%u, idle=%llu MiB [cold %llu MiB/%llus, hot %llus], XEMTL_NO_SURFACE_CACHE=%s)",
++              on ? "shared per IOSurface (O(1) 2Q SLRU)" : "made per texture", NVMTL_HC_SLOTS,
++              (unsigned long long)(nvmtl_hc_idle_bytes() >> 20),
++              (unsigned long long)(nvmtl_hc_cold_bytes() >> 20),
++              (unsigned long long)(nvmtl_hc_cold_idle_ns() / 1000000000ull),
++              (unsigned long long)(nvmtl_hc_hot_idle_ns() / 1000000000ull),
 +              e ? e : "unset");
 +    }
 +    return on;
@@ -631,10 +840,14 @@ index 96d5b82..428690e 100644
  }
 -// Under g_hc_lock: takes idle imports past their NVMTL_HC_IDLE_NS, then the oldest idle ones while idle imports exceed the budget,
 -// out of the table into gone[] (at most NVMTL_HC_GONE; the rest go next time).  The caller frees them unlocked.
-+// Under g_hc_lock: O(evicted) sweep from idle LRU head (oldest idle first).
++// Under g_hc_lock: O(evicted) 2Q sweep. Cold (never-reused) entries expire fast and are evicted
++// before hot (reused) entries so transient/one-shot bursts never thrash the active working set.
  static unsigned nvmtl_hc_sweep(uint64_t now, nvmtl_hc_ent *gone)
  {
-     const uint64_t max_ns = nvmtl_hc_idle_ns();
+-    const uint64_t max_ns = nvmtl_hc_idle_ns();
++    const uint64_t cold_ns = nvmtl_hc_cold_idle_ns();
++    const uint64_t hot_ns = nvmtl_hc_hot_idle_ns();
++    const uint64_t cold_max = nvmtl_hc_cold_bytes();
      const uint64_t max_bytes = nvmtl_hc_idle_bytes();
 -    unsigned n = 0; uint64_t idle_bytes = 0;
 -    for (unsigned i = 0; i < NVMTL_HC_SLOTS && n < NVMTL_HC_GONE; i++) {
@@ -650,24 +863,41 @@ index 96d5b82..428690e 100644
 -        if (!old) break;
 -        idle_bytes -= old->alloc; gone[n++] = *old; memset(old, 0, sizeof *old);
 +    unsigned n = 0;
-+    while (n < NVMTL_HC_GONE && g_hc_idle_head >= 0) {
-+        const int16_t idx = g_hc_idle_head;
++    while (n < NVMTL_HC_GONE && g_hc_cold_head >= 0) {
++        const int16_t idx = g_hc_cold_head;
 +        const nvmtl_hc_ent *e = &g_hc[idx];
-+        if (now >= e->idle && now - e->idle > max_ns) {
++        if (now >= e->idle && now - e->idle > cold_ns) {
 +            nvmtl_hc_evict_slot_locked(idx, &gone[n++]);
 +        } else {
 +            break;
 +        }
 +    }
-+    while (n < NVMTL_HC_GONE && g_hc_idle_bytes_cur > max_bytes && g_hc_idle_head >= 0) {
-+        nvmtl_hc_evict_slot_locked(g_hc_idle_head, &gone[n++]);
++    while (n < NVMTL_HC_GONE && g_hc_hot_head >= 0) {
++        const int16_t idx = g_hc_hot_head;
++        const nvmtl_hc_ent *e = &g_hc[idx];
++        if (now >= e->idle && now - e->idle > hot_ns) {
++            nvmtl_hc_evict_slot_locked(idx, &gone[n++]);
++        } else {
++            break;
++        }
++    }
++    while (n < NVMTL_HC_GONE && cold_max && g_hc_cold_bytes_cur > cold_max && g_hc_cold_head >= 0) {
++        nvmtl_hc_evict_slot_locked(g_hc_cold_head, &gone[n++]);
++    }
++    while (n < NVMTL_HC_GONE && (g_hc_cold_bytes_cur + g_hc_hot_bytes_cur) > max_bytes) {
++        if (g_hc_cold_head >= 0) nvmtl_hc_evict_slot_locked(g_hc_cold_head, &gone[n++]);
++        else if (g_hc_hot_head >= 0) nvmtl_hc_evict_slot_locked(g_hc_hot_head, &gone[n++]);
++        else break;
      }
      return n;
  }
  static void nvmtl_hc_free(nvmtl_hc_ent *gone, unsigned n)
  {
 -    for (unsigned i = 0; i < n; i++) { nvmtl_vk_buffer_destroy(&gone[i].b); CFRelease(gone[i].surf); }
++    uint64_t cold_ev = 0, hot_ev = 0;
 +    for (unsigned i = 0; i < n; i++) {
++        if (gone[i].in_idle == 2u) hot_ev++;
++        else cold_ev++;
 +        for (unsigned k = 0; k < NVMTL_HC_IMGS_PER_SURF; k++) {
 +            if (gone[i].imgs[k].valid && gone[i].imgs[k].img.img) {
 +                nvmtl_vk_image_destroy(&gone[i].imgs[k].img);
@@ -678,7 +908,9 @@ index 96d5b82..428690e 100644
 +        CFRelease(gone[i].surf);
 +    }
      if (n) atomic_fetch_add(&g_hc_evicted, n);
- }
++    if (cold_ev) atomic_fetch_add_explicit(&g_hc_cold_evicted, cold_ev, memory_order_relaxed);
++    if (hot_ev) atomic_fetch_add_explicit(&g_hc_hot_evicted, hot_ev, memory_order_relaxed);
++}
 +void nvmtl_vk_hc_stats(uint64_t out[6])
 +{
 +    if (!out) return;
@@ -688,6 +920,19 @@ index 96d5b82..428690e 100644
 +    out[3] = atomic_load(&g_hc_img_hits);
 +    out[4] = atomic_load(&g_hc_img_parked);
 +    out[5] = atomic_load(&g_hc_img_evicted);
++}
++void nvmtl_vk_hc_stats_ex(uint64_t out[12])
++{
++    if (!out) return;
++    nvmtl_vk_hc_stats(out);
++    out[6] = atomic_load(&g_hc_cold_evicted);
++    out[7] = atomic_load(&g_hc_hot_evicted);
++    pthread_mutex_lock(&g_hc_lock);
++    out[8] = g_hc_cold_bytes_cur;
++    out[9] = g_hc_hot_bytes_cur;
++    out[10] = g_hc_inuse_cur;
++    pthread_mutex_unlock(&g_hc_lock);
++    out[11] = atomic_load(&g_hi_n);
 +}
 +int nvmtl_vk_surface_img_take(const nvk_buffer *hb, const nvmtl_hc_img_key *key, nvk_image *out)
 +{
@@ -745,7 +990,7 @@ index 96d5b82..428690e 100644
 +        if (dst == NVMTL_HC_IMGS_PER_SURF) {
 +            ev = e->imgs[0].img;
 +            has_ev = 1;
-+            if (NVMTL_HC_IMGS_PER_SURF > 1) e->imgs[0] = e->imgs[1];
++            for (unsigned k = 0; k + 1 < NVMTL_HC_IMGS_PER_SURF; k++) e->imgs[k] = e->imgs[k + 1];
 +            dst = NVMTL_HC_IMGS_PER_SURF - 1;
 +        }
 +        e->imgs[dst].valid = 1;
@@ -765,11 +1010,10 @@ index 96d5b82..428690e 100644
 +        atomic_fetch_add_explicit(&g_hc_img_evicted, 1, memory_order_relaxed);
 +    }
 +    return parked;
-+}
+ }
  // The IOSurface's pages as device memory, shared with every other texture on the same surface.  0 on success;
  // give it back with nvmtl_vk_surface_host_put().
- // <wtl> §37.17 (native-display docs/37-RENDER-COMPRESSION.md): import a surface by its kernel memory, as Apple's
-@@ -8469,26 +8831,23 @@ int nvmtl_vk_surface_host_get(IOSurfaceRef surf, nvk_buffer *out)
+@@ -8469,26 +8943,24 @@ int nvmtl_vk_surface_host_get(IOSurfaceRef surf, nvk_buffer *out)
      if (!nvmtl_hc_on()) { (void)nvmtl_vk_surface_expect(id, base, up); return nvmtl_vk_surface_host_import(base, alloc, out); }
      const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
      nvmtl_hc_ent gone[NVMTL_HC_GONE]; unsigned ng;
@@ -797,6 +1041,7 @@ index 96d5b82..428690e 100644
 +        if (e->surf && e->id == id) {
 +            if (e->alloc == alloc) {
 +                if (e->refs == 0) { nvmtl_hc_idle_unlink_locked(idx); g_hc_inuse_cur++; }
++                if (e->hits < UINT32_MAX) e->hits++;
 +                e->refs++; *out = e->b;
 +                pthread_mutex_unlock(&g_hc_lock);
 +                atomic_fetch_add(&g_hc_hits, 1);
@@ -810,7 +1055,7 @@ index 96d5b82..428690e 100644
      ng = nvmtl_hc_sweep(now, gone);
      pthread_mutex_unlock(&g_hc_lock);
      nvmtl_hc_free(gone, ng);
-@@ -8499,23 +8858,36 @@ int nvmtl_vk_surface_host_get(IOSurfaceRef surf, nvk_buffer *out)
+@@ -8499,23 +8971,37 @@ int nvmtl_vk_surface_host_get(IOSurfaceRef surf, nvk_buffer *out)
      nvk_buffer dup; memset(&dup, 0, sizeof dup);
      nvmtl_hc_ent evict; memset(&evict, 0, sizeof evict);
      pthread_mutex_lock(&g_hc_lock);
@@ -837,6 +1082,7 @@ index 96d5b82..428690e 100644
 +        nvmtl_hc_ent *e = &g_hc[idx];
 +        if (e->surf && e->id == id && e->alloc == alloc) {
 +            if (e->refs == 0) { nvmtl_hc_idle_unlink_locked(idx); g_hc_inuse_cur++; }
++            if (e->hits < UINT32_MAX) e->hits++;
 +            e->refs++; *out = e->b; dup = b; raced = idx; break;
 +        }
 +    }
@@ -844,8 +1090,8 @@ index 96d5b82..428690e 100644
 +        int16_t sidx = -1;
 +        if (g_hc_free_n > 0) {
 +            sidx = g_hc_free_stk[--g_hc_free_n];
-+        } else if (g_hc_idle_head >= 0) {
-+            sidx = g_hc_idle_head;
++        } else if (g_hc_cold_head >= 0 || g_hc_hot_head >= 0) {
++            sidx = (g_hc_cold_head >= 0) ? g_hc_cold_head : g_hc_hot_head;
 +            nvmtl_hc_evict_slot_locked(sidx, &evict);
 +            sidx = g_hc_free_stk[--g_hc_free_n];
 +        }
@@ -853,7 +1099,7 @@ index 96d5b82..428690e 100644
 +            nvmtl_hc_ent *slot = &g_hc[sidx];
 +            memset(slot, 0, sizeof *slot);
 +            slot->surf = (IOSurfaceRef)CFRetain(surf); slot->id = id; slot->base = base; slot->alloc = alloc; slot->b = b;
-+            slot->refs = 1; slot->idle = 0; slot->in_idle = 0;
++            slot->refs = 1; slot->hits = 0; slot->idle = 0; slot->in_idle = 0;
 +            slot->next_id = slot->next_mem = slot->idle_prev = slot->idle_next = -1;
 +            nvmtl_hc_hash_insert_locked(sidx);
 +            g_hc_inuse_cur++;
@@ -864,7 +1110,7 @@ index 96d5b82..428690e 100644
      }
      pthread_mutex_unlock(&g_hc_lock);
      if (evict.surf) nvmtl_hc_free(&evict, 1);
-@@ -8528,11 +8900,17 @@ int nvmtl_vk_surface_host_put(nvk_buffer *b)
+@@ -8528,11 +9014,17 @@ int nvmtl_vk_surface_host_put(nvk_buffer *b)
      if (!b || !b->mem) return 0;
      const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
      nvmtl_hc_ent gone[NVMTL_HC_GONE]; unsigned ng; int mine = 0;
@@ -885,7 +1131,25 @@ index 96d5b82..428690e 100644
              mine = 1; break;
          }
      }
-@@ -9929,7 +10307,9 @@ typedef struct pool_block {
+@@ -9749,7 +10241,7 @@ int nvmtl_vk_buffer_create_placed(size_t size, nvk_heap *heap, size_t offset, nv
+     if (pvkBindBufferMemory(g_dev, out->buf, (VkDeviceMemory)heap->mem, offset) != VK_SUCCESS) {
+         pvkDestroyBuffer(g_dev, (VkBuffer)out->buf, NULL); memset(out, 0, sizeof *out); return -1;
+     }
+-    out->mem = heap->mem; out->placed = 1; out->alloc = 0;
++    out->mem = heap->mem; out->placed = 1; out->alloc = 0; out->mtype1 = (int)heap->memtype + 1;
+     out->moff = offset;
+     out->map = heap->map ? (char *)heap->map + offset : NULL;
+     g_buf_made++;
+@@ -9900,7 +10392,7 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
+     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, (VkImage)out->img, &mr);
+     uint32_t all = g_memp.memoryTypeCount >= 32 ? 0xffffffffu : ((1u << g_memp.memoryTypeCount) - 1u);
+     size_t at = b->moff + offset;
+-    const uint32_t need = b->mtype1 ? 1u << (b->mtype1 - 1) : all;   // an imported buffer knows its one type
++    const uint32_t need = b->mtype1 ? 1u << (b->mtype1 - 1) : all;
+     const char *why = (mr.memoryTypeBits & need) != need ? "memory types" : (mr.alignment && at % mr.alignment) ? "alignment" : NULL;
+     if (why) {
+         nvlog("buffer texture: refused on %s - image types 0x%x of 0x%x, bind at %zu (buffer %zu + %zu) vs alignment %llu",
+@@ -9929,7 +10421,9 @@ typedef struct pool_block {
      pool_range *fr; uint32_t nfr, cfr;
  } pool_block;
  static pool_block *g_pool;
@@ -896,7 +1160,7 @@ index 96d5b82..428690e 100644
  static pool_block *g_vpool;
  static uint64_t g_vpool_blocks;
  static pthread_mutex_t g_pool_lock = PTHREAD_MUTEX_INITIALIZER;
-@@ -10023,7 +10403,7 @@ static int pool_buffer_create_in(int vram, size_t size, nvk_buffer *out)
+@@ -10023,7 +10517,7 @@ static int pool_buffer_create_in(int vram, size_t size, nvk_buffer *out)
      for (; blk; blk = blk->next) if (pool_block_take(blk, len, &off)) { got = 1; break; }
      if (!got) {
          pool_block *nb = calloc(1, sizeof *nb);
@@ -906,10 +1170,10 @@ index 96d5b82..428690e 100644
          nvlog("buffer pool: block #%llu mapped (%zu MiB, %s; %llu VRAM blocks, memory type %u); %llu pooled buffers live in %llu bytes of ranges",
                (unsigned long long)g_pool_blocks, nb->heap.size >> 20, pool_place_why(vram), (unsigned long long)g_vpool_blocks,
 diff --git a/plugin/nvmtl_vk.h b/plugin/nvmtl_vk.h
-index 44207da..411a9a2 100644
+index 44207da..adb21db 100644
 --- a/plugin/nvmtl_vk.h
 +++ b/plugin/nvmtl_vk.h
-@@ -245,8 +245,19 @@ int  nvmtl_vk_surface_host_on(void);
+@@ -245,8 +245,20 @@ int  nvmtl_vk_surface_host_on(void);
  int  nvmtl_vk_surface_host_import(void *base, size_t alloc, nvk_buffer *out);
  /* <wtl> §32.10: the import shared per IOSurface (IOSurfaceRef); put returns 1 when the buffer was the cache's */
  struct __IOSurface;
@@ -925,6 +1189,7 @@ index 44207da..411a9a2 100644
 +int  nvmtl_vk_surface_img_put(const nvk_buffer *hb, const nvmtl_hc_img_key *key, nvk_image *img);
 +void nvmtl_vk_fence_pool_stats(uint64_t out[3]);
 +void nvmtl_vk_hc_stats(uint64_t out[6]);
++void nvmtl_vk_hc_stats_ex(uint64_t out[12]);
 +void nvmtl_vk_bpark_stats(uint64_t out[6]);
  void nvmtl_vk_diag_surface(nvk_image *image,uint32_t surfaceID);
  int  nvmtl_vk_image_xfer_host(nvk_queue *q, nvk_image *img, nvk_buffer *hb, size_t off, size_t row_bytes, int to_image);

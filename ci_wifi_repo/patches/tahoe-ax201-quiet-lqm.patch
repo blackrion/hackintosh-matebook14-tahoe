@@ -1,0 +1,197 @@
+Subject: [PATCH] AirportItlwm AX201: quiet WCL LQM/RSSI spam and stub WCL_LOW_LATENCY_INFO_STATS
+
+Reduces IO80211Family kernel log noise on macOS 26 Tahoe without risking WCL beacon-loss disconnects:
+1. Throttle AirportWCL::LqmUpdate (msg 39 / APPLE80211_M_RSSI_CHANGED) from every 8 beacons (0.82s, 73/min)
+   to every 48 beacons (~4.9s, 12/min, matching WCL's 5000ms monitor cadence; boot-arg itlwm_lqm_period=N
+   overrides), skip posting when rssi == 0 && noise == 0, and populate real RSSI/noise/SNR in LqmBeaconUpdate.
+2. Implement getWCL_LOW_LATENCY_INFO_STATS() returning a zeroed 0x7c-byte struct (verified from macOS 26.7.3
+   AppleBCMWLANCore::getWCL_LOW_LATENCY_INFO_STATS) with kIOReturnSuccess instead of kIOReturnUnsupported
+   (0xe00002c7), eliminating 12/min IOC DEBUG FAIL kernel logs.
+---
+diff --git a/tahoe-port/Sources/Network/AirportItlwm/AirportItlwmSkywalkInterface.hpp b/tahoe-port/Sources/Network/AirportItlwm/AirportItlwmSkywalkInterface.hpp
+index 2052adfa..5b243f17 100644
+--- a/tahoe-port/Sources/Network/AirportItlwm/AirportItlwmSkywalkInterface.hpp
++++ b/tahoe-port/Sources/Network/AirportItlwm/AirportItlwmSkywalkInterface.hpp
+@@ -269,7 +269,11 @@ public:
+ #else
+     virtual IOReturn getWCL_EXTENDED_BSS_INFO(apple80211_extended_bss_info *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+ #endif
++#ifdef AIRPORT_WCL
++    virtual IOReturn getWCL_LOW_LATENCY_INFO_STATS(apple80211_wcl_low_latency_stats *) override;
++#else
+     virtual IOReturn getWCL_LOW_LATENCY_INFO_STATS(apple80211_wcl_low_latency_stats *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#endif
+     virtual IOReturn getWCL_BGSCAN_CACHE_RESULT(apple80211_bgscan_cached_network_data_list *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+     virtual IOReturn getWIFI_NOISE_PER_ANT(apple80211_noise_per_ant_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+     virtual IOReturn getBLOCKED_BANDS(apple80211_blocked_bands *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+diff --git a/tahoe-port/Sources/Network/AirportItlwm/WCL/WCL.cpp b/tahoe-port/Sources/Network/AirportItlwm/WCL/WCL.cpp
+index 2c83d557..40fc5fb3 100644
+--- a/tahoe-port/Sources/Network/AirportItlwm/WCL/WCL.cpp
++++ b/tahoe-port/Sources/Network/AirportItlwm/WCL/WCL.cpp
+@@ -35,6 +35,19 @@ static uint32_t wclAssociatedBeaconPeriod()
+     return period;
+ }
+ 
++static uint32_t wclLqmBeaconPeriod()
++{
++    static uint32_t period = 0;
++    if (period != 0)
++        return period;
++    uint32_t custom = AirportWCL::kLqmBeaconUpdatePeriod;
++    if (PE_parse_boot_argn("itlwm_lqm_period", &custom, sizeof(custom)))
++        period = (custom == 0) ? 1 : custom;
++    else
++        period = AirportWCL::kLqmBeaconUpdatePeriod;
++    return period;
++}
++
+ extern IOCommandGate *_fCommandGate;
+ 
+ struct AirportItlwmSkywalkInterface::CountryUpdate {
+@@ -793,26 +806,32 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
+                 ++wclAssociatedBeacons;
+                 ++wclLqmBeacons;
+                 // WCL has no legacy LQMData instance at createLQMData().
+-                // Send the snapshot consumed by WCL instead of legacy 227/229.
+-                if (portAuthorized && (wclLqmBeacons % 8 == 0)) {
+-#if __IO80211_TARGET == __MAC_15_2
++                // Send the snapshot consumed by WCL at a ~5s cadence (default 48 beacons, override via itlwm_lqm_period)
++                // and skip zeroed RSSI/noise snapshots so IO80211PeerManager stops spamming RSSI 0 noise 0 snr 0.
++                const uint32_t lqmPeriod = wclLqmBeaconPeriod();
++                if (portAuthorized && lqmPeriod > 0 && (wclLqmBeacons % lqmPeriod == 0)) {
+                     apple80211_rssi_data rssi = {};
+-                    if (getRSSI(&rssi) == kIOReturnSuccess) {
++                    apple80211_noise_data noise = {};
++                    const int32_t rssiVal = (getRSSI(&rssi) == kIOReturnSuccess) ? rssi.aggregate_rssi : 0;
++                    const int32_t noiseVal = (getNOISE(&noise) == kIOReturnSuccess) ? noise.aggregate_noise : 0;
++                    if (AirportWCL::shouldSendLqmUpdate(
++                            portAuthorized, wclLqmBeacons, rssiVal, noiseVal, lqmPeriod)) {
++#if __IO80211_TARGET == __MAC_15_2
+                         AirportWCL::SequoiaLqmUpdate update = {};
+                         update.rssiValid = 1;
+-                        update.rssi = rssi.aggregate_rssi;
++                        update.rssi = rssiVal;
+                         instance->postMessage(this, AirportWCL::LqmUpdate,
+                             &update, sizeof(update), true);
+-                    }
+ #else
+-                    AirportWCL::LqmBeaconUpdate update;
+-                    if (AirportWCL::makeBeaconUpdate(
+-                            wclLqmBeacons - wclLqmReportedBeacons, update)) {
+-                        instance->postMessage(this, AirportWCL::LqmUpdate,
+-                            &update, sizeof(update), true);
+-                        wclLqmReportedBeacons = wclLqmBeacons;
+-                    }
++                        AirportWCL::LqmBeaconUpdate update;
++                        if (AirportWCL::makeBeaconUpdate(
++                                wclLqmBeacons - wclLqmReportedBeacons, update, rssiVal, noiseVal)) {
++                            instance->postMessage(this, AirportWCL::LqmUpdate,
++                                &update, sizeof(update), true);
++                            wclLqmReportedBeacons = wclLqmBeacons;
++                        }
+ #endif
++                    }
+                     updateWCLLinkQuality();
+                 }
+             }
+@@ -991,6 +1010,16 @@ IOReturn AirportItlwmSkywalkInterface::getWCL_LOW_LATENCY_INFO(apple80211_low_la
+     return kIOReturnSuccess;
+ }
+ 
++IOReturn AirportItlwmSkywalkInterface::getWCL_LOW_LATENCY_INFO_STATS(apple80211_wcl_low_latency_stats *data)
++{
++    if (!data)
++        return kIOReturnBadArgument;
++    // No low-latency queue stats on Intel AX201; return zeroed 0x7c-byte struct (matches AppleBCMWLANCore)
++    // to silence periodic APPLE80211_IOC_WCL_LOW_LATENCY_INFO_STATS FAIL 0xe00002c7 kernel log spam.
++    bzero(data, AirportWCL::kLowLatencyStatsSize);
++    return kIOReturnSuccess;
++}
++
+ IOReturn AirportItlwmSkywalkInterface::getWCL_CHANNELS_INFO(apple80211ChannelInfo *data)
+ {
+     if (!data)
+diff --git a/tahoe-port/Sources/Network/AirportItlwm/WCL/WCL.hpp b/tahoe-port/Sources/Network/AirportItlwm/WCL/WCL.hpp
+index 40e156e9..efd38a56 100644
+--- a/tahoe-port/Sources/Network/AirportItlwm/WCL/WCL.hpp
++++ b/tahoe-port/Sources/Network/AirportItlwm/WCL/WCL.hpp
+@@ -78,9 +78,20 @@ static_assert(sizeof(SequoiaLqmUpdate) == 0x150, "Sequoia LQM size");
+ static_assert(offsetof(SequoiaLqmUpdate, rssi) == 4, "Sequoia LQM RSSI offset");
+ 
+ // WCLNetManager::handleLqmUpdate consumes this 0x1dc snapshot.
+-// Only beacon reception is valid; unavailable radio measurements stay invalid.
++// Populate valid RSSI/noise/SNR when available so IO80211PeerManager never logs all-zero RSSI.
+ struct LqmBeaconUpdate {
+-    uint8_t prefix[0x28];
++    uint8_t rssiValid;
++    uint8_t reserved0[3];
++    int32_t rssi;
++    uint8_t reserved1;
++    int8_t core0Rssi;
++    int8_t core1Rssi;
++    uint8_t noiseValid;
++    int16_t noise;
++    uint8_t snrValid;
++    uint8_t reserved2;
++    int16_t snr;
++    uint8_t reserved3[0x28 - 0x12];
+     uint32_t receivedDelta;
+     uint32_t scheduledDelta;
+     uint8_t beaconValid;
+@@ -90,14 +101,55 @@ struct LqmBeaconUpdate {
+     uint8_t tail[2];
+ };
+ static_assert(sizeof(LqmBeaconUpdate) == 0x1dc, "WCL LQM update size");
++static_assert(offsetof(LqmBeaconUpdate, rssi) == 0x04, "WCL RSSI offset");
++static_assert(offsetof(LqmBeaconUpdate, core0Rssi) == 0x09, "WCL core0 RSSI offset");
++static_assert(offsetof(LqmBeaconUpdate, core1Rssi) == 0x0a, "WCL core1 RSSI offset");
++static_assert(offsetof(LqmBeaconUpdate, noiseValid) == 0x0b, "WCL noise valid offset");
++static_assert(offsetof(LqmBeaconUpdate, noise) == 0x0c, "WCL noise offset");
++static_assert(offsetof(LqmBeaconUpdate, snrValid) == 0x0e, "WCL snr valid offset");
++static_assert(offsetof(LqmBeaconUpdate, snr) == 0x10, "WCL snr offset");
+ static_assert(offsetof(LqmBeaconUpdate, receivedDelta) == 0x28, "WCL beacon delta offset");
+ static_assert(offsetof(LqmBeaconUpdate, beaconValid) == 0x30, "WCL beacon valid offset");
+ static_assert(offsetof(LqmBeaconUpdate, snapshotValid) == 0x1d8, "WCL snapshot valid offset");
+-inline bool makeBeaconUpdate(uint32_t receivedDelta, LqmBeaconUpdate &out)
++static constexpr uint32_t kLqmBeaconUpdatePeriod = 48;
++static constexpr size_t kLowLatencyStatsSize = 0x7c;
++
++inline bool shouldSendLqmUpdate(
++    bool portAuthorized, uint32_t lqmBeacons,
++    int32_t rssi, int32_t noise,
++    uint32_t period = kLqmBeaconUpdatePeriod)
++{
++    if (!portAuthorized || lqmBeacons == 0)
++        return false;
++    if (rssi == 0 && noise == 0)
++        return false;
++    if (period == 0)
++        period = 1;
++    return (lqmBeacons % period) == 0;
++}
++
++inline bool makeBeaconUpdate(uint32_t receivedDelta, LqmBeaconUpdate &out,
++                             int32_t rssi = 0, int32_t noise = 0)
+ {
+     out = {};
+     if (!receivedDelta)
+         return false;
++    if (rssi < 0) {
++        out.rssiValid = 1;
++        out.rssi = rssi;
++        int32_t clamped = rssi < -128 ? -128 : (rssi > 127 ? 127 : rssi);
++        out.core0Rssi = static_cast<int8_t>(clamped);
++        out.core1Rssi = static_cast<int8_t>(clamped);
++    }
++    if (noise < 0) {
++        out.noiseValid = 1;
++        out.noise = static_cast<int16_t>(noise < -32768 ? -32768 : noise);
++        if (rssi < 0) {
++            int32_t snr = rssi - noise;
++            out.snrValid = 1;
++            out.snr = static_cast<int16_t>(snr < 0 ? 0 : (snr > 32767 ? 32767 : snr));
++        }
++    }
+     out.receivedDelta = receivedDelta;
+     out.beaconValid = out.snapshotValid = out.countersValid = 1;
+     return true;

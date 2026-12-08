@@ -20,12 +20,15 @@ def extract_added(target):
 
 hpp, dev, drv = (extract_added(f"VoodooI2CHID/{n}") for n in ("VoodooI2CHIDDevice.hpp", "VoodooI2CHIDDevice.cpp", "VoodooI2CMultitouchHIDEventDriver.cpp"))
 m_layout = re.search(r"struct VoodooI2CPtpLayout \{.*?\n\};.*?static inline bool voodooPtpLayoutForHidLen\(.*?\n\}", hpp, re.S)
+m_vote = re.search(r"static inline bool voodooShouldVote\(.*?\n\}", hpp, re.S)
 m_glitch = re.search(r"bool VoodooI2CHIDDevice::glitchSuspicious\(.*?\n\}\n\nvoid VoodooI2CHIDDevice::glitchAccept\(.*?\n\}\n.*?\nbool VoodooI2CHIDDevice::glitchSimilar\(.*?\n\}", dev, re.S)
 m_fresh = re.search(r"bool fresh = true;.*?tr_had_input = active;\n        \}", drv, re.S)
 m_dup = re.search(r"bool dup = tr_frames > 1 .*?;\n            tr_scan = scan;\n            memcpy\(tr_prev, b, lay\.hid_len\);", drv, re.S)
-assert all([m_layout, m_glitch, m_fresh, m_dup])
+assert all([m_layout, m_vote, m_glitch, m_fresh, m_dup])
 assert re.search(r"if \(last_multi_touch_event == 0\) \{\n-\s*interrupt_simulator->setTimeoutMS\(INTERRUPT_SIMULATOR_TIMEOUT\);\n\+\s*interrupt_simulator->setTimeoutMS\(idle_ms\);", patch)
 assert "UInt8 r1[72] = {0};" in dev and "IOLock* lk = hid_lock;" in drv
+assert 'PE_parse_boot_argn("-vi2c-force-vote"' in dev
+assert "voodooShouldVote(interrupt_simulator != NULL, vote_off != 0, force_vote != 0)" in dev
 
 src_text = f"""#include <cassert>
 #include <cstdint>
@@ -33,6 +36,7 @@ src_text = f"""#include <cassert>
 #include <cstring>
 typedef uint8_t UInt8; typedef uint16_t UInt16; typedef uint32_t UInt32; typedef int16_t SInt16;
 {m_layout.group(0)}
+{m_vote.group(0)}
 struct VoodooI2CHIDDevice {{
     bool gl_seen[16] = {{false}}; UInt16 gl_x[16] = {{0}}, gl_y[16] = {{0}}; UInt32 gl_step = 160;
     bool glitchSuspicious(const UInt8* r, const VoodooI2CPtpLayout& lay);
@@ -90,7 +94,82 @@ int main() {{
         UInt8 fd[42] = {{0}}; memcpy(fd, f, 40); assert(pt.processHidFrame(fd, 42, &fresh, &dup, &tips, &mis) && !fresh && dup);
         encodeSlot(fd, l40, 2, 3, true, 2100 & 0xFF, 1100); assert(pt.glitchSuspicious(fd, l40));
     }}
-    puts("PASS: 30B (GXTP7863) + 40B (GXTP5100) PTP layout, glitch-guard & idle-backoff");
+    // GPIO IRQ single-read fastpath vs polling vote gating
+    assert(!voodooShouldVote(false, false, false)); // GPIO IRQ default: skip vote loop
+    assert(voodooShouldVote(false, false, true));   // GPIO IRQ + -vi2c-force-vote: run vote loop
+    assert(!voodooShouldVote(false, true, true));   // -vi2c-no-vote always wins
+    assert(voodooShouldVote(true, false, false));   // Polling mode default: run vote loop
+    assert(!voodooShouldVote(true, true, false));   // Polling mode + -vi2c-no-vote: skip vote loop
+    {{
+        // End-to-end simulation of getInputReport() read counts in GPIO IRQ vs polling mode
+        auto run_frame = [](PadTracker& pt, bool is_polling, bool vote_off, bool force_vote,
+                            const UInt8 frames[3][32], int& read_calls, bool& dropped) {{
+            read_calls = 0; dropped = false;
+            UInt8 report[32] = {{0}};
+            memcpy(report, frames[read_calls++], 32);
+            VoodooI2CPtpLayout lay{{}};
+            UInt32 sz = report[0] | (report[1] << 8);
+            assert(sz == 32 && report[2] == 4 && voodooPtpLayoutForHidLen(sz - 2, &lay));
+            int tries = 0;
+            bool bad = pt.glitchSuspicious(report + 2, lay);
+            UInt8 r1[72] = {{0}};
+            memcpy(r1, report, sz);
+            while (bad && tries < 2) {{
+                tries++;
+                memcpy(report, frames[read_calls++], 32);
+                bad = pt.glitchSuspicious(report + 2, lay);
+                if (bad && pt.glitchSimilar(r1 + 2, report + 2, lay)) bad = false;
+            }}
+            if (bad) {{ dropped = true; return; }}
+            const UInt8* p = report + 2;
+            bool tip_down = false;
+            for (int f = 0; f < 5; f++) if ((p[1 + f * lay.stride] >> 1) & 1) tip_down = true;
+            if (voodooShouldVote(is_polling, vote_off, force_vote) && tip_down) {{
+                UInt8 r2[32] = {{0}};
+                memcpy(r2, frames[read_calls++], 32);
+                if (memcmp(p, r2 + 2, lay.hid_len) != 0) {{
+                    UInt8 r3[32] = {{0}};
+                    memcpy(r3, frames[read_calls++], 32);
+                    if (memcmp(p, r3 + 2, lay.hid_len) != 0 && memcmp(r2 + 2, r3 + 2, lay.hid_len) != 0) {{
+                        dropped = true; return;
+                    }}
+                }}
+            }}
+            pt.glitchAccept(report + 2, lay);
+        }};
+        UInt8 clean[3][32] = {{}};
+        for (int i = 0; i < 3; i++) {{
+            clean[i][0] = 32; clean[i][1] = 0;
+            encodeMeta(clean[i] + 2, l30, 300, 1, 0);
+            encodeSlot(clean[i] + 2, l30, 0, 0, true, 1500, 900);
+        }}
+        // 1) GPIO IRQ mode: single readI2C() on clean frame, glitch-guard still active on corrupted jump
+        PadTracker irq_pt; int reads = 0; bool dropped = false;
+        run_frame(irq_pt, false, false, false, clean, reads, dropped);
+        assert(!dropped && reads == 1);
+        UInt8 bad_frames[3][32] = {{}};
+        for (int i = 0; i < 3; i++) {{
+            bad_frames[i][0] = 32; bad_frames[i][1] = 0;
+            encodeMeta(bad_frames[i] + 2, l30, 306, 1, 0);
+            encodeSlot(bad_frames[i] + 2, l30, 0, 0, true, (UInt16)((1500 & 0xFF) + i * 200), 900);
+        }}
+        run_frame(irq_pt, false, false, false, bad_frames, reads, dropped);
+        assert(dropped && reads == 3);
+        // 2) GPIO IRQ mode with -vi2c-force-vote: runs 2-read vote
+        PadTracker force_pt;
+        run_frame(force_pt, false, false, true, clean, reads, dropped);
+        assert(!dropped && reads == 2);
+        // 3) Polling mode: runs 2-read vote (3 on mismatch)
+        PadTracker poll_pt;
+        run_frame(poll_pt, true, false, false, clean, reads, dropped);
+        assert(!dropped && reads == 2);
+        UInt8 mismatch[3][32] = {{}};
+        memcpy(mismatch, clean, sizeof(clean));
+        encodeSlot(mismatch[1] + 2, l30, 0, 0, true, 1505, 900); // r2 differs, r3 confirms r1
+        run_frame(poll_pt, true, false, false, mismatch, reads, dropped);
+        assert(!dropped && reads == 3);
+    }}
+    puts("PASS: 30B (GXTP7863) + 40B (GXTP5100) PTP layout, glitch-guard, GPIO-IRQ vote fastpath & idle-backoff");
     return 0;
 }}"""
 cache = pathlib.Path(os.environ.get("FLMH_TEST_CACHE", f"/tmp/flmh-test-cache-{os.getuid()}"))

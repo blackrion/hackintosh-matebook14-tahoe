@@ -10,7 +10,7 @@ index 9a4edbb..367ae53 100644
  #include "../../../VoodooI2C/VoodooI2C/VoodooI2CDevice/VoodooI2CDeviceNub.hpp"
  
  #define super IOHIDDevice
-@@ -126,6 +127,92 @@ void VoodooI2CHIDDevice::getInputReport() {
+@@ -126,6 +127,98 @@ void VoodooI2CHIDDevice::getInputReport() {
  
      api->readI2C(report, hid_descriptor.wMaxInputLength);
  
@@ -49,18 +49,24 @@ index 9a4edbb..367ae53 100644
 +                return;
 +            }
 +            gl_consec = 0;
-+            // <local> vote: while a finger is down, a new frame is read twice. A corrupted read does not repeat: when the two
-+            // reads of the same frame (same scan time) differ, a third read decides, and a frame nobody confirms is dropped.
-+            // No threshold, so it also catches small corruption. Boot-arg -vi2c-no-vote turns it off.
++            // <local> vote: in polling mode, a new frame while a finger is down is read twice (and a third time on mismatch).
++            // In native GPIO IRQ mode (interrupt_simulator == NULL), skip the multi-read vote loop for single-read fastpath
++            // while keeping the glitch-guard check above. Boot-args: -vi2c-no-vote disables, -vi2c-force-vote forces in IRQ mode.
 +            if (sz >= 32 && sz <= hid_descriptor.wMaxInputLength && report[2] == 4 && voodooPtpLayoutForHidLen(sz - 2, &lay)) {
 +                static int vote_off = -1;
-+                if (vote_off < 0) { char arg[8]; vote_off = PE_parse_boot_argn("-vi2c-no-vote", arg, sizeof(arg)) ? 1 : 0; }
++                static int force_vote = -1;
++                if (vote_off < 0) {
++                    char arg[8];
++                    vote_off = PE_parse_boot_argn("-vi2c-no-vote", arg, sizeof(arg)) ? 1 : 0;
++                    force_vote = PE_parse_boot_argn("-vi2c-force-vote", arg, sizeof(arg)) ? 1 : 0;
++                }
 +                const UInt8* p = report + 2;
 +                bool tip_down = false;
 +                for (int f = 0; f < 5; f++) if ((p[1 + f * lay.stride] >> 1) & 1) tip_down = true;
 +                UInt16 scan = p[lay.scan_off] | (p[lay.scan_off + 1] << 8);
 +                bool vote_drop = false;
-+                if (!vote_off && tip_down && !(gl_have_scan && scan == gl_last_scan)) {
++                bool do_vote = voodooShouldVote(interrupt_simulator != NULL, vote_off != 0, force_vote != 0);
++                if (do_vote && tip_down && !(gl_have_scan && scan == gl_last_scan)) {
 +                    UInt32 maxlen = hid_descriptor.wMaxInputLength;
 +                    UInt8* r2 = (UInt8*) IOMalloc(maxlen);
 +                    UInt8* r3 = (UInt8*) IOMalloc(maxlen);
@@ -103,7 +109,7 @@ index 9a4edbb..367ae53 100644
      int return_size = report[0] | report[1] << 8;
  
      if (!return_size) {
-@@ -586,25 +671,33 @@ OSString* VoodooI2CHIDDevice::newManufacturerString() const {
+@@ -586,25 +677,33 @@ OSString* VoodooI2CHIDDevice::newManufacturerString() const {
  void VoodooI2CHIDDevice::simulateInterrupt(OSObject* owner, IOTimerEventSource* timer) {
 +    // <local> idle poll period from boot-arg vi2c-idle-ms (default 50, 5..200)
 +    static UInt32 idle_ms = 0;
@@ -139,7 +145,7 @@ index 9a4edbb..367ae53 100644
 +    interrupt_simulator->setTimeoutMS((nsecs > 1500000000) ? idle_ms : INTERRUPT_SIMULATOR_TIMEOUT_BUSY);
  }
  
-@@ -661,3 +754,43 @@ void VoodooI2CHIDDevice::stopInterrupt() {
+@@ -661,3 +760,43 @@ void VoodooI2CHIDDevice::stopInterrupt() {
      }
      is_interrupt_started = false;
  }
@@ -196,7 +202,7 @@ index e720658..32f9357 100644
  
  #define I2C_HID_PWR_ON  0x00
  #define I2C_HID_PWR_SLEEP 0x01
-@@ -96,7 +96,38 @@ class VoodooI2CDeviceNub;
+@@ -96,7 +96,43 @@ class VoodooI2CDeviceNub;
   */
  
  
@@ -216,6 +222,11 @@ index e720658..32f9357 100644
 +        if (hid_len >= l.hid_len) { *out = l; return true; }
 +    }
 +    return false;
++}
++
++static inline bool voodooShouldVote(bool is_polling, bool vote_off, bool force_vote) {
++    if (vote_off) return false;
++    return is_polling || force_vote;
 +}
 +
  class EXPORT VoodooI2CHIDDevice : public IOHIDDevice {

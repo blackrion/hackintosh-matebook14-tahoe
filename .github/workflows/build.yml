@@ -1,4 +1,4 @@
-name: Build FLMH Tahoe Kexts (AX201 + XeGfxIntelFB + VoodooI2C)
+name: Build FLMH Tahoe Kexts (AX201 + XeGfxIntelFB + VoodooI2C + libdrm)
 
 on:
   push:
@@ -6,12 +6,11 @@ on:
       - "ci_wifi_repo/_ci_lib.py"
       - "ci_wifi_repo/build_libdrm_flmh.py"
       - "ci_wifi_repo/build_voodooi2c_flmh.py"
-      - "ci_wifi_repo/build_xegfx*.py"
+      - "ci_wifi_repo/build_xegfxintelfb_flmh.py"
       - "ci_wifi_repo/patch_and_build_tahoe_ax201.py"
-      - "ci_wifi_repo/baseline_*.json"
+      - "ci_wifi_repo/baseline_undef_symbols.json"
       - "ci_wifi_repo/firmware/**"
       - "ci_wifi_repo/patches/tahoe-ax201*.patch"
-      - "ci_wifi_repo/patches/xegfx-*.patch"
       - "macos/modules/touchpad/**"
       - ".github/workflows/build.yml"
   workflow_dispatch:
@@ -59,12 +58,33 @@ jobs:
             ci_wifi_repo/dist/VOODOOGPIO-MTL-REPORT.json
           if-no-files-found: error
 
+  build-tahoe-libdrm:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install meson and ninja for libdrm
+        run: brew install meson ninja
+      - name: Build libdrm.2.dylib (XGDR)
+        run: |
+          sw_vers && xcrun clang++ --version && meson --version && python3 --version
+          python3 build_libdrm_flmh.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libdrm-FLMH-XGDR
+          path: |
+            ci_wifi_repo/dist/libdrm-flmh-xgdr.zip
+            ci_wifi_repo/dist/LIBDRM-REPORT.json
+          if-no-files-found: error
+
+  # Archived Track-1 pre-KMS job (XeGfx 0.0.48 xe-next): manual workflow_dispatch only.
   build-tahoe-xegfx-xenext:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - name: Build official WTLIntelGfx xe-next XeGfx.kext
+      - name: Build official WTLIntelGfx xe-next XeGfx.kext (Track-1 pre-KMS)
         run: |
           sw_vers && xcrun clang --version && python3 --version
           python3 build_xegfx_xenext_flmh.py
@@ -76,24 +96,21 @@ jobs:
             ci_wifi_repo/dist/XEGFX-XENEXT-REPORT.json
           if-no-files-found: error
 
-  build-tahoe-xegfxaccel-and-libdrm:
+  # Archived Track-1 pre-KMS job (XeGfxAccel 0.9.7 XGDR): manual workflow_dispatch only.
+  build-tahoe-xegfxaccel:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Install meson and ninja for libdrm
-        run: brew install meson ninja
-      - name: Build XeGfxAccel 0.9.7 (XGDR) + libdrm.2.dylib (XGDR)
+      - name: Build XeGfxAccel 0.9.7 (XGDR, Track-1 pre-KMS)
         run: |
-          sw_vers && xcrun clang++ --version && meson --version && python3 --version
+          sw_vers && xcrun clang++ --version && python3 --version
           python3 build_xegfxaccel_flmh.py
-          python3 build_libdrm_flmh.py
       - uses: actions/upload-artifact@v4
         with:
-          name: XeGfxAccel-and-libdrm-FLMH-XGDR
+          name: XeGfxAccel-FLMH-XGDR
           path: |
             ci_wifi_repo/dist/XeGfxAccel-0.9.7-flmh-xgdr.zip
             ci_wifi_repo/dist/XEGFXACCEL-REPORT.json
-            ci_wifi_repo/dist/libdrm-flmh-xgdr.zip
-            ci_wifi_repo/dist/LIBDRM-REPORT.json
           if-no-files-found: error

@@ -1,14 +1,8 @@
-name: NVMTL Patch Regression Suite (0004..0021)
+name: NVMTL Patch Regression Suite (0004..0021, Track-1 Pre-KMS Archived)
 
+# Archived Track-1 pre-KMS workflow: manual workflow_dispatch only.
+# Local `make test` still runs macos/modules/metal-renderfix/test_nvmtl.py in ~1s.
 on:
-  push:
-    paths:
-      - 'macos/modules/metal-renderfix/**'
-      - '.github/workflows/nvmtl-regression.yml'
-  pull_request:
-    paths:
-      - 'macos/modules/metal-renderfix/**'
-      - '.github/workflows/nvmtl-regression.yml'
   workflow_dispatch:
 
 jobs:
