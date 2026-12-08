@@ -3,7 +3,15 @@ name: Build FLMH Tahoe Kexts (AX201 + XeGfxIntelFB + VoodooI2C)
 on:
   push:
     paths:
-      - "ci_wifi_repo/**"
+      - "ci_wifi_repo/_ci_lib.py"
+      - "ci_wifi_repo/build_libdrm_flmh.py"
+      - "ci_wifi_repo/build_voodooi2c_flmh.py"
+      - "ci_wifi_repo/build_xegfx*.py"
+      - "ci_wifi_repo/patch_and_build_tahoe_ax201.py"
+      - "ci_wifi_repo/baseline_*.json"
+      - "ci_wifi_repo/firmware/**"
+      - "ci_wifi_repo/patches/tahoe-ax201*.patch"
+      - "ci_wifi_repo/patches/xegfx-*.patch"
       - "macos/modules/touchpad/**"
       - ".github/workflows/build.yml"
   workflow_dispatch:

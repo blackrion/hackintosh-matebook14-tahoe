@@ -20,6 +20,7 @@ import subprocess
 import urllib.request
 
 from _ci_lib import (
+    codesign_bundle,
     find_sdk,
     git_shallow_clone,
     run,
@@ -48,11 +49,11 @@ FFMPEG_URL = f"https://ffmpeg.org/releases/ffmpeg-{FFMPEG_VER}.tar.xz"
 FFMPEG_SHA256 = "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e"
 
 VT_PATCH = ROOT / "patches" / "videotoolbox-gen12-av1-and-64-bindings.patch"
-NVMTL_DIR = "/Library/GPUBundles/nvmtl"
-LIBDEC_ID = f"{NVMTL_DIR}/libintelxeav1dec.dylib"
-LIBAVCODEC_ID = f"{NVMTL_DIR}/libavcodec.63.dylib"
-LIBAVUTIL_ID = f"{NVMTL_DIR}/libavutil.61.dylib"
-ANV_PATH = f"{NVMTL_DIR}/libvulkan_intel.dylib"
+INSTALL_DIR = "@loader_path"
+LIBDEC_ID = f"{INSTALL_DIR}/libintelxeav1dec.dylib"
+LIBAVCODEC_ID = f"{INSTALL_DIR}/libavcodec.63.dylib"
+LIBAVUTIL_ID = f"{INSTALL_DIR}/libavutil.61.dylib"
+ANV_PATH = f"{INSTALL_DIR}/libvulkan_intel.dylib"
 
 REQUIRED_DEC_EXPORTS = {
     "_IntelXeAV1_CreateInstance",
@@ -84,6 +85,25 @@ def download_verified_ffmpeg(dest: Path) -> str:
     tmp.replace(dest)
     print(f"Verified {dest.name} SHA-256={got}", flush=True)
     return got
+
+
+def retarget_dylib_install_names(stage_dir: Path) -> None:
+    """Rewrite upstream /Library/GPUBundles/nvmtl install names/deps to relocatable @loader_path/."""
+    targets = {
+        "libavutil.61.dylib": LIBAVUTIL_ID,
+        "libavcodec.63.dylib": LIBAVCODEC_ID,
+        "libintelxeav1dec.dylib": LIBDEC_ID,
+    }
+    for name, target_id in targets.items():
+        dylib = stage_dir / name
+        run(["install_name_tool", "-id", target_id, str(dylib)])
+        otool_lines = subprocess.check_output(["otool", "-L", str(dylib)], text=True).splitlines()
+        for line in otool_lines[2:]:
+            dep = line.strip().split(" ", 1)[0]
+            leaf = Path(dep).name
+            if leaf in targets and dep != targets[leaf]:
+                run(["install_name_tool", "-change", dep, targets[leaf], str(dylib)])
+        codesign_bundle(dylib)
 
 
 def main() -> None:
@@ -151,7 +171,11 @@ def main() -> None:
     }
     run(["sh", str(vt_dir / "build.sh")], env=vt_env)
 
-    # Verify all 4 staged artifacts: regular files, x86_64 Mach-O, clean install names, valid ad-hoc signature.
+    # Retarget staged dylibs from upstream /Library/GPUBundles/nvmtl to @loader_path/ and re-sign
+    # so the same bundle works in /Library/GPUBundles/xemtl (KMS) and /Library/GPUBundles/nvmtl.
+    retarget_dylib_install_names(stage_dir)
+
+    # Verify all 4 staged artifacts: regular files, x86_64 Mach-O, clean @loader_path install names, valid ad-hoc signature.
     libdec = stage_dir / "libintelxeav1dec.dylib"
     libavcodec = stage_dir / "libavcodec.63.dylib"
     libavutil = stage_dir / "libavutil.61.dylib"
@@ -161,7 +185,7 @@ def main() -> None:
         assert p.is_file() and not p.is_symlink(), f"Missing or symlinked staged binary: {p}"
         run(["codesign", "--verify", "--strict", str(p)])
 
-    forbidden = ("/opt/homebrew", "/usr/local", str(WORK))
+    forbidden = ("/opt/homebrew", "/usr/local", "/Library/GPUBundles/nvmtl", str(WORK))
     raw_dec, exp_dec = verify_macho_dylib(
         libdec, LIBDEC_ID, REQUIRED_DEC_EXPORTS, REQUIRED_DEC_STRINGS,
         required_deps=(LIBAVCODEC_ID, LIBAVUTIL_ID),
@@ -191,7 +215,7 @@ def main() -> None:
             "sdk_used": str(sdk),
             "toolchain": toolchain_info(sdk),
             "anv_path": ANV_PATH,
-            "install_dir": NVMTL_DIR,
+            "install_dir": INSTALL_DIR,
             "binaries": {
                 "libintelxeav1dec.dylib": {
                     "size": len(raw_dec),

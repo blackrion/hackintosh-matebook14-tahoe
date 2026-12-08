@@ -685,6 +685,10 @@ int main() {
 
 
 def test_libdrm_xgdr() -> str:
+    assert libdrm_mod.INSTALL_ID == "@loader_path/libdrm.2.dylib"
+    assert not hasattr(libdrm_mod, "BASELINE_JSON")
+    assert len(libdrm_mod.LIBDRM_REQUIRED_EXPORTS) == 61 and "_drmXeGfxOpen" in libdrm_mod.LIBDRM_REQUIRED_EXPORTS
+    assert b"/Library/GPUBundles/xemtl/enable-sandbox-xgdr" in libdrm_mod.REQUIRED_STRINGS
     with tempfile.TemporaryDirectory(prefix="ci-libdrm-") as td:
         drm = Path(td) / "drm"
         drm.mkdir()
@@ -861,9 +865,15 @@ def test_xegfx_irqoff_and_v2c_lpss() -> str:
     import build_voodooi2c_flmh as v2c_mod
     import plistlib as _plistlib
 
+    # Verify VoodooI2C public builder pins VoodooInput to an exact 40-char commit SHA (no master bootstrap.sh)
+    assert re.fullmatch(r"[0-9a-f]{40}", v2c_mod.VOODOOINPUT_COMMIT)
+    assert v2c_mod.VOODOOINPUT_COMMIT == "d897813718c2ef9ad143b6a86240fe52dcb1693e"
+    assert callable(v2c_mod.build_pinned_voodooinput)
     assert v2c_mod.MTL_GPIO_BUILDER.is_file()
     v2c_src = (HERE / "build_voodooi2c_flmh.py").read_text(encoding="utf-8")
-    for needle in ("MTL_GPIO_BUILDER", "verify_mtl_voodoogpio_plugin", "VOODOOGPIO-MTL-REPORT.json"):
+    for bad in ("bootstrap.sh", "acidanthera/VoodooInput/master", 'eval "$src"'):
+        assert bad not in v2c_src, f"build_voodooi2c_flmh.py still contains unpinned {bad!r}"
+    for needle in ("MTL_GPIO_BUILDER", "verify_mtl_voodoogpio_plugin", "VOODOOGPIO-MTL-REPORT.json", "build_pinned_voodooinput", '"voodooinput_commit"'):
         assert needle in v2c_src, f"build_voodooi2c_flmh.py missing {needle}"
     with tempfile.TemporaryDirectory(prefix="ci-v2c-gpio-") as td:
         g = Path(td) / "VoodooGPIO.kext"
@@ -1088,8 +1098,12 @@ def test_mesa_video_decode_and_vt_builder() -> str:
 
     assert len(vt_mod.IGPU_REV) == 40 and len(vt_mod.MESA_REV) == 40
     assert len(vt_mod.FFMPEG_SHA256) == 64
-    assert vt_mod.ANV_PATH == "/Library/GPUBundles/nvmtl/libvulkan_intel.dylib"
-    assert vt_mod.LIBDEC_ID == "/Library/GPUBundles/nvmtl/libintelxeav1dec.dylib"
+    assert vt_mod.INSTALL_DIR == "@loader_path"
+    assert vt_mod.ANV_PATH == "@loader_path/libvulkan_intel.dylib"
+    assert vt_mod.LIBDEC_ID == "@loader_path/libintelxeav1dec.dylib"
+    assert vt_mod.LIBAVCODEC_ID == "@loader_path/libavcodec.63.dylib"
+    assert vt_mod.LIBAVUTIL_ID == "@loader_path/libavutil.61.dylib"
+    assert callable(vt_mod.retarget_dylib_install_names)
     assert vt_mod.REQUIRED_DEC_EXPORTS == {
         "_IntelXeAV1_CreateInstance",
         "_IntelXeH264Dec_CreateInstance",

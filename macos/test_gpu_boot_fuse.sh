@@ -17,6 +17,7 @@ sync() { :; }
 killall() { printf '%s\n' "$*" >> "$DESK/respawns"; }
 launchctl() { printf '%s\n' "$*" >> "$DESK/launchctl"; }
 chown() { :; }
+kmutil() { return 0; }
 stat() { echo "$console_owner"; }
 ps() { echo "${lw_user:-root}"; }
 ioreg() {
@@ -280,7 +281,23 @@ run_real_activate() {
   [ "$(read_pending)" = "1" ] && contains "$ALLOW" '-WindowServer' || fail pid-change-not-disarmed
 ) & PIDS+=($!)
 
+# 27. KMS safety guard refuses -xedisp=1 / XeGfxDisplay unless FORCE_LEGACY_PREKMS=1
+(
+  init_case kms-guard
+  boot_args="-v -xedisp=1"
+  cmd_autostart
+  contains "$DESK/autostart.log" 'KMS display stack active'
+  [ ! -e "$DESK/runs" ] && [ "$(read_pending)" = "0" ] || fail kms-guard-autostart
+  ! cmd_daemon on >/dev/null 2>&1 || fail kms-guard-daemon-on
+  [ ! -e "$PLIST" ] || fail kms-guard-wrote-plist
+  cmd_daemon off >/dev/null 2>&1 || fail kms-guard-daemon-off
+  boot_args=""
+  kmutil() { printf '  144 0 0x0 0x0 0x0 org.watchthelight.XeGfxDisplay (0.5) <1>\n'; }
+  ! cmd_daemon on >/dev/null 2>&1 || fail kms-guard-kext-refuse
+  FORCE_LEGACY_PREKMS=1 cmd_daemon on >/dev/null 2>&1 || fail kms-guard-force-allow
+) & PIDS+=($!)
+
 rc=0
 for pid in "${PIDS[@]}"; do wait "$pid" || rc=1; done
 [ "$rc" -eq 0 ] || exit 1
-echo "PASS: activate-gpu-desktop.sh core fuse, FB guard & P3 zero-flicker tests (26 scenarios)"
+echo "PASS: activate-gpu-desktop.sh core fuse, FB guard, KMS guard & P3 zero-flicker tests (27 scenarios)"

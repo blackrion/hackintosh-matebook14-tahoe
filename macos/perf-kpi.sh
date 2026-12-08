@@ -89,6 +89,14 @@ fps_str = delta_rate(f0, f1, "{:.1f}")
 klm = int(kl) * 60.0 / secs if kl.isdigit() else None
 kwm = int(kw) * 60.0 / secs if kw.isdigit() else None
 
+kv = {}
+if kms_arg.strip():
+    for tok in kms_arg.split():
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            kv[k] = v
+gt_act = kv.get("gt_act", "n/a")
+
 rows = [
     ("Package power (CPU+GT+SA)", f"{pkg_w} W" if pkg_w != "n/a" else "n/a", "idle desktop < 6 W"),
     ("Package C-state residency", f"{pc} %" if pc != "n/a" else "n/a", "idle > 50 % (PC6+)"),
@@ -106,15 +114,10 @@ rows = [
     ("xeflip last flip latency", f"{flipus} us" if flipus != "n/a" else "n/a", "< 8333 (120 Hz)"),
     ("xegfx_mem misses/s", miss_str, "0"),
     ("Kernel log lines/min (WiFi)", f"{fmt_opt(klm)} ({fmt_opt(kwm)})", "< 100"),
-    ("gt_min / xeflip", f"{gtmin} / {xeflip}", "-"),
+    ("gt_min / gt_act / xeflip", f"{gtmin} / {gt_act} / {xeflip}", "-"),
     ("Build / component IDs", meta, "record for A/B"),
 ]
 if kms_arg.strip():
-    kv = {}
-    for tok in kms_arg.split():
-        if "=" in tok:
-            k, v = tok.split("=", 1)
-            kv[k] = v
 
     def delta_int(a, b):
         try:
@@ -200,6 +203,7 @@ klog_start="$(date '+%Y-%m-%d %H:%M:%S')"
 
 # One powermetrics run of SECS seconds (single sample = the average over the window).
 powermetrics -n 1 -i "$((SECS * 1000))" --samplers cpu_power,gpu_power,interrupts,thermal > "$RAW" 2>&1 || { echo "ERROR: powermetrics failed" >&2; exit 1; }
+klog_end="$(date '+%Y-%m-%d %H:%M:%S')"
 
 miss1="$(sc debug.xegfx_mem | sed -nE 's/.*misses ([0-9]+).*/\1/p')"
 flips1="$(first_val debug.xegfxaccel_pipe_perform debug.nvaccel_xeflip_flips)"
@@ -207,12 +211,21 @@ pipe1="$(sc debug.xegfxaccel_pipe_perform)"
 late1="$(sc debug.xegfxaccel_iop_xe_late)"
 boosts1="$(sc debug.xegfxaccel_iop_xe_boosts)"
 mark_us="$(sc debug.xegfxaccel_iop_xe_mark_last_us)"
+flip_us="$mark_us"
+[ "$flip_us" = "n/a" ] && flip_us="$(sc debug.nvaccel_xeflip_flip_us)"
+gt_min="$(sc debug.xegfx_gt_min)"
+gt_act="$(sc debug.xegfx_gt_act)"
+xeflip_en="$(first_val debug.xegfxaccel_iop_xe_flip debug.nvaccel_xeflip)"
 ccs_frames="$(sc debug.xegfxaccel_iop_xe_ccs_frames)"
 gpu_to="$(sc debug.xegfxaccel_surface_gpu_timeouts)"
 wired_gib="$(vm_stat 2>/dev/null | awk '/page size of/{ps=$8} /Pages wired down/{gsub(/\./,"",$4); if(ps>0) printf "%.2f", ($4*ps)/1073741824; else print "n/a"}' || echo 'n/a')"
 sleep_dis="$(pmset -g 2>/dev/null | awk '!s && /SleepDisabled/{print $2; s=1}')"
-klines="$(/usr/bin/log show --start "$klog_start" --predicate 'process == "kernel"' 2>/dev/null | grep -c 'kernel:' || true)"
-kwifi="$(/usr/bin/log show --start "$klog_start" --predicate 'process == "kernel"' 2>/dev/null | grep -c 'corecapture' || true)"
+klines=0
+kwifi=0
+read -r klines kwifi < <(/usr/bin/log show --start "$klog_start" --end "$klog_end" --predicate 'process == "kernel"' 2>/dev/null \
+  | awk '/kernel:/ { kl++ } /IO80211|AirportItlwm|LQM-WIFI|corecapture/ { kw++ } END { printf "%d %d\n", kl+0, kw+0 }') || true
+klines="${klines:-0}"
+kwifi="${kwifi:-0}"
 ws_cpu="$(ps -Ao pcpu,comm | awk '!s && /WindowServer$/{print $1; s=1}')"
 kt_cpu="$(top -l 2 -s 1 -pid 0 -stats pid,cpu 2>/dev/null | tail -1 | awk '{print $2}')"   # ps cannot see pid 0
 
@@ -223,11 +236,11 @@ nvmtl_bin="/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"
 xemtl_sha="$([ -f "$xemtl_bin" ] && shasum -a 256 "$xemtl_bin" 2>/dev/null | cut -c1-12 || echo 'n/a')"
 nvmtl_sha="$([ -f "$nvmtl_bin" ] && shasum -a 256 "$nvmtl_bin" 2>/dev/null | cut -c1-12 || echo 'n/a')"
 comp_meta="repo=${repo_sha} xemtl=${xemtl_sha} nvmtl=${nvmtl_sha}"
-kms_meta="pipe0=${pipe0} pipe1=${pipe1} late0=${late0} late1=${late1} boosts0=${boosts0} boosts1=${boosts1} mark_us=${mark_us} ccs=${ccs_frames} to=${gpu_to} wired_gib=${wired_gib:-n/a} sleep_dis=${sleep_dis:-n/a}"
+kms_meta="pipe0=${pipe0} pipe1=${pipe1} late0=${late0} late1=${late1} boosts0=${boosts0} boosts1=${boosts1} mark_us=${mark_us} ccs=${ccs_frames} to=${gpu_to} wired_gib=${wired_gib:-n/a} sleep_dis=${sleep_dis:-n/a} gt_act=${gt_act}"
 
 bash "$0" --parse "$RAW" "$SECS" "$LABEL" "${miss0:-n/a}" "${miss1:-n/a}" "$flips0" "$flips1" "$klines" "$kwifi" \
-  "${ws_cpu:-n/a}" "${kt_cpu:-n/a}" "$(sc debug.xegfx_gt_min)" "$(first_val debug.xegfxaccel_iop_xe_flip debug.nvaccel_xeflip)" \
-  "$(first_val debug.xegfxaccel_iop_xe_mark_last_us debug.nvaccel_xeflip_flip_us)" "$(pmset -g batt | grep -o "'.*'" | head -1)" "$comp_meta" "$kms_meta" > "$REP"
+  "${ws_cpu:-n/a}" "${kt_cpu:-n/a}" "$gt_min" "$xeflip_en" \
+  "$flip_us" "$(pmset -g batt | grep -o "'.*'" | head -1)" "$comp_meta" "$kms_meta" > "$REP"
 
 cat "$REP"
 echo

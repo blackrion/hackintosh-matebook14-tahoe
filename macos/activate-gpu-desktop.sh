@@ -12,13 +12,31 @@ ALLOW="/Library/GPUBundles/nvmtl-allow.txt"
 LLVM_DYLIB="${LLVM_DYLIB:-/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/air-runtime/libLLVM.dylib}"
 EXT_XEGFX="${EXT_XEGFX:-/Library/Extensions/XeGfx.kext}"
 
-usage() { echo "Usage: sudo bash $0 [--daemon on|off]" >&2; }
+usage() { echo "Usage: sudo bash $0 [--daemon on|off] [--force-legacy-prekms]" >&2; }
 alog() { mkdir -p "$DESK"; echo "$(date '+%F %T') $*" >> "$DESK/autostart.log"; }
 die() { echo "activate-gpu: $*" >&2; echo "Logs: ${R:-$DESK}"; sync; exit 1; }
 loaded() { kmutil showloaded --list-only 2>/dev/null | grep -E "$1 \(" > /dev/null; }
 results() { sysctl -b debug.xegfx_results 2>/dev/null | od -An -v -t d4 | tr -s ' \n' ' ' | sed 's/^ //'; }
 sw() { sysctl -w "$1" || die "sysctl $1 failed"; }
 ws_pid() { local p; p="$(pgrep -x WindowServer 2>/dev/null || true)"; printf '%s\n' "${p%%$'\n'*}"; }
+
+FORCE_LEGACY_PREKMS="${FORCE_LEGACY_PREKMS:-0}"
+kms_stack_active() {
+  has_boot_arg -xedisp=1 && return 0
+  loaded 'org\.watchthelight\.XeGfxDisplay' && return 0
+  return 1
+}
+require_legacy_prekms_guard() {
+  local action="$1"
+  [ "${FORCE_LEGACY_PREKMS:-0}" = "1" ] && return 0
+  if kms_stack_active; then
+    echo "REFUSED ($action): Active KMS display stack detected (-xedisp=1 in kern.bootargs or XeGfxDisplay loaded)." >&2
+    echo "  activate-gpu-desktop.sh is a legacy pre-KMS (NVMTLDriver / debug.nvaccel*) script and conflicts with m4a2-bootguard / XeMTLDriver." >&2
+    echo "  Re-run with --force-legacy-prekms only if you intentionally reverted to the pre-KMS stack." >&2
+    return 1
+  fi
+  return 0
+}
 
 logged_in_user() {
   local cu lw_pid lw_u
@@ -169,6 +187,7 @@ cmd_daemon() {
       mkdir -p "$DESK" && touch "$DESK/autostart-off"
       echo "Autostart disabled." ;;
     on)
+      require_legacy_prekms_guard "--daemon on" || return 1
       launchctl bootout system "$PLIST" 2>/dev/null || true
       mkdir -p "$DESK"; rm -f "$DESK/autostart-off"
       if [ "$SELF" != "$DESK/activate-gpu-desktop.sh" ]; then
@@ -304,6 +323,7 @@ cmd_guard() {
 
 do_activate() {
   local autostart="${1:-0}" ts done_s rc nmx_ok=0 i old now h4_now want_gt want_fbcapex
+  require_legacy_prekms_guard "activate" || return 1
   [ "$(sysctl -n kern.safeboot 2>/dev/null || echo 0)" = "0" ] || { echo "In Safe Mode (-x). Reboot to Normal Mode first." >&2; exit 1; }
   [ ! -e "$EXT_XEGFX" ] || { echo "ERROR: XeGfx.kext is in /Library/Extensions! Run setup-all.sh first." >&2; exit 2; }
 
@@ -423,6 +443,10 @@ cmd_autostart() {
   [ "$(sysctl -n kern.safeboot 2>/dev/null || echo 0)" = "0" ] || { alog "Safe Mode; skipping"; return 0; }
   has_boot_arg -xegfxnoauto && { alog "boot-arg -xegfxnoauto; skipping"; return 0; }
   has_boot_arg -xeintelfboff && { alog "boot-arg -xeintelfboff; skipping"; return 0; }
+  if [ "${FORCE_LEGACY_PREKMS:-0}" != "1" ] && kms_stack_active; then
+    alog "KMS display stack active (-xedisp=1 or XeGfxDisplay loaded); skipping legacy pre-KMS autostart"
+    return 0
+  fi
   if [ "$(read_pending)" = "1" ]; then
     clear_fb_guard_if_ready; disarm_desktop 1 "Previous boot left boot-pending=1"; return 0
   fi
@@ -444,7 +468,15 @@ cmd_autostart() {
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
-  case "${1:-}" in -h|--help) usage; exit 0 ;; esac
+  _args=()
+  for _a in "$@"; do
+    case "$_a" in
+      -h|--help) usage; exit 0 ;;
+      --force-legacy-prekms) FORCE_LEGACY_PREKMS=1 ;;
+      *) _args+=("$_a") ;;
+    esac
+  done
+  set -- "${_args[@]+"${_args[@]}"}"
   [ "$(id -u)" -eq 0 ] || { echo "Run with sudo: sudo bash $0 $*" >&2; exit 2; }
   case "${1:-}" in
     "")          do_activate 0 ;;

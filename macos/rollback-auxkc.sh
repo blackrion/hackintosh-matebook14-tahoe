@@ -4,8 +4,23 @@
 set -euo pipefail
 export LC_ALL=C
 
-usage() { echo "Usage: sudo bash $0 [--backup <dir>] [--keep-bootarg]" >&2; }
+usage() { echo "Usage: sudo bash $0 [--backup <dir>] [--keep-bootarg] [--force-legacy-prekms]" >&2; }
 inspect_kc() { kmutil inspect -a x86_64 -A "$1" 2>/dev/null || true; }
+has_boot_arg() {
+  local want="$1" args tok noglob=0
+  args="$(sysctl -n kern.bootargs 2>/dev/null || true)"; [ -n "$args" ] || return 1
+  case "$-" in *f*) noglob=1 ;; *) set -f ;; esac
+  for tok in $args; do
+    if [ "$tok" = "$want" ]; then [ "$noglob" -eq 1 ] || set +f; return 0; fi
+  done
+  [ "$noglob" -eq 1 ] || set +f
+  return 1
+}
+kms_stack_active() {
+  has_boot_arg -xedisp=1 && return 0
+  kmutil showloaded --list-only 2>/dev/null | grep -Eq 'org\.watchthelight\.XeGfxDisplay \(' && return 0
+  return 1
+}
 verify_kc_contents() {
   local ins="$1" label="$2"
   ! printf '%s\n' "$ins" | grep -q '^org\.watchthelight\.XeGfx[[:space:]]' || { echo "ABORT: $label contains org.watchthelight.XeGfx." >&2; return 1; }
@@ -14,15 +29,22 @@ verify_kc_contents() {
   printf '%s\n' "$ins" | grep -qE '^org\.watchthelight\.XeGfxAGDC[[:space:]]+0\.1\.1([[:space:]]|$)' || { echo "ABORT: $label missing XeGfxAGDC 0.1.1." >&2; return 1; }
 }
 
-KEEP_BOOTARG=0 EXPLICIT_BK=""
+KEEP_BOOTARG=0 EXPLICIT_BK="" FORCE_LEGACY_PREKMS=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --keep-bootarg)       KEEP_BOOTARG=1; shift ;;
-    --backup)             [ $# -ge 2 ] || { echo "ERROR: --backup requires a directory" >&2; exit 2; }; EXPLICIT_BK="$2"; shift 2 ;;
-    -h|--help)            usage; exit 0 ;;
-    *)                    echo "ERROR: Unknown option: $1" >&2; usage; exit 2 ;;
+    --keep-bootarg)        KEEP_BOOTARG=1; shift ;;
+    --backup)              [ $# -ge 2 ] || { echo "ERROR: --backup requires a directory" >&2; exit 2; }; EXPLICIT_BK="$2"; shift 2 ;;
+    --force-legacy-prekms) FORCE_LEGACY_PREKMS=1; shift ;;
+    -h|--help)             usage; exit 0 ;;
+    *)                     echo "ERROR: Unknown option: $1" >&2; usage; exit 2 ;;
   esac
 done
+if [ "$FORCE_LEGACY_PREKMS" -ne 1 ] && kms_stack_active; then
+  echo "REFUSED (rollback-auxkc.sh): Active KMS display stack detected (-xedisp=1 in kern.bootargs or XeGfxDisplay loaded)." >&2
+  echo "  rollback-auxkc.sh targets the legacy pre-KMS baseline (XeGfxAccel 0.9.7 + XeGfxIntelFB 0.10.9 + XeGfxAGDC 0.1.1) and would leave XeGfxDisplay.kext / -xedisp=1 in a broken hybrid state." >&2
+  echo "  Re-run with --force-legacy-prekms only if you intentionally reverted to the pre-KMS stack." >&2
+  exit 1
+fi
 [ "$(id -u)" -eq 0 ] || { usage; exit 2; }
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -89,7 +111,7 @@ import os, plistlib, subprocess, sys, tempfile
 p = sys.argv[1]; g = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
 with open(p, "rb") as f: d = plistlib.load(f)
 ba = d["NVRAM"]["Add"][g].get("boot-args", "")
-new_ba = " ".join(t for t in ba.split() if t != "-xeintelfbnohidpi")
+new_ba = " ".join(t for t in ba.split() if t != "-xeintelfboff")
 if new_ba != ba:
     d["NVRAM"]["Add"][g]["boot-args"] = new_ba
     fd, tmp = tempfile.mkstemp(prefix=".cfg.", dir=os.path.dirname(p))
@@ -99,9 +121,9 @@ if new_ba != ba:
         os.replace(tmp, p)
     except BaseException:
         os.unlink(tmp); raise
-    print("Removed temporary -xeintelfbnohidpi from OC_ESP config.plist")
+    print("Removed temporary -xeintelfboff from OC_ESP config.plist")
 else:
-    print("OC_ESP config.plist already clean (no -xeintelfbnohidpi)")
+    print("OC_ESP config.plist already clean (no -xeintelfboff)")
 PY
     fi
     if [ -d "$MNT/TahoeXeGfx" ] && [ -f "$0" ] && [ "$SCRIPT_DIR/$(basename "$0")" != "$MNT/TahoeXeGfx/rollback-auxkc.sh" ]; then cp -f "$0" "$MNT/TahoeXeGfx/rollback-auxkc.sh" 2>/dev/null || true; fi

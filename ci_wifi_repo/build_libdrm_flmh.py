@@ -9,7 +9,6 @@ fd entries in new_efd() when XNU reuses a closed pipe's fd and VM_KERNEL_ADDRHAS
 """
 from pathlib import Path
 import hashlib
-import json
 import shutil
 
 from _ci_lib import (
@@ -32,11 +31,75 @@ DRM_DIR = WORK / "drm"
 WTL_DIR = WORK / "WTLIntelGfx"
 PREFIX = WORK / "prefix"
 DIST = ROOT / "dist"
-BASELINE_JSON = ROOT / "baseline_xegfxaccel_symbols.json"
 
 DRM_REV = "b97cbde15c5c3abfe44d78e8f57139e50f612fec"
 WTL_XENEXT_REV = "380043070b2a34c25f336b416832d3f0f89ac61d"
-INSTALL_ID = "/Library/GPUBundles/nvmtl/libdrm.2.dylib"
+INSTALL_ID = "@loader_path/libdrm.2.dylib"
+
+# Standalone required libdrm ABI exports (decoupled from legacy baseline_xegfxaccel_symbols.json).
+LIBDRM_REQUIRED_EXPORTS = frozenset({
+    "_drmAuthMagic",
+    "_drmCrtcGetSequence",
+    "_drmCrtcQueueSequence",
+    "_drmDevicesEqual",
+    "_drmDropMaster",
+    "_drmFreeDevice",
+    "_drmFreeDevices",
+    "_drmFreeVersion",
+    "_drmGetCap",
+    "_drmGetDevice2",
+    "_drmGetDevices2",
+    "_drmGetVersion",
+    "_drmHandleEvent",
+    "_drmIoctl",
+    "_drmIsMaster",
+    "_drmModeAddFB2WithModifiers",
+    "_drmModeAtomicAddProperty",
+    "_drmModeAtomicAlloc",
+    "_drmModeAtomicCommit",
+    "_drmModeAtomicFree",
+    "_drmModeConnectorSetProperty",
+    "_drmModeCreatePropertyBlob",
+    "_drmModeFreeConnector",
+    "_drmModeFreeCrtc",
+    "_drmModeFreeEncoder",
+    "_drmModeFreeObjectProperties",
+    "_drmModeFreePlane",
+    "_drmModeFreePlaneResources",
+    "_drmModeFreeProperty",
+    "_drmModeFreePropertyBlob",
+    "_drmModeFreeResources",
+    "_drmModeGetConnector",
+    "_drmModeGetConnectorCurrent",
+    "_drmModeGetCrtc",
+    "_drmModeGetEncoder",
+    "_drmModeGetPlane",
+    "_drmModeGetPlaneResources",
+    "_drmModeGetProperty",
+    "_drmModeGetPropertyBlob",
+    "_drmModeGetResources",
+    "_drmModeObjectGetProperties",
+    "_drmModeRmFB",
+    "_drmNmxMmap",
+    "_drmNmxMunmap",
+    "_drmPrimeFDToHandle",
+    "_drmSetClientCap",
+    "_drmSetMaster",
+    "_drmSyncobjCreate",
+    "_drmSyncobjDestroy",
+    "_drmSyncobjExportSyncFile",
+    "_drmSyncobjFDToHandle",
+    "_drmSyncobjHandleToFD",
+    "_drmSyncobjImportSyncFile",
+    "_drmSyncobjQuery2",
+    "_drmSyncobjReset",
+    "_drmSyncobjSignal",
+    "_drmSyncobjTimelineSignal",
+    "_drmSyncobjTimelineWait",
+    "_drmSyncobjTransfer",
+    "_drmSyncobjWait",
+    "_drmXeGfxOpen",
+})
 
 REQUIRED_NEW_EXPORTS = {
     "_drmXeGfxVirtualMinor",
@@ -47,6 +110,7 @@ REQUIRED_STRINGS = [
     b"NVMTL_SANDBOX_XGDR",
     b"XEMTL_SANDBOX_XGDR",
     b"/Library/GPUBundles/nvmtl/enable-sandbox-xgdr",
+    b"/Library/GPUBundles/xemtl/enable-sandbox-xgdr",
     b"/dev/dri/renderD128",
 ]
 
@@ -678,8 +742,6 @@ def patch_ioctl_fastpath_libdrm(drm_dir: Path):
 
 
 def main():
-    baseline = json.loads(BASELINE_JSON.read_text(encoding="utf-8"))
-
     if WORK.exists():
         shutil.rmtree(WORK)
     WORK.mkdir(parents=True, exist_ok=True)
@@ -713,7 +775,7 @@ def main():
     run(["install_name_tool", "-id", INSTALL_ID, str(dylib)])
     codesign_bundle(dylib)
 
-    req_exports = set(baseline["libdrm_required_exports"]) | REQUIRED_NEW_EXPORTS
+    req_exports = set(LIBDRM_REQUIRED_EXPORTS) | REQUIRED_NEW_EXPORTS
     raw, exports = verify_macho_dylib(dylib, INSTALL_ID, req_exports, REQUIRED_STRINGS)
 
     zip_sha = zip_and_sha256(stage_dir, DIST / "libdrm-flmh-xgdr.zip")

@@ -1,10 +1,23 @@
 #!/bin/bash
-# setup-all.sh [all|rescue|install] -- HUAWEI MateBook 14 2024 (FLMH-XX-PCB) Tahoe XeGfx Rescue & Installer
+# setup-all.sh [all|rescue|install] [--force-legacy-prekms] -- HUAWEI MateBook 14 2024 (FLMH-XX-PCB) Tahoe XeGfx Rescue & Installer
 set -euo pipefail
 export LC_ALL=C
 
-MODE="${1:-all}"
-case "$MODE" in all|rescue|install) ;; *) echo "Usage: sudo bash $0 [all|rescue|install]" >&2; exit 2 ;; esac
+usage() { echo "Usage: sudo bash $0 [all|rescue|install] [--force-legacy-prekms]" >&2; }
+
+FORCE_LEGACY_PREKMS="${FORCE_LEGACY_PREKMS:-0}"
+MODE=""
+for _arg in "$@"; do
+  case "$_arg" in
+    all|rescue|install)
+      [ -z "$MODE" ] || { usage; exit 2; }
+      MODE="$_arg" ;;
+    --force-legacy-prekms) FORCE_LEGACY_PREKMS=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage; exit 2 ;;
+  esac
+done
+MODE="${MODE:-all}"
 
 SCRIPT_DIR="${SETUP_SCRIPT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 ESP_MNT="${SETUP_ESP_MNT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
@@ -28,6 +41,34 @@ PREFLIGHT_DONE=0
 ROLLBACK_ACTIVE=0
 
 reset_fb_guard() { nvram -d xeintelfb-starts 2>/dev/null || true; nvram xeintelfb-starts=%00 2>/dev/null || true; }
+
+has_boot_arg() {
+  local want="$1" args tok noglob=0
+  args="$(sysctl -n kern.bootargs 2>/dev/null || true)"; [ -n "$args" ] || return 1
+  case "$-" in *f*) noglob=1 ;; *) set -f ;; esac
+  for tok in $args; do
+    if [ "$tok" = "$want" ]; then [ "$noglob" -eq 1 ] || set +f; return 0; fi
+  done
+  [ "$noglob" -eq 1 ] || set +f
+  return 1
+}
+
+kms_stack_active() {
+  has_boot_arg -xedisp=1 && return 0
+  kmutil showloaded --list-only 2>/dev/null | grep -Eq 'org\.watchthelight\.XeGfxDisplay \(' && return 0
+  return 1
+}
+
+require_legacy_prekms_guard() {
+  [ "${FORCE_LEGACY_PREKMS:-0}" = "1" ] && return 0
+  if kms_stack_active; then
+    echo "REFUSED (setup-all.sh $MODE): Active KMS display stack detected (-xedisp=1 in kern.bootargs or XeGfxDisplay loaded)." >&2
+    echo "  setup-all.sh is a legacy pre-KMS installer (NVMTLDriver + XeGfxAccel 0.9.7) and would leave XeGfxDisplay/XeMTLDriver in a broken hybrid AuxKC state." >&2
+    echo "  Re-run with --force-legacy-prekms only if you intentionally reverted to the pre-KMS stack." >&2
+    return 1
+  fi
+  return 0
+}
 
 run_kmutil_aux() {
   local karg=(--allow-missing-kdk) repos=(--repository "$EXT")
@@ -317,6 +358,7 @@ EOF
 
 run_main() {
   [ "$(id -u)" -eq 0 ] || { echo "Please run with sudo: sudo bash $0 $MODE" >&2; exit 1; }
+  require_legacy_prekms_guard || return 1
   mkdir -p "$REPORT"
   exec > >(tee "$REPORT/setup.log") 2>&1
   trap '[ -n "${STAGE:-}" ] && rm -rf "$STAGE" 2>/dev/null || true' EXIT

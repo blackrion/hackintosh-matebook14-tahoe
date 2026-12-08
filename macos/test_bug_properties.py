@@ -468,7 +468,9 @@ def prop_ci_and_rollback() -> None:
     for s in re.findall(r'b"([^"]+)"', v2c_src):
         if "vi2c" in s:
             assert s in v2c_patch, f"build_voodooi2c_flmh.py asserts {s!r} absent from patch!"
-    assert "set -eo pipefail" in v2c_src
+    import build_voodooi2c_flmh as v2c_mod
+    assert re.fullmatch(r"[0-9a-f]{40}", v2c_mod.VOODOOINPUT_COMMIT)
+    assert "bootstrap.sh" not in v2c_src and "curl" not in v2c_src and "eval " not in v2c_src
 
     # (b47f6d3) Unified-diff post-image reconstruction property over random A -> B edits
     def gen_ab(rng: random.Random):

@@ -65,9 +65,10 @@ PIDS=()
   ! printf '%s\n' "$out4" | grep -Eq 'xeflip flips/s.*\-[0-9]' || fail "case4 emitted negative fps:\n$out4"
 ) & PIDS+=($!)
 
-# 5. KMS stack telemetry + Wired RAM + SleepDisabled=0 warning
+# 5. KMS stack telemetry + Wired RAM + SleepDisabled=0 warning + gt_act display
 (
-  out5="$(bash ./perf-kpi.sh --parse "$scratch/explicit-zero.txt" 10 kms-ok 0 2 1000 1600 12 0 18.5 4.2 800 1 6420 "'AC Power'" "repo=abc1234 xemtl=112233445566" "pipe0=1000 pipe1=1600 late0=100 late1=220 boosts0=50 boosts1=65 mark_us=6420 ccs=580 to=1 wired_gib=5.42 sleep_dis=0")"
+  out5="$(bash ./perf-kpi.sh --parse "$scratch/explicit-zero.txt" 10 kms-ok 0 2 1000 1600 12 0 18.5 4.2 800 1 6420 "'AC Power'" "repo=abc1234 xemtl=112233445566" "pipe0=1000 pipe1=1600 late0=100 late1=220 boosts0=50 boosts1=65 mark_us=6420 ccs=580 to=1 wired_gib=5.42 sleep_dis=0 gt_act=1850")"
+  printf '%s\n' "$out5" | grep -Eq 'gt_min / gt_act / xeflip[[:space:]]+800 / 1850 / 1' || fail "case5 gt_min/gt_act/xeflip mismatch:\n$out5"
   printf '%s\n' "$out5" | grep -Eq 'KMS late frames \(window\)[[:space:]]+120/600 \(20\.0 %\)' || fail "case5 KMS late mismatch:\n$out5"
   printf '%s\n' "$out5" | grep -Eq 'KMS GT boosts/s / mark_us[[:space:]]+1\.5/s / 6420 us' || fail "case5 KMS boosts/mark mismatch:\n$out5"
   printf '%s\n' "$out5" | grep -Eq 'KMS CCS frames / GPU to[[:space:]]+580 / 1' || fail "case5 KMS CCS/timeout mismatch:\n$out5"
@@ -78,6 +79,7 @@ PIDS=()
 # 6. KMS graceful degradation when counters are n/a or reset, and SleepDisabled=1 OK
 (
   out6="$(bash ./perf-kpi.sh --parse "$scratch/explicit-zero.txt" 10 kms-na 0 0 100 100 0 0 2.0 1.0 800 1 n/a "'AC Power'" "repo=abc1234" "pipe0=200 pipe1=100 late0=n/a late1=n/a boosts0=10 boosts1=5 mark_us=n/a ccs=n/a to=n/a wired_gib=n/a sleep_dis=1")"
+  printf '%s\n' "$out6" | grep -Eq 'gt_min / gt_act / xeflip[[:space:]]+800 / n/a / 1' || fail "case6 gt_act n/a fallback mismatch:\n$out6"
   printf '%s\n' "$out6" | grep -Eq 'KMS late frames \(window\)[[:space:]]+n/a' || fail "case6 KMS late n/a mismatch:\n$out6"
   printf '%s\n' "$out6" | grep -Eq 'KMS GT boosts/s / mark_us[[:space:]]+n/a \(reset\)/s / n/a' || fail "case6 KMS boost reset mismatch:\n$out6"
   printf '%s\n' "$out6" | grep -Eq 'SleepDisabled policy[[:space:]]+1 \(OK\)' || fail "case6 SleepDisabled=1 OK missing:\n$out6"

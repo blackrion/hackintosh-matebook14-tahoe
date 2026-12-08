@@ -31,7 +31,7 @@ if [ "${1:-}" = "--prep-only" ]; then
   WORK="$1"
   OUT_DIR=""
 else
-  OUT_DIR="${1:-${XEGFX_OUT:-$WORKSPACE_ROOT/build/xegfx/stage-nvmtl-0020}}"
+  OUT_DIR="${1:-${XEGFX_OUT:-$WORKSPACE_ROOT/build/xegfx/stage-nvmtl-0021}}"
   case "${OUT_DIR%/}" in
     /Library/GPUBundles*|/System/*)
       echo "Refusing to write directly into system GPUBundles path: $OUT_DIR" >&2
@@ -132,6 +132,20 @@ if find "$WORK/plugin" -name '*.rej' | grep -q .; then
   echo "Unexpected .rej files in $WORK/plugin" >&2
   exit 1
 fi
+
+# Verify 0020/0021 source needles (neither patch adds new runtime string literals)
+python3 -B - "$WORK/plugin/nvmtl_vk.c" <<'PY'
+import pathlib, sys
+vk = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+for needle in (
+    "/* <was0020> Do not clear dirty/chg if lastw still covers direct buffers or an unrefreshed address table. */",
+    "out->sparse = 1; out->sysmem = sys; out->mtype1 = (int)mai.memoryTypeIndex + 1; /* <mtype0021> */",
+    "out->imported = 1; out->mtype1 = mt + 1; /* <mtype0021> */",
+):
+    if needle not in vk:
+        print(f"Missing required 0020/0021 source needle: {needle}", file=sys.stderr)
+        sys.exit(3)
+PY
 
 if [ "$PREP_ONLY" -eq 1 ]; then
   exit 0

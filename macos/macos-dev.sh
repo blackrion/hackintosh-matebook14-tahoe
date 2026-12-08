@@ -31,13 +31,33 @@ sha256_of() { openssl dgst -sha256 -r "$1" | awk '{print $1}'; }
 cmd_status() {
   echo "=== System ==="; sw_vers
   echo "boot-args: $(nvram boot-args 2>/dev/null || echo '(unreadable)')"
-  echo ""; echo "=== XeGfx / Metal / Backlight Sysctls ==="
-  for k in debug.xegfx_stage debug.xegfx_gt_act debug.xegfx_gt_min debug.nvaccelfb \
-           debug.nvaccel_xeflip debug.nvaccel_xeflip_flips debug.nvaccel_xeflip_copied \
-           debug.nvaccel_surface_gpu_on debug.xeintelfb_brightness; do
-    printf "  %-34s = %s\n" "$k" "$(sysctl -n "$k" 2>/dev/null || echo '<unset>')"
+  local kms_pipe k val first_line rest line
+  local -a sysctl_keys
+  kms_pipe="$(sysctl -n debug.xegfxaccel_pipe_perform 2>/dev/null || true)"
+  echo ""; echo "=== XeGfx / Metal / Display Sysctls ==="
+  if [ -n "$kms_pipe" ]; then
+    sysctl_keys=(debug.xegfx_stage debug.xegfx_gt_act debug.xegfx_gt_min \
+                 debug.xegfx_surf_sync debug.xegfxaccel_surface_gpu_on \
+                 debug.xegfxaccel_pipe_perform debug.xegfx_shmem)
+  else
+    sysctl_keys=(debug.xegfx_stage debug.xegfx_gt_act debug.xegfx_gt_min debug.nvaccelfb \
+                 debug.nvaccel_xeflip debug.nvaccel_xeflip_flips debug.nvaccel_xeflip_copied \
+                 debug.nvaccel_surface_gpu_on debug.xeintelfb_brightness)
+  fi
+  for k in "${sysctl_keys[@]}"; do
+    val="$(sysctl -n "$k" 2>/dev/null || echo '<unset>')"
+    if [[ "$val" == *$'\n'* ]]; then
+      first_line="${val%%$'\n'*}"
+      rest="${val#*$'\n'}"
+      printf "  %-34s = %s\n" "$k" "$first_line"
+      while IFS= read -r line; do
+        printf "  %-34s   %s\n" "" "$line"
+      done <<< "$rest"
+    else
+      printf "  %-34s = %s\n" "$k" "$val"
+    fi
   done
-  local xegfx_gt xegfx_mem kms_pipe kms_late kms_boosts kms_mark kms_ccs kms_to kms_t4 late_pct wired_gib ws_stat
+  local xegfx_gt xegfx_mem kms_late kms_boosts kms_mark kms_ccs kms_to kms_t4 late_pct wired_gib ws_stat
   xegfx_gt="$(sysctl -n debug.xegfx_gt 2>/dev/null || echo '<unset>')"
   xegfx_mem="$(sysctl -n debug.xegfx_mem 2>/dev/null || echo '<unset>')"
   wired_gib="$(vm_stat 2>/dev/null | awk '/page size of/{ps=$8} /Pages wired down/{gsub(/\./,"",$4); if(ps>0) printf "%.2f GiB", ($4*ps)/1073741824; else print "n/a"}' || echo 'n/a')"
@@ -47,7 +67,6 @@ cmd_status() {
   printf "  %-34s = %s\n" "debug.xegfx_mem" "$xegfx_mem"
   printf "  %-34s = %s\n" "Kernel Wired RAM (vm_stat)" "${wired_gib:-n/a}"
   [ -n "$ws_stat" ] && printf "  %-34s = %s\n" "WindowServer" "$ws_stat"
-  kms_pipe="$(sysctl -n debug.xegfxaccel_pipe_perform 2>/dev/null || true)"
   if [ -n "$kms_pipe" ]; then
     kms_late="$(sysctl -n debug.xegfxaccel_iop_xe_late 2>/dev/null || echo '0')"
     kms_boosts="$(sysctl -n debug.xegfxaccel_iop_xe_boosts 2>/dev/null || echo 'n/a')"
@@ -155,9 +174,9 @@ cmd_verify_esp() {
   local cfg="$ESP_MNT/EFI/OC/config.plist"
   [ -f "$cfg" ] || { echo "ERROR: Missing $cfg" >&2; return 1; }
   if command -v plutil >/dev/null 2>&1; then plutil -lint "$cfg" || return 1; fi
-  /usr/bin/python3 - "$SCRIPT_DIR" "$cfg" "$ESP_MNT/EFI/OC/ACPI" "$ESP_MNT/EFI/OC/Kexts" "${FLMH_TEST_NO_ROOT:-0}" <<'PYEOF' || return 1
+  /usr/bin/python3 - "$SCRIPT_DIR" "$cfg" "$ESP_MNT/EFI/OC/ACPI" "$ESP_MNT/EFI/OC/Kexts" "${FLMH_TEST_NO_ROOT:-0}" "${FLMH_GPU_BUNDLES_DIR:-/Library/GPUBundles}" <<'PYEOF' || return 1
 import pathlib, sys
-script_dir, cfg, acpi_dir, kext_dir, no_root = sys.argv[1:6]
+script_dir, cfg, acpi_dir, kext_dir, no_root, gpu_dir_s = sys.argv[1:7]
 sys.path.insert(0, script_dir)
 import check_invariants as ci
 rc = ci._emit(*ci.check_plist(pathlib.Path(cfg), pathlib.Path(acpi_dir), pathlib.Path(kext_dir)), "plist")
@@ -167,9 +186,18 @@ if no_root != "1":
     rc = ci._emit(*ci.check_auxkc(), "auxkc")
     if rc != 0:
         raise SystemExit(rc)
-    rc = ci._emit(*ci.check_nvmtl_allow(pathlib.Path(script_dir) / "nvmtl-allow.txt", pathlib.Path("/Library/GPUBundles/nvmtl-allow.txt")), "nvmtl-allow")
-    if rc != 0:
-        raise SystemExit(rc)
+    repo_allow = pathlib.Path(script_dir) / "nvmtl-allow.txt"
+    gpu_dir = pathlib.Path(gpu_dir_s)
+    xemtl_allow = gpu_dir / "xemtl-allow.txt"
+    nvmtl_allow = gpu_dir / "nvmtl-allow.txt"
+    if xemtl_allow.is_file():
+        rc = ci._emit(*ci.check_nvmtl_allow(repo_allow, xemtl_allow), "xemtl-allow")
+        if rc != 0:
+            raise SystemExit(rc)
+    if nvmtl_allow.is_file() or not xemtl_allow.is_file():
+        rc = ci._emit(*ci.check_nvmtl_allow(repo_allow, nvmtl_allow), "nvmtl-allow")
+        if rc != 0:
+            raise SystemExit(rc)
 PYEOF
   if [ "$allow_dirty" -eq 0 ] && command -v git >/dev/null 2>&1 && git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     local dirty ahead

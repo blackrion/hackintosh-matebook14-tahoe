@@ -56,7 +56,7 @@
 			</dict>
 			<dict>
 				<key>Comment</key>
-				<string>Darwin-only APP0002 PNLF backlight device for XeGfxIntelFB 0.10.9 OLED DPCD AUX brightness</string>
+				<string>Darwin-only APP0002 PNLF backlight device (rollback-only under KMS; XeGfxDisplay owns DPCD backlight directly)</string>
 				<key>Enabled</key>
 				<true/>
 				<key>Path</key>
@@ -673,7 +673,7 @@
 				<key>BundlePath</key>
 				<string>XeGfx.kext</string>
 				<key>Comment</key>
-				<string>WTLIntelGfx XeGfx xe-next (SLPC/P1.1/XGDR/vmap+kvcalloc, idle at boot)</string>
+				<string>KMS XeGfx 0.0.44 (multipage shmem + vm_lowmem + xg_vm_prefault_kernel + XGDR + xg_surf_sync, ESP-only)</string>
 				<key>Enabled</key>
 				<true/>
 				<key>ExecutablePath</key>

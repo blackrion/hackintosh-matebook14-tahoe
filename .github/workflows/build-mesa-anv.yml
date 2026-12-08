@@ -3,10 +3,12 @@ name: Build FLMH Mesa ANV (Zero-Weak-Import libvulkan_intel)
 on:
   push:
     paths:
+      - "ci_wifi_repo/_ci_lib.py"
       - "ci_wifi_repo/build_mesa_anv_flmh.py"
       - "ci_wifi_repo/patches/aw-0033-mesa-anv-xemtl-residency-pointer-push.patch"
       - "ci_wifi_repo/patches/fn-0025-mesa-anv-dyn-ssbo-push-and-bulk-desc-copy.patch"
       - "ci_wifi_repo/patches/hostptr-mesa.patch"
+      - "ci_wifi_repo/patches/mesa-anv-bo-pool-cap.patch"
       - "ci_wifi_repo/patches/mesa-anv-perf-fastpath.patch"
       - "ci_wifi_repo/patches/mesa-anv-video-decode.patch"
       - ".github/workflows/build-mesa-anv.yml"

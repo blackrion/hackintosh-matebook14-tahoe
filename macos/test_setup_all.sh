@@ -170,7 +170,39 @@ PIDS=()
   [ "$(cat "$r6/kc/AuxiliaryKernelExtensions.kc")" = "new-kc" ] || fail "case6 did not commit new AuxKC"
 ) & PIDS+=($!)
 
+# 7. KMS safety guard refuses -xedisp=1 or loaded XeGfxDisplay without touching state, unless FORCE_LEGACY_PREKMS=1
+(
+  r7="$scratch/case7"; seed_live_env "$r7"
+  if (
+    export SETUP_ALL_SOURCE_ONLY=1 SETUP_SCRIPT_DIR="$r7/scripts" SETUP_ESP_MNT="$r7/esp"
+    export DRIVERS_ZIP="$scratch/zips/drivers.zip" FB0109_ZIP="$scratch/zips/fb.zip"
+    export SETUP_TS="20261207-000000" SETUP_REPORT="$r7/report" SETUP_EXT="$r7/ext"
+    export SETUP_KC="$r7/kc/AuxiliaryKernelExtensions.kc" SETUP_GPU="$r7/gpu"
+    export SETUP_XEGFX_DIR="$r7/xegfx" SETUP_LAUNCHD_DIR="$r7/launchd" SETUP_QUAR="$r7/xegfx/quarantine" SETUP_STAGE="$r7/stage"
+    source ./setup-all.sh all
+    id() { echo 0; }
+    sysctl() { [ "$2" = "kern.bootargs" ] && echo "-v -xedisp=1" || echo 0; }
+    kmutil() { return 0; }
+    run_main >/dev/null 2>&1
+  ); then fail "case7 should refuse on -xedisp=1"; fi
+  [ "$(cat "$r7/ext/XeGfxAccel.kext/marker")" = "old-accel" ] || fail "case7 mutated kext under -xedisp=1"
+  [ ! -d "$r7/report" ] || fail "case7 created report dir before KMS guard"
+  if (
+    export SETUP_ALL_SOURCE_ONLY=1 SETUP_SCRIPT_DIR="$r7/scripts" SETUP_ESP_MNT="$r7/esp"
+    export DRIVERS_ZIP="$scratch/zips/drivers.zip" FB0109_ZIP="$scratch/zips/fb.zip"
+    export SETUP_TS="20261207-000000" SETUP_REPORT="$r7/report" SETUP_EXT="$r7/ext"
+    export SETUP_KC="$r7/kc/AuxiliaryKernelExtensions.kc" SETUP_GPU="$r7/gpu"
+    export SETUP_XEGFX_DIR="$r7/xegfx" SETUP_LAUNCHD_DIR="$r7/launchd" SETUP_QUAR="$r7/xegfx/quarantine" SETUP_STAGE="$r7/stage"
+    source ./setup-all.sh all
+    id() { echo 0; }
+    sysctl() { echo 0; }
+    kmutil() { [ "$1" = "showloaded" ] && printf '  144 0 0x0 0x0 0x0 org.watchthelight.XeGfxDisplay (0.5) <1>\n'; return 0; }
+    run_main >/dev/null 2>&1
+  ); then fail "case7 should refuse on loaded XeGfxDisplay"; fi
+  bash ./setup-all.sh --help >/dev/null 2>&1 || fail "case7 --help failed"
+) & PIDS+=($!)
+
 rc=0
 for pid in "${PIDS[@]}"; do wait "$pid" || rc=1; done
 [ "$rc" -eq 0 ] || exit 1
-echo "PASS: setup-all.sh preflight & transactional rollback tests (6 scenarios)"
+echo "PASS: setup-all.sh preflight, KMS guard & transactional rollback tests (7 scenarios)"

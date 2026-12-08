@@ -480,7 +480,7 @@ def check_nvmtl_allow(allow_path: pathlib.Path, live_path: pathlib.Path | None =
         idx = len(lines)
         lines.append(stripped)
         if stripped == "!*":
-            errors.append(f"Wildcard '!*' forbidden in {allow_path} (Chromium gpu.sb blocks sysctl debug.nvaccelfb)")
+            errors.append(f"Wildcard '!*' forbidden in {allow_path} (Chromium gpu.sb blocks sysctl debug.xegfxaccelfb)")
             continue
         if stripped == "*":
             if wild_idx is not None:
