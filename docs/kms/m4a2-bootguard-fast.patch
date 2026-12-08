@@ -1,6 +1,63 @@
 --- a/m4a2-bootguard.sh
 +++ b/m4a2-bootguard.sh
-@@ -620,6 +620,23 @@
+@@ -110,6 +110,7 @@
+     DEADLINE_OPEN=${M4A2_DEADLINE_OPEN:-5}
+     DEADLINE_WS=${M4A2_DEADLINE_WS:-6}
+     POLL=${M4A2_POLL:-1}
++    STAGE_POLL=${M4A2_STAGE_POLL:-1}
+     # The settle window must span more than WS_MAX_CRASH poll ticks, otherwise
+     # the fail-ws-crash injection can never reach the crash limit before the
+     # window closes (WS_MAX_CRASH defaults to 3, POLL to 1 -> 4s window).
+@@ -121,6 +122,7 @@
+     DEADLINE_OPEN=${M4A2_DEADLINE_OPEN:-120}
+     DEADLINE_WS=${M4A2_DEADLINE_WS:-180}
+     POLL=${M4A2_POLL:-2}
++    STAGE_POLL=${M4A2_STAGE_POLL:-0.25}
+     WS_SETTLE=${M4A2_WS_SETTLE:-90}
+ fi
+ WS_MAX_CRASH=${M4A2_WS_MAX_CRASH:-3}
+@@ -163,21 +165,34 @@
+ log "boot=${BOOT_UUID} dry_run=${DRY_RUN} sim=${SIM} logdir=${LOG}"
+ log "deadlines core=${DEADLINE_CORE}s nub=${DEADLINE_NUB}s fb=${DEADLINE_FB}s open=${DEADLINE_OPEN}s ws=${DEADLINE_WS}s; claim_t_max=${CLAIM_T_MAX}; ws_settle=${WS_SETTLE}s max_crashes=${WS_MAX_CRASH}"
+ 
+-# Flush only our own file, with a deadline. Global sync can wait for unrelated
+-# APFS/mount work while driver matching is stalled and stop the watchdog itself.
++# Flush only our own file, with a single-process bounded deadline.
+ flush_file() {
+     [ "$DRY_RUN" = 1 ] && return 0
+-    /usr/bin/python3 "${M4A2_PROBE_HELPER:-/usr/local/xegfx/m3db-bounded-probe.py}" \
+-        5 "$LOG/file-flush-timeout" -- /usr/bin/python3 -c \
+-        'import os,sys; f=open(sys.argv[1], "rb"); os.fsync(f.fileno())' "$1"
++    /usr/bin/python3 -c '
++import os, signal, sys
++def _to(s, f):
++    try:
++        with open(sys.argv[2], "w") as tf:
++            tf.write("fsync timeout\n")
++    except Exception:
++        pass
++    os._exit(124)
++signal.signal(signal.SIGALRM, _to)
++signal.alarm(5)
++with open(sys.argv[1], "rb") as fh:
++    os.fsync(fh.fileno())
++' "$1" "$LOG/file-flush-timeout"
+ }
+ 
+ # boot-stage.log is the black-screen postmortem trail (docs/18 §2): append +
+-# flush every line.  Failure to write there is not fatal (diag copy has it).
++# flush critical lines; fast-path variant skips fsync on transient stage ticks.
+ boot_stage_log() {
+     printf '%s %s: %s\n' "$($DATE '+%F %T')" "$SELF" "$*" >>"$BOOTLOG" 2>/dev/null
+     flush_file "$BOOTLOG" || log "boot-stage trail flush exceeded deadline"
+ }
++boot_stage_log_fast() {
++    printf '%s %s: %s\n' "$($DATE '+%F %T')" "$SELF" "$*" >>"$BOOTLOG" 2>/dev/null
++}
+ 
+ # ---------------------------------------------------------------------------
+ # 2. NVRAM gate helpers (4-byte LE, nvram(8))
+@@ -620,6 +635,23 @@
      finish "$_action"
  }
  
@@ -24,7 +81,7 @@
  # ---------------------------------------------------------------------------
  # 7. success path (docs/18 acceptance, docs/20 §4)
  # ---------------------------------------------------------------------------
-@@ -630,6 +647,7 @@
+@@ -630,6 +662,7 @@
              "${M4A2_HEALTH_CHECK:-/usr/local/xegfx/m3db-health.py}" >"$LOG/claim-health.json" 2>&1 ||
              fail_run health-check-failed "claim health probe failed or exceeded its 30s deadline"
      fi
@@ -32,43 +89,204 @@
      # First-trial policy: success preserves this boot's live display, but the
      # next boot falls back unless the operator deliberately arms another trial.
      if [ "${M4A2_DISARM_ON_SUCCESS:-0}" = 1 ]; then
-@@ -860,6 +878,7 @@
+@@ -859,68 +892,87 @@
+         fail_run "stuck-${CLAIM_STATE:-unknown}" "claim t=${CLAIM_T}s exceeded ${CLAIM_T_MAX}s"
      fi
  
-     # --- stage transitions (each only after the previous one) --------------
-+    _prev_stage=$STAGE
-     case "$STAGE" in
-         0)
-             _ok=0
-@@ -920,6 +939,9 @@
-             ;;
-     esac
+-    # --- stage transitions (each only after the previous one) --------------
+-    case "$STAGE" in
+-        0)
+-            _ok=0
+-            probe_core_loaded && _ok=1
+-            [ -n "${CLAIM_CORE:-}" ] && [ "$(as_bool "$CLAIM_CORE")" = 1 ] && _ok=1
+-            if [ "$_ok" = 1 ]; then
+-                T_CORE=$E; STAGE=1
+-                log "stage core: XeGfx core loaded (${E}s)"
+-                boot_stage_log "stage core-loaded at ${E}s"
+-            elif deadline_exceeded "$DEADLINE_CORE"; then
+-                fail_run core-not-loaded "core not loaded within ${DEADLINE_CORE}s"
+-            fi
+-            ;;
+-        1)
+-            _ok=0
+-            probe_nub_published && _ok=1
+-            [ -n "${CLAIM_NUB:-}" ] && [ "$(as_bool "$CLAIM_NUB")" = 1 ] && _ok=1
+-            if [ "$_ok" = 1 ]; then
+-                T_NUB=$E; STAGE=2
+-                log "stage nub: XeGfxDisplayNub published (${E}s)"
+-                boot_stage_log "stage nub-published at ${E}s"
+-            elif deadline_exceeded "$DEADLINE_NUB"; then
+-                fail_run nub-not-published "nub not published within ${DEADLINE_NUB}s"
+-            fi
+-            ;;
+-        2)
+-            _ok=0
+-            probe_fb_registered && _ok=1
+-            [ -n "${CLAIM_REG:-}" ] && [ "$(as_bool "$CLAIM_REG")" = 1 ] && _ok=1
+-            if [ "$_ok" = 1 ]; then
+-                T_FB=$E; STAGE=3
+-                log "stage fb: XeGfxFramebuffer registered (${E}s)"
+-                boot_stage_log "stage fb-registered at ${E}s"
+-            elif deadline_exceeded "$DEADLINE_FB"; then
+-                fail_run fb-not-registered "framebuffer not registered within ${DEADLINE_FB}s"
+-            fi
+-            ;;
+-        3)
+-            _ok=0
+-            probe_fb_opened && _ok=1
+-            [ -n "${CLAIM_STATE:-}" ] && [ "$CLAIM_STATE" = "ready" ] && _ok=1
+-            if [ "$_ok" = 1 ]; then
+-                T_OPEN=$E; STAGE=4
+-                log "stage open: IOFramebuffer opened by WindowServer (${E}s)"
+-                boot_stage_log "stage fb-opened at ${E}s"
+-            elif deadline_exceeded "$DEADLINE_OPEN"; then
+-                fail_run fb-not-opened "framebuffer not opened within ${DEADLINE_OPEN}s"
+-            fi
+-            ;;
+-        4)
+-            if probe_ws_up; then
+-                T_WS=$E
+-                log "stage ws: WindowServer is running (pid $(ws_pid), ${E}s)"
+-                boot_stage_log "stage ws-up at ${E}s pid=$(ws_pid)"
+-            elif deadline_exceeded "$DEADLINE_WS"; then
+-                fail_run ws-not-started "WindowServer not up within ${DEADLINE_WS}s"
+-            fi
+-            ;;
+-    esac
++    # --- stage transitions (advance all satisfied stages from one snapshot) ---
++    while [ -z "$T_WS" ]; do
++        _prev_stage=$STAGE
++        case "$STAGE" in
++            0)
++                _ok=0
++                if [ -n "${CLAIM_CORE:-}" ] && [ "$(as_bool "$CLAIM_CORE")" = 1 ]; then
++                    _ok=1
++                elif probe_core_loaded; then
++                    _ok=1
++                fi
++                if [ "$_ok" = 1 ]; then
++                    T_CORE=$E; STAGE=1
++                    log "stage core: XeGfx core loaded (${E}s)"
++                    boot_stage_log_fast "stage core-loaded at ${E}s"
++                elif deadline_exceeded "$DEADLINE_CORE"; then
++                    fail_run core-not-loaded "core not loaded within ${DEADLINE_CORE}s"
++                fi
++                ;;
++            1)
++                _ok=0
++                if [ -n "${CLAIM_NUB:-}" ] && [ "$(as_bool "$CLAIM_NUB")" = 1 ]; then
++                    _ok=1
++                elif probe_nub_published; then
++                    _ok=1
++                fi
++                if [ "$_ok" = 1 ]; then
++                    T_NUB=$E; STAGE=2
++                    log "stage nub: XeGfxDisplayNub published (${E}s)"
++                    boot_stage_log_fast "stage nub-published at ${E}s"
++                elif deadline_exceeded "$DEADLINE_NUB"; then
++                    fail_run nub-not-published "nub not published within ${DEADLINE_NUB}s"
++                fi
++                ;;
++            2)
++                _ok=0
++                if [ -n "${CLAIM_REG:-}" ] && [ "$(as_bool "$CLAIM_REG")" = 1 ]; then
++                    _ok=1
++                elif probe_fb_registered; then
++                    _ok=1
++                fi
++                if [ "$_ok" = 1 ]; then
++                    T_FB=$E; STAGE=3
++                    log "stage fb: XeGfxFramebuffer registered (${E}s)"
++                    boot_stage_log_fast "stage fb-registered at ${E}s"
++                elif deadline_exceeded "$DEADLINE_FB"; then
++                    fail_run fb-not-registered "framebuffer not registered within ${DEADLINE_FB}s"
++                fi
++                ;;
++            3)
++                _ok=0
++                if [ -n "${CLAIM_STATE:-}" ] && [ "$CLAIM_STATE" = "ready" ]; then
++                    _ok=1
++                elif [ -n "${CLAIM_OPENED:-}" ] && [ "$(as_bool "$CLAIM_OPENED")" = 1 ]; then
++                    _ok=1
++                elif probe_fb_opened; then
++                    _ok=1
++                fi
++                if [ "$_ok" = 1 ]; then
++                    T_OPEN=$E; STAGE=4
++                    log "stage open: IOFramebuffer opened by WindowServer (${E}s)"
++                    boot_stage_log_fast "stage fb-opened at ${E}s"
++                elif deadline_exceeded "$DEADLINE_OPEN"; then
++                    fail_run fb-not-opened "framebuffer not opened within ${DEADLINE_OPEN}s"
++                fi
++                ;;
++            4)
++                if probe_ws_up; then
++                    T_WS=$E
++                    log "stage ws: WindowServer is running (pid $(ws_pid), ${E}s)"
++                    boot_stage_log_fast "stage ws-up at ${E}s pid=$(ws_pid)"
++                elif deadline_exceeded "$DEADLINE_WS"; then
++                    fail_run ws-not-started "WindowServer not up within ${DEADLINE_WS}s"
++                fi
++                ;;
++        esac
++        [ -n "$T_WS" ] && break
++        [ "$STAGE" = "$_prev_stage" ] && break
++    done
      [ -n "$T_WS" ] && break
-+    if [ "$STAGE" != "$_prev_stage" ]; then
-+        continue
-+    fi
-     sleep "$POLL"
+-    sleep "$POLL"
++    sleep "$STAGE_POLL"
  done
  
-@@ -947,23 +969,39 @@
+ # ---------------------------------------------------------------------------
+@@ -933,7 +985,7 @@
+ 
+ if [ "$SIM" != 1 ]; then
+     _ab=0 _aiop=0 _apiped=0 _afb=0 _ready=0 _i=0
+-    while [ "$_i" -lt 35 ]; do
++    while [ "$_i" -lt 140 ]; do
+         _ab=$($SYSCTL -n debug.xegfxaccel_boot 2>/dev/null || echo 0)
+         _aiop=$($SYSCTL -n debug.xegfxaccel_iop 2>/dev/null || echo 0)
+         _apiped=$($SYSCTL -n debug.xegfxaccel_heads_piped 2>/dev/null || echo 0)
+@@ -942,28 +994,58 @@
+             _ready=1
+             break
+         fi
+-        sleep 1
++        sleep 0.25
+         _i=$(( _i + 1 ))
      done
-     log "ws-handoff check (${_i}s): boot=${_ab:-0} iop=${_aiop:-0} heads_piped=${_apiped:-0} fb=${_afb:-0} ready=${_ready}"
+-    log "ws-handoff check (${_i}s): boot=${_ab:-0} iop=${_aiop:-0} heads_piped=${_apiped:-0} fb=${_afb:-0} ready=${_ready}"
++    log "ws-handoff check (${_i} ticks): boot=${_ab:-0} iop=${_aiop:-0} heads_piped=${_apiped:-0} fb=${_afb:-0} ready=${_ready}"
      if [ "$_ready" = 1 ]; then
 -        sleep 2
-+        sleep 0.5
          _aperf=$($SYSCTL -n debug.xegfxaccel_pipe_perform 2>/dev/null || echo 0)
++        if [ "${_aperf:-0}" = "0" ]; then
++            sleep 0.2
++            _aperf=$($SYSCTL -n debug.xegfxaccel_pipe_perform 2>/dev/null || echo 0)
++        fi
          log "ws-handoff probe: pipe_perform=${_aperf:-0} ws_pid=${WS_FINAL_PID:-?}"
          if [ "${_aperf:-0}" = "0" ]; then
              _old_pid=${WS_FINAL_PID:-}
              if [ "$DRY_RUN" = 1 ]; then
 -                log "[DRY] touch /private/tmp/xemtl-ws-nowait && /bin/launchctl kickstart -k -p system/com.apple.WindowServer (old_pid=${_old_pid:-?})"
-+                log "[DRY] touch /private/tmp/xemtl-ws-nowait && kill -9 ${_old_pid:-?} (+ loginwindow/SecurityAgent) / kickstart WindowServer"
++                log "[DRY] touch /private/tmp/xemtl-ws-nowait && clear loginwindow.didRunThisBoot (if console=root) && kill -9 ${_old_pid:-?} (+ loginwindow/SecurityAgent) / kickstart WindowServer"
              else
                  : > /private/tmp/xemtl-ws-nowait 2>/dev/null || true
                  /usr/sbin/chown root:wheel /private/tmp/xemtl-ws-nowait 2>/dev/null || true
                  /bin/chmod 644 /private/tmp/xemtl-ws-nowait 2>/dev/null || true
 -                _ks_out=$(/bin/launchctl kickstart -k -p system/com.apple.WindowServer 2>&1 || true)
 -                log "ws-handoff: kickstart -k -p system/com.apple.WindowServer (old=${_old_pid:-?}) -> ${_ks_out:-ok}"
++                # Preserve macOS autoLoginUser across ws-handoff when no user has logged in yet:
++                # initial loginwindow creates /var/run/com.apple.loginwindow.didRunThisBoot on start,
++                # so without clearing it before respawn the replacement loginwindow sets FirstRunKey=0
++                # (gFirstRunAfterBoot=0) and stalls at the manual password prompt.
++                _console_now=$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || echo unknown)
++                if [ "$_console_now" = "root" ] || [ "$_console_now" = "_windowserver" ]; then
++                    if [ -e /var/run/com.apple.loginwindow.didRunThisBoot ]; then
++                        /bin/rm -f /var/run/com.apple.loginwindow.didRunThisBoot 2>/dev/null || true
++                        log "ws-handoff: cleared /var/run/com.apple.loginwindow.didRunThisBoot (console=${_console_now}) to preserve autoLoginUser"
++                    fi
++                fi
 +                # Fast-path: stuck initial WindowServer ignores SIGTERM for ~24s under kickstart -k.
 +                # SIGKILL initial loginwindow + SecurityAgent in the same syscall batch as WindowServer:
 +                # with autoLoginUser enabled, leaving loginwindow alive while WindowServer dies causes
@@ -96,7 +314,7 @@
                      _cand=$(ws_pid)
                      if [ -n "$_cand" ] && [ "$_cand" != "${_old_pid:-}" ]; then
                          _new_pid=$_cand
-@@ -972,9 +1010,23 @@
+@@ -972,9 +1054,23 @@
                      _w=$(( _w + 1 ))
                  done
                  if [ -z "$_new_pid" ]; then
