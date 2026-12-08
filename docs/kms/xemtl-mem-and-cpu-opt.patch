@@ -19,6 +19,10 @@
 #     XEMTL_HC_HOT_IDLE_MS, XEMTL_HC_COLD_IDLE_MS), plus 4-way per-surface parked (VkImage, VkImageView)
 #     reuse cache (XEMTL_NO_SURF_IMGCACHE opt-out) preserving actual VkImageLayout + explicit host_dirty
 #     HOST_WRITE visibility barrier and clearing _hcImgParkable on Tile4/PO/CCS swaps (Issue #17).
+#   - Shared RO metallib index & key memo lookup (NVMTLLibraryLoad.m): fall back to
+#     /Library/GPUBundles/xemtl/aircache for idx2-*.plist and lk1-*.bin plus access(W_OK) pre-check
+#     in nvmtl_cache_probe_dir() so sandboxed apps & System Settings ExtensionKit panes hit XeMTLLazyAirs
+#     + shared spvcache without loading 180 MiB libLLVM.dylib or recompiling 86+ SwiftUI/CoreUI shaders.
 #   - Integrated docs/kms/xemac-0044-mtype1.patch: track actual Vulkan memoryTypeIndex (+1) in
 #     nvk_buffer.mtype1 across all 6 buffer creation/migration paths (res3 sparse, BAR1, standard,
 #     item-7 VRAM import, res3 migrate, heap/pool-placed) for Mesa ANV buffer-backed textures.
@@ -64,6 +68,53 @@ index fa211c6..0c27d6f 100644
              r->_surfSeed = IOSurfaceGetSeed(r->_surf); r->_surfSynced = YES;
          }
      }
+diff --git a/plugin/NVMTLLibraryLoad.m b/plugin/NVMTLLibraryLoad.m
+index cb9fc01..7fa2f9b 100644
+--- a/plugin/NVMTLLibraryLoad.m
++++ b/plugin/NVMTLLibraryLoad.m
+@@ -147,10 +147,17 @@ static int nvmtl_xlate_ready(void) {
+ 
+ static BOOL nvmtl_cache_probe_dir(NSString *d) {
+     if (!d.length) return NO;
+-    [[NSFileManager defaultManager] createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
+-    char p1[PATH_MAX], p2[PATH_MAX];
+     const char *ds = d.fileSystemRepresentation;
+-    if (!ds || snprintf(p1, sizeof p1, "%s/.xemtl-wprobe-%d.tmp", ds, getpid()) >= (int)sizeof p1 ||
++    if (!ds) return NO;
++    struct stat st;
++    if (stat(ds, &st) == 0 && S_ISDIR(st.st_mode)) {
++        /* Skip write-create probe when directory already exists but is not writable (avoids sandbox deny noise). */
++        if (access(ds, W_OK) != 0) return NO;
++    } else {
++        [[NSFileManager defaultManager] createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
++    }
++    char p1[PATH_MAX], p2[PATH_MAX];
++    if (snprintf(p1, sizeof p1, "%s/.xemtl-wprobe-%d.tmp", ds, getpid()) >= (int)sizeof p1 ||
+         snprintf(p2, sizeof p2, "%s/.xemtl-wprobe-%d", ds, getpid()) >= (int)sizeof p2)
+         return NO;
+     int fd = open(p1, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+@@ -1157,6 +1164,10 @@ - (id)objectForKey:(id)key {
+ static NSDictionary *nvmtl_index_metallib_disk(NSData *lib, NSData *key, NSDictionary **stageOut, NSDictionary **airOut) {
+     NSString *p = getenv("XEMTL_IDXCACHE_OFF") ? nil : nvmtl_idx_path(key);
+     NSData *d = p ? [NSData dataWithContentsOfFile:p] : nil;
++    if (!d && p) {
++        NSString *ro = nvmtl_shared_ro_sibling(p, @"aircache");
++        if (ro) d = [NSData dataWithContentsOfFile:ro];
++    }
+     if (d) {
+         NSDictionary *rec = [NSPropertyListSerialization propertyListWithData:d options:0 format:NULL error:NULL];
+         NSDictionary *st = nil, *ai = nil; NSArray *ext = nil;
+@@ -1216,6 +1227,10 @@ int nvmtl_stat_same(const struct stat *a, const struct stat *b) {
+     NSString *rp = [nvmtl_aircache_dir() stringByAppendingPathComponent:@(name)];
+     uint8_t edge[32]; nvmtl_lk1_edge(lib, edge);
+     nvmtl_lk1_rec r; NSData *rd = [NSData dataWithContentsOfFile:rp];
++    if (rd.length != sizeof r) {
++        NSString *ro = nvmtl_shared_ro_sibling(rp, @"aircache");
++        if (ro) rd = [NSData dataWithContentsOfFile:ro];
++    }
+     if (rd.length == sizeof r) {
+         memcpy(&r, rd.bytes, sizeof r);
+         const int stat_eq = !memcmp(r.magic, "NVLK1\0\0\0", 8) && r.dev == (uint64_t)now.st_dev && r.ino == (uint64_t)now.st_ino &&
 diff --git a/plugin/NVMTLObjects.h b/plugin/NVMTLObjects.h
 index 34d9e56..04ccd7e 100644
 --- a/plugin/NVMTLObjects.h

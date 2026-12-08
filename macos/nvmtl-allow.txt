@@ -16,6 +16,7 @@
 -SecurityAgent
 -alma-ocr
 -mediaanalysisd
+-photoanalysisd
 -avconferenced
 -wpscloudsvr
 -ThemeWidgetControlViewService

@@ -2274,6 +2274,11 @@ def test_kms_xemtl_opt() -> str:
     assert "r->_hcImgParkable = NO; to->_hcImgParkable = NO;" in txt, "Issue #17: missing _hcImgParkable clear on Tile4/PO/CCS swap"
     assert "_hcImgKey.tile4 == (_tile4 ? 1u : 0u)" in txt, "Issue #17: missing tile4 key guard in dealloc"
 
+    # Shared RO metallib idx2/lk1 lookup + sandbox probe noise reduction (NVMTLLibraryLoad.m):
+    assert 'nvmtl_shared_ro_sibling(p, @"aircache")' in txt, "Missing shared RO fallback in nvmtl_index_metallib_disk"
+    assert 'nvmtl_shared_ro_sibling(rp, @"aircache")' in txt, "Missing shared RO fallback in nvmtl_libkey_for_file"
+    assert "if (access(ds, W_OK) != 0) return NO;" in txt, "Missing access(W_OK) fast-skip in nvmtl_cache_probe_dir"
+
     # Issue #19 structural invariants on the active KMS XeMTL patch:
     assert "X(vkGetFenceStatus)" in txt, "Issue #19: missing vkGetFenceStatus device proc"
     assert "nvmtl_fence_reap_deferred" in txt and "nvmtl_fence_defer_retire" in txt, "Issue #19: missing bounded deferred fence retirement"
