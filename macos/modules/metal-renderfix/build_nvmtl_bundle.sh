@@ -1,6 +1,6 @@
 #!/bin/bash
 # Reproducible full-stack userspace builder for NVMTLDriver.bundle on WTLIntelGfx 137618a.
-# Applies samwu07/metal-stack/xeflip patches + metal-renderfix 0002..0004,0006..0020, compiles at -O2
+# Applies samwu07/metal-stack/xeflip patches + metal-renderfix 0002..0004,0006..0021, compiles at -O2
 # (NVMTL_RELEASE=0), ad-hoc signs, and verifies all expected symbols and feature strings.
 # NEVER writes to /Library/GPUBundles or modifies kernel extensions / OC_ESP.
 #
@@ -102,7 +102,7 @@ assert txt.count(old) == 1, "Expected nvmtlRefreshSnapshotAtTextureBarrier guard
 p.write_text(txt.replace(old, new, 1), encoding="utf-8")
 PY
 
-# 3. Apply metal-renderfix local patches 0002..0004,0006..0020 (f05a26d is already in 137618a)
+# 3. Apply metal-renderfix local patches 0002..0004,0006..0021 (f05a26d is already in 137618a)
 for P in \
   "$HERE/0002-ws-high-global-priority.patch" \
   "$HERE/0003-ro-hostptr-and-desc-recycle.patch" \
@@ -121,7 +121,8 @@ for P in \
   "$HERE/0017-async-cache-io-and-fcwarm.patch" \
   "$HERE/0018-per-cb-descriptor-set-cache.patch" \
   "$HERE/0019-commit-wait-execution-not-callbacks.patch" \
-  "$HERE/0020-was-fastpath-preserve-dirty-without-table.patch"
+  "$HERE/0020-was-fastpath-preserve-dirty-without-table.patch" \
+  "$HERE/0021-track-buffer-memory-types.patch"
 do
   patch --batch -N -p1 -d "$WORK" -i "$P" >/dev/null
 done

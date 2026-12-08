@@ -1,0 +1,37 @@
+Subject: [PATCH 0021] vk: record mtype1 on res3 sparse and item-7 VRAM surface buffers (from XeMac 0044)
+
+WTLIntelGfx 137618a already sets nvk_buffer.mtype1 on BAR1, standard, host-import,
+migrated, and heap-placed buffers, leaving two buffer creation paths with mtype1 == 0:
+1. nvmtl_vk_buffer_create_res3() (sparse stable-address buffer): record
+   out->mtype1 = (int)mai.memoryTypeIndex + 1.
+2. nvmtl_vk_surface_vram() (item-7 imported IOSurface VRAM buffer): record
+   out->mtype1 = mt + 1.
+
+Without mtype1, nvmtl_vk_image_create_on_buffer() falls back to requiring all memory
+type bits (`all`), which spuriously rejects linear buffer-backed textures on Mesa ANV
+(where linear images accept only a subset of memory types, e.g. types 0-1 of 0-3).
+
+Origin: hepengfei00/XeMac archive/graphics/patches/0044-xemtl-track-buffer-memory-types.patch
+(adapted to WTLIntelGfx 137618a; nvmtl_vk.h comment left untouched to keep 0012 reverse-apply clean).
+Orthogonal to 0006..0020 (clean independent reverse-apply).
+---
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -1526,7 +1526,7 @@
+         static unsigned n; if (n++ < 4) nvlog("residency (res3): a %zu-byte stable-address buffer was refused (alloc %d) - the old path", size, ar);
+         return -1;
+     }
+-    out->buf = b; out->mem = m; out->size = size; out->alloc = mr.size; out->sparse = 1; out->sysmem = sys;
++    out->buf = b; out->mem = m; out->size = size; out->alloc = mr.size; out->sparse = 1; out->sysmem = sys; out->mtype1 = (int)mai.memoryTypeIndex + 1; /* <mtype0021> */
+     g_alloc_bytes += mr.size; g_buf_made++; g_res3_made++;
+     if (!sys) nvmtl_vk_budget_charge(mr.size);
+     else { g_res3_madesys++; g_buf_vram_refused++;
+@@ -2453,7 +2453,7 @@
+         nvlog("item 7: surface %u: a buffer over the imported VRAM was refused - private", surfaceID);
+         return -1;
+     }
+-    out->buf = b; out->mem = m; out->size = need; out->alloc = 0; out->imported = 1;
++    out->buf = b; out->mem = m; out->size = need; out->alloc = 0; out->imported = 1; out->mtype1 = mt + 1; /* <mtype0021> */
+     g_buf_made++;
+     return 0;
+ }

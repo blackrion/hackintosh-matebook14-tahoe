@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified fast parallel regression suite for NVMTL metal-renderfix patches (0004..0020).
+"""Unified fast parallel regression suite for NVMTL metal-renderfix patches (0004..0021).
 
 Preserves 100% of structural, reverse-patch, and C/ObjC ARC ASan/UBSan tests from the 7
 legacy shell harnesses, running --prep-only once (cached by input SHA-256) and compiling/running
@@ -118,7 +118,7 @@ def get_prepped_tree() -> Path:
     try:
         env = {**os.environ, "HACKINTOSH_ROOT": str(WORKSPACE), "WTL_DIR": str(WTL_DIR), "SAMWU_DIR": str(SAMWU_DIR)}
         subprocess.run(["bash", str(HERE / "build_nvmtl_bundle.sh"), "--prep-only", str(tmp)], env=env, check=True)
-        # Verify reverse-patch cleanliness for 0006..0020 on fresh prep
+        # Verify reverse-patch cleanliness for 0006..0021 on fresh prep
         for pname in (
             "0006-iosurface-host-cache-and-exec-qos.patch",
             "0008-compositor-fastpath-and-witness-guard.patch",
@@ -134,6 +134,7 @@ def get_prepped_tree() -> Path:
             "0018-per-cb-descriptor-set-cache.patch",
             "0019-commit-wait-execution-not-callbacks.patch",
             "0020-was-fastpath-preserve-dirty-without-table.patch",
+            "0021-track-buffer-memory-types.patch",
         ):
             r = subprocess.run(
                 ["patch", "--batch", "-R", "-p1", "--dry-run", "-d", str(tmp), "-i", str(HERE / pname)],
@@ -2209,6 +2210,55 @@ int main(void) {
     )
 
 
+def test_0021(plug: Path) -> str:
+    vk = (plug / "nvmtl_vk.c").read_text(encoding="utf-8")
+    for needle in (
+        "out->sparse = 1; out->sysmem = sys; out->mtype1 = (int)mai.memoryTypeIndex + 1; /* <mtype0021> */",
+        "out->bar1 = 1; out->mtype1 = bt + 1;",
+        "out->alloc = mr.size; out->mtype1 = mt + 1;",
+        "out->imported = 1; out->mtype1 = mt + 1; /* <mtype0021> */",
+        "b->sysmem = to_sysmem ? 1 : 0; b->mtype1 = mt + 1;",
+        "out->placed = 1; out->alloc = 0; out->mtype1 = (int)heap->memtype + 1;",
+    ):
+        assert needle in vk, f"0021: missing expected mtype1 invariant in nvmtl_vk.c: {needle}"
+
+    src = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+
+static int buffer_texture_mtype_ok(uint32_t img_type_bits, uint32_t mem_type_count, int buf_mtype1) {
+    uint32_t all = mem_type_count >= 32 ? 0xffffffffu : ((1u << mem_type_count) - 1u);
+    uint32_t need = buf_mtype1 ? (1u << (buf_mtype1 - 1)) : all;
+    return (img_type_bits & need) == need;
+}
+
+int main(void) {
+    /* Mesa ANV reports 4 memory types (0..3); linear images accept types 0-1 (mask 0x3). */
+    const uint32_t anv_linear_bits = 0x3u;
+    const uint32_t anv_type_count = 4u;
+
+    /* Untracked buffer (mtype1 == 0) spuriously requires all 4 types (0xf) -> refused! */
+    assert(!buffer_texture_mtype_ok(anv_linear_bits, anv_type_count, 0));
+
+    /* Tracked res3 sparse / item-7 imported VRAM buffers on type 0 or type 1 -> accepted! */
+    assert(buffer_texture_mtype_ok(anv_linear_bits, anv_type_count, 0 + 1));
+    assert(buffer_texture_mtype_ok(anv_linear_bits, anv_type_count, 1 + 1));
+
+    /* Incompatible memory type (e.g. type 2 or 3) -> still properly refused! */
+    assert(!buffer_texture_mtype_ok(anv_linear_bits, anv_type_count, 2 + 1));
+    assert(!buffer_texture_mtype_ok(anv_linear_bits, anv_type_count, 3 + 1));
+
+    puts("PASS: 0021 mtype1 tracked across all 6 buffer paths (res3/bar1/std/item7/migrate/placed) and ANV linear alias check passes");
+    return 0;
+}
+"""
+    return cached_compile_and_run(
+        "0021", src, "c",
+        ["-O2", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined"],
+    )
+
+
 def main(argv: list[str]) -> int:
     ci_only = "--ci" in argv
     if ci_only:
@@ -2231,6 +2281,7 @@ def main(argv: list[str]) -> int:
         ("0018", lambda: test_0018(plug)),
         ("0019", lambda: test_0019(plug)),
         ("0020", lambda: test_0020(plug)),
+        ("0021", lambda: test_0021(plug)),
     ]
     with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
         futs = [(name, pool.submit(fn)) for name, fn in tasks]
