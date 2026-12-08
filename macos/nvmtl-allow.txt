@@ -16,6 +16,7 @@
 -Antigravity Helper (GPU)
 -Antigravity Helper (Renderer)
 -Antigravity Helper (Plugin)
+-alma-ocr
 !WindowServer
 !loginwindow
 !Terminal
