@@ -11,11 +11,6 @@
 -iconservicesagent
 -iconservicesd
 -Dock
--Antigravity
--Antigravity Helper
--Antigravity Helper (GPU)
--Antigravity Helper (Renderer)
--Antigravity Helper (Plugin)
 -alma-ocr
 !WindowServer
 !loginwindow
