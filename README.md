@@ -2,7 +2,7 @@
 
 HUAWEI MateBook 14 2024 (`FLMH-XX-PCB`, Core Ultra 5 125H / Arc Xe-LPG `8086:7D55` / 2880x1920 OLED / AX201 `8086:7E40`) — macOS 26.7.3 Tahoe + Windows 11 single-disk dual-boot.
 
-**Read first: [AGENTS.md](./AGENTS.md)** — upstream-first policy, hardware boundaries, operational red lines, and repository layout. Measured KPI baselines live in `git log` and `~/Library/Logs/flmh-kpi/` on-device.
+**Read first: [AGENTS.md](./AGENTS.md)** — real-Mac parity goal, upstream-first policy, hardware boundaries, operational red lines, and repository layout. Current stability is treated as a rollback baseline rather than the final optimum: any verified stack or subsystem switch that moves closer to native Mac experience is welcome, gated by single-variable testing and one-command rollback. Measured KPI baselines live in `git log` and `~/Library/Logs/flmh-kpi/` on-device.
 
 > **Note for cloners**: `efi_reference/OC/config.plist` ships with zeroed SMBIOS serials (`MLB`, `SystemSerialNumber`, `SystemUUID`, `ROM`). Generate your own with [GenSMBIOS](https://github.com/corpnewt/GenSMBIOS) (`MacBookPro16,1`) before first boot, or iServices will not work.
 
