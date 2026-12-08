@@ -33,18 +33,22 @@ logged_in_user() {
 }
 
 has_boot_arg() {
-  local want="$1" args tok; local -a toks=()
+  local want="$1" args tok noglob=0
   args="$(sysctl -n kern.bootargs 2>/dev/null || true)"; [ -n "$args" ] || return 1
-  read -r -a toks <<< "$args" || true
-  for tok in "${toks[@]+"${toks[@]}"}"; do [ "$tok" = "$want" ] && return 0; done
+  case "$-" in *f*) noglob=1 ;; *) set -f ;; esac
+  for tok in $args; do
+    if [ "$tok" = "$want" ]; then [ "$noglob" -eq 1 ] || set +f; return 0; fi
+  done
+  [ "$noglob" -eq 1 ] || set +f
   return 1
 }
 
 boot_arg_val() {
-  local key="$1" args tok val="" found=0; local -a toks=()
+  local key="$1" args tok val="" found=0 noglob=0
   args="$(sysctl -n kern.bootargs 2>/dev/null || true)"; [ -n "$args" ] || return 1
-  read -r -a toks <<< "$args" || true
-  for tok in "${toks[@]+"${toks[@]}"}"; do case "$tok" in "${key}="*) val="${tok#*=}"; found=1 ;; esac; done
+  case "$-" in *f*) noglob=1 ;; *) set -f ;; esac
+  for tok in $args; do case "$tok" in "${key}="*) val="${tok#*=}"; found=1 ;; esac; done
+  [ "$noglob" -eq 1 ] || set +f
   [ "$found" -eq 1 ] || return 1
   printf '%s\n' "$val"
 }
@@ -98,12 +102,16 @@ intel_fb_present() {
 _ioreg_has_display0() {
   local cls="$1" out line in_cls=0
   out="$(ioreg -r -c "$cls" -d 2 2>/dev/null || true)"
-  while IFS= read -r line; do
+  [ -n "$out" ] || return 1
+  out="${out}"$'\n'
+  while [ -n "$out" ]; do
+    line="${out%%$'\n'*}"
+    out="${out#*$'\n'}"
     case "$line" in
       "+-o "*) case "$line" in *"<class $cls,"*) in_cls=1 ;; *) in_cls=0 ;; esac ;;
       "  +-o display0"*) [ "$in_cls" -eq 1 ] && case "$line" in *"<class IODisplayConnect,"*) return 0 ;; esac ;;
     esac
-  done <<< "$out"
+  done
   return 1
 }
 
@@ -121,15 +129,15 @@ disarm_desktop() {
 }
 
 gpu_switches_ok() {
-  local want_flip="${1:-}" kv want_gt
+  local want_flip="${1:-}" kv want_gt cur_gt
   if [ -z "$want_flip" ]; then has_boot_arg -xegfxnoflip && want_flip=0 || want_flip=1; fi
   for kv in debug.nvaccelfb=1 debug.nvaccel_iop=1 debug.xegfx_agdc=1 \
             "debug.nvaccel_xeflip=$want_flip" debug.nvaccel_surface_gpu_on=0; do
     [ "$(sysctl -n "${kv%=*}" 2>/dev/null || echo '')" = "${kv#*=}" ] || return 1
   done
-  want_gt="$(desired_gt_min)"
-  if [ -n "$want_gt" ] && sysctl -n debug.xegfx_gt_min >/dev/null 2>&1; then
-    [ "$(sysctl -n debug.xegfx_gt_min 2>/dev/null || echo '')" = "$want_gt" ] || return 1
+  if [ "$#" -ge 2 ]; then want_gt="$2"; else want_gt="$(desired_gt_min)"; fi
+  if [ -n "$want_gt" ] && cur_gt="$(sysctl -n debug.xegfx_gt_min 2>/dev/null)"; then
+    [ "$cur_gt" = "$want_gt" ] || return 1
   fi
   return 0
 }
@@ -257,7 +265,7 @@ cmd_guard() {
     fi
 
     if [ "$autostart" -eq 1 ]; then
-      if [ "$armed" -eq 1 ] && [ -n "$now" ] && [ "$h4" -gt 0 ] && [ "$delta" -gt 0 ] && gpu_switches_ok "$want_flip"; then
+      if [ "$armed" -eq 1 ] && [ -n "$now" ] && [ "$h4" -gt 0 ] && [ "$delta" -gt 0 ] && gpu_switches_ok "$want_flip" "$want_gt"; then
         stable=$((stable + 1))
         if [ "$stable" -ge 10 ]; then
           if [ ! -e "$DESK/autostart-off" ]; then
@@ -266,7 +274,7 @@ cmd_guard() {
           fi
           confirmed=1
         fi
-      elif [ "$require_fresh" -eq 0 ] && [ "$armed" -eq 1 ] && [ -n "$now" ] && [ "$h4" -gt 0 ] && gpu_switches_ok "$want_flip"; then
+      elif [ "$require_fresh" -eq 0 ] && [ "$armed" -eq 1 ] && [ -n "$now" ] && [ "$h4" -gt 0 ] && gpu_switches_ok "$want_flip" "$want_gt"; then
         stable=0
         static_stable=$((static_stable + 1))
         if [ "$static_stable" -ge 10 ]; then
@@ -321,7 +329,7 @@ do_activate() {
   fi
 
   for ((i = 1; i <= 100; i++)); do
-    ioreg -r -c NMXAccel -d 1 2>/dev/null | grep -F NMXAccel > /dev/null && { nmx_ok=1; break; }
+    case "$(ioreg -r -c NMXAccel -d 1 2>/dev/null || true)" in *NMXAccel*) nmx_ok=1; break ;; esac
     sleep 0.05
   done
   [ "$nmx_ok" -eq 1 ] || die "NMXAccel did not attach after stage 7"

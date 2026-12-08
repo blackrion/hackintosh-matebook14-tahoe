@@ -17,11 +17,14 @@ mkdir -p "$CACHE_DIR"
 build_mock_kext() {
   local dir="$1" bid="$2" exe="$3" ver="$4" rev="$5" tag="$6" extra_c="$7" res="$8"
   [ -f "$dir/Contents/MacOS/$exe" ] && [ -f "${dir}.ready" ] && return 0
-  rm -rf "$dir" "${dir}.ready"; mkdir -p "$dir/Contents/MacOS"
+  local parent; parent="$(dirname "$dir")"
+  mkdir -p "$parent"
+  local tmpd; tmpd="$(mktemp -d "${parent}/.tmp-${tag}.XXXXXX")"
+  mkdir -p "$tmpd/Contents/MacOS"
   cat > "$scratch/$tag.c" <<< "$extra_c"
-  xcrun clang -arch x86_64 -dynamiclib "$scratch/$tag.c" -o "$dir/Contents/MacOS/$exe"
-  if [ -n "$res" ]; then mkdir -p "$dir/Contents/Resources"; printf '%s' "$res" > "$dir/Contents/Resources/mtl_guc_70.bin"; fi
-  cat > "$dir/Contents/Info.plist" <<EOF
+  xcrun clang -arch x86_64 -dynamiclib "$scratch/$tag.c" -o "$tmpd/Contents/MacOS/$exe"
+  if [ -n "$res" ]; then mkdir -p "$tmpd/Contents/Resources"; printf '%s' "$res" > "$tmpd/Contents/Resources/mtl_guc_70.bin"; fi
+  cat > "$tmpd/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -31,8 +34,15 @@ build_mock_kext() {
   ${rev:+<key>LatitudeAWDLPrivateRevision</key><string>${rev}</string>}
 </dict></plist>
 EOF
-  codesign --force --sign - "$dir" >/dev/null 2>&1
-  touch "${dir}.ready"
+  codesign --force --sign - "$tmpd" >/dev/null 2>&1
+  if mv -n "$tmpd" "$dir" 2>/dev/null && [ -f "$dir/Contents/MacOS/$exe" ]; then
+    touch "${dir}.ready"
+  else
+    rm -rf "$tmpd"
+    # Wait briefly if a concurrent test run is finishing the same cache entry
+    local tries=0
+    while [ ! -f "${dir}.ready" ] && [ "$tries" -lt 50 ]; do sleep 0.05; tries=$((tries + 1)); done
+  fi
 }
 
 GOLDEN_KEXT="$CACHE_DIR/golden/AirportItlwm-Tahoe.kext"
@@ -49,8 +59,12 @@ wait "$p1" "$p2" "$p3" "$p4"
 # Cache hashes, UUIDs, and baseline JSONs alongside the cached mock kexts
 if [ ! -f "$CACHE_DIR/meta.env" ] || [ ! -f "$CACHE_DIR/baseline.json" ] || [ ! -f "$CACHE_DIR/baseline_xegfx_symbols.json" ]; then
   /usr/bin/python3 - "$GOLDEN_KEXT/Contents/MacOS/AirportItlwm" "$CAND_KEXT/Contents/MacOS/AirportItlwm" "$XG_OLD/Contents/MacOS/XeGfx" "$XG_NEW/Contents/MacOS/XeGfx" "$XG_NEW/Contents/Resources/mtl_guc_70.bin" "$CACHE_DIR" <<'PY'
-import hashlib, json, pathlib, re, subprocess, sys
+import hashlib, json, os, pathlib, re, subprocess, sys
 g, c, xo, xn, guc, td = [pathlib.Path(x) for x in sys.argv[1:7]]
+def atomic_write(path: pathlib.Path, content: str) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, path)
 def info(p):
     sha = hashlib.sha256(p.read_bytes()).hexdigest()
     ot = subprocess.check_output(["otool", "-l", str(p)], text=True)
@@ -61,11 +75,11 @@ guc_sha = hashlib.sha256(guc.read_bytes()).hexdigest()
 def undefs(p):
     out = subprocess.check_output(["xcrun", "nm", "-u", str(p)], text=True)
     return sorted({l.strip() for l in out.splitlines() if l.strip() and not l.strip().endswith(":")})
-(td / "baseline.json").write_text(json.dumps({"symbols": undefs(c)}), encoding="utf-8")
+atomic_write(td / "baseline.json", json.dumps({"symbols": undefs(c)}))
 nm_gu = subprocess.check_output(["xcrun", "nm", "-gUm", str(xn)], text=True)
 def_non_xg = sorted({m.group(1) for m in re.finditer(r"\) external (\S+)", nm_gu) if not m.group(1).startswith("_xg_")})
-(td / "baseline_xegfx_symbols.json").write_text(json.dumps({"guc_firmware_sha256": guc_sha, "undefined_symbols": undefs(xn), "defined_external_non_xg": def_non_xg}), encoding="utf-8")
-(td / "meta.env").write_text("\n".join(f"{k}={v}" for k, v in [("GOLDEN_SHA", gs), ("CAND_SHA", cs), ("GOLDEN_UUID", gu), ("CAND_UUID", cu), ("XG_OLD_UUID", xou), ("XG_NEW_UUID", xnu), ("XG_NEW_SHA", xns)]) + "\n", encoding="utf-8")
+atomic_write(td / "baseline_xegfx_symbols.json", json.dumps({"guc_firmware_sha256": guc_sha, "undefined_symbols": undefs(xn), "defined_external_non_xg": def_non_xg}))
+atomic_write(td / "meta.env", "\n".join(f"{k}={v}" for k, v in [("GOLDEN_SHA", gs), ("CAND_SHA", cs), ("GOLDEN_UUID", gu), ("CAND_UUID", cu), ("XG_OLD_UUID", xou), ("XG_NEW_UUID", xnu), ("XG_NEW_SHA", xns)]) + "\n")
 PY
 fi
 source "$CACHE_DIR/meta.env"
@@ -98,7 +112,7 @@ PIDS=()
   reject bash -c 'source ./macos-dev.sh; cmd_fetch_ci' 2>/dev/null
   mkdir -p "$scratch/mock-ci"
   ditto -c -k --sequesterRsrc --keepParent "$CAND_KEXT" "$scratch/mock-ci/AirportItlwm-Tahoe-FLMH-AX201.zip"
-  CAND_ZIP_SHA="$(shasum -a 256 "$scratch/mock-ci/AirportItlwm-Tahoe-FLMH-AX201.zip" | awk '{print $1}')"
+  CAND_ZIP_SHA="$(sha256_of "$scratch/mock-ci/AirportItlwm-Tahoe-FLMH-AX201.zip")"
   printf '{"revision":"0.1.5-flmh-ax201-tahoe","binaryUUID":"%s","binarySHA256":"%s","zipSHA256":"%s"}\n' "$CAND_UUID" "$CAND_SHA" "$CAND_ZIP_SHA" > "$scratch/mock-ci/BUILD-REPORT.json"
   gh() {
     if [ "$1" = "run" ] && [ "$2" = "view" ]; then printf '{"databaseId":47138698665,"headSha":"afb9f461d7f381f99ae90315f6314811c65b6d8b","conclusion":"success","status":"completed","workflowName":"Build","url":"https://example.invalid"}\n'
@@ -112,12 +126,12 @@ PIDS=()
 ) & PIDS+=($!)
 
 # 2-7. Deploy & rollback scenarios
-( setup_case exp-label; out="$(deploy_kext wifi --expected-run 47138698665 --expected-commit afb9f46)"; printf '%s\n' "$out" | grep -Fq 'experimental-unverified' && [ "$(shasum -a 256 "$ESP_MNT/EFI/OC/Kexts/AirportItlwm-Tahoe.kext/Contents/MacOS/AirportItlwm" | awk '{print $1}')" = "$CAND_SHA" ] && [ -f "$ESP_MNT/TahoeXeGfx/check_invariants.py" ] && [ ! -f "$ESP_MNT/TahoeXeGfx/test_gpu_boot_fuse.sh" ] || fail exp-label ) & PIDS+=($!)
+( setup_case exp-label; out="$(deploy_kext wifi --expected-run 47138698665 --expected-commit afb9f46)"; printf '%s\n' "$out" | grep -Fq 'experimental-unverified' && [ "$(sha256_of "$ESP_MNT/EFI/OC/Kexts/AirportItlwm-Tahoe.kext/Contents/MacOS/AirportItlwm")" = "$CAND_SHA" ] && [ -f "$ESP_MNT/TahoeXeGfx/check_invariants.py" ] && [ ! -f "$ESP_MNT/TahoeXeGfx/test_gpu_boot_fuse.sh" ] || fail exp-label ) & PIDS+=($!)
 ( setup_case bad-id; reject deploy_kext wifi --expected-commit deadbeef; reject deploy_kext wifi --expected-uuid 00000000; reject deploy_kext wifi --expected-running-uuid 00000000 ) & PIDS+=($!)
 ( setup_case drift; MOCK_RUNNING_UUID="11111111-1111-1111-1111-111111111111"; reject deploy_kext wifi ) & PIDS+=($!)
-( setup_case low-space; MOCK_AVAIL_KB=1024; reject deploy_kext wifi; [ "$(shasum -a 256 "$ESP_MNT/EFI/OC/Kexts/AirportItlwm-Tahoe.kext/Contents/MacOS/AirportItlwm" | awk '{print $1}')" = "$GOLDEN_SHA" ] || fail low-space ) & PIDS+=($!)
-( setup_case rollback; MOCK_VERIFY_RC=1; reject deploy_kext wifi --expected-run 47138698665 --expected-commit afb9f46; [ "$(shasum -a 256 "$ESP_MNT/EFI/OC/Kexts/AirportItlwm-Tahoe.kext/Contents/MacOS/AirportItlwm" | awk '{print $1}')" = "$GOLDEN_SHA" ] && [ -d "$ESP_MNT/TahoeXeGfx/backups" ] || fail rollback ) & PIDS+=($!)
-( setup_case ok; deploy_kext wifi --expected-run 47138698665 --expected-commit afb9f46 --expected-uuid "${CAND_UUID:0:8}" --expected-disk-sha256 "${GOLDEN_SHA:0:12}" >/dev/null; [ "$(shasum -a 256 "$ESP_MNT/EFI/OC/Kexts/AirportItlwm-Tahoe.kext/Contents/MacOS/AirportItlwm" | awk '{print $1}')" = "$CAND_SHA" ] && [ ! -e "$ESP_MNT/EFI/OC/Kexts/.prev.AirportItlwm-Tahoe.kext."* ] || fail ok ) & PIDS+=($!)
+( setup_case low-space; MOCK_AVAIL_KB=1024; reject deploy_kext wifi; [ "$(sha256_of "$ESP_MNT/EFI/OC/Kexts/AirportItlwm-Tahoe.kext/Contents/MacOS/AirportItlwm")" = "$GOLDEN_SHA" ] || fail low-space ) & PIDS+=($!)
+( setup_case rollback; MOCK_VERIFY_RC=1; reject deploy_kext wifi --expected-run 47138698665 --expected-commit afb9f46; [ "$(sha256_of "$ESP_MNT/EFI/OC/Kexts/AirportItlwm-Tahoe.kext/Contents/MacOS/AirportItlwm")" = "$GOLDEN_SHA" ] && [ -d "$ESP_MNT/TahoeXeGfx/backups" ] || fail rollback ) & PIDS+=($!)
+( setup_case ok; deploy_kext wifi --expected-run 47138698665 --expected-commit afb9f46 --expected-uuid "${CAND_UUID:0:8}" --expected-disk-sha256 "${GOLDEN_SHA:0:12}" >/dev/null; [ "$(sha256_of "$ESP_MNT/EFI/OC/Kexts/AirportItlwm-Tahoe.kext/Contents/MacOS/AirportItlwm")" = "$CAND_SHA" ] && [ ! -e "$ESP_MNT/EFI/OC/Kexts/.prev.AirportItlwm-Tahoe.kext."* ] || fail ok ) & PIDS+=($!)
 
 # 8 + 12. Real cmd_verify_esp git gate AND real `if ! cmd_verify_esp` failure propagation (set -e neutralization fix!)
 (
@@ -164,7 +178,7 @@ PY
   printf '{"binary_uuid":"%s","binary_sha256":"%s"}\n' "$XG_NEW_UUID" "$XG_NEW_SHA" > "$DIST_DIR/XEGFX-XENEXT-REPORT.json"
   kextstat() { printf '   99 0 0xffffff8004f63000 0x1000 0x1000 org.watchthelight.XeGfx (0.0.48) %s <1>\n' "$XG_OLD_UUID"; }
   deploy_kext xegfx >/dev/null
-  [ "$(shasum -a 256 "$ESP_MNT/EFI/OC/Kexts/XeGfx.kext/Contents/MacOS/XeGfx" | awk '{print $1}')" = "$XG_NEW_SHA" ] || fail xegfx-reextract
+  [ "$(sha256_of "$ESP_MNT/EFI/OC/Kexts/XeGfx.kext/Contents/MacOS/XeGfx")" = "$XG_NEW_SHA" ] || fail xegfx-reextract
   printf '{"binary_uuid":"11111111-1111-1111-1111-111111111111","binary_sha256":"%s"}\n' "$XG_NEW_SHA" > "$DIST_DIR/XEGFX-XENEXT-REPORT.json"
   reject deploy_kext xegfx --allow-drift
 ) & PIDS+=($!)

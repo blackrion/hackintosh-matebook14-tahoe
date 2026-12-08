@@ -17,8 +17,8 @@ sys.path.insert(0, str(HERE))
 import check_invariants as ci
 
 
-def _write_plist(path: pathlib.Path, cfg: dict) -> pathlib.Path:
-    path.write_bytes(plistlib.dumps(cfg))
+def _write_plist(path: pathlib.Path, cfg: dict, fmt: plistlib.PlistFormat = plistlib.FMT_BINARY) -> pathlib.Path:
+    path.write_bytes(plistlib.dumps(cfg, fmt=fmt))
     return path
 
 
@@ -52,7 +52,7 @@ def _build_full_kext_tree(cfg: dict, kext_dir: pathlib.Path) -> None:
             info["IOKitPersonalities"] = {
                 "VoodooGPIOMeteorLakeP": {"IONameMatch": ["INTC105E", "INTC1083"]}
             }
-        (bdir / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
+        (bdir / "Contents/Info.plist").write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
         if ep:
             epath = bdir / ep
             epath.parent.mkdir(parents=True, exist_ok=True)
@@ -72,8 +72,8 @@ def main() -> int:
         kdir = tmp / "Kexts"
         _build_full_kext_tree(base_cfg, kdir)
 
-        # 2. Valid config with kext-dir & acpi-dir passes
-        p_ok = _write_plist(tmp / "ok.plist", base_cfg)
+        # 2. Valid config with kext-dir & acpi-dir passes (XML format explicitly exercised)
+        p_ok = _write_plist(tmp / "ok.plist", base_cfg, fmt=plistlib.FMT_XML)
         errs, _ = ci.check_plist(p_ok, acpi_dir=acpi_dir, kext_dir=kdir)
         assert not errs, f"Valid config rejected: {errs}"
 
@@ -271,15 +271,19 @@ def main() -> int:
         (fake_vendor / "legacy/ForbiddenItlwm-0.7.0-beta.1-Tahoe.zip").write_bytes(b"x")
         _expect_fail(ci.check_vendor(fake_vendor)[0], "ForbiddenItlwm", "vendor legacy archive")
 
-        # 14. Missing xegfx_gt_min or -xedisp=1 boot-arg rejected; DIY scaler / NVMTL-excluded patch content rejected
+        # 14. Missing xegfx_gt_min or -xedisp=1 boot-arg rejected; legacy golden exempts -xedisp=1 only
         c = copy.deepcopy(base_cfg)
         ba = c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"]
         c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] = ba.replace("xegfx_gt_min=1200", "")
-        _expect_fail(ci.check_plist(_write_plist(tmp / "no-gtmin.plist", c))[0], "xegfx_gt_min=1200", "missing gt_min boot-arg")
+        p_nogt = _write_plist(tmp / "no-gtmin.plist", c)
+        _expect_fail(ci.check_plist(p_nogt)[0], "xegfx_gt_min=1200", "missing gt_min boot-arg")
+        _expect_fail(ci.check_plist(p_nogt, allow_legacy_golden=True)[0], "xegfx_gt_min=1200", "legacy golden missing gt_min")
 
         c = copy.deepcopy(base_cfg)
         c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] = ba.replace("-xedisp=1", "")
-        _expect_fail(ci.check_plist(_write_plist(tmp / "no-xedisp.plist", c))[0], "-xedisp=1", "missing -xedisp=1 boot-arg")
+        p_noxedisp = _write_plist(tmp / "no-xedisp.plist", c)
+        _expect_fail(ci.check_plist(p_noxedisp, acpi_dir=acpi_dir, kext_dir=kdir)[0], "-xedisp=1", "missing -xedisp=1 boot-arg")
+        assert not ci.check_plist(p_noxedisp, acpi_dir=acpi_dir, kext_dir=kdir, allow_legacy_golden=True)[0], "legacy golden should exempt -xedisp=1"
 
         scaler_patch = tmp / "diy-scaler.patch"
         scaler_patch.write_text(

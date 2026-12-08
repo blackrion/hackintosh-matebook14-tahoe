@@ -42,14 +42,13 @@ def _compiler_sig() -> str:
 _CC_SIG = _compiler_sig()
 
 
-def cached_compile_and_run(
+def cached_compile(
     tag: str,
     src_text: str,
     ext: str,
     flags: list[str],
-    run_args: list[str] | None = None,
     extra_hash: str = "",
-) -> str:
+) -> Path:
     CACHE_ROOT.mkdir(parents=True, exist_ok=True)
     h = hashlib.sha256(f"{_CC_SIG}\0{' '.join(flags)}\0{extra_hash}\0{src_text}".encode("utf-8")).hexdigest()[:24]
     exe = CACHE_ROOT / f"nvmtl_{tag}_{h}"
@@ -60,10 +59,26 @@ def cached_compile_and_run(
             src.write_text(src_text, encoding="utf-8")
             subprocess.run([CLANG, *flags, str(src), "-o", str(tmp_exe)], check=True)
             os.replace(tmp_exe, exe)
+    return exe
+
+
+def _run_exe(tag: str, exe: Path, run_args: list[str] | None = None) -> str:
     p = subprocess.run([str(exe), *(run_args or [])], capture_output=True, text=True, check=False)
     if p.returncode != 0:
         raise RuntimeError(f"{tag} failed (rc={p.returncode}):\n{p.stdout}\n{p.stderr}")
     return p.stdout.strip()
+
+
+def cached_compile_and_run(
+    tag: str,
+    src_text: str,
+    ext: str,
+    flags: list[str],
+    run_args: list[str] | None = None,
+    extra_hash: str = "",
+) -> str:
+    exe = cached_compile(tag, src_text, ext, flags, extra_hash=extra_hash)
+    return _run_exe(tag, exe, run_args)
 
 
 def _git_head_fast(repo_dir: Path) -> bytes:
@@ -1480,6 +1495,9 @@ static _Atomic unsigned long long gSpvAdded = 0;
 static _Atomic int gActiveXlate = 0;
 static _Atomic int gPeakXlate = 0;
 static _Atomic int gTotalXlate = 0;
+static _Atomic int gHoldGate = 0;
+static dispatch_semaphore_t gXlateEntered = nil;
+static dispatch_semaphore_t gXlateGate = nil;
 static NSCache<NSString *, NSData *> *gTestMemo = nil;
 
 static void nvlog(const char *fmt, ...) {{ (void)fmt; }}
@@ -1522,7 +1540,10 @@ static NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage,
         checksum ^= idx[i];
         for (uint32_t j = 0; j < sizes[i]; j++) checksum = (checksum * 33u) ^ payloads[i][j];
     }}
-    usleep(40000);
+    if (atomic_load(&gHoldGate)) {{
+        dispatch_semaphore_signal(gXlateEntered);
+        dispatch_semaphore_wait(gXlateGate, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+    }}
     atomic_fetch_sub(&gActiveXlate, 1);
     atomic_fetch_add(&gTotalXlate, 1);
     uint32_t words[6] = {{ 0x07230203u, 0x00010500u, 0u, (uint32_t)n, checksum, 0x12345678u }};
@@ -1623,7 +1644,20 @@ int main(int argc, char **argv) {{
         assert(nvmtl_atomic_write_data(d0, p1) == YES);
 
         /* 4. Kick 2-thread background pre-warming and join all 3 cold targets */
+        gXlateEntered = dispatch_semaphore_create(0);
+        gXlateGate = dispatch_semaphore_create(0);
+        atomic_store(&gHoldGate, 1);
         nvmtl_fcwarm_kick(@(airSrc), ad, p0);
+        /* Deterministically observe both worker slots active concurrently */
+        assert(dispatch_semaphore_wait(gXlateEntered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+        assert(dispatch_semaphore_wait(gXlateEntered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+        assert(atomic_load(&gPeakXlate) == 2);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_MSEC),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{{
+            atomic_store(&gHoldGate, 0);
+            dispatch_semaphore_signal(gXlateGate);
+            dispatch_semaphore_signal(gXlateGate);
+        }});
         assert(nvmtl_fcwarm_join(p2) == YES);
         assert(nvmtl_is_spirv([nvmtl_memo() objectForKey:p2]));
         assert(nvmtl_is_spirv([NSData dataWithContentsOfFile:p2]));
@@ -1634,7 +1668,7 @@ int main(int argc, char **argv) {{
         assert(nvmtl_is_spirv([nvmtl_memo() objectForKey:p4]) && nvmtl_is_spirv([NSData dataWithContentsOfFile:p4]));
         assert(![[NSFileManager defaultManager] fileExistsAtPath:p0]); /* mine was skipped */
         assert(atomic_load(&gTotalXlate) == 3);
-        assert(atomic_load(&gPeakXlate) >= 1 && atomic_load(&gPeakXlate) <= 2);
+        assert(atomic_load(&gPeakXlate) == 2);
         assert(atomic_load(&gFcStored) == 3 && atomic_load(&gSpvAdded) == 3 * 24);
 
         /* 5. Second kick for same AIR hex is a no-op */
@@ -1655,13 +1689,25 @@ int main(int argc, char **argv) {{
             [floodPaths addObject:nvmtl_spvcache_path_air(ad2, fk, @"fc1")];
         }}
         int beforeFlood = atomic_load(&gTotalXlate);
+        /* Hold worker gate during kick so in-flight table deterministically saturates at MAX_INFLIGHT */
+        gXlateEntered = dispatch_semaphore_create(0);
+        gXlateGate = dispatch_semaphore_create(0);
+        atomic_store(&gHoldGate, 1);
         nvmtl_fcwarm_kick(@(airSrc2), ad2, nil);
+        assert(dispatch_semaphore_wait(gXlateEntered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+        assert(dispatch_semaphore_wait(gXlateEntered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_MSEC),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{{
+            atomic_store(&gHoldGate, 0);
+            dispatch_semaphore_signal(gXlateGate);
+            dispatch_semaphore_signal(gXlateGate);
+        }});
         /* Immediate join on first queued path must wait for real completion (enter-before-publish) */
         assert(nvmtl_fcwarm_join(floodPaths[0]) == YES);
         assert(nvmtl_is_spirv([nvmtl_memo() objectForKey:floodPaths[0]]));
         for (NSString *fp in floodPaths) {{ (void)nvmtl_fcwarm_join(fp); }}
         int floodDone = atomic_load(&gTotalXlate) - beforeFlood;
-        assert(floodDone >= 1 && floodDone <= (int)NVMTL_FCWARM_MAX_INFLIGHT);
+        assert(floodDone == (int)NVMTL_FCWARM_MAX_INFLIGHT);
 
         /* 7. Zero leftover .tmp.* files in cache dir */
         NSArray<NSString *> *entries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:gTestDir error:NULL];
@@ -1679,8 +1725,11 @@ int main(int argc, char **argv) {{
         "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
         "-fsanitize=address,undefined",
     ]
-    out_on = cached_compile_and_run("0017", src, "m", flags)
-    out_off = cached_compile_and_run("0017", src, "m", flags, run_args=["--off"])
+    exe = cached_compile("0017", src, "m", flags)
+    with ThreadPoolExecutor(max_workers=2) as sub:
+        f_on = sub.submit(_run_exe, "0017", exe, None)
+        f_off = sub.submit(_run_exe, "0017", exe, ["--off"])
+        out_on, out_off = f_on.result(), f_off.result()
     assert "PASS: 0017 kill-switch" in out_off, f"0017 off-mode failed: {out_off}"
     return f"{out_on} (+ kill-switch)"
 
@@ -1834,8 +1883,11 @@ int main(int argc, char **argv) {{
 }}
 """
     flags = ["-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-fsanitize=address,undefined"]
-    out_on = cached_compile_and_run("0018", src, "c", flags)
-    out_off = cached_compile_and_run("0018", src, "c", flags, run_args=["--off"])
+    exe = cached_compile("0018", src, "c", flags)
+    with ThreadPoolExecutor(max_workers=2) as sub:
+        f_on = sub.submit(_run_exe, "0018", exe, None)
+        f_off = sub.submit(_run_exe, "0018", exe, ["--off"])
+        out_on, out_off = f_on.result(), f_off.result()
     assert "PASS: 0018 kill-switch" in out_off, f"0018 off-mode failed: {out_off}"
     return f"{out_on} (+ kill-switch)"
 

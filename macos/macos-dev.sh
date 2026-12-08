@@ -26,7 +26,7 @@ EOF
 }
 
 need_val() { [ "$2" -ge 2 ] || { echo "ERROR: $1 requires a value" >&2; exit 2; }; }
-sha256_of() { shasum -a 256 "$1" | awk '{print $1}'; }
+sha256_of() { openssl dgst -sha256 -r "$1" | awk '{print $1}'; }
 
 cmd_status() {
   echo "=== System ==="; sw_vers
@@ -35,16 +35,50 @@ cmd_status() {
   for k in debug.xegfx_stage debug.xegfx_gt_act debug.xegfx_gt_min debug.nvaccelfb \
            debug.nvaccel_xeflip debug.nvaccel_xeflip_flips debug.nvaccel_xeflip_copied \
            debug.nvaccel_surface_gpu_on debug.xeintelfb_brightness; do
-    printf "  %-30s = %s\n" "$k" "$(sysctl -n "$k" 2>/dev/null || echo '<unset>')"
+    printf "  %-34s = %s\n" "$k" "$(sysctl -n "$k" 2>/dev/null || echo '<unset>')"
   done
-  echo ""; echo "=== AuxKC XeGfx Kexts & nvmtl-allow.txt ==="
+  local xegfx_gt xegfx_mem kms_pipe kms_late kms_boosts kms_mark kms_ccs kms_to kms_t4 late_pct wired_gib ws_stat
+  xegfx_gt="$(sysctl -n debug.xegfx_gt 2>/dev/null || echo '<unset>')"
+  xegfx_mem="$(sysctl -n debug.xegfx_mem 2>/dev/null || echo '<unset>')"
+  wired_gib="$(vm_stat 2>/dev/null | awk '/page size of/{ps=$8} /Pages wired down/{gsub(/\./,"",$4); if(ps>0) printf "%.2f GiB", ($4*ps)/1073741824; else print "n/a"}' || echo 'n/a')"
+  ws_stat="$(ps -Ao pcpu,rss,comm 2>/dev/null | awk '!s && /WindowServer$/{printf "%.1f%% CPU, %.2f GiB RSS", $1, $2/1048576; s=1}' || true)"
+  echo ""; echo "=== KMS Runtime Health & Memory ==="
+  printf "  %-34s = %s\n" "debug.xegfx_gt" "$xegfx_gt"
+  printf "  %-34s = %s\n" "debug.xegfx_mem" "$xegfx_mem"
+  printf "  %-34s = %s\n" "Kernel Wired RAM (vm_stat)" "${wired_gib:-n/a}"
+  [ -n "$ws_stat" ] && printf "  %-34s = %s\n" "WindowServer" "$ws_stat"
+  kms_pipe="$(sysctl -n debug.xegfxaccel_pipe_perform 2>/dev/null || true)"
+  if [ -n "$kms_pipe" ]; then
+    kms_late="$(sysctl -n debug.xegfxaccel_iop_xe_late 2>/dev/null || echo '0')"
+    kms_boosts="$(sysctl -n debug.xegfxaccel_iop_xe_boosts 2>/dev/null || echo 'n/a')"
+    kms_mark="$(sysctl -n debug.xegfxaccel_iop_xe_mark_last_us 2>/dev/null || echo 'n/a')"
+    kms_ccs="$(sysctl -n debug.xegfxaccel_iop_xe_ccs_frames 2>/dev/null || echo 'n/a')"
+    kms_t4="$(sysctl -n debug.xegfxaccel_iop_xe_tile4_frames 2>/dev/null || echo 'n/a')"
+    kms_to="$(sysctl -n debug.xegfxaccel_surface_gpu_timeouts 2>/dev/null || echo 'n/a')"
+    late_pct="$(awk -v l="$kms_late" -v p="$kms_pipe" 'BEGIN{if(p+0>0) printf "%.1f%%", (l*100.0)/p; else print "0.0%"}')"
+    printf "  %-34s = %s\n" "debug.xegfxaccel_pipe_perform" "$kms_pipe"
+    printf "  %-34s = %s (%s of flips)\n" "debug.xegfxaccel_iop_xe_late" "$kms_late" "$late_pct"
+    printf "  %-34s = %s\n" "debug.xegfxaccel_iop_xe_boosts" "$kms_boosts"
+    printf "  %-34s = %s us\n" "debug.xegfxaccel_iop_xe_mark_last_us" "$kms_mark"
+    printf "  %-34s = %s (tile4=%s)\n" "debug.xegfxaccel_iop_xe_ccs_frames" "$kms_ccs" "$kms_t4"
+    printf "  %-34s = %s\n" "debug.xegfxaccel_surface_gpu_timeouts" "$kms_to"
+  fi
+  echo ""; echo "=== AuxKC XeGfx Kexts & Metal Allowlist ==="
   kmutil inspect -a x86_64 -A /Library/KernelCollections/AuxiliaryKernelExtensions.kc 2>/dev/null \
     | grep -E 'XeGfx|watchthelight' || echo "  (kmutil inspect unavailable or no XeGfx entries)"
-  /usr/bin/python3 "$SCRIPT_DIR/check_invariants.py" nvmtl-allow "$SCRIPT_DIR/nvmtl-allow.txt" --live /Library/GPUBundles/nvmtl-allow.txt || true
+  if [ -f /Library/GPUBundles/xemtl-allow.txt ]; then
+    /usr/bin/python3 "$SCRIPT_DIR/check_invariants.py" nvmtl-allow /Library/GPUBundles/xemtl-allow.txt || true
+    if ! diff -q <(grep -Ev '^[[:space:]]*(#|$)' "$SCRIPT_DIR/nvmtl-allow.txt") <(grep -Ev '^[[:space:]]*(#|$)' /Library/GPUBundles/xemtl-allow.txt) >/dev/null 2>&1; then
+      echo "  [WARN] Active rules in /Library/GPUBundles/xemtl-allow.txt differ from repo macos/nvmtl-allow.txt"
+    fi
+  else
+    /usr/bin/python3 "$SCRIPT_DIR/check_invariants.py" nvmtl-allow "$SCRIPT_DIR/nvmtl-allow.txt" --live /Library/GPUBundles/nvmtl-allow.txt || true
+  fi
   echo ""; echo "=== Shader Cache Health ==="
   local me_user cache_bad=0 cache_p cache_owner cache_mode
   me_user="$(id -un)"
   for cache_p in "$HOME/.cache/mesa_shader_cache" "$HOME/.cache/mesa_shader_cache_db" "$HOME/.cache/mesa_shader_cache_sf" \
+                 "$HOME/Library/Caches/xemtl/aircache" "$HOME/Library/Caches/xemtl/spvcache" \
                  "$HOME/Library/Caches/nvmtl/aircache" "$HOME/Library/Caches/nvmtl/spvcache"; do
     [ -e "$cache_p" ] || [ -L "$cache_p" ] || continue
     cache_owner="$(stat -f '%Su:%Sg' "$cache_p" 2>/dev/null || echo '?')"
@@ -55,7 +89,7 @@ cmd_status() {
       cache_bad=1
     fi
   done
-  [ "$cache_bad" -eq 0 ] && echo "  OK: Mesa & NVMTL user shader caches writable ($me_user)"
+  [ "$cache_bad" -eq 0 ] && echo "  OK: Mesa, XeMTL & NVMTL user shader caches writable ($me_user)"
   echo ""; echo "=== Network Interfaces (en0..en4) ==="
   for iface in en0 en1 en2 en3 en4; do
     ifconfig "$iface" >/dev/null 2>&1 || continue
@@ -68,6 +102,9 @@ cmd_status() {
   pm_dis="$(pmset -g 2>/dev/null | awk '/SleepDisabled/{print $2; exit}')"
   pm_slp="$(pmset -g 2>/dev/null | awk '$1=="sleep"{print $2; exit}')"
   echo "  OS Sleep Policy       : SleepDisabled=${pm_dis:-unknown}, sleep=${pm_slp:-unknown} (daily policy keeps disablesleep=1)"
+  if [ "${pm_dis:-}" != "1" ]; then
+    echo "  [WARN] SleepDisabled=${pm_dis:-unknown} != 1 -- violates AGENTS.md S0ix safety guardrail! Fix: sudo pmset -a sleep 0 disablesleep 1"
+  fi
   echo "  Idle Residency (PC6)  : unknown here (run 'sudo bash macos/perf-kpi.sh' to measure; idle != sleep support)"
   echo "  Standby / Wake Resume : UNSUPPORTED (waiting on upstream XeGfx display resume; do not enable sleep)"
   ioreg -r -c VoodooI2CHIDDevice -d 1 2>/dev/null | grep -E 'VoodooI2CHIDDevice|name|Product|VendorID' | head -12 || echo "  (VoodooI2CHIDDevice not loaded)"
@@ -118,11 +155,22 @@ cmd_verify_esp() {
   local cfg="$ESP_MNT/EFI/OC/config.plist"
   [ -f "$cfg" ] || { echo "ERROR: Missing $cfg" >&2; return 1; }
   if command -v plutil >/dev/null 2>&1; then plutil -lint "$cfg" || return 1; fi
-  /usr/bin/python3 "$SCRIPT_DIR/check_invariants.py" plist "$cfg" --acpi-dir "$ESP_MNT/EFI/OC/ACPI" --kext-dir "$ESP_MNT/EFI/OC/Kexts" || return 1
-  if [ "${FLMH_TEST_NO_ROOT:-0}" != "1" ]; then
-    /usr/bin/python3 "$SCRIPT_DIR/check_invariants.py" auxkc || return 1
-    /usr/bin/python3 "$SCRIPT_DIR/check_invariants.py" nvmtl-allow "$SCRIPT_DIR/nvmtl-allow.txt" --live /Library/GPUBundles/nvmtl-allow.txt || return 1
-  fi
+  /usr/bin/python3 - "$SCRIPT_DIR" "$cfg" "$ESP_MNT/EFI/OC/ACPI" "$ESP_MNT/EFI/OC/Kexts" "${FLMH_TEST_NO_ROOT:-0}" <<'PYEOF' || return 1
+import pathlib, sys
+script_dir, cfg, acpi_dir, kext_dir, no_root = sys.argv[1:6]
+sys.path.insert(0, script_dir)
+import check_invariants as ci
+rc = ci._emit(*ci.check_plist(pathlib.Path(cfg), pathlib.Path(acpi_dir), pathlib.Path(kext_dir)), "plist")
+if rc != 0:
+    raise SystemExit(rc)
+if no_root != "1":
+    rc = ci._emit(*ci.check_auxkc(), "auxkc")
+    if rc != 0:
+        raise SystemExit(rc)
+    rc = ci._emit(*ci.check_nvmtl_allow(pathlib.Path(script_dir) / "nvmtl-allow.txt", pathlib.Path("/Library/GPUBundles/nvmtl-allow.txt")), "nvmtl-allow")
+    if rc != 0:
+        raise SystemExit(rc)
+PYEOF
   if [ "$allow_dirty" -eq 0 ] && command -v git >/dev/null 2>&1 && git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     local dirty ahead
     dirty="$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null || true)"
@@ -268,20 +316,38 @@ deploy_kext() {
   /usr/bin/python3 - "$kind" "$src_kext" "$dst_kext" "$bin_rel" "$baseline" "$golden_report" \
     "$report_json" "$prov_json" "$running_uuid" "$expected_run" "$expected_commit" "$expected_rev" \
     "$expected_uuid" "$expected_sha" "$expected_running_uuid" "$expected_disk_sha" "$allow_drift" <<'PYEOF' || exit 1
-import hashlib, json, plistlib, re, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+import hashlib, json, plistlib, re, shutil, struct, subprocess, sys, uuid as _uuid
 from pathlib import Path
 (kind, src_s, dst_s, bin_rel, base_s, golden_s, rep_s, prov_s, running_uuid,
  exp_run, exp_commit, exp_rev, exp_uuid, exp_sha, exp_run_uuid, exp_disk_sha, allow_drift_s) = sys.argv[1:18]
 src, dst, base_path = Path(src_s), Path(dst_s), Path(base_s)
 golden_path, rep_path, prov_path, allow_drift = (Path(golden_s) if golden_s else None), Path(rep_s), Path(prov_s), allow_drift_s == "1"
+NM_CMD = [shutil.which("nm")] if shutil.which("nm") else ["xcrun", "nm"]
+
+def macho_uuid(raw: bytes, b: Path) -> str:
+    # Fast-path thin 64-bit little-endian Mach-O LC_UUID (0x1B); fall back to otool -l for fat/other binaries.
+    if len(raw) >= 32 and struct.unpack_from("<I", raw, 0)[0] == 0xFEEDFACF:
+        ncmds = struct.unpack_from("<I", raw, 16)[0]
+        off = 32
+        for _ in range(ncmds):
+            if off + 8 > len(raw):
+                break
+            cmd, cmdsize = struct.unpack_from("<II", raw, off)
+            if cmdsize < 8 or off + cmdsize > len(raw):
+                break
+            if cmd == 0x1B and cmdsize >= 24:
+                return str(_uuid.UUID(bytes=raw[off + 8 : off + 24])).upper()
+            off += cmdsize
+    m = re.search(r"uuid ([0-9A-Fa-f-]+)", subprocess.check_output(["otool", "-l", str(b)], text=True))
+    return m.group(1).upper() if m else ""
 
 def inspect_kext(kdir: Path):
     b, pl = kdir / bin_rel, kdir / "Contents/Info.plist"
     if not (kdir.is_dir() and b.is_file() and pl.is_file()): return None
     raw, info = b.read_bytes(), plistlib.loads(pl.read_bytes())
-    m = re.search(r"uuid ([0-9A-Fa-f-]+)", subprocess.check_output(["otool", "-l", str(b)], text=True))
     return {"rev": str(info.get("LatitudeAWDLPrivateRevision") or info.get("CFBundleShortVersionString") or "<unknown>"),
-            "uuid": m.group(1).upper() if m else "", "sha256": hashlib.sha256(raw).hexdigest(), "bytes": raw, "binary": b}
+            "uuid": macho_uuid(raw, b), "sha256": hashlib.sha256(raw).hexdigest(), "bytes": raw, "binary": b}
 
 cand, disk = inspect_kext(src), inspect_kext(dst)
 assert cand is not None, f"Invalid candidate kext bundle: {src}"
@@ -290,19 +356,23 @@ rep = json.loads(rep_path.read_text(encoding="utf-8")) if rep_path.is_file() els
 prov = json.loads(prov_path.read_text(encoding="utf-8")) if prov_path.is_file() else None
 base = json.loads(base_path.read_text(encoding="utf-8"))
 
-nm_u = subprocess.check_output(["xcrun", "nm", "-u", str(cand["binary"])], text=True)
-undef = sorted({ln.strip() for ln in nm_u.splitlines() if ln.strip() and not ln.strip().endswith(":")})
 if kind == "wifi":
+    nm_u = subprocess.check_output([*NM_CMD, "-u", str(cand["binary"])], text=True)
+    undef = sorted({ln.strip() for ln in nm_u.splitlines() if ln.strip() and not ln.strip().endswith(":")})
     extra = sorted(set(undef) - set(base["symbols"]))
     print(f"Undefined syms: {len(undef)} (baseline {len(base['symbols'])}, extra {len(extra)})")
     if extra: raise SystemExit(f"ABORT: Extra undefined symbols not in Tahoe baseline: {extra}")
 else:
-    fw = src / "Contents/Resources/mtl_guc_70.bin"
-    assert fw.is_file() and hashlib.sha256(fw.read_bytes()).hexdigest() == base["guc_firmware_sha256"], f"GuC mismatch: {fw}"
-    for req in (b"xegfx_gt_min", b"xegfx_gt_act", b"mtl_guc_70.bin", b"WindowServer"):
-        assert req in cand["bytes"], f"Missing required marker {req!r}"
+    with ThreadPoolExecutor(max_workers=2) as nm_pool:
+        f_u = nm_pool.submit(subprocess.check_output, [*NM_CMD, "-u", str(cand["binary"])], text=True)
+        f_gu = nm_pool.submit(subprocess.check_output, [*NM_CMD, "-gUm", str(cand["binary"])], text=True)
+        fw = src / "Contents/Resources/mtl_guc_70.bin"
+        assert fw.is_file() and hashlib.sha256(fw.read_bytes()).hexdigest() == base["guc_firmware_sha256"], f"GuC mismatch: {fw}"
+        for req in (b"xegfx_gt_min", b"xegfx_gt_act", b"mtl_guc_70.bin", b"WindowServer"):
+            assert req in cand["bytes"], f"Missing required marker {req!r}"
+        nm_u, nm_gu = f_u.result(), f_gu.result()
+    undef = sorted({ln.strip() for ln in nm_u.splitlines() if ln.strip() and not ln.strip().endswith(":")})
     extra_u = sorted(set(undef) - set(base["undefined_symbols"]) - {"_proc_selfname"})
-    nm_gu = subprocess.check_output(["xcrun", "nm", "-gUm", str(cand["binary"])], text=True)
     def_non_xg = sorted({m.group(1) for m in re.finditer(r"\) external (\S+)", nm_gu) if not m.group(1).startswith("_xg_")})
     extra_d = sorted(set(def_non_xg) - set(base["defined_external_non_xg"]) - {"_sysctl__debug_xegfx_gt_min", "_sysctl__debug_xegfx_gt_act"})
     print(f"Undefined syms: {len(undef)} (extra {len(extra_u)}); Defined non-xg: {len(def_non_xg)} (extra {len(extra_d)})")

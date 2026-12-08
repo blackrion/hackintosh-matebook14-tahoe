@@ -21,14 +21,19 @@ Optional artifact checks when paths are provided:
 from __future__ import annotations
 
 import argparse
+import hashlib
+import os
 import plistlib
 import re
+import shutil
 import struct
 import subprocess
 import tempfile
 from pathlib import Path
 
 MOD_DIR = Path(__file__).resolve().parent
+CACHE_ROOT = Path(os.environ.get("FLMH_TEST_CACHE", f"/tmp/flmh-test-cache-{os.getuid()}"))
+CLANGXX = shutil.which("clang++") or "clang++"
 PATCH_FILE = MOD_DIR / "0001-voodoogpio-intel-rebased-fa247b0.patch"
 MTL_HPP = MOD_DIR / "VoodooGPIOMeteorLakeP.hpp"
 MTL_CPP = MOD_DIR / "VoodooGPIOMeteorLakeP.cpp"
@@ -69,15 +74,16 @@ def check_text_hygiene() -> None:
     print("PASS: text hygiene (pure LF, pure ASCII, no hardcoded paths, clean rebased patch)")
 
 
+def _compiler_sig() -> str:
+    try:
+        st = os.stat(CLANGXX)
+        return f"{CLANGXX}:{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        return CLANGXX
+
+
 def check_cpp_table_and_pin_math() -> None:
-    with tempfile.TemporaryDirectory(prefix="voodoogpio-mtl-test.") as td:
-        tmp = Path(td)
-        inc_parent = tmp / "VoodooGPIO"
-        inc_mtl = inc_parent / "MeteorLake-P"
-        inc_mtl.mkdir(parents=True)
-        # Provide minimal VoodooGPIOIntel.hpp stub matching upstream struct layouts
-        (inc_parent / "VoodooGPIOIntel.hpp").write_text(
-            """#pragma once
+    intel_stub = """#pragma once
 #include <cstddef>
 #include <cstdint>
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
@@ -117,16 +123,9 @@ struct intel_community {
     struct intel_padgroup *gpps;
     size_t ngpps;
 };
-""",
-            encoding="ascii",
-            newline="\n",
-        )
-        (inc_mtl / "VoodooGPIOMeteorLakeP.hpp").write_text(
-            MTL_HPP.read_text(encoding="ascii"), encoding="ascii", newline="\n"
-        )
-        harness = tmp / "test_mtlp.cpp"
-        harness.write_text(
-            """#include <cassert>
+"""
+    mtl_hpp_txt = MTL_HPP.read_text(encoding="ascii")
+    harness_src = """#include <cassert>
 #include <cstring>
 #include <cstdio>
 #include "VoodooGPIO/MeteorLake-P/VoodooGPIOMeteorLakeP.hpp"
@@ -235,25 +234,39 @@ int main() {
     std::printf("PASS: C++17 ASan+UBSan MTL-P 5-community/15-group + GNUM(0x00140109)=0x49->hw38(GPP_C_9)\\n");
     return 0;
 }
-""",
-            encoding="ascii",
-            newline="\n",
-        )
-        bin_f = tmp / "test_mtlp"
-        subprocess.run(
-            [
-                "xcrun", "clang++",
-                "-std=c++17",
-                "-Wall", "-Wextra", "-Werror",
-                "-fsanitize=address,undefined",
-                "-fno-sanitize-recover=all",
-                f"-I{tmp}",
-                str(harness),
-                "-o", str(bin_f),
-            ],
-            check=True,
-        )
-        subprocess.run([str(bin_f)], check=True)
+"""
+    flags = [
+        "-std=c++17",
+        "-Wall", "-Wextra", "-Werror",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=all",
+    ]
+    CACHE_ROOT.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha256(
+        f"{_compiler_sig()}\0{' '.join(flags)}\0{intel_stub}\0{mtl_hpp_txt}\0{harness_src}".encode("ascii")
+    ).hexdigest()[:24]
+    cached_bin = CACHE_ROOT / f"voodoogpio_mtlp_{key}"
+    if not cached_bin.is_file():
+        with tempfile.TemporaryDirectory(prefix="voodoogpio-mtl-test.") as td:
+            tmp = Path(td)
+            inc_parent = tmp / "VoodooGPIO"
+            inc_mtl = inc_parent / "MeteorLake-P"
+            inc_mtl.mkdir(parents=True)
+            (inc_parent / "VoodooGPIOIntel.hpp").write_text(intel_stub, encoding="ascii", newline="\n")
+            (inc_mtl / "VoodooGPIOMeteorLakeP.hpp").write_text(mtl_hpp_txt, encoding="ascii", newline="\n")
+            harness = tmp / "test_mtlp.cpp"
+            harness.write_text(harness_src, encoding="ascii", newline="\n")
+            tmp_bin = CACHE_ROOT / f".voodoogpio_mtlp_{key}.{os.getpid()}.tmp"
+            try:
+                subprocess.run(
+                    [CLANGXX, *flags, f"-I{tmp}", str(harness), "-o", str(tmp_bin)],
+                    check=True,
+                )
+                os.replace(tmp_bin, cached_bin)
+            except BaseException:
+                tmp_bin.unlink(missing_ok=True)
+                raise
+    subprocess.run([str(cached_bin)], check=True)
 
 
 def check_patch_dry_run(src_dir: Path) -> None:
@@ -344,13 +357,13 @@ def check_ssdt_aml(aml_path: Path) -> None:
     print(f"PASS: SSDT AML verification ({aml_path.name}, {len(raw)} B, checksum=0, exact GpioInt 0x0049)")
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Offline regression tests for VoodooGPIO Meteor Lake-P module")
     ap.add_argument("--src", type=Path, default=None, help="Optional VoodooGPIO@fa247b0 checkout for patch dry-run")
     ap.add_argument("--kext", type=Path, default=None, help="Optional built VoodooGPIO.kext to verify")
     ap.add_argument("--ref-dir", type=Path, default=None, help="Optional ref dir with VoodooGPIO and VoodooI2C")
     ap.add_argument("--ssdt", type=Path, default=None, help="Optional compiled SSDT-TPDX-GPIO.aml to verify")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     check_text_hygiene()
     check_cpp_table_and_pin_math()

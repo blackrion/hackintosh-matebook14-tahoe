@@ -9,13 +9,14 @@
 # Reports land in ~/Library/Logs/flmh-kpi/<timestamp>-<label>.txt (raw powermetrics kept next to it).
 set -uo pipefail
 export LC_ALL=C
-# Support offline parse-only testing: bash macos/perf-kpi.sh --parse <raw> <secs> <label> <m0> <m1> <f0> <f1> <kl> <kw> <ws> <kt> <gtmin> <xeflip> <flipus> <src> [meta]
+# Support offline parse-only testing: bash macos/perf-kpi.sh --parse <raw> <secs> <label> <m0> <m1> <f0> <f1> <kl> <kw> <ws> <kt> <gtmin> <xeflip> <flipus> <src> [meta] [kms]
 if [ "${1:-}" = "--parse" ]; then
   shift
   exec python3 - "$@" <<'PY'
 import math, re, sys
 (raw, secs, label, m0, m1, f0, f1, kl, kw, ws, kt, gtmin, xeflip, flipus, src) = sys.argv[1:16]
 meta = sys.argv[16] if len(sys.argv) > 16 else "n/a"
+kms_arg = sys.argv[17] if len(sys.argv) > 17 else ""
 secs = float(secs)
 t = open(raw, errors="replace").read()
 
@@ -108,6 +109,54 @@ rows = [
     ("gt_min / xeflip", f"{gtmin} / {xeflip}", "-"),
     ("Build / component IDs", meta, "record for A/B"),
 ]
+if kms_arg.strip():
+    kv = {}
+    for tok in kms_arg.split():
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            kv[k] = v
+
+    def delta_int(a, b):
+        try:
+            ia, ib = int(a), int(b)
+        except (TypeError, ValueError):
+            return None
+        if ib < ia:
+            return "reset"
+        return ib - ia
+
+    d_pipe = delta_int(kv.get("pipe0"), kv.get("pipe1"))
+    d_late = delta_int(kv.get("late0"), kv.get("late1"))
+    if d_pipe == "reset" or d_late == "reset":
+        late_str = "n/a (reset)"
+    elif d_pipe is not None and d_late is not None:
+        pct = (100.0 * d_late / d_pipe) if d_pipe > 0 else 0.0
+        late_str = f"{d_late}/{d_pipe} ({pct:.1f} %)"
+    else:
+        late_str = "n/a"
+
+    boost_rate = delta_rate(kv.get("boosts0", "n/a"), kv.get("boosts1", "n/a"), "{:.1f}")
+    mark_us = kv.get("mark_us", "n/a")
+    mark_str = f"{mark_us} us" if mark_us not in ("", "n/a") else "n/a"
+    ccs_val = kv.get("ccs", "n/a")
+    to_val = kv.get("to", "n/a")
+    wired_val = kv.get("wired_gib", "n/a")
+    wired_str = f"{wired_val} GiB" if wired_val not in ("", "n/a") else "n/a"
+    sleep_dis = kv.get("sleep_dis", "n/a")
+    if sleep_dis == "1":
+        sleep_str = "1 (OK)"
+    elif sleep_dis in ("", "n/a"):
+        sleep_str = "n/a"
+    else:
+        sleep_str = f"[WARN] {sleep_dis} != 1"
+
+    rows.extend([
+        ("KMS late frames (window)", late_str, "< 5 %"),
+        ("KMS GT boosts/s / mark_us", f"{boost_rate}/s / {mark_str}", "low / < 8333 us"),
+        ("KMS CCS frames / GPU to", f"{ccs_val} / {to_val}", "> 0 (CCS) / 0 timeouts"),
+        ("Kernel Wired RAM", wired_str, "< 6.0 GiB idle"),
+        ("SleepDisabled policy", sleep_str, "1 (disablesleep=1)"),
+    ])
 print(f"# FLMH KPI snapshot: label={label} window={secs:.0f}s power={src or 'n/a'}")
 w = max(len(r[0]) for r in rows)
 for k, v, tgt in rows:
@@ -133,30 +182,52 @@ RAW="$OUT/$TS-$LABEL.powermetrics.txt"
 REP="$OUT/$TS-$LABEL.txt"
 
 sc() { sysctl -n "$1" 2>/dev/null || echo "n/a"; }
+first_val() {
+  local v
+  for k in "$@"; do
+    v="$(sysctl -n "$k" 2>/dev/null || true)"
+    if [ -n "$v" ]; then echo "$v"; return; fi
+  done
+  echo "n/a"
+}
 
 miss0="$(sc debug.xegfx_mem | sed -nE 's/.*misses ([0-9]+).*/\1/p')"
-flips0="$(sc debug.nvaccel_xeflip_flips)"
+flips0="$(first_val debug.xegfxaccel_pipe_perform debug.nvaccel_xeflip_flips)"
+pipe0="$(sc debug.xegfxaccel_pipe_perform)"
+late0="$(sc debug.xegfxaccel_iop_xe_late)"
+boosts0="$(sc debug.xegfxaccel_iop_xe_boosts)"
 klog_start="$(date '+%Y-%m-%d %H:%M:%S')"
 
 # One powermetrics run of SECS seconds (single sample = the average over the window).
 powermetrics -n 1 -i "$((SECS * 1000))" --samplers cpu_power,gpu_power,interrupts,thermal > "$RAW" 2>&1 || { echo "ERROR: powermetrics failed" >&2; exit 1; }
 
 miss1="$(sc debug.xegfx_mem | sed -nE 's/.*misses ([0-9]+).*/\1/p')"
-flips1="$(sc debug.nvaccel_xeflip_flips)"
+flips1="$(first_val debug.xegfxaccel_pipe_perform debug.nvaccel_xeflip_flips)"
+pipe1="$(sc debug.xegfxaccel_pipe_perform)"
+late1="$(sc debug.xegfxaccel_iop_xe_late)"
+boosts1="$(sc debug.xegfxaccel_iop_xe_boosts)"
+mark_us="$(sc debug.xegfxaccel_iop_xe_mark_last_us)"
+ccs_frames="$(sc debug.xegfxaccel_iop_xe_ccs_frames)"
+gpu_to="$(sc debug.xegfxaccel_surface_gpu_timeouts)"
+wired_gib="$(vm_stat 2>/dev/null | awk '/page size of/{ps=$8} /Pages wired down/{gsub(/\./,"",$4); if(ps>0) printf "%.2f", ($4*ps)/1073741824; else print "n/a"}' || echo 'n/a')"
+sleep_dis="$(pmset -g 2>/dev/null | awk '!s && /SleepDisabled/{print $2; s=1}')"
 klines="$(/usr/bin/log show --start "$klog_start" --predicate 'process == "kernel"' 2>/dev/null | grep -c 'kernel:' || true)"
 kwifi="$(/usr/bin/log show --start "$klog_start" --predicate 'process == "kernel"' 2>/dev/null | grep -c 'corecapture' || true)"
-ws_cpu="$(ps -Ao pcpu,comm | awk '/WindowServer$/{print $1; exit}')"
+ws_cpu="$(ps -Ao pcpu,comm | awk '!s && /WindowServer$/{print $1; s=1}')"
 kt_cpu="$(top -l 2 -s 1 -pid 0 -stats pid,cpu 2>/dev/null | tail -1 | awk '{print $2}')"   # ps cannot see pid 0
 
 # Collect read-only build/component identifiers so A/B snapshots remain comparable
 repo_sha="$(git -C "$(dirname "$0")/.." rev-parse --short HEAD 2>/dev/null || echo 'n/a')"
+xemtl_bin="/Library/GPUBundles/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver"
 nvmtl_bin="/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"
+xemtl_sha="$([ -f "$xemtl_bin" ] && shasum -a 256 "$xemtl_bin" 2>/dev/null | cut -c1-12 || echo 'n/a')"
 nvmtl_sha="$([ -f "$nvmtl_bin" ] && shasum -a 256 "$nvmtl_bin" 2>/dev/null | cut -c1-12 || echo 'n/a')"
-comp_meta="repo=${repo_sha} nvmtl=${nvmtl_sha}"
+comp_meta="repo=${repo_sha} xemtl=${xemtl_sha} nvmtl=${nvmtl_sha}"
+kms_meta="pipe0=${pipe0} pipe1=${pipe1} late0=${late0} late1=${late1} boosts0=${boosts0} boosts1=${boosts1} mark_us=${mark_us} ccs=${ccs_frames} to=${gpu_to} wired_gib=${wired_gib:-n/a} sleep_dis=${sleep_dis:-n/a}"
 
 bash "$0" --parse "$RAW" "$SECS" "$LABEL" "${miss0:-n/a}" "${miss1:-n/a}" "$flips0" "$flips1" "$klines" "$kwifi" \
-  "${ws_cpu:-n/a}" "${kt_cpu:-n/a}" "$(sc debug.xegfx_gt_min)" "$(sc debug.nvaccel_xeflip)" \
-  "$(sc debug.nvaccel_xeflip_flip_us)" "$(pmset -g batt | grep -o "'.*'" | head -1)" "$comp_meta" > "$REP"
+  "${ws_cpu:-n/a}" "${kt_cpu:-n/a}" "$(sc debug.xegfx_gt_min)" "$(first_val debug.xegfxaccel_iop_xe_flip debug.nvaccel_xeflip)" \
+  "$(first_val debug.xegfxaccel_iop_xe_mark_last_us debug.nvaccel_xeflip_flip_us)" "$(pmset -g batt | grep -o "'.*'" | head -1)" "$comp_meta" "$kms_meta" > "$REP"
 
 cat "$REP"
 echo

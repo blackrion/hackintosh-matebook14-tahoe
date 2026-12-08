@@ -23,7 +23,7 @@ NVMTL="$GPU/nvmtl"
 XEGFX_DIR="${SETUP_XEGFX_DIR:-/Library/XeGfx}"
 LAUNCHD_DIR="${SETUP_LAUNCHD_DIR:-/Library/LaunchDaemons}"
 QUAR="${SETUP_QUAR:-$XEGFX_DIR/quarantine-$TS}"
-STAGE="${SETUP_STAGE:-/tmp/flmh-xegfx-stage-$TS}"
+STAGE="${SETUP_STAGE:-}"
 PREFLIGHT_DONE=0
 ROLLBACK_ACTIVE=0
 
@@ -54,9 +54,19 @@ preflight_install() {
     }
   fi
 
-  rm -rf "$STAGE" && mkdir -p "$STAGE/fb0109"
-  ditto -x -k "$DRIVERS_ZIP" "$STAGE" || { echo "ERROR: Failed to extract $DRIVERS_ZIP" >&2; return 1; }
-  ditto -x -k "$FB0109_ZIP" "$STAGE/fb0109" || { echo "ERROR: Failed to extract $FB0109_ZIP" >&2; return 1; }
+  if [ -z "$STAGE" ]; then
+    STAGE="$(mktemp -d "${TMPDIR:-/tmp}/flmh-xegfx-stage-${TS}.XXXXXX")"
+  else
+    rm -rf "$STAGE" && mkdir -p "$STAGE"
+  fi
+  mkdir -p "$STAGE/fb0109"
+  local p_drv p_fb rc_drv=0 rc_fb=0
+  ditto -x -k "$DRIVERS_ZIP" "$STAGE" & p_drv=$!
+  ditto -x -k "$FB0109_ZIP" "$STAGE/fb0109" & p_fb=$!
+  wait "$p_drv" || rc_drv=$?
+  wait "$p_fb" || rc_fb=$?
+  [ "$rc_drv" -eq 0 ] || { echo "ERROR: Failed to extract $DRIVERS_ZIP" >&2; return 1; }
+  [ "$rc_fb" -eq 0 ] || { echo "ERROR: Failed to extract $FB0109_ZIP" >&2; return 1; }
 
   local src="$STAGE/xegfx-drivers"
   for d in "$src/Library-Extensions/XeGfxAccel.kext" "$src/Library-Extensions/XeGfxAGDC.kext" \
@@ -309,7 +319,7 @@ run_main() {
   [ "$(id -u)" -eq 0 ] || { echo "Please run with sudo: sudo bash $0 $MODE" >&2; exit 1; }
   mkdir -p "$REPORT"
   exec > >(tee "$REPORT/setup.log") 2>&1
-  trap 'rm -rf "$STAGE" 2>/dev/null || true' EXIT
+  trap '[ -n "${STAGE:-}" ] && rm -rf "$STAGE" 2>/dev/null || true' EXIT
   echo "=== MateBook 14 2024 (FLMH-XX-PCB) Tahoe XeGfx Setup ($MODE) @ $TS ==="
   echo "macOS: $(sw_vers -productVersion) ($(sw_vers -buildVersion)), safeboot=$(sysctl -n kern.safeboot 2>/dev/null || echo ?), ESP=$ESP_MNT"
   # Always validate archives and layout before touching live kexts, bundles, daemons, or pmset.

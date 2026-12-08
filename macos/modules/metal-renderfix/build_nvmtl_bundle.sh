@@ -159,91 +159,106 @@ codesign -f -s - "$BUNDLE" >/dev/null 2>&1 || codesign -f -s - "$BUNDLE/Contents
 codesign --verify --strict --deep "$BUNDLE" 2>/dev/null || codesign --verify --strict "$BUNDLE/Contents/MacOS/NVMTLDriver"
 
 BIN="$BUNDLE/Contents/MacOS/NVMTLDriver"
-for NEEDLE in \
-  "WindowServer marks: on the accelerator" \
-  "behind a live no-copy buffer" \
-  "CDX texture barrier refreshed current snapshot and resumed LOAD" \
-  "WSFRAME t=" \
-  "/Library/GPUBundles/nobarrierregion" \
-  "/Library/GPUBundles/nosurfpin" \
-  "mapped again at" \
-  "VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR" \
-  "SubmitAhead enabled" \
-  "NVMTL_NO_DESC_RECYCLE" \
-  "NVMTL_VERBOSE" \
-  "NullMoth: %s" \
-  "XEMTL_NO_SURFACE_CACHE" \
-  "/Library/GPUBundles/.xemtl-no-surface-cache" \
-  "sandbox XDG_RUNTIME_DIR ->" \
-  "spvcache: sandbox fallback ->" \
-  "vkResetCommandBuffer" \
-  "overtaken by %u" \
-  "NVMTL_NO_MIPMAP_STANDIN" \
-  "buffer mipmap stand-in:" \
-  "NVMTL_NO_SEQ_MARKS" \
-  "per-CB numbered marks active (selector 13)" \
-  "NVMTL_APP_SURFACE_HOST" \
-  "NVMTL_APP_SURFPIN" \
-  "NVMTL_NO_SURFIMPORT" \
-  "imported by kernel ticket" \
-  "sandbox-pipe" \
-  "ws_only=" \
-  "/Library/GPUBundles/noinpassself" \
-  "NVMTL_NO_INPASS_SELF" \
-  "in-pass GENERAL self-sampling ON" \
-  "/Library/GPUBundles/nofbcache" \
-  "NVMTL_NO_FBCACHE" \
-  "per-image VkFramebuffer cache ON" \
-  "/Library/GPUBundles/nofmtlist" \
-  "NVMTL_NO_FMTLIST" \
-  "WindowServer CCS_E format-list ON" \
-  "/Library/GPUBundles/nofastfullclear" \
-  "NVMTL_NO_FASTFULLCLEAR" \
-  "full-target LOAD_OP_CLEAR fastpath ON" \
-  "/Library/GPUBundles/nostandinpool" \
-  "NVMTL_NO_STANDIN_POOL" \
-  "pooled shared buffer fastpath ON" \
-  "/Library/GPUBundles/legacyfetch" \
-  "NVMTL_LEGACY_FETCH_MASK" \
-  "/Library/GPUBundles/novideodec" \
-  "NVMTL_NO_VIDEODEC" \
-  "/Library/GPUBundles/nvmtl/libintelxeav1dec.dylib" \
-  "IntelXeAV1_CreateInstance" \
-  "IntelXeH264Dec_CreateInstance" \
-  "IntelXeHEVCDec_CreateInstance" \
-  "IntelXeVP9Dec_CreateInstance" \
-  "/Library/GPUBundles/notieredmem" \
-  "NVMTL_MEM_TIER" \
-  "XEMTL_MEM_TIER" \
-  "compact (4M pool, 32M bpark)" \
-  "delegating to VTDecoderXPCService" \
-  "/Library/GPUBundles/nodesctemplate" \
-  "NVMTL_NO_DESC_TEMPLATE" \
-  "XEMTL_NO_DESC_TEMPLATE" \
-  "vk: descriptor update templates" \
-  "vkCreateDescriptorUpdateTemplate" \
-  "vkUpdateDescriptorSetWithTemplate" \
-  "/Library/GPUBundles/nofcwarm" \
-  "/private/tmp/xemtl-no-fcwarm" \
-  "NVMTL_FCWARM_OFF" \
-  "XEMTL_FCWARM_OFF" \
-  "XEMTL_CACHE_SYNC_IO" \
-  ".fcwarm.v1" \
-  "fc warm-up:" \
-  "/Library/GPUBundles/nosetcache" \
-  "NVMTL_NO_SET_CACHE" \
-  "vk: per-CB 32-entry descriptor set cache ON" \
-  "/Library/GPUBundles/nocommitexecwait" \
-  "NVMTL_COMMIT_WAIT_CALLBACKS" \
-  "commit: execution-only wait ON (skips callback group wait to avoid re-entrant deadlock)"
-do
-  strings "$BIN" | grep -F "$NEEDLE" >/dev/null || { echo "Missing required string needle: $NEEDLE" >&2; exit 3; }
-done
+SHA="$(python3 -B - "$BIN" <<'PY'
+import hashlib, subprocess, sys
 
-for SYM in _nvmtl_vk_surface_host_get _nvmtl_vk_surface_host_put; do
-  nm -gU "$BIN" | grep -F "$SYM" >/dev/null || { echo "Missing exported symbol: $SYM" >&2; exit 4; }
-done
+bin_path = sys.argv[1]
+needles = (
+    "WindowServer marks: on the accelerator",
+    "behind a live no-copy buffer",
+    "CDX texture barrier refreshed current snapshot and resumed LOAD",
+    "WSFRAME t=",
+    "/Library/GPUBundles/nobarrierregion",
+    "/Library/GPUBundles/nosurfpin",
+    "mapped again at",
+    "VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR",
+    "SubmitAhead enabled",
+    "NVMTL_NO_DESC_RECYCLE",
+    "NVMTL_VERBOSE",
+    "NullMoth: %s",
+    "XEMTL_NO_SURFACE_CACHE",
+    "/Library/GPUBundles/.xemtl-no-surface-cache",
+    "sandbox XDG_RUNTIME_DIR ->",
+    "spvcache: sandbox fallback ->",
+    "vkResetCommandBuffer",
+    "overtaken by %u",
+    "NVMTL_NO_MIPMAP_STANDIN",
+    "buffer mipmap stand-in:",
+    "NVMTL_NO_SEQ_MARKS",
+    "per-CB numbered marks active (selector 13)",
+    "NVMTL_APP_SURFACE_HOST",
+    "NVMTL_APP_SURFPIN",
+    "NVMTL_NO_SURFIMPORT",
+    "imported by kernel ticket",
+    "sandbox-pipe",
+    "ws_only=",
+    "/Library/GPUBundles/noinpassself",
+    "NVMTL_NO_INPASS_SELF",
+    "in-pass GENERAL self-sampling ON",
+    "/Library/GPUBundles/nofbcache",
+    "NVMTL_NO_FBCACHE",
+    "per-image VkFramebuffer cache ON",
+    "/Library/GPUBundles/nofmtlist",
+    "NVMTL_NO_FMTLIST",
+    "WindowServer CCS_E format-list ON",
+    "/Library/GPUBundles/nofastfullclear",
+    "NVMTL_NO_FASTFULLCLEAR",
+    "full-target LOAD_OP_CLEAR fastpath ON",
+    "/Library/GPUBundles/nostandinpool",
+    "NVMTL_NO_STANDIN_POOL",
+    "pooled shared buffer fastpath ON",
+    "/Library/GPUBundles/legacyfetch",
+    "NVMTL_LEGACY_FETCH_MASK",
+    "/Library/GPUBundles/novideodec",
+    "NVMTL_NO_VIDEODEC",
+    "/Library/GPUBundles/nvmtl/libintelxeav1dec.dylib",
+    "IntelXeAV1_CreateInstance",
+    "IntelXeH264Dec_CreateInstance",
+    "IntelXeHEVCDec_CreateInstance",
+    "IntelXeVP9Dec_CreateInstance",
+    "/Library/GPUBundles/notieredmem",
+    "NVMTL_MEM_TIER",
+    "XEMTL_MEM_TIER",
+    "compact (4M pool, 32M bpark)",
+    "delegating to VTDecoderXPCService",
+    "/Library/GPUBundles/nodesctemplate",
+    "NVMTL_NO_DESC_TEMPLATE",
+    "XEMTL_NO_DESC_TEMPLATE",
+    "vk: descriptor update templates",
+    "vkCreateDescriptorUpdateTemplate",
+    "vkUpdateDescriptorSetWithTemplate",
+    "/Library/GPUBundles/nofcwarm",
+    "/private/tmp/xemtl-no-fcwarm",
+    "NVMTL_FCWARM_OFF",
+    "XEMTL_FCWARM_OFF",
+    "XEMTL_CACHE_SYNC_IO",
+    ".fcwarm.v1",
+    "fc warm-up:",
+    "/Library/GPUBundles/nosetcache",
+    "NVMTL_NO_SET_CACHE",
+    "vk: per-CB 32-entry descriptor set cache ON",
+    "/Library/GPUBundles/nocommitexecwait",
+    "NVMTL_COMMIT_WAIT_CALLBACKS",
+    "commit: execution-only wait ON (skips callback group wait to avoid re-entrant deadlock)",
+)
+strings_out = subprocess.check_output(["strings", bin_path], text=True, errors="replace")
+for needle in needles:
+    if needle not in strings_out:
+        print(f"Missing required string needle: {needle}", file=sys.stderr)
+        sys.exit(3)
 
-SHA="$(shasum -a 256 "$BIN" | awk '{print $1}')"
+nm_out = subprocess.check_output(["nm", "-gU", bin_path], text=True, errors="replace")
+for sym in ("_nvmtl_vk_surface_host_get", "_nvmtl_vk_surface_host_put"):
+    if sym not in nm_out:
+        print(f"Missing exported symbol: {sym}", file=sys.stderr)
+        sys.exit(4)
+
+h = hashlib.sha256()
+with open(bin_path, "rb") as f:
+    while chunk := f.read(1 << 20):
+        h.update(chunk)
+print(h.hexdigest())
+PY
+)"
 WARN_CNT="$(grep -c ': warning:' "$OUT_DIR/logs/compile.err" || true)"
 echo "STAGED_OK bundle=$BUNDLE sha256=${SHA} warnings=${WARN_CNT}"

@@ -30,8 +30,9 @@ make_valid_zips() {
   </dict>
 </dict></plist>
 PLIST
-  ditto -c -k "$dir/src" "$dir/drivers.zip"
-  ditto -c -k "$dir/fbsrc" "$dir/fb.zip"
+  ditto -c -k "$dir/src" "$dir/drivers.zip" & local p1=$!
+  ditto -c -k "$dir/fbsrc" "$dir/fb.zip" & local p2=$!
+  wait "$p1" && wait "$p2"
 }
 
 seed_live_env() {
@@ -108,51 +109,68 @@ run_sandbox() {
 
 make_valid_zips "$scratch/zips"
 
+PIDS=()
+
 # 1. Missing zip in 'all' mode must fail BEFORE do_rescue touches live kexts, bundles, daemons, or pmset
-r1="$scratch/case1"; seed_live_env "$r1"
-if run_sandbox "$r1" all ok "$scratch/no-such.zip" "$scratch/zips/fb.zip"; then fail "case1 should fail"; fi
-[ "$(cat "$r1/ext/XeGfxAccel.kext/marker")" = "old-accel" ] || fail "case1 touched old kext"
-[ "$(cat "$r1/gpu/NVMTLDriver.bundle/marker")" = "old-bundle" ] || fail "case1 touched old bundle"
-[ -f "$r1/launchd/org.flmh.xegfx-desktop.plist" ] || fail "case1 removed launchd plist"
-[ ! -e "$r1/pmset.log" ] || fail "case1 modified pmset before preflight"
+(
+  r1="$scratch/case1"; seed_live_env "$r1"
+  if run_sandbox "$r1" all ok "$scratch/no-such.zip" "$scratch/zips/fb.zip"; then fail "case1 should fail"; fi
+  [ "$(cat "$r1/ext/XeGfxAccel.kext/marker")" = "old-accel" ] || fail "case1 touched old kext"
+  [ "$(cat "$r1/gpu/NVMTLDriver.bundle/marker")" = "old-bundle" ] || fail "case1 touched old bundle"
+  [ -f "$r1/launchd/org.flmh.xegfx-desktop.plist" ] || fail "case1 removed launchd plist"
+  [ ! -e "$r1/pmset.log" ] || fail "case1 modified pmset before preflight"
+) & PIDS+=($!)
 
 # 2. Bad zip layout in 'all' mode must also leave live state untouched
-r2="$scratch/case2"; seed_live_env "$r2"
-mkdir -p "$scratch/badsrc/wrong-dir"; printf 'x\n' > "$scratch/badsrc/wrong-dir/foo"
-ditto -c -k "$scratch/badsrc" "$scratch/bad.zip"
-if run_sandbox "$r2" all ok "$scratch/bad.zip" "$scratch/zips/fb.zip"; then fail "case2 should fail"; fi
-[ "$(cat "$r2/ext/XeGfxIntelFB.kext/marker")" = "old-fb" ] || fail "case2 touched old fb kext"
-[ ! -e "$r2/pmset.log" ] || fail "case2 modified pmset on bad layout"
+(
+  r2="$scratch/case2"; seed_live_env "$r2"
+  mkdir -p "$scratch/badsrc/wrong-dir"; printf 'x\n' > "$scratch/badsrc/wrong-dir/foo"
+  ditto -c -k "$scratch/badsrc" "$scratch/bad.zip"
+  if run_sandbox "$r2" all ok "$scratch/bad.zip" "$scratch/zips/fb.zip"; then fail "case2 should fail"; fi
+  [ "$(cat "$r2/ext/XeGfxIntelFB.kext/marker")" = "old-fb" ] || fail "case2 touched old fb kext"
+  [ ! -e "$r2/pmset.log" ] || fail "case2 modified pmset on bad layout"
+) & PIDS+=($!)
 
 # 3. kmutil create failure must roll back and restore previous kexts, bundle, nvmtl, allowlist, daemon, and AuxKC
-r3="$scratch/case3"; seed_live_env "$r3"
-if run_sandbox "$r3" all create-fail "$scratch/zips/drivers.zip" "$scratch/zips/fb.zip"; then fail "case3 should fail"; fi
-[ "$(cat "$r3/ext/XeGfxAccel.kext/marker")" = "old-accel" ] || fail "case3 failed to restore XeGfxAccel"
-[ "$(cat "$r3/ext/XeGfxAGDC.kext/marker")" = "old-agdc" ] || fail "case3 failed to restore XeGfxAGDC"
-[ "$(cat "$r3/ext/XeGfxIntelFB.kext/marker")" = "old-fb" ] || fail "case3 failed to restore XeGfxIntelFB"
-[ "$(cat "$r3/gpu/NVMTLDriver.bundle/marker")" = "old-bundle" ] || fail "case3 failed to restore NVMTLDriver.bundle"
-[ "$(cat "$r3/gpu/nvmtl/libdrm.2.dylib")" = "old-libdrm" ] || fail "case3 failed to restore nvmtl dylibs"
-[ "$(cat "$r3/gpu/nvmtl-allow.txt")" = "old-allow" ] || fail "case3 failed to restore nvmtl-allow.txt"
-[ "$(cat "$r3/kc/AuxiliaryKernelExtensions.kc")" = "old-kc" ] || fail "case3 failed to restore AuxKC"
-[ -f "$r3/launchd/org.flmh.xegfx-desktop.plist" ] || fail "case3 failed to restore LaunchDaemon"
+(
+  r3="$scratch/case3"; seed_live_env "$r3"
+  if run_sandbox "$r3" all create-fail "$scratch/zips/drivers.zip" "$scratch/zips/fb.zip"; then fail "case3 should fail"; fi
+  [ "$(cat "$r3/ext/XeGfxAccel.kext/marker")" = "old-accel" ] || fail "case3 failed to restore XeGfxAccel"
+  [ "$(cat "$r3/ext/XeGfxAGDC.kext/marker")" = "old-agdc" ] || fail "case3 failed to restore XeGfxAGDC"
+  [ "$(cat "$r3/ext/XeGfxIntelFB.kext/marker")" = "old-fb" ] || fail "case3 failed to restore XeGfxIntelFB"
+  [ "$(cat "$r3/gpu/NVMTLDriver.bundle/marker")" = "old-bundle" ] || fail "case3 failed to restore NVMTLDriver.bundle"
+  [ "$(cat "$r3/gpu/nvmtl/libdrm.2.dylib")" = "old-libdrm" ] || fail "case3 failed to restore nvmtl dylibs"
+  [ "$(cat "$r3/gpu/nvmtl-allow.txt")" = "old-allow" ] || fail "case3 failed to restore nvmtl-allow.txt"
+  [ "$(cat "$r3/kc/AuxiliaryKernelExtensions.kc")" = "old-kc" ] || fail "case3 failed to restore AuxKC"
+  [ -f "$r3/launchd/org.flmh.xegfx-desktop.plist" ] || fail "case3 failed to restore LaunchDaemon"
+) & PIDS+=($!)
 
 # 4. codesign failure mid-install must trigger ERR trap rollback and restore previous stack
-r4="$scratch/case4"; seed_live_env "$r4"
-if run_sandbox "$r4" all codesign-fail "$scratch/zips/drivers.zip" "$scratch/zips/fb.zip"; then fail "case4 should fail"; fi
-[ "$(cat "$r4/gpu/NVMTLDriver.bundle/marker")" = "old-bundle" ] || fail "case4 failed to restore bundle after codesign fail"
-[ "$(cat "$r4/ext/XeGfxAccel.kext/marker")" = "old-accel" ] || fail "case4 failed to restore kext after codesign fail"
+(
+  r4="$scratch/case4"; seed_live_env "$r4"
+  if run_sandbox "$r4" all codesign-fail "$scratch/zips/drivers.zip" "$scratch/zips/fb.zip"; then fail "case4 should fail"; fi
+  [ "$(cat "$r4/gpu/NVMTLDriver.bundle/marker")" = "old-bundle" ] || fail "case4 failed to restore bundle after codesign fail"
+  [ "$(cat "$r4/ext/XeGfxAccel.kext/marker")" = "old-accel" ] || fail "case4 failed to restore kext after codesign fail"
+) & PIDS+=($!)
 
 # 5. Missing bundle in AuxKC inspection must roll back cleanly
-r5="$scratch/case5"; seed_live_env "$r5"
-if run_sandbox "$r5" install missing-bundle "$scratch/zips/drivers.zip" "$scratch/zips/fb.zip"; then fail "case5 should fail"; fi
-[ "$(cat "$r5/ext/XeGfxAccel.kext/marker")" = "old-accel" ] || fail "case5 failed to restore in install-only mode"
-[ "$(cat "$r5/kc/AuxiliaryKernelExtensions.kc")" = "old-kc" ] || fail "case5 failed to restore AuxKC in install-only mode"
+(
+  r5="$scratch/case5"; seed_live_env "$r5"
+  if run_sandbox "$r5" install missing-bundle "$scratch/zips/drivers.zip" "$scratch/zips/fb.zip"; then fail "case5 should fail"; fi
+  [ "$(cat "$r5/ext/XeGfxAccel.kext/marker")" = "old-accel" ] || fail "case5 failed to restore in install-only mode"
+  [ "$(cat "$r5/kc/AuxiliaryKernelExtensions.kc")" = "old-kc" ] || fail "case5 failed to restore AuxKC in install-only mode"
+) & PIDS+=($!)
 
 # 6. Happy path installs new stack & AuxKC
-r6="$scratch/case6"; seed_live_env "$r6"
-run_sandbox "$r6" all ok "$scratch/zips/drivers.zip" "$scratch/zips/fb.zip" || fail "case6 happy path failed"
-[ "$(cat "$r6/ext/XeGfxAccel.kext/Contents/marker")" = "new-accel" ] || fail "case6 did not install new XeGfxAccel"
-[ "$(cat "$r6/gpu/NVMTLDriver.bundle/Contents/marker")" = "new-bundle" ] || fail "case6 did not install new bundle"
-[ "$(cat "$r6/kc/AuxiliaryKernelExtensions.kc")" = "new-kc" ] || fail "case6 did not commit new AuxKC"
+(
+  r6="$scratch/case6"; seed_live_env "$r6"
+  run_sandbox "$r6" all ok "$scratch/zips/drivers.zip" "$scratch/zips/fb.zip" || fail "case6 happy path failed"
+  [ "$(cat "$r6/ext/XeGfxAccel.kext/Contents/marker")" = "new-accel" ] || fail "case6 did not install new XeGfxAccel"
+  [ "$(cat "$r6/gpu/NVMTLDriver.bundle/Contents/marker")" = "new-bundle" ] || fail "case6 did not install new bundle"
+  [ "$(cat "$r6/kc/AuxiliaryKernelExtensions.kc")" = "new-kc" ] || fail "case6 did not commit new AuxKC"
+) & PIDS+=($!)
 
+rc=0
+for pid in "${PIDS[@]}"; do wait "$pid" || rc=1; done
+[ "$rc" -eq 0 ] || exit 1
 echo "PASS: setup-all.sh preflight & transactional rollback tests (6 scenarios)"

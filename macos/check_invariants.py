@@ -85,7 +85,8 @@ NVMTL_FORBIDDEN_RES = (
     re.compile(r"image_arena"),
 )
 
-REQUIRED_BOOT_ARGS_PRESENT = ("xegfx_gt_min=1200", "-xedisp=1")
+REQUIRED_BOOT_ARGS_PRESENT = ("xegfx_gt_min=1200",)
+LIVE_REQUIRED_BOOT_ARGS_PRESENT = ("-xedisp=1",)
 
 NVMTL_REQ_DENY = (
     "-com.apple.WebKit.GPU",
@@ -136,8 +137,44 @@ LF_EXTS = {".sh", ".py", ".md", ".dsl", ".patch", ".yml", ".yaml"}
 PATH_EXTS = {".sh", ".py", ".md", ".yml", ".yaml"}
 DANGER_EXTS = {".sh", ".py", ".yml", ".yaml"}
 PRIVACY_EXTS = {".sh", ".py", ".md", ".dsl", ".patch", ".yml", ".yaml", ".json", ".txt", ".plist"}
+_TEXT_SCAN_EXTS = LF_EXTS | PATH_EXTS | DANGER_EXTS | PRIVACY_EXTS
 VER_RE = re.compile(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?")
 C_COMMENT_RE = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
+HUNK_HDR_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_PRIVACY_LITERAL_NEEDLES = (
+    "gh" + "p_",
+    "gh" + "o_",
+    "github_" + "pat_",
+    "AK" + "IA",
+    "PRIVATE KEY-----",
+)
+_NOTION_PRE_RE = re.compile(r"not" + r"ion\.(?:so|com)/", re.I)
+_MAC_PRE_RE = re.compile(r"[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}")
+_HOME_PATH_LITERAL = "/" + "User" + "s/"
+_BUILDER_FORBIDDEN_FAST_RE = re.compile(
+    r"\bPS_(?:CTRL|WIN_SZ|WIN_POS|PWR_GATE)\b|_optShadow|opt_resolve|(?i:Image\s*Arena)|image_arena"
+)
+
+
+def _might_have_privacy_issue(text: str) -> bool:
+    for needle in _PRIVACY_LITERAL_NEEDLES:
+        if needle in text:
+            return True
+    if "not" in text.lower() and _NOTION_PRE_RE.search(text):
+        return True
+    if ":" in text and _MAC_PRE_RE.search(text):
+        return True
+    return False
+
+
+def _might_have_builder_forbidden(text: str) -> bool:
+    return (
+        "PS_" in text
+        or "_optShadow" in text
+        or "opt_resolve" in text
+        or "image_arena" in text
+        or ("arena" in text.lower() and _BUILDER_FORBIDDEN_FAST_RE.search(text) is not None)
+    )
 
 
 def _parse_ver(plist_path: pathlib.Path) -> tuple[str, tuple[int, int, int]]:
@@ -312,7 +349,12 @@ def check_plist(
             kv_effective[k] = v
     if kv_effective.get("xegfx.nvram_trace") != "0":
         errors.append("Missing or overridden required boot-arg 'xegfx.nvram_trace=0'")
-    for req in REQUIRED_BOOT_ARGS_PRESENT:
+    req_boot_args = (
+        REQUIRED_BOOT_ARGS_PRESENT
+        if allow_legacy_golden
+        else (*REQUIRED_BOOT_ARGS_PRESENT, *LIVE_REQUIRED_BOOT_ARGS_PRESENT)
+    )
+    for req in req_boot_args:
         rk, rv = req.split("=", 1)
         if kv_effective.get(rk) != rv:
             errors.append(f"Missing or overridden required boot-arg '{req}' (driver-default migration invariant)")
@@ -534,12 +576,15 @@ def _scan_added_lines(p: pathlib.Path) -> list[str]:
     ]
 
 
-def _check_patch_hunks(p: pathlib.Path, errors: list[str]) -> None:
+def _check_patch_hunks(p: pathlib.Path, errors: list[str], lines: list[str] | None = None) -> None:
     """Verify every unified-diff hunk header matches its body line counts."""
-    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    if lines is None:
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
     hunk_count = 0
     for idx, line in enumerate(lines):
-        m = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
+        if not line.startswith("@@ "):
+            continue
+        m = HUNK_HDR_RE.match(line)
         if not m:
             continue
         hunk_count += 1
@@ -582,12 +627,20 @@ def _check_wifi_patch(patch_path: pathlib.Path, errors: list[str]) -> None:
         errors.append(f"{patch_path.name}: forbidden Gen3 TX regression getTxQueueSize()=256 (must stay 0x10000)")
 
 
-def _check_patch_hacks(patch_path: pathlib.Path, errors: list[str]) -> None:
+def _check_patch_hacks(patch_path: pathlib.Path, errors: list[str], lines: list[str] | None = None) -> None:
     """DIY scaler MMIO and excluded NVMTL experiments must never re-enter any .patch file."""
-    if not patch_path.is_file():
+    if lines is None:
+        if not patch_path.is_file():
+            return
+        added_lines = _scan_added_lines(patch_path)
+    else:
+        added_lines = [ln[1:] for ln in lines if ln.startswith("+") and not ln.startswith("+++")]
+    added = "\n".join(added_lines)
+    if not _might_have_builder_forbidden(added):
         return
-    added = "\n".join(_scan_added_lines(patch_path))
     code = C_COMMENT_RE.sub("", added)
+    if not _might_have_builder_forbidden(code):
+        return
     for ln in code.splitlines():
         if ln.lstrip().startswith("#"):
             continue
@@ -648,6 +701,22 @@ def check_public_privacy(plist_path: pathlib.Path) -> tuple[list[str], str]:
 
 def check_repo(repo_root: pathlib.Path, max_kexts: int = 26) -> tuple[list[str], str]:
     errors: list[str] = []
+    # Launch git metadata queries upfront so they overlap plist/ACPI/allowlist/doc checks
+    git_ls_proc: subprocess.Popen[str] | None = None
+    git_ign_proc: subprocess.Popen[str] | None = None
+    if (repo_root / ".git").exists():
+        git_ls_proc = subprocess.Popen(
+            ["git", "-C", str(repo_root), "ls-files", "--cached", "--others", "--exclude-standard"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        git_ign_proc = subprocess.Popen(
+            ["git", "-C", str(repo_root), "check-ignore", "-q", "ci_wifi_repo/build_voodooi2c/"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
     plist_errs, _ = check_plist(
         repo_root / "efi_reference/OC/config.plist",
         acpi_dir=repo_root / "efi_reference/OC/ACPI",
@@ -667,12 +736,12 @@ def check_repo(repo_root: pathlib.Path, max_kexts: int = 26) -> tuple[list[str],
 
     _check_wifi_patch(repo_root / "ci_wifi_repo/patches/tahoe-ax201.patch", errors)
 
-    if (repo_root / ".git").exists():
-        rel_files = subprocess.check_output(
-            ["git", "-C", str(repo_root), "ls-files", "--cached", "--others", "--exclude-standard"],
-            text=True,
-        ).splitlines()
-        if subprocess.run(["git", "-C", str(repo_root), "check-ignore", "-q", "ci_wifi_repo/build_voodooi2c/"]).returncode != 0:
+    if git_ls_proc is not None and git_ign_proc is not None:
+        ls_out, ls_err = git_ls_proc.communicate()
+        if git_ls_proc.returncode != 0:
+            raise subprocess.CalledProcessError(git_ls_proc.returncode, git_ls_proc.args, output=ls_out, stderr=ls_err)
+        rel_files = ls_out.splitlines()
+        if git_ign_proc.wait() != 0:
             errors.append("ci_wifi_repo/build_voodooi2c/ is not gitignored")
     else:
         rel_files = [p.relative_to(repo_root).as_posix() for p in repo_root.rglob("*") if p.is_file() and ".git" not in p.parts]
@@ -685,13 +754,13 @@ def check_repo(repo_root: pathlib.Path, max_kexts: int = 26) -> tuple[list[str],
         if p.name in LEGACY_BLOCKLIST_ARCHIVES:
             errors.append(f"Quarantined legacy archive in repo: {rel}")
         suf = p.suffix
-        if suf == ".patch":
-            _check_patch_hacks(p, errors)
-            _check_patch_hunks(p, errors)
-        if suf not in (LF_EXTS | PATH_EXTS | DANGER_EXTS | PRIVACY_EXTS):
+        if suf not in _TEXT_SCAN_EXTS:
             continue
         raw = p.read_bytes()
         if b"\x00" in raw:
+            if suf == ".patch":
+                _check_patch_hacks(p, errors)
+                _check_patch_hunks(p, errors)
             errors.append(f"NUL byte in text file {rel}")
             continue
         if suf in LF_EXTS:
@@ -699,21 +768,37 @@ def check_repo(repo_root: pathlib.Path, max_kexts: int = 26) -> tuple[list[str],
             if b"\r" in raw:
                 errors.append(f"CR byte in {rel}")
         text = raw.decode("utf-8", errors="replace")
-        if suf in PRIVACY_EXTS:
-            for ln, line in enumerate(text.splitlines(), 1):
+        lines: list[str] | None = None
+        if suf == ".patch":
+            lines = text.splitlines()
+            _check_patch_hacks(p, errors, lines=lines)
+            _check_patch_hunks(p, errors, lines=lines)
+        if suf in PRIVACY_EXTS and _might_have_privacy_issue(text):
+            if lines is None:
+                lines = text.splitlines()
+            for ln, line in enumerate(lines, 1):
                 for label, rx in SECRET_TOKEN_RES:
                     if rx.search(line):
                         errors.append(f"{rel}:{ln}: public-privacy forbidden {label}")
                 for m in REAL_MAC_RE.finditer(line):
                     if m.group(0).lower() not in BENIGN_MACS:
                         errors.append(f"{rel}:{ln}: public-privacy possible hardware MAC ({m.group(0)})")
-        if suf in PATH_EXTS:
-            for ln, line in enumerate(text.splitlines(), 1):
+        if suf in PATH_EXTS and _HOME_PATH_LITERAL in text and HOME_PATH_RE.search(text):
+            if lines is None:
+                lines = text.splitlines()
+            for ln, line in enumerate(lines, 1):
                 m = HOME_PATH_RE.search(line)
                 if m:
                     errors.append(f"{rel}:{ln}: hardcoded user path ({m.group(0)})")
-        if suf == ".py" and not p.name.startswith("test_") and (rel.startswith("ci_wifi_repo/") or rel.startswith("macos/modules/")):
-            for ln, line in enumerate(text.splitlines(), 1):
+        if (
+            suf == ".py"
+            and not p.name.startswith("test_")
+            and (rel.startswith("ci_wifi_repo/") or rel.startswith("macos/modules/"))
+            and _might_have_builder_forbidden(text)
+        ):
+            if lines is None:
+                lines = text.splitlines()
+            for ln, line in enumerate(lines, 1):
                 code = _strip_comment(line, suf)
                 for rx in DIY_SCALER_RES:
                     if rx.search(code):
@@ -721,8 +806,15 @@ def check_repo(repo_root: pathlib.Path, max_kexts: int = 26) -> tuple[list[str],
                 for rx in NVMTL_FORBIDDEN_RES:
                     if rx.search(code):
                         errors.append(f"{rel}:{ln}: excluded NVMTL experiment '{rx.pattern}' forbidden in builder")
-        if suf in DANGER_EXTS and not p.name.startswith("test_") and p.name != "check_invariants.py":
-            for ln, line in enumerate(text.splitlines(), 1):
+        if (
+            suf in DANGER_EXTS
+            and not p.name.startswith("test_")
+            and p.name != "check_invariants.py"
+            and ("disk0s1" in text or "spindump" in text)
+        ):
+            if lines is None:
+                lines = text.splitlines()
+            for ln, line in enumerate(lines, 1):
                 code = _strip_comment(line, suf)
                 if DANGER_DISK0S1_RE.search(code):
                     errors.append(f"{rel}:{ln}: executable reference to Windows ESP disk0s1 forbidden")

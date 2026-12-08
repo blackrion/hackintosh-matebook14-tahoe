@@ -91,7 +91,7 @@ PIDS=()
 run_real_activate() {
   local tag="$1" init_h4="$2" init_fb="$3" ba="$4" init_gt="$5" init_cap="$6"
   unset -f do_activate; source ./activate-gpu-desktop.sh
-  date() { echo "00:00:00"; }; sleep() { tick=$((tick + 1)); }; sync() { :; }; chown() { :; }
+  date() { echo "00:00:00"; }; sleep() { tick=$((tick + 1)); }; sync() { :; }; chown() { :; }; dmesg() { :; }
   init_case "$tag"
   GUARD_TICKS=15
   LLVM_DYLIB="$DESK/libLLVM.dylib"; touch "$LLVM_DYLIB"; EXT_XEGFX="$DESK/no-such-xegfx.kext"
@@ -163,7 +163,7 @@ run_real_activate() {
 
 # 22. Auto-login TOCTOU race: loginwindow transforms to user mid-stage7 -> must NOT kickstart WindowServer
 ( unset -f do_activate; source ./activate-gpu-desktop.sh
-  date() { echo "00:00:00"; }; sleep() { tick=$((tick + 1)); }; sync() { :; }; chown() { :; }
+  date() { echo "00:00:00"; }; sleep() { tick=$((tick + 1)); }; sync() { :; }; chown() { :; }; dmesg() { :; }
   init_case toctou-autologin; LLVM_DYLIB="$DESK/libLLVM.dylib"; touch "$LLVM_DYLIB"; EXT_XEGFX="$DESK/no-such-xegfx.kext"
   LOGIN_BOOT_FLAG="$DESK/didRunThisBoot"; touch "$LOGIN_BOOT_FLAG"
   sd="$DESK/state"; mkdir -p "$sd"
@@ -205,7 +205,7 @@ run_real_activate() {
 
 # 23. Already-respawned WindowServer after kill -9 -> skip launchctl kickstart to avoid throttle
 ( unset -f do_activate; source ./activate-gpu-desktop.sh
-  date() { echo "00:00:00"; }; sleep() { tick=$((tick + 1)); }; sync() { :; }; chown() { :; }
+  date() { echo "00:00:00"; }; sleep() { tick=$((tick + 1)); }; sync() { :; }; chown() { :; }; dmesg() { :; }
   init_case ws-already-respawned; GUARD_TICKS=15
   LLVM_DYLIB="$DESK/libLLVM.dylib"; touch "$LLVM_DYLIB"; EXT_XEGFX="$DESK/no-such-xegfx.kext"
   LOGIN_BOOT_FLAG="$DESK/didRunThisBoot"; touch "$LOGIN_BOOT_FLAG"
