@@ -1,0 +1,104 @@
+# Mesa ANV per-bucket BO pool cap for FLMH-XX-PCB (8086:7D55, macOS 26 Tahoe)
+# Prevents anv_bo_pool_free() from accumulating unbounded cached BOs across burst workloads;
+# BOs exceeding the per-bucket cap are released immediately via anv_device_release_bo().
+# Override cap at runtime with ANV_BO_POOL_BUCKET_MAX=<n> (0 disables caching).
+diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
+index 116d9c2..c2e184d 100644
+--- a/src/intel/vulkan/anv_allocator.c
++++ b/src/intel/vulkan/anv_allocator.c
+@@ -1250,6 +1250,38 @@ anv_state_reserved_array_pool_index_free(struct anv_state_reserved_array_pool *p
+    simple_mtx_unlock(&pool->mutex);
+ }
+ 
++static uint32_t
++anv_bo_pool_bucket_limit(unsigned bucket)
++{
++   static int override_cap = -2;
++   int cap = __atomic_load_n(&override_cap, __ATOMIC_ACQUIRE);
++   if (cap == -2) {
++      const char *e = getenv("ANV_BO_POOL_BUCKET_MAX");
++      if (e && *e) {
++         unsigned long v = strtoul(e, NULL, 10);
++         cap = v > 1024 ? 1024 : (int)v;
++      } else {
++         cap = -1;
++      }
++      __atomic_store_n(&override_cap, cap, __ATOMIC_RELEASE);
++   }
++   if (cap >= 0)
++      return (uint32_t)cap;
++   /* Cap per-bucket cached BOs so burst allocations return wired pages to kernel:
++    *   4 KiB .. 256 KiB (bucket 0..6):  up to 16 BOs
++    * 512 KiB ..   2 MiB (bucket 7..9):  up to 12 BOs
++    *   4 MiB            (bucket 10):    up to  8 BOs
++    * >= 8 MiB           (bucket 11..15): up to  4 BOs
++    */
++   if (bucket <= 6)
++      return 16;
++   if (bucket <= 9)
++      return 12;
++   if (bucket == 10)
++      return 8;
++   return 4;
++}
++
+ void
+ anv_bo_pool_init(struct anv_bo_pool *pool, struct anv_device *device,
+                  const char *name, enum anv_bo_alloc_flags alloc_flags)
+@@ -1262,6 +1294,7 @@ anv_bo_pool_init(struct anv_bo_pool *pool, struct anv_device *device,
+       util_sparse_array_free_list_init(&pool->free_list[i],
+                                        &device->bo_cache.bo_map, 0,
+                                        offsetof(struct anv_bo, free_index));
++      pool->free_count[i] = 0;
+    }
+ 
+    VG(VALGRIND_CREATE_MEMPOOL(pool, 0, false));
+@@ -1281,6 +1314,7 @@ anv_bo_pool_finish(struct anv_bo_pool *pool)
+          VG(VALGRIND_MALLOCLIKE_BLOCK(bo->map, bo->size, 0, 1));
+          anv_device_release_bo(pool->device, bo);
+       }
++      pool->free_count[i] = 0;
+    }
+ 
+    VG(VALGRIND_DESTROY_MEMPOOL(pool));
+@@ -1298,6 +1332,7 @@ anv_bo_pool_alloc(struct anv_bo_pool *pool, uint32_t size,
+    struct anv_bo *bo =
+       util_sparse_array_free_list_pop_elem(&pool->free_list[bucket]);
+    if (bo != NULL) {
++      __atomic_fetch_sub(&pool->free_count[bucket], 1, __ATOMIC_RELAXED);
+       VG(VALGRIND_MEMPOOL_ALLOC(pool, bo->map, bo->size));
+       *bo_out = bo;
+       return VK_SUCCESS;
+@@ -1344,6 +1379,20 @@ anv_bo_pool_free(struct anv_bo_pool *pool, struct anv_bo *bo)
+    const unsigned bucket = size_log2 - 12;
+    assert(bucket < ARRAY_SIZE(pool->free_list));
+ 
++   /* Reserve a slot before pushing so pop's fetch_sub can never underflow. */
++   const uint32_t limit = anv_bo_pool_bucket_limit(bucket);
++   uint32_t cur = __atomic_load_n(&pool->free_count[bucket], __ATOMIC_RELAXED);
++   for (;;) {
++      if (cur >= limit) {
++         VG(VALGRIND_MALLOCLIKE_BLOCK(bo->map, bo->size, 0, 1));
++         anv_device_release_bo(pool->device, bo);
++         return;
++      }
++      if (__atomic_compare_exchange_n(&pool->free_count[bucket], &cur, cur + 1,
++                                      true, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
++         break;
++   }
++
+    assert(util_sparse_array_get(&pool->device->bo_cache.bo_map,
+                                 bo->gem_handle) == bo);
+    util_sparse_array_free_list_push(&pool->free_list[bucket],
+diff --git a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
+index e2a4d02..dd9ea3f 100644
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -919,6 +919,7 @@ struct anv_bo_pool {
+    enum anv_bo_alloc_flags bo_alloc_flags;
+ 
+    struct util_sparse_array_free_list free_list[16];
++   uint32_t free_count[16];
+ };
+ 
+ void anv_bo_pool_init(struct anv_bo_pool *pool, struct anv_device *device,

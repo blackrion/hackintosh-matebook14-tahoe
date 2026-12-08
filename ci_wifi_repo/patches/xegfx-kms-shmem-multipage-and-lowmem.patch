@@ -1,0 +1,506 @@
+--- a/gpu/xegfx/shim/src/fbsd/xg_vm.c
++++ b/gpu/xegfx/shim/src/fbsd/xg_vm.c
+@@ -15,6 +15,7 @@
+ #include <sys/sleepqueue.h>
+ #include <sys/sglist.h>
+ #include <sys/fbio.h>
++#include <sys/eventhandler.h>
+ #include <machine/atomic.h>
+ #include <machine/cpufunc.h>
+ 
+@@ -24,6 +25,8 @@
+ #include <sys/smr_types.h>
+ 
+ extern unsigned long long mach_absolute_time(void);
++extern void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
++extern void xg_kext_kick_lowmem(void);
+ /*
+  * §37.17 (native-display docs/37-RENDER-COMPRESSION.md): where a userptr hold's time goes, read as debug.xegfx_uhold.
+  * During WindowServer's genie, first pins of new imports (i915_gem_object_userptr_submit_init inside execbuffer)
+@@ -144,7 +147,192 @@
+ static struct pctrie xg_vm_kmaps;
+ static struct sx xg_vm_devsx;		/* device pager objects by handle */
+ static TAILQ_HEAD(, vm_object) xg_vm_devobjs = TAILQ_HEAD_INITIALIZER(xg_vm_devobjs);
+-static volatile u_long xg_vm_npages;	/* pages the shim holds, for vm_free_count */
++volatile u_long xg_vm_npages;	/* pages the shim holds, for vm_free_count */
++volatile unsigned long long xg_vm_runs_alloc, xg_vm_runs_free, xg_vm_objs_new, xg_vm_objs_free;
++
++/* Multi-page contiguous shmem allocation with adaptive backoff (2M -> 512K -> 64K -> 16K -> 4K) */
++int xg_vm_shmem_batch_on = 1;
++int xg_vm_shmem_contig = 512;
++int xg_vm_shmem_contig_eff = 512;
++static int xg_vm_shmem_contig_last_cfg = 512;
++static uint64_t xg_vm_sb_contig_backoff_ts;
++#define	XG_VM_CONTIG_SLOW_NS	50000000ull	/* 50 ms slow contiguous scan triggers backoff */
++#define	XG_VM_CONTIG_COOL_NS	60000000000ull	/* 60 s cooldown before stepping back up */
++static const u_long xg_vm_sb_ladder[4] = { 512, 128, 16, 4 };
++volatile unsigned long long xg_vm_sb_calls, xg_vm_sb_pages, xg_vm_sb_existing_pages;
++volatile unsigned long long xg_vm_sb_contig_runs, xg_vm_sb_contig_pages;
++volatile unsigned long long xg_vm_sb_contig_fallbacks, xg_vm_sb_contig_backoffs, xg_vm_sb_contig_slow;
++volatile unsigned long long xg_vm_sb_tier_runs[5];	/* 0:2M, 1:512K, 2:64K, 3:16K, 4:4K */
++volatile unsigned long long xg_vm_sb_tier_pages[5];
++
++/* Watermark-triggered vm_lowmem -> linuxkpi shrinkers (i915_gem_shrink / ttm_pool_shrink) */
++int xg_vm_lowmem_mb = 2048;	/* default 2048 MiB (524288 pages); 0 = disabled */
++#define	XG_VM_LOWMEM_COOL_NS	5000000000ull	/* 5 s minimum interval between shrinker kicks */
++static volatile int xg_vm_lowmem_armed;
++static uint64_t xg_vm_lowmem_ts;
++volatile unsigned long long xg_vm_lowmem_kicks, xg_vm_lowmem_runs, xg_vm_lowmem_freed_pages;
++
++static int
++xg_vm_ladder_step_down(u_long chunk)
++{
++	if (chunk > 128)
++		return (128);
++	if (chunk > 16)
++		return (16);
++	if (chunk > 4)
++		return (4);
++	return (0);
++}
++
++static int
++xg_vm_ladder_step_up(int eff, int cfg)
++{
++	int next;
++
++	if (eff < 4)
++		next = 4;
++	else if (eff < 16)
++		next = 16;
++	else if (eff < 128)
++		next = 128;
++	else
++		next = 512;
++	return (next > cfg ? cfg : next);
++}
++
++static int
++xg_vm_tier_index(u_long npages)
++{
++	if (npages >= 512)
++		return (0);
++	if (npages >= 128)
++		return (1);
++	if (npages >= 16)
++		return (2);
++	if (npages >= 4)
++		return (3);
++	return (4);
++}
++
++static int
++xg_vm_contig_cap_get(int cfg)
++{
++	int eff, last_cfg;
++	uint64_t now, ts, elapsed_ns;
++
++	if (cfg < 4)
++		return (0);
++	if (cfg > 512)
++		cfg = 512;
++	last_cfg = __atomic_load_n(&xg_vm_shmem_contig_last_cfg, __ATOMIC_RELAXED);
++	if (cfg != last_cfg) {
++		if (__atomic_compare_exchange_n(&xg_vm_shmem_contig_last_cfg, &last_cfg, cfg, 0,
++		    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++			__atomic_store_n(&xg_vm_shmem_contig_eff, cfg, __ATOMIC_RELEASE);
++			__atomic_store_n(&xg_vm_sb_contig_backoff_ts, 0ull, __ATOMIC_RELEASE);
++		}
++		return (cfg);
++	}
++	eff = __atomic_load_n(&xg_vm_shmem_contig_eff, __ATOMIC_ACQUIRE);
++	if (eff > cfg) {
++		__atomic_store_n(&xg_vm_shmem_contig_eff, cfg, __ATOMIC_RELEASE);
++		return (cfg);
++	}
++	if (eff < cfg) {
++		ts = __atomic_load_n(&xg_vm_sb_contig_backoff_ts, __ATOMIC_ACQUIRE);
++		if (ts != 0) {
++			now = mach_absolute_time();
++			elapsed_ns = 0;
++			if (now > ts)
++				absolutetime_to_nanoseconds(now - ts, &elapsed_ns);
++			if (elapsed_ns >= XG_VM_CONTIG_COOL_NS) {
++				if (__atomic_compare_exchange_n(&xg_vm_sb_contig_backoff_ts, &ts, now, 0,
++				    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++					int next_eff = xg_vm_ladder_step_up(eff, cfg);
++					__atomic_store_n(&xg_vm_shmem_contig_eff, next_eff, __ATOMIC_RELEASE);
++					return (next_eff);
++				}
++			}
++		}
++	}
++	return (eff);
++}
++
++static void
++xg_vm_contig_cap_backoff(u_long failed_chunk, bool is_slow)
++{
++	int target = xg_vm_ladder_step_down(failed_chunk);
++	int cur;
++	uint64_t now;
++
++	if (is_slow && target < 4)
++		target = 4;
++	cur = __atomic_load_n(&xg_vm_shmem_contig_eff, __ATOMIC_ACQUIRE);
++	now = mach_absolute_time();
++	__atomic_store_n(&xg_vm_sb_contig_backoff_ts, now, __ATOMIC_RELEASE);
++	while (cur > target) {
++		if (__atomic_compare_exchange_n(&xg_vm_shmem_contig_eff, &cur, target, 0,
++		    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
++			break;
++	}
++	__atomic_fetch_add(&xg_vm_sb_contig_backoffs, 1, __ATOMIC_RELAXED);
++	if (is_slow)
++		__atomic_fetch_add(&xg_vm_sb_contig_slow, 1, __ATOMIC_RELAXED);
++}
++
++static void
++xg_vm_lowmem_maybe_kick(void)
++{
++	int mb = __atomic_load_n(&xg_vm_lowmem_mb, __ATOMIC_RELAXED);
++	u_long thresh, cur;
++	uint64_t now, ts, elapsed_ns;
++	int zero = 0;
++
++	if (mb <= 0)
++		return;
++	thresh = ((u_long)mb) << 8;
++	cur = __atomic_load_n(&xg_vm_npages, __ATOMIC_RELAXED);
++	if (cur < thresh)
++		return;
++	if (__atomic_load_n(&xg_vm_lowmem_armed, __ATOMIC_ACQUIRE) != 0)
++		return;
++	now = mach_absolute_time();
++	ts = __atomic_load_n(&xg_vm_lowmem_ts, __ATOMIC_ACQUIRE);
++	if (ts != 0) {
++		if (now <= ts)
++			return;
++		elapsed_ns = 0;
++		absolutetime_to_nanoseconds(now - ts, &elapsed_ns);
++		if (elapsed_ns < XG_VM_LOWMEM_COOL_NS)
++			return;
++	}
++	if (!__atomic_compare_exchange_n(&xg_vm_lowmem_armed, &zero, 1, 0,
++	    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
++		return;
++	__atomic_store_n(&xg_vm_lowmem_ts, now, __ATOMIC_RELEASE);
++	__atomic_fetch_add(&xg_vm_lowmem_kicks, 1, __ATOMIC_RELAXED);
++	xg_kext_kick_lowmem();
++}
++
++void
++xg_vm_lowmem_disarm(void)
++{
++	__atomic_store_n(&xg_vm_lowmem_armed, 0, __ATOMIC_RELEASE);
++}
++
++void
++xg_vm_lowmem_run(void)
++{
++	u_long before = __atomic_load_n(&xg_vm_npages, __ATOMIC_RELAXED);
++	u_long after;
++
++	EVENTHANDLER_INVOKE(vm_lowmem, 0);
++	after = __atomic_load_n(&xg_vm_npages, __ATOMIC_RELAXED);
++	if (before > after)
++		__atomic_fetch_add(&xg_vm_lowmem_freed_pages, before - after, __ATOMIC_RELAXED);
++	__atomic_fetch_add(&xg_vm_lowmem_runs, 1, __ATOMIC_RELAXED);
++	__atomic_store_n(&xg_vm_lowmem_armed, 0, __ATOMIC_RELEASE);
++}
+ static volatile u_int xg_vm_state;	/* 0 cold, 1 initialising, 2 up */
+ 
+ static void *
+@@ -627,6 +815,7 @@
+ 	}
+ 	if (r->kind != XG_RUN_FICT)
+ 		atomic_subtract_long(&xg_vm_npages, r->npages);
++	atomic_add_64(&xg_vm_runs_free, 1);
+ 	xg_vm_x_release(r->xm);
+ 	free(r, M_XGVM);
+ }
+@@ -698,6 +887,8 @@
+ 		goto fail;
+ 	}
+ 	atomic_add_long(&xg_vm_npages, npages);
++	atomic_add_64(&xg_vm_runs_alloc, 1);
++	xg_vm_lowmem_maybe_kick();
+ 	if (kvap != NULL)
+ 		*kvap = kva;
+ 	return (r);
+@@ -1183,6 +1374,152 @@
+ 			vm_page_xunbusy(m);
+ 	}
+ 	return (m);
++}
++
++void
++xg_vm_shmem_note_4k(void)
++{
++	__atomic_fetch_add(&xg_vm_sb_tier_runs[4], 1, __ATOMIC_RELAXED);
++	__atomic_fetch_add(&xg_vm_sb_tier_pages[4], 1, __ATOMIC_RELAXED);
++}
++
++/*
++ * Batch-populate and wire contiguous multi-page runs for i915 shmem objects.
++ * Returns number of wired, valid, unbusied pages written to out[0..ret-1] (<= out_cap).
++ * For runs larger than out_cap (e.g. 2 MiB = 512 pages with out_cap = 64), the remaining
++ * pages of the run stay valid in object->rtree so subsequent calls pick them up immediately
++ * under a single object lock without extra IOBufferMemoryDescriptor allocations.
++ */
++u_long
++xg_vm_shmem_batch(vm_object_t object, vm_pindex_t start, u_long count, vm_page_t *out, u_long out_cap)
++{
++	struct pctrie_iter pages;
++	struct xg_vm_run *cr = NULL;
++	u_long filled = 0, existing = 0, hole = 0, hole_start = 0;
++	u_long chunk = 0, used_c = 0, i;
++	bool stop = false;
++	int max_c, cfg, ti;
++
++	if (!__atomic_load_n(&xg_vm_shmem_batch_on, __ATOMIC_RELAXED) || object == NULL ||
++	    count == 0 || out == NULL || out_cap == 0 || object->memattr != VM_MEMATTR_DEFAULT)
++		return (0);
++	xg_vm_init();
++	__atomic_fetch_add(&xg_vm_sb_calls, 1, __ATOMIC_RELAXED);
++
++	cfg = __atomic_load_n(&xg_vm_shmem_contig, __ATOMIC_RELAXED);
++	max_c = xg_vm_contig_cap_get(cfg);
++
++	VM_OBJECT_WLOCK(object);
++	vm_page_iter_init(&pages, object);
++	while (filled < count && filled < out_cap) {
++		vm_pindex_t pindex = (vm_pindex_t)(start + filled);
++		vm_page_t m = vm_radix_iter_lookup(&pages, pindex);
++
++		if (m != NULL) {
++			if (m->busy_lock == VPB_UNBUSIED && vm_page_all_valid(m)) {
++				xg_vm_wire(m);
++				out[filled++] = m;
++				existing++;
++				continue;
++			}
++			stop = true;
++			break;
++		}
++		if (filled > 0)
++			break;
++		if (max_c >= 4) {
++			u_long scan_lim = count;
++			if (scan_lim > (u_long)max_c)
++				scan_lim = (u_long)max_c;
++			hole_start = (u_long)start;
++			hole = 1;
++			while (hole < scan_lim &&
++			    vm_radix_iter_lookup(&pages, (vm_pindex_t)(hole_start + hole)) == NULL)
++				hole++;
++		}
++		break;
++	}
++	VM_OBJECT_WUNLOCK(object);
++
++	if (filled > 0) {
++		__atomic_fetch_add(&xg_vm_sb_existing_pages, existing, __ATOMIC_RELAXED);
++		__atomic_fetch_add(&xg_vm_sb_pages, filled, __ATOMIC_RELAXED);
++		return (filled);
++	}
++	if (stop || max_c < 4 || hole < 4)
++		return (0);
++
++	/* Walk adaptive ladder: 512 (2M) -> 128 (512K) -> 16 (64K) -> 4 (16K) */
++	for (ti = 0; ti < 4; ti++) {
++		u_long cand = xg_vm_sb_ladder[ti];
++		uint64_t a0, a1, alloc_ns = 0;
++
++		if (cand > hole || cand > (u_long)max_c)
++			continue;
++		chunk = cand;
++		a0 = mach_absolute_time();
++		cr = xg_vm_run_alloc(chunk, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0,
++		    VM_MEMATTR_DEFAULT, XG_RUN_PAGES, NULL);
++		a1 = mach_absolute_time();
++		if (a1 > a0)
++			absolutetime_to_nanoseconds(a1 - a0, &alloc_ns);
++		if (cr != NULL) {
++			if (alloc_ns >= XG_VM_CONTIG_SLOW_NS)
++				xg_vm_contig_cap_backoff(chunk, true);
++			break;
++		}
++		__atomic_fetch_add(&xg_vm_sb_contig_fallbacks, 1, __ATOMIC_RELAXED);
++		xg_vm_contig_cap_backoff(chunk, false);
++	}
++	if (cr == NULL)
++		return (0);
++
++	if (cr->kva != NULL)
++		memset(cr->kva, 0, ptoa(chunk));
++	else
++		for (i = 0; i < chunk; i++)
++			xg_vm_zero(&cr->pages[i]);
++	for (i = 0; i < chunk; i++) {
++		cr->pages[i].flags |= PG_ZERO;
++		cr->pages[i].valid = VM_PAGE_BITS_ALL;
++	}
++
++	VM_OBJECT_WLOCK(object);
++	vm_page_iter_init(&pages, object);
++	for (i = 0; i < chunk; i++) {
++		vm_pindex_t pindex = (vm_pindex_t)(hole_start + i);
++		vm_page_t m;
++
++		if (vm_radix_iter_lookup(&pages, pindex) != NULL)
++			break;
++		m = &cr->pages[i];
++		m->busy_lock = VPB_CURTHREAD_EXCLUSIVE;
++		if (vm_page_iter_insert(m, object, pindex, &pages) != 0) {
++			m->busy_lock = VPB_UNBUSIED;
++			break;
++		}
++		if (filled < out_cap) {
++			xg_vm_wire(m);
++			out[filled++] = m;
++		}
++		atomic_store_rel_int(&m->busy_lock, VPB_UNBUSIED);
++		used_c++;
++	}
++	VM_OBJECT_WUNLOCK(object);
++
++	for (i = used_c; i < chunk; i++)
++		xg_vm_page_release(&cr->pages[i]);
++
++	if (used_c > 0) {
++		int tidx = xg_vm_tier_index(chunk);
++		__atomic_fetch_add(&xg_vm_sb_contig_runs, 1, __ATOMIC_RELAXED);
++		__atomic_fetch_add(&xg_vm_sb_contig_pages, used_c, __ATOMIC_RELAXED);
++		__atomic_fetch_add(&xg_vm_sb_tier_runs[tidx], 1, __ATOMIC_RELAXED);
++		__atomic_fetch_add(&xg_vm_sb_tier_pages[tidx], used_c, __ATOMIC_RELAXED);
++	}
++	if (filled > 0)
++		__atomic_fetch_add(&xg_vm_sb_pages, filled, __ATOMIC_RELAXED);
++	return (filled);
+ }
+ 
+ /* swap objects have no backing store here, so a missing page is a zero-filled one (vm_page_zero_invalid) */
+@@ -1255,6 +1592,7 @@
+ 
+ 	xg_vm_object_init(obj, type, size);
+ 	obj->handle = handle;
++	atomic_add_64(&xg_vm_objs_new, 1);
+ 	return (obj);
+ }
+ 
+@@ -1290,6 +1628,7 @@
+ 	if (obj->type == OBJT_SG && obj->handle != NULL)
+ 		sglist_free(obj->handle);
+ 	rw_destroy(&obj->lock);
++	atomic_add_64(&xg_vm_objs_free, 1);
+ 	free(obj, M_XGVM);
+ }
+ 
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+@@ -173,6 +173,27 @@
+  */
+ static thread_call_t gTraceCall;
+ static bool gTraceOn;
++static thread_call_t gLowmemCall;
++extern "C" void xg_vm_lowmem_run(void);
++extern "C" void xg_vm_lowmem_disarm(void);
++
++static void
++xg_lowmem_fire(thread_call_param_t, thread_call_param_t)
++{
++	if (gStage >= 4)
++		xg_vm_lowmem_run();
++	else
++		xg_vm_lowmem_disarm();
++}
++
++extern "C" void
++xg_kext_kick_lowmem(void)
++{
++	if (gStage >= 4 && gLowmemCall != nullptr)
++		thread_call_enter(gLowmemCall);
++	else
++		xg_vm_lowmem_disarm();
++}
+ static char gLast[600];	/* the newest console lines, oldest dropped first */
+ static unsigned gLastSeq, gTraceSeq;
+ static char gAccel[96];	/* XeGfxAccel's breadcrumb (xgTrace), NVRAM xegfx-accel */
+@@ -1840,6 +1861,47 @@
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, xegfx_uhold, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+     xegfx_uhold_sysctl, "A", "userptr page holds: count, pages and time per phase (prepare, physseg, runs, unwire)");
++
++/* Multi-page shmem allocation and watermark lowmem shrinker telemetry & tunables (fbsd/xg_vm.c) */
++extern "C" int xg_vm_shmem_batch_on, xg_vm_shmem_contig, xg_vm_shmem_contig_eff, xg_vm_lowmem_mb;
++extern "C" volatile unsigned long xg_vm_npages;
++extern "C" volatile unsigned long long xg_vm_runs_alloc, xg_vm_runs_free, xg_vm_objs_new, xg_vm_objs_free;
++extern "C" volatile unsigned long long xg_vm_sb_calls, xg_vm_sb_pages, xg_vm_sb_existing_pages,
++    xg_vm_sb_contig_runs, xg_vm_sb_contig_pages, xg_vm_sb_contig_fallbacks, xg_vm_sb_contig_backoffs,
++    xg_vm_sb_contig_slow, xg_vm_lowmem_kicks, xg_vm_lowmem_runs, xg_vm_lowmem_freed_pages;
++extern "C" volatile unsigned long long xg_vm_sb_tier_runs[5], xg_vm_sb_tier_pages[5];
++
++SYSCTL_INT(_debug, OID_AUTO, xegfx_shmem_contig, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_vm_shmem_contig, 0,
++    "Contiguous multi-page shmem run max pages (512=2M, 128=512K, 16=64K, 4=16K; 0=off)");
++SYSCTL_INT(_debug, OID_AUTO, xegfx_lowmem_mb, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_vm_lowmem_mb, 0,
++    "Watermark in MiB of xg_vm_npages to trigger vm_lowmem shrinkers (default 2048; 0=off)");
++
++static int
++xegfx_shmem_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++	char buf[640];
++	int n = snprintf(buf, sizeof(buf),
++	    "batch %d contig_max %d eff %d calls %llu pages %llu existing %llu\n"
++	    "tiers runs 2M:%llu 512K:%llu 64K:%llu 16K:%llu 4K:%llu | pages 2M:%llu 512K:%llu 64K:%llu 16K:%llu 4K:%llu\n"
++	    "contig runs %llu pages %llu fallbacks %llu backoffs %llu slow %llu\n"
++	    "vm live npages %lu runs +%llu/-%llu objs +%llu/-%llu\n"
++	    "lowmem thresh_mb %d kicks %llu runs %llu freed_pages %llu",
++	    xg_vm_shmem_batch_on, xg_vm_shmem_contig, xg_vm_shmem_contig_eff, xg_vm_sb_calls, xg_vm_sb_pages,
++	    xg_vm_sb_existing_pages,
++	    xg_vm_sb_tier_runs[0], xg_vm_sb_tier_runs[1], xg_vm_sb_tier_runs[2], xg_vm_sb_tier_runs[3], xg_vm_sb_tier_runs[4],
++	    xg_vm_sb_tier_pages[0], xg_vm_sb_tier_pages[1], xg_vm_sb_tier_pages[2], xg_vm_sb_tier_pages[3], xg_vm_sb_tier_pages[4],
++	    xg_vm_sb_contig_runs, xg_vm_sb_contig_pages, xg_vm_sb_contig_fallbacks, xg_vm_sb_contig_backoffs,
++	    xg_vm_sb_contig_slow,
++	    xg_vm_npages, xg_vm_runs_alloc, xg_vm_runs_free, xg_vm_objs_new, xg_vm_objs_free,
++	    xg_vm_lowmem_mb, xg_vm_lowmem_kicks, xg_vm_lowmem_runs, xg_vm_lowmem_freed_pages);
++	if (n < 0)
++		return EIO;
++	if ((size_t)n >= sizeof(buf))
++		n = (int)sizeof(buf) - 1;
++	return SYSCTL_OUT(req, buf, (size_t)n + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, xegfx_shmem, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
++    xegfx_shmem_sysctl, "A", "Multi-page shmem tier counters, backoff stats, and vm_lowmem shrinker telemetry");
+ 
+ /* §32.16: per-request queued->ready->done time, WindowServer vs the rest (i915_gem_execbuffer.c overlay) */
+ extern "C" int xg_rq_stats_text(char *out, int max);
+@@ -1934,6 +1996,9 @@
+ 	&sysctl__debug_xegfx_eb,
+ 	&sysctl__debug_xegfx_rq,
+ 	&sysctl__debug_xegfx_uhold,
++	&sysctl__debug_xegfx_shmem,
++	&sysctl__debug_xegfx_shmem_contig,
++	&sysctl__debug_xegfx_lowmem_mb,
+ 	&sysctl__debug_xegfx_surf_sync,
+ 	&sysctl__debug_xegfx_gt,
+ 	&sysctl__debug_xegfx_gt_act,
+@@ -2501,7 +2566,8 @@
+ 	gWdogCall = thread_call_allocate(xg_wdog_fire, nullptr);
+ 	gHoldCall = thread_call_allocate(xg_hold_fire, nullptr);
+ 	gTraceCall = thread_call_allocate(xg_trace_fire, nullptr);
+-	if (!gStageLock || !gWdogCall || !gHoldCall || !gTraceCall || !gLogLock || !gSnapLock)
++	gLowmemCall = thread_call_allocate(xg_lowmem_fire, nullptr);
++	if (!gStageLock || !gWdogCall || !gHoldCall || !gTraceCall || !gLowmemCall || !gLogLock || !gSnapLock)
+ 		return KERN_FAILURE;
+ 	/*
+ 	 * i915 stays off the display until XeGfx owns it, and gets the GuC explicitly: drm-kmod leaves enable_guc at -1 on
+@@ -2613,6 +2679,8 @@
+ 	thread_call_free(gHoldCall);
+ 	thread_call_cancel(gTraceCall);
+ 	thread_call_free(gTraceCall);
++	thread_call_cancel(gLowmemCall);
++	thread_call_free(gLowmemCall);
+ 	IOLockFree(gStageLock);
+ 	IOSimpleLockFree(gLogLock);
+ 	IOLockFree(gSnapLock);

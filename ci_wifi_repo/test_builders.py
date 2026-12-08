@@ -821,7 +821,11 @@ def test_mesa_zero_weak() -> str:
         "VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT",
     ):
         assert needle in perf_patch, f"Missing Mesa ANV offscreen fast-clear needle: {needle}"
-    return "PASS: Mesa ANV zero-weak-import + AW 0033 + FN 0025/0027 fast-clear + @loader_path"
+    bopool_patch = (HERE / "patches/mesa-anv-bo-pool-cap.patch").read_text(encoding="utf-8")
+    assert b"ANV_BO_POOL_BUCKET_MAX" in mesa_mod.REQUIRED_STRINGS
+    for needle in ("free_count[16]", "anv_bo_pool_bucket_limit", "anv_device_release_bo(pool->device, bo);"):
+        assert needle in bopool_patch, f"Missing Mesa ANV bo_pool cap needle: {needle}"
+    return "PASS: Mesa ANV zero-weak-import + AW 0033 + FN 0025/0027 fast-clear + bo_pool cap + @loader_path"
 
 
 def test_xegfx_irqoff_and_v2c_lpss() -> str:
@@ -1059,7 +1063,17 @@ def test_xegfx_media_gt1() -> str:
         assert "isolating GT1, keeping GT0 desktop active" in gem_out and "dev_priv->gt[i] = NULL;" in gem_out
         assert "XG_VM_CONTIG_MAX_PP  32" in (wtl / "shim/src/fbsd/xg_vm.c").read_text(encoding="utf-8")
         assert "page_count <= 32" in (drm / "drivers/gpu/drm/i915/gem/i915_gem_shmem.c").read_text(encoding="utf-8")
-    return "PASS: XeGfx Media GT1 (xegfx-media-gt fuse, HuC/GSC FW, 2..32pp contig WC prealloc, ADS/SLPC/CTB clflush, non-fatal GT1 isolation)"
+    drm_shmem_patch = (HERE / "patches/xegfx-drm-shmem-multipage.patch").read_text(encoding="utf-8")
+    kms_shmem_patch = (HERE / "patches/xegfx-kms-shmem-multipage-and-lowmem.patch").read_text(encoding="utf-8")
+    for s in (b"xegfx_shmem", b"xegfx_shmem_contig", b"xegfx_lowmem_mb"):
+        assert s in xegfx_mod.REQUIRED_STRINGS, f"Missing XeGfx shmem/lowmem required string: {s!r}"
+    for sym in ("_sysctl__debug_xegfx_shmem", "_sysctl__debug_xegfx_shmem_contig", "_sysctl__debug_xegfx_lowmem_mb"):
+        assert sym in xegfx_mod.EXPECTED_NEW_DEFINED_NON_XG, f"Missing XeGfx shmem/lowmem sysctl symbol: {sym}"
+    for needle in ("xg_vm_shmem_batch", "xg_vm_shmem_note_4k", "shmem_sg_alloc_table"):
+        assert needle in drm_shmem_patch, f"Missing xegfx-drm-shmem-multipage needle: {needle}"
+    for needle in ("xg_vm_shmem_batch", "xg_vm_lowmem_mb", "xg_kext_kick_lowmem", "EVENTHANDLER_INVOKE(vm_lowmem, 0)"):
+        assert needle in kms_shmem_patch, f"Missing xegfx-kms-shmem-multipage-and-lowmem needle: {needle}"
+    return "PASS: XeGfx Media GT1 + shmem multipage/lowmem patches (xegfx-media-gt fuse, HuC/GSC FW, 2..32pp contig WC prealloc, ADS/SLPC/CTB clflush, non-fatal GT1 isolation)"
 
 
 def test_mesa_video_decode_and_vt_builder() -> str:

@@ -6,7 +6,8 @@ Build libvulkan_intel.dylib (flmh-zero-weak) for HUAWEI MateBook 14 2024
 Applies WTLIntelGfx Darwin+XeGfx patches, ArrowWhatever 0033 (explicit residency + SSBO/pointer push),
 Fromnowon 0025 (dynamic SSBO push + bulk desc copy + slab parent mmap + 64K batch),
 Fromnowon 0027 (mesa-anv-perf-fastpath.patch: lock-free residency + offscreen CCS_E fast clear),
-hostptr-mesa.patch, and Fromnowon 0031 (mesa-anv-video-decode.patch),
+hostptr-mesa.patch, Fromnowon 0031 (mesa-anv-video-decode.patch), and mesa-anv-bo-pool-cap.patch
+(bounded per-bucket anv_bo_pool_free cache),
 then performs a 2-pass zero-weak-import entrypoint relink (native LC_DYLD_CHAINED_FIXUPS).
 """
 from pathlib import Path
@@ -44,6 +45,7 @@ FN0025_PATCH = ROOT / "patches" / "fn-0025-mesa-anv-dyn-ssbo-push-and-bulk-desc-
 HOSTPTR_PATCH = ROOT / "patches" / "hostptr-mesa.patch"
 PERF_PATCH = ROOT / "patches" / "mesa-anv-perf-fastpath.patch"
 VIDEO_PATCH = ROOT / "patches" / "mesa-anv-video-decode.patch"
+BO_POOL_CAP_PATCH = ROOT / "patches" / "mesa-anv-bo-pool-cap.patch"
 VIDEO_CODECS = ("h264dec", "h265dec", "av1dec", "vp9dec")
 
 INSTALL_ID = "@loader_path/libvulkan_intel.dylib"
@@ -64,6 +66,7 @@ REQUIRED_STRINGS = [
     b"cannot be wired, import refused",
     b"ANV_NO_VIDEO",
     b"a DPB slot index at or above",
+    b"ANV_BO_POOL_BUCKET_MAX",
 ]
 MESA_COMMON_OFF = [
     "-Dgallium-drivers=", "-Dplatforms=", "-Dtools=", "-Dvulkan-layers=",
@@ -191,6 +194,7 @@ def main() -> None:
         and HOSTPTR_PATCH.is_file()
         and PERF_PATCH.is_file()
         and VIDEO_PATCH.is_file()
+        and BO_POOL_CAP_PATCH.is_file()
     ), f"Missing patches under {ROOT / 'patches'}"
 
     sdk = find_sdk()
@@ -209,7 +213,7 @@ def main() -> None:
     for patch_path in (wtl_patches / "mesa-macos.patch", wtl_patches / "mesa-xegfx.patch"):
         run(["git", "-C", str(MESA_DIR), "apply", str(patch_path)])
         print(f"Applied {patch_path.name}")
-    for patch_path in (AW0033_PATCH, FN0025_PATCH, PERF_PATCH, HOSTPTR_PATCH, VIDEO_PATCH):
+    for patch_path in (AW0033_PATCH, FN0025_PATCH, PERF_PATCH, HOSTPTR_PATCH, VIDEO_PATCH, BO_POOL_CAP_PATCH):
         run(["patch", "--batch", "-N", "-p1", "-d", str(MESA_DIR), "-i", str(patch_path)])
         print(f"Applied {patch_path.name}")
 

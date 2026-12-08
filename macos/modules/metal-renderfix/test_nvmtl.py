@@ -602,7 +602,8 @@ int main(int argc, char **argv) {{
     setenv("NVMTL_APP_SURFACE_HOST", "1", 1); g_me = "Google Chrome Helper (GPU)"; assert(eval_host_policy() == 1 && eval_import_gate(3, (void *)0x10000, 4096) == 0);
     setenv("NVMTL_NO_SURFACE_HOST", "1", 1); g_me = "WindowServer"; assert(eval_host_policy() == 0);
     assert(check_is_drm_fd(S_IFCHR, 0x800080) && !check_is_drm_fd(S_IFCHR, 0x000080) && check_is_drm_fd(S_IFIFO, 0) && !check_is_drm_fd(S_IFREG, 0x800080));
-    assert(!check_allow_file(allow_path, "Safari", true) && !check_allow_file(allow_path, "alma-ocr", true));
+    assert(!check_allow_file(allow_path, "Safari", true) && !check_allow_file(allow_path, "com.apple.SafariPlatformSupport.Helper", true) && !check_allow_file(allow_path, "alma-ocr", true));
+    assert(!check_allow_file(allow_path, "WallpaperSequoiaExtension", true) && !check_allow_file(allow_path, "Input Source Pro", true));
     assert(check_allow_file(allow_path, "Antigravity", false) && check_allow_file(allow_path, "Antigravity Helper (GPU)", false));
     assert(!check_allow_file(allow_path, "WindowServer", false) && check_allow_file(allow_path, "WindowServer", true) && check_allow_file(allow_path, "Google Chrome Helper (GPU)", false));
     puts("PASS: 0010 IOSurface ticket + S_ISFIFO + zero-leak fail-safe"); return 0;

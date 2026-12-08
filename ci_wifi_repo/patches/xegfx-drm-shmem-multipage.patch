@@ -1,0 +1,60 @@
+diff --git a/drivers/gpu/drm/i915/gem/i915_gem_shmem.c b/drivers/gpu/drm/i915/gem/i915_gem_shmem.c
+index b20bd7c..2095925 100644
+--- a/drivers/gpu/drm/i915/gem/i915_gem_shmem.c
++++ b/drivers/gpu/drm/i915/gem/i915_gem_shmem.c
+@@ -12,6 +12,12 @@
+ 
+ #include "gem/i915_gem_region.h"
+ #include "i915_drv.h"
++#ifdef __FreeBSD__
++extern unsigned long xg_vm_shmem_batch(vm_object_t object, vm_pindex_t start,
++				       unsigned long count, vm_page_t *out,
++				       unsigned long out_cap);
++extern void xg_vm_shmem_note_4k(void);
++#endif
+ #include "i915_gem_object.h"
+ #include "i915_gem_tiling.h"
+ #include "i915_gemfs.h"
+@@ -119,6 +125,42 @@ int shmem_sg_alloc_table(struct drm_i915_private *i915, struct sg_table *st,
+ 	sg = st->sgl;
+ 	st->nents = 0;
+ 	for (i = 0; i < page_count; i++) {
++#ifdef __FreeBSD__
++		if (!(noreclaim & __GFP_DMA32) && page_count >= 4) {
++			vm_page_t batch[64];
++			unsigned long got;
++
++			cond_resched();
++			got = xg_vm_shmem_batch(mapping, (vm_pindex_t)i,
++						(unsigned long)(page_count - i),
++						batch, 64);
++			if (got > 0) {
++				unsigned long b;
++
++				for (b = 0; b < got; b++) {
++					struct folio *bf = page_folio((struct page *)batch[b]);
++					unsigned long pfn = folio_pfn(bf);
++
++					if ((!i && !b) ||
++					    sg->length >= max_segment ||
++					    pfn != next_pfn) {
++						if (i || b)
++							sg = sg_next(sg);
++						st->nents++;
++						sg_set_folio(sg, bf, PAGE_SIZE, 0);
++					} else {
++						sg->length += PAGE_SIZE;
++					}
++					next_pfn = pfn + 1;
++				}
++				i += got - 1;
++				continue;
++			}
++			xg_vm_shmem_note_4k();
++		} else {
++			xg_vm_shmem_note_4k();
++		}
++#endif
+ 		struct folio *folio;
+ 		unsigned long nr_pages;
+ 		const unsigned int shrink[] = {

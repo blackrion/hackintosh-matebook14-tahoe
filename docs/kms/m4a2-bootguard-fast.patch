@@ -1,5 +1,5 @@
 --- /Library/XeGfx/m4a2-bootguard.sh.bak	2026-12-08 10:12:59
-+++ /usr/local/xegfx/m4a2-bootguard.sh	2026-12-08 12:40:55
++++ /usr/local/xegfx/m4a2-bootguard.sh	2026-12-08 17:23:32
 @@ -860,6 +860,7 @@
      fi
  
@@ -52,7 +52,7 @@
                      _cand=$(ws_pid)
                      if [ -n "$_cand" ] && [ "$_cand" != "${_old_pid:-}" ]; then
                          _new_pid=$_cand
-@@ -972,9 +980,23 @@
+@@ -972,12 +980,31 @@
                      _w=$(( _w + 1 ))
                  done
                  if [ -z "$_new_pid" ]; then
@@ -77,3 +77,11 @@
                  _aperf2=$($SYSCTL -n debug.xegfxaccel_pipe_perform 2>/dev/null || echo 0)
                  log "ws-handoff: restarted WindowServer ${_old_pid:-?} -> ${_new_pid:-?} (pipe_perform=${_aperf2:-0})"
                  boot_stage_log "ws-handoff: restarted WindowServer ${_old_pid:-?} -> ${_new_pid:-?} (pipe_perform=${_aperf2:-0})"
++                _sgpu=$($SYSCTL -n debug.xegfxaccel_surface_gpu_on 2>/dev/null || echo 0)
++                if [ "${_aperf2:-0}" -gt 0 ] 2>/dev/null && [ "${_sgpu:-0}" = "1" ]; then
++                    /bin/rm -f /private/tmp/xemtl-ws-nowait 2>/dev/null || true
++                    log "ws-handoff: cleaned /private/tmp/xemtl-ws-nowait (pipe_perform=${_aperf2}, surface_gpu_on=1)"
++                fi
+                 WS_FINAL_PID="$_new_pid"
+                 _ws_last="$_new_pid"
+                 WS_RESTARTS=0
