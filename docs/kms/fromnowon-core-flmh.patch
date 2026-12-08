@@ -1,0 +1,822 @@
+diff --git a/gpu/xegfx/shim/include/xg_fd.h b/gpu/xegfx/shim/include/xg_fd.h
+index 6420aa4..dbdba95 100644
+--- a/gpu/xegfx/shim/include/xg_fd.h
++++ b/gpu/xegfx/shim/include/xg_fd.h
+@@ -26,6 +26,7 @@ extern "C" {
+ #define XG_FD_BASE		0x40000000
+ 
+ /* FreeBSD side, called from the XNU cdevsw and the devfs clone function */
++int	xg_fd_find_render_slot(void);
+ int	xg_fd_inst_alloc(int slot);
+ /* "free F lookup L opening O open P max M; lock held by T at FUNC for N ms" for debug.xegfx_fd */
+ void	xg_fd_diag(char *buf, unsigned long len);
+@@ -44,6 +45,8 @@ int	xg_fd_inst_owner(int inst);
+  * nodes (WindowServer); the XeGfxAccel user client calls it. Returns an XNU errno.
+  */
+ int	xg_fd_remote_ioctl(int minor, unsigned long cmd, unsigned long long uarg);
++int	xg_fd_remote_open(int *minor_out);
++int	xg_fd_remote_close(int minor, int owner_pid);
+ 
+ /* XNU side, called from xg_fd.c */
+ int	xg_fd_xnu_node_create(int slot, unsigned int uid, unsigned int gid, int mode, const char *name,
+diff --git a/gpu/xegfx/shim/src/fbsd/xg_fd.c b/gpu/xegfx/shim/src/fbsd/xg_fd.c
+index 62aa53a..f84705b 100644
+--- a/gpu/xegfx/shim/src/fbsd/xg_fd.c
++++ b/gpu/xegfx/shim/src/fbsd/xg_fd.c
+@@ -490,6 +490,7 @@ struct xg_fd_cdev {
+ 	LIST_ENTRY(xg_fd_cdev) xc_all;
+ };
+ static struct xg_fd_cdev *xg_fd_slots[XG_FD_NCDEV];
++static int xg_fd_render_slot = -1;
+ static LIST_HEAD(, xg_fd_cdev) xg_fd_names = LIST_HEAD_INITIALIZER(xg_fd_names);
+ 
+ static void
+@@ -704,6 +705,11 @@ make_dev_alias_p(int flags, struct cdev **cdev, struct cdev *pdev, const char *f
+ 	dev->si_flags |= SI_CHILD;
+ 	LIST_INSERT_HEAD(&pdev->si_children, dev, si_siblings);
+ 	dev_unlock();
++	if (strncmp(dev->si_name, "dri/renderD", 11) == 0) {
++		xg_fd_lock();
++		xg_fd_render_slot = xc->xc_slot;
++		xg_fd_unlock();
++	}
+ 	*cdev = dev;
+ 	return (0);
+ }
+@@ -915,6 +921,32 @@ xg_fd_inst_recycle(void)
+ 	}
+ }
+ 
++int
++xg_fd_find_render_slot(void)
++{
++	int slot, found = -1;
++
++	xg_fd_lock();
++	if (xg_fd_render_slot >= 0 && xg_fd_render_slot < XG_FD_NCDEV) {
++		struct xg_fd_cdev *xc = xg_fd_slots[xg_fd_render_slot];
++		if (xc != NULL && !xc->xc_gone)
++			found = xg_fd_render_slot;
++	}
++	if (found < 0) {
++		for (slot = 0; slot < XG_FD_NCDEV; slot++) {
++			struct xg_fd_cdev *xc = xg_fd_slots[slot];
++			if (xc != NULL && !xc->xc_gone &&
++			    (strncmp(xc->xc_cdev.si_name, "dri/renderD", 11) == 0 ||
++			     strncmp(xc->xc_cdev.si_name, "drm/128", 7) == 0)) {
++				found = slot;
++				break;
++			}
++		}
++	}
++	xg_fd_unlock();
++	return (found);
++}
++
+ int
+ xg_fd_inst_alloc(int slot)
+ {
+diff --git a/gpu/xegfx/shim/src/fbsd/xg_mem.c b/gpu/xegfx/shim/src/fbsd/xg_mem.c
+index 413f393..63c8c0b 100644
+--- a/gpu/xegfx/shim/src/fbsd/xg_mem.c
++++ b/gpu/xegfx/shim/src/fbsd/xg_mem.c
+@@ -29,8 +29,8 @@ size_t malloc_usable_size(const void *addr);
+  * classes up from a context that may sleep.
+  */
+ #define XG_NW_CLASSES	7		/* 64 .. 4096 bytes including the header */
+-#define XG_NW_CAP	512
+-#define XG_NW_LOW	128
++#define XG_NW_CAP	4096
++#define XG_NW_LOW	1024
+ struct xg_nw_class {
+ 	volatile u_int	lock;
+ 	int		count;
+@@ -85,7 +85,7 @@ xg_nw_refill(void *p0, void *p1)
+ 			void *b;
+ 
+ 			xg_nw_lock(k);
+-			if (k->count >= XG_NW_CAP / 2) {
++			if (k->count >= (XG_NW_CAP * 3) / 4) {
+ 				xg_nw_unlock(k);
+ 				break;
+ 			}
+diff --git a/gpu/xegfx/shim/src/xnu/xg_fd.cpp b/gpu/xegfx/shim/src/xnu/xg_fd.cpp
+index f474b40..3d20d47 100644
+--- a/gpu/xegfx/shim/src/xnu/xg_fd.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_fd.cpp
+@@ -271,6 +271,44 @@ xg_fd_d_ioctl(dev_t dev, u_long cmd, caddr_t data, int fflag, struct proc *p)
+ /* §32.10: the whole execbuffer (nr 0x69) as this entry sees it -- drm dispatch included (i915_gem_execbuffer.c) */
+ extern "C" void xg_eb_outer(unsigned long long ns);
+ 
++/* Open a renderD clone instance on behalf of a sandboxed process via IOKit 'XGDR' without devfs access. */
++extern "C" int
++xg_fd_remote_open(int *minor_out)
++{
++	int slot = xg_fd_find_render_slot();
++	int inst, error;
++
++	if (slot < 0)
++		return (ENOENT);
++	inst = xg_fd_inst_alloc(slot);
++	if (inst < 0)
++		return (ENFILE);
++	error = xg_fd_errno(xg_fd_dev_open(inst, FREAD | FWRITE));
++	if (error != 0)
++		return (error);	/* xg_fd_dev_open already released inst on failure */
++	if (minor_out != NULL)
++		*minor_out = XG_FD_INST_MINOR(inst, slot);
++	return (0);
++}
++
++/* Close an instance opened by xg_fd_remote_open (from explicit close or IOUserClient::clientClose). */
++extern "C" int
++xg_fd_remote_close(int minor, int owner_pid)
++{
++	int inst = xg_fd_inst_of(xg_fd_makedev(0, minor));
++
++	if (inst < 0)
++		return (EBADF);
++	if (owner_pid > 0 && xg_fd_inst_owner(inst) != owner_pid)
++		return (EBADF);
++	IOLockLock(xg_fd_sel_lock);
++	if (xg_fd_sels[inst].recorded)
++		selthreadclear((struct selinfo *)xg_fd_sels[inst].si);
++	bzero(&xg_fd_sels[inst], sizeof(xg_fd_sels[inst]));
++	IOLockUnlock(xg_fd_sel_lock);
++	return (xg_fd_errno(xg_fd_dev_close(inst)));	/* xg_fd_dev_close releases inst and cdev ref */
++}
++
+ /* what d_ioctl would get, with the copies ioctl(2) makes around it; only the opener may use an instance */
+ extern "C" int
+ xg_fd_remote_ioctl(int minor, unsigned long cmd, unsigned long long uarg)
+diff --git a/gpu/xegfx/shim/src/xnu/xg_kext.cpp b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+index 6e5511a..943c713 100644
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+@@ -27,6 +27,7 @@
+ #include <mach/kmod.h>
+ #include <sys/errno.h>
+ #include <sys/sysctl.h>
++#include <pexpert/pexpert.h>
+ #include <string.h>
+ #include "xg_i915.h"
+ #include "xg_fd.h"
+@@ -235,6 +236,14 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
+ 		*(int *)p4 = xg_fd_remote_ioctl((int)(uintptr_t)p1, (unsigned long)p2, (unsigned long long)(uintptr_t)p3);
+ 		return kIOReturnSuccess;
+ 	}
++	if (name && name->isEqualTo("xgDrmOpen") && p1 && p2) {
++		*(int *)p2 = xg_fd_remote_open((int *)p1);
++		return kIOReturnSuccess;
++	}
++	if (name && name->isEqualTo("xgDrmClose") && p3) {
++		*(int *)p3 = xg_fd_remote_close((int)(uintptr_t)p1, (int)(uintptr_t)p2);
++		return kIOReturnSuccess;
++	}
+ 	/* "xgFlipInit" (surface bytes, slots wanted, u64 *ggtt out, unsigned *count out) / "xgFlipMap" (slot,
+ 	 * phys page array, npages, surface bytes) / "xgFlipUnmap" (slot, surface bytes): zero-copy scanout.  The
+ 	 * accelerator writes PLANE_SURF itself; this side owns the GGTT slots and the PTEs. */
+@@ -1456,7 +1465,9 @@ xg_run_stage(int s)
+ 		thread_call_enter(gTraceCall);
+ 	}
+ 	/* xegfx.irqoff_check=0 turns the checker off: N-290 passed with it, is its 20 ms wakeup the fix? */
+-	if (gIrqoffCall && !xg_env_has("xegfx.irqoff_check=0") && OSCompareAndSwap(0, 1, &gIrqoffArmed))
++	int irqoff_arg = 1;
++	(void)PE_parse_boot_argn("xegfx.irqoff_check", &irqoff_arg, sizeof(irqoff_arg));
++	if (gIrqoffCall && irqoff_arg != 0 && !xg_env_has("xegfx.irqoff_check=0") && OSCompareAndSwap(0, 1, &gIrqoffArmed))
+ 		xg_irqoff_check(nullptr, nullptr);
+ 	if (gWdogCall && gWdog > 0) {
+ 		uint64_t dl;
+@@ -1793,6 +1804,11 @@ extern "C" volatile unsigned long long xg_uhold_n, xg_uhold_pages, xg_uhold_t_to
+     xg_uhold_t_physseg, xg_uhold_t_max, xg_uhold_new_runs, xg_uhold_shared, xg_unwire_pages, xg_unwire_t;
+ extern "C" unsigned long long xg_surf_imports, xg_surf_pages, xg_surf_ns, xg_surf_ranges, xg_surf_frees, xg_surf_live,
+     xg_surf_fail;
++extern "C" int xg_surf_sync_on;
++extern "C" void xg_surf_sync_stats(unsigned long long *nodes, unsigned long long *execs, unsigned long long *waits,
++    unsigned long long *signaled, unsigned long long *same, unsigned long long *errs);
++SYSCTL_INT(_debug, OID_AUTO, xegfx_surf_sync, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_surf_sync_on, 0,
++    "Cross-process IOSurface implicit GPU fencing in execbuf (1 = on, 0 = off)");
+ static int
+ xegfx_uhold_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
+@@ -1813,6 +1829,13 @@ xegfx_uhold_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ 		    "\nsurface imports %llu (%llu pages, %llu ranges, %llu ns/page), freed %llu, live %llu, failed %llu",
+ 		    xg_surf_imports, xg_surf_pages, xg_surf_ranges, xg_surf_pages ? xg_surf_ns / xg_surf_pages : 0ull,
+ 		    xg_surf_frees, xg_surf_live, xg_surf_fail);
++	if (n > 0 && n < (int)sizeof buf) {
++		unsigned long long sn = 0, se = 0, sw = 0, ss = 0, sm = 0, sr = 0;
++		xg_surf_sync_stats(&sn, &se, &sw, &ss, &sm, &sr);
++		n += snprintf(buf + n, sizeof buf - (size_t)n,
++		    "\nsurf sync: on %d, nodes %llu, execs %llu, waits %llu, sig %llu, same %llu, err %llu",
++		    xg_surf_sync_on, sn, se, sw, ss, sm, sr);
++	}
+ 	return SYSCTL_OUT(req, buf, (size_t)n + 1);
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, xegfx_uhold, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+@@ -1911,6 +1934,7 @@ static struct sysctl_oid *const gOids[] = {
+ 	&sysctl__debug_xegfx_eb,
+ 	&sysctl__debug_xegfx_rq,
+ 	&sysctl__debug_xegfx_uhold,
++	&sysctl__debug_xegfx_surf_sync,
+ 	&sysctl__debug_xegfx_gt,
+ 	&sysctl__debug_xegfx_gt_act,
+ 	&sysctl__debug_xegfx_gt_min,
+diff --git a/gpu/xkpi/src/i915/i915_gem_execbuffer.c b/gpu/xkpi/src/i915/i915_gem_execbuffer.c
+index e3ba1b1..d2ae91e 100644
+--- a/gpu/xkpi/src/i915/i915_gem_execbuffer.c
++++ b/gpu/xkpi/src/i915/i915_gem_execbuffer.c
+@@ -2333,10 +2333,16 @@ static void eb_capture_list_clear(struct i915_execbuffer *eb)
+ 
+ #endif
+ 
++extern bool xg_is_surf_obj(const struct drm_i915_gem_object *obj);
++extern int xg_surf_sync_exec_eb(struct drm_i915_gem_object **objs, unsigned int count,
++				struct i915_request *rq, struct dma_fence *sig);
++
+ static int eb_move_to_gpu(struct i915_execbuffer *eb)
+ {
+ 	const unsigned int count = eb->buffer_count;
+ 	unsigned int i = count;
++	struct drm_i915_gem_object *surf_objs[64];
++	unsigned int n_surf = 0;
+ 	int err = 0, j;
+ 	const u64 xg_t = xg_eb_t();
+ 
+@@ -2381,6 +2387,9 @@ static int eb_move_to_gpu(struct i915_execbuffer *eb)
+ 			atomic64_add(obj->base.size, &xg_eb_clflush_bytes);
+ 		}
+ 
++		if (xg_is_surf_obj(obj) && n_surf < 64)
++			surf_objs[n_surf++] = obj;
++
+ 		/* We only need to await on the first request */
+ 		if (err == 0 && !(flags & EXEC_OBJECT_ASYNC)) {
+ 			err = i915_request_await_object
+@@ -2404,6 +2413,14 @@ static int eb_move_to_gpu(struct i915_execbuffer *eb)
+ 		}
+ 	}
+ 
++	if (err == 0 && n_surf > 0) {
++		struct i915_request *first_rq = eb_find_first_request_added(eb);
++		struct dma_fence *sig = eb->composite_fence ?
++			eb->composite_fence : &first_rq->fence;
++
++		err = xg_surf_sync_exec_eb(surf_objs, n_surf, first_rq, sig);
++	}
++
+ #ifdef CONFIG_MMU_NOTIFIER
+ 	if (!err && (eb->args->flags & __EXEC_USERPTR_USED)) {
+ 		for (i = 0; i < count; i++) {
+diff --git a/gpu/xkpi/src/i915/xg_display_hook.c b/gpu/xkpi/src/i915/xg_display_hook.c
+index b3bcf33..ea43c55 100644
+--- a/gpu/xkpi/src/i915/xg_display_hook.c
++++ b/gpu/xkpi/src/i915/xg_display_hook.c
+@@ -244,7 +244,7 @@ static unsigned int xg_kms_set_plane(void *ctx, unsigned int width, unsigned int
+ static unsigned int xg_kms_cursor_image(void *ctx, const unsigned int *argb, unsigned int width, unsigned int height,
+     unsigned int pitch);
+ static unsigned int xg_kms_cursor_move(void *ctx, int x, int y, unsigned int visible);
+-static void xg_kms_cursor_reapply(void);
++void xg_kms_cursor_reapply(void);
+ /*
+  * B1 additive backlight extension (same table, version 1): reserved[4] is backlight(ctx, set, &percent) -- set >= 0
+  * sets the panel brightness to that percent through i915's own backlight (intel_backlight_set_acpi(), the path the
+@@ -2183,7 +2183,7 @@ xg_kms_cursor_write_locked(void)
+ 	}
+ }
+ 
+-static void
++void
+ xg_kms_cursor_reapply(void)
+ {
+ 	unsigned long fl;
+@@ -2217,6 +2217,7 @@ xg_kms_cursor_enable(void)
+ 	const struct drm_display_mode *mode;
+ 	unsigned long long pa = 0;
+ 	void *kva = NULL;
++	u64 t0 = ktime_get_ns();
+ 	char line[160];
+ 	int ret;
+ 
+@@ -2253,6 +2254,8 @@ xg_kms_cursor_enable(void)
+ 	drm_modeset_acquire_init(&ctx, 0);
+ 	state->acquire_ctx = &ctx;
+ 	to_intel_atomic_state(state)->internal = true;
++	if (!gXgKmsJoined)
++		state->legacy_cursor_update = true;
+ retry:
+ 	ps = drm_atomic_get_plane_state(state, crtc->base.cursor);
+ 	if (IS_ERR(ps)) {
+@@ -2284,8 +2287,10 @@ out:
+ 		gXgCurCtl[1] = gXgKmsJoined ? intel_de_read(display, XG_CUR_CTL(1)) : 0;
+ 	}
+ 	drm_framebuffer_put(fb);	/* on success the committed plane state holds its own reference */
+-	snprintf(line, sizeof(line), "kms: C1 cursor plane %s: %d, CUR_CTL A 0x%x B 0x%x, our buffer at GGTT 0x%llx",
+-	    ret == 0 ? "enabled" : "refused", ret, gXgCurCtl[0], gXgCurCtl[1], gXgCurGgtt);
++	snprintf(line, sizeof(line), "kms: C1 cursor plane %s: %d in %llu us, CUR_CTL A 0x%x B 0x%x, our buffer at GGTT 0x%llx",
++	    ret == 0 ? "enabled" : "refused", ret,
++	    (unsigned long long)((ktime_get_ns() - t0) / 1000),
++	    gXgCurCtl[0], gXgCurCtl[1], gXgCurGgtt);
+ 	xg_disp_line(display, line);
+ 	if (ret == 0 && (gXgCurCtl[0] == 0 || (gXgKmsJoined && gXgCurCtl[1] == 0)))
+ 		ret = -ENODEV;	/* i915 did not turn it on where we need it */
+diff --git a/gpu/xkpi/src/i915/xg_i915_map.c b/gpu/xkpi/src/i915/xg_i915_map.c
+index 97c930e..19f869e 100644
+--- a/gpu/xkpi/src/i915/xg_i915_map.c
++++ b/gpu/xkpi/src/i915/xg_i915_map.c
+@@ -6,16 +6,21 @@
+  * object's pages stay pinned for as long as the mapping lives, because nothing here can revoke a mapping.
+  * <wtl> project: xegfx | author: watchthelight </wtl>
+  */
++#include <linux/dma-fence.h>
++#include <linux/jiffies.h>
+ #include <linux/list.h>
+ #include <linux/pci.h>
+ #include <linux/mutex.h>
+ #include <linux/scatterlist.h>
+ #include <linux/slab.h>
++#include <linux/spinlock.h>
+ 
+ #include <drm/drm_file.h>
+ #include <drm/drm_vma_manager.h>
+ 
+ #include "i915_drv.h"
++#include "i915_request.h"
++#include "i915_sw_fence.h"
+ #include "gem/i915_gem_mman.h"
+ #include "gem/i915_gem_object.h"
+ 
+@@ -402,9 +407,30 @@ struct xg_ticket {
+ 	void			*key;	/* once announced: the file, the pointer and the size of the import */
+ 	u64			user_ptr, user_size;
+ };
++#define XG_SURF_SYNC_BUCKETS	256
++#define XG_SURF_SYNC_SLOTS	8
++#define XG_SURF_SYNC_MAX_EB	64
++#define XG_SURF_SYNC_MAX_DEPS	64
++#define XG_SURF_SYNC_MAX_DROPS	128
++#define XG_SURF_SYNC_TIMEOUT_MS	200
++
++struct xg_surf_sync {
++	struct hlist_node		hnode;		/* xg_surf_sync_ht (xg_surf_lock) */
++	void				*md;		/* IOSurface's unique IOMemoryDescriptor * */
++	unsigned int			refcount;	/* xg_surf_lock */
++	u64				next_stamp;	/* xg_surf_exec_lock */
++	struct {
++		u64			ctx;
++		struct dma_fence	*fence;
++		u64			stamp;
++	} slots[XG_SURF_SYNC_SLOTS];			/* xg_surf_exec_lock */
++};
++
+ struct xg_surfobj {
+ 	struct list_head		link;
++	struct hlist_node		obj_hnode;	/* xg_surfobj_ht (xg_surfobj_ht_lock) */
+ 	struct drm_i915_gem_object	*obj;
++	struct xg_surf_sync		*sync;
+ 	void				*md;
+ 	u64				*pa, *len;
+ 	unsigned int			n;
+@@ -412,10 +438,58 @@ struct xg_surfobj {
+ static LIST_HEAD(xg_tickets);		/* handed over, not announced yet */
+ static LIST_HEAD(xg_expects);		/* announced, waiting for their userptr */
+ static LIST_HEAD(xg_surfobjs);
++static struct hlist_head xg_surf_sync_ht[XG_SURF_SYNC_BUCKETS];
++static struct hlist_head xg_surfobj_ht[XG_SURF_SYNC_BUCKETS];
++static spinlock_t xg_surfobj_ht_lock;
++static DEFINE_MUTEX(xg_surf_exec_lock);	/* total-order per-execbuf sync lock (prevents AB-BA cycles) */
+ static DEFINE_MUTEX(xg_surf_lock);
+ static u32 xg_ticket_next;
+ /* debug.xegfx_uhold (xg_kext.cpp) */
+ u64 xg_surf_imports, xg_surf_pages, xg_surf_ns, xg_surf_ranges, xg_surf_frees, xg_surf_live, xg_surf_fail;
++int xg_surf_sync_on = 1;
++static u64 xg_surf_sync_nodes;
++static atomic64_t xg_surf_sync_execs, xg_surf_sync_waits, xg_surf_sync_signaled, xg_surf_sync_same, xg_surf_sync_errs;
++
++static inline unsigned int
++xg_ptr_bucket(const void *p)
++{
++	unsigned long v = (unsigned long)p;
++
++	return (unsigned int)((v >> 6) ^ (v >> 14) ^ (v >> 22)) & (XG_SURF_SYNC_BUCKETS - 1);
++}
++
++void
++xg_surf_sync_stats(unsigned long long *nodes, unsigned long long *execs, unsigned long long *waits,
++    unsigned long long *signaled, unsigned long long *same, unsigned long long *errs)
++{
++	if (nodes) *nodes = xg_surf_sync_nodes;
++	if (execs) *execs = (unsigned long long)atomic64_read(&xg_surf_sync_execs);
++	if (waits) *waits = (unsigned long long)atomic64_read(&xg_surf_sync_waits);
++	if (signaled) *signaled = (unsigned long long)atomic64_read(&xg_surf_sync_signaled);
++	if (same) *same = (unsigned long long)atomic64_read(&xg_surf_sync_same);
++	if (errs) *errs = (unsigned long long)atomic64_read(&xg_surf_sync_errs);
++}
++
++static struct xg_surf_sync *
++xg_surf_sync_get_locked(void *md)
++{
++	struct xg_surf_sync *s;
++	unsigned int b = xg_ptr_bucket(md);
++
++	hlist_for_each_entry(s, &xg_surf_sync_ht[b], hnode)
++		if (s->md == md) {
++			s->refcount++;
++			return s;
++		}
++	s = kzalloc(sizeof(*s), GFP_KERNEL);
++	if (s == NULL)
++		return NULL;
++	s->md = md;
++	s->refcount = 1;
++	hlist_add_head(&s->hnode, &xg_surf_sync_ht[b]);
++	xg_surf_sync_nodes++;
++	return s;
++}
+ 
+ /* with xg_surf_lock held: tickets and announcements older than 2 s move to *stale */
+ static void
+@@ -566,15 +640,36 @@ static void
+ xg_surf_release(struct drm_i915_gem_object *obj)
+ {
+ 	struct xg_surfobj *so = NULL, *e;
++	struct xg_surf_sync *free_sync = NULL;
++	unsigned long flags;
+ 
+ 	mutex_lock(&xg_surf_lock);
+ 	list_for_each_entry(e, &xg_surfobjs, link)
+ 		if (e->obj == obj) {
++			spin_lock_irqsave(&xg_surfobj_ht_lock, flags);
++			hlist_del_init(&e->obj_hnode);
++			spin_unlock_irqrestore(&xg_surfobj_ht_lock, flags);
+ 			list_del(&e->link);
++			if (e->sync != NULL) {
++				if (--e->sync->refcount == 0) {
++					hlist_del(&e->sync->hnode);
++					xg_surf_sync_nodes--;
++					free_sync = e->sync;
++				}
++				e->sync = NULL;
++			}
+ 			so = e;
+ 			break;
+ 		}
+ 	mutex_unlock(&xg_surf_lock);
++	if (free_sync != NULL) {
++		unsigned int i;
++
++		for (i = 0; i < XG_SURF_SYNC_SLOTS; i++)
++			if (free_sync->slots[i].fence != NULL)
++				dma_fence_put(free_sync->slots[i].fence);
++		kfree(free_sync);
++	}
+ 	if (so == NULL)
+ 		return;
+ 	xg_md_drop(so->md, 1);
+@@ -659,7 +754,16 @@ xg_surf_userptr(struct file *filp, void *key, struct drm_i915_gem_userptr *u)
+ 	if (u->flags & I915_USERPTR_READ_ONLY)
+ 		i915_gem_object_set_readonly(obj);
+ 	so->obj = obj;
++	INIT_HLIST_NODE(&so->obj_hnode);
+ 	mutex_lock(&xg_surf_lock);
++	so->sync = xg_surf_sync_get_locked(so->md);
++	if (so->sync != NULL) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&xg_surfobj_ht_lock, flags);
++		hlist_add_head(&so->obj_hnode, &xg_surfobj_ht[xg_ptr_bucket(obj)]);
++		spin_unlock_irqrestore(&xg_surfobj_ht_lock, flags);
++	}
+ 	list_add_tail(&so->link, &xg_surfobjs);
+ 	mutex_unlock(&xg_surf_lock);
+ 	xg_surf_live++;
+@@ -770,9 +874,188 @@ xg_map_close(void *key)
+ 	}
+ }
+ 
++/* Fast O(1) predicate for eb_move_to_gpu() to filter IOSurface objects */
++bool
++xg_is_surf_obj(const struct drm_i915_gem_object *obj)
++{
++	return obj != NULL && obj->ops == &xg_surf_ops;
++}
++
++/*
++ * Kernel-level cross-process IOSurface implicit GPU fencing (v2: cycle-free + zero HW semaphore):
++ * Called ONCE per execbuffer from eb_move_to_gpu() with all touched xg_surfobj objects.
++ * 1. Resolves each obj -> shared xg_surf_sync (keyed by IOSurface's unique IOMemoryDescriptor *).
++ * 2. Under a single total-order mutex xg_surf_exec_lock (< 2 us, pure pointer ops):
++ *    - Phase A: collects all unsignaled fences from OTHER contexts across all touched surfaces,
++ *               deduplicated by fence pointer (and keeping only the latest fence per context).
++ *    - Phase B: publishes this execbuf's completion fence (sig) onto all touched surfaces.
++ *    Because Phase A + B are atomic across the whole execbuf, concurrent multi-surface execbufs
++ *    form a strict total-order DAG (AB-BA cycles are mathematically impossible).
++ * 3. Outside all locks, attaches pure software submission-gate dependencies via
++ *    i915_sw_fence_await_dma_fence(&rq->submit, dep, 200ms, I915_FENCE_GFP) and marks
++ *    I915_SCHED_HAS_EXTERNAL_CHAIN so NO hardware MI_SEMAPHORE_WAIT is ever emitted onto rcs0.
++ */
++int
++xg_surf_sync_exec_eb(struct drm_i915_gem_object **objs, unsigned int count,
++    struct i915_request *rq, struct dma_fence *sig)
++{
++	struct xg_surf_sync *syncs[XG_SURF_SYNC_MAX_EB];
++	struct dma_fence *deps[XG_SURF_SYNC_MAX_DEPS];
++	struct dma_fence *drops[XG_SURF_SYNC_MAX_DROPS];
++	unsigned int n_syncs = 0, n_deps = 0, n_drops = 0, i, j, k;
++	unsigned long flags;
++	int err = 0;
++
++	if (!READ_ONCE(xg_surf_sync_on) || objs == NULL || count == 0 || rq == NULL)
++		return 0;
++
++	/* Step 1: resolve unique xg_surf_sync nodes under short leaf spinlock */
++	spin_lock_irqsave(&xg_surfobj_ht_lock, flags);
++	for (i = 0; i < count && n_syncs < XG_SURF_SYNC_MAX_EB; i++) {
++		struct drm_i915_gem_object *obj = objs[i];
++		struct xg_surfobj *so;
++		struct xg_surf_sync *sync = NULL;
++
++		if (obj == NULL || obj->ops != &xg_surf_ops)
++			continue;
++		hlist_for_each_entry(so, &xg_surfobj_ht[xg_ptr_bucket(obj)], obj_hnode) {
++			if (so->obj == obj) {
++				sync = so->sync;
++				break;
++			}
++		}
++		if (sync == NULL)
++			continue;
++		for (j = 0; j < n_syncs; j++)
++			if (syncs[j] == sync)
++				break;
++		if (j == n_syncs)
++			syncs[n_syncs++] = sync;
++	}
++	spin_unlock_irqrestore(&xg_surfobj_ht_lock, flags);
++	if (n_syncs == 0)
++		return 0;
++
++	atomic64_add(n_syncs, &xg_surf_sync_execs);
++
++	/* Step 2: total-order atomic snapshot of deps + publish of sig */
++	mutex_lock(&xg_surf_exec_lock);
++	/* Phase A: gather cross-context unsignaled fences across all touched surfaces */
++	for (i = 0; i < n_syncs; i++) {
++		struct xg_surf_sync *s = syncs[i];
++
++		for (j = 0; j < XG_SURF_SYNC_SLOTS; j++) {
++			struct dma_fence *f = s->slots[j].fence;
++
++			if (f == NULL)
++				continue;
++			if (test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &f->flags)) {
++				if (n_drops < XG_SURF_SYNC_MAX_DROPS) {
++					drops[n_drops++] = f;
++					s->slots[j].fence = NULL;
++					s->slots[j].ctx = 0;
++					s->slots[j].stamp = 0;
++				}
++				atomic64_inc(&xg_surf_sync_signaled);
++				continue;
++			}
++			if (s->slots[j].ctx == rq->fence.context) {
++				atomic64_inc(&xg_surf_sync_same);
++				continue;
++			}
++			/* Deduplicate by context: keep only the latest fence per producer context */
++			for (k = 0; k < n_deps; k++) {
++				if (deps[k] == f)
++					break;
++				if (deps[k]->context == f->context) {
++					if (dma_fence_is_later(f, deps[k]) && n_drops < XG_SURF_SYNC_MAX_DROPS) {
++						drops[n_drops++] = deps[k];
++						deps[k] = dma_fence_get(f);
++					}
++					break;
++				}
++			}
++			if (k == n_deps && n_deps < XG_SURF_SYNC_MAX_DEPS)
++				deps[n_deps++] = dma_fence_get(f);
++		}
++	}
++	/* Phase B: publish sig onto all touched surfaces */
++	if (sig != NULL) {
++		for (i = 0; i < n_syncs; i++) {
++			struct xg_surf_sync *s = syncs[i];
++			int slot = -1, empty = -1, oldest = 0;
++			u64 min_stamp = ~0ull;
++
++			for (j = 0; j < XG_SURF_SYNC_SLOTS; j++) {
++				struct dma_fence *f = s->slots[j].fence;
++
++				if (f != NULL && s->slots[j].ctx == sig->context) {
++					slot = (int)j;
++					break;
++				}
++				if (f == NULL && empty < 0)
++					empty = (int)j;
++				else if (f != NULL && s->slots[j].stamp < min_stamp) {
++					min_stamp = s->slots[j].stamp;
++					oldest = (int)j;
++				}
++			}
++			if (slot < 0)
++				slot = empty >= 0 ? empty : oldest;
++			if (s->slots[slot].fence != sig) {
++				if (s->slots[slot].fence != NULL) {
++					if (n_drops < XG_SURF_SYNC_MAX_DROPS)
++						drops[n_drops++] = s->slots[slot].fence;
++					else
++						continue; /* avoid leaking old fence if drops[] full */
++				}
++				s->slots[slot].fence = dma_fence_get(sig);
++				s->slots[slot].ctx = sig->context;
++				s->slots[slot].stamp = ++s->next_stamp;
++			}
++		}
++	}
++	mutex_unlock(&xg_surf_exec_lock);
++
++	/* Step 3: drop stale/replaced fences and attach pure sw_fence waits outside all locks */
++	for (i = 0; i < n_drops; i++)
++		dma_fence_put(drops[i]);
++
++	for (i = 0; i < n_deps; i++) {
++		if (err == 0) {
++			if (dma_fence_is_signaled(deps[i])) {
++				atomic64_inc(&xg_surf_sync_signaled);
++			} else {
++				int r;
++
++				rq->sched.flags |= I915_SCHED_HAS_EXTERNAL_CHAIN;
++				r = i915_sw_fence_await_dma_fence(&rq->submit, deps[i],
++				    msecs_to_jiffies(XG_SURF_SYNC_TIMEOUT_MS), I915_FENCE_GFP);
++				if (r > 0)
++					atomic64_inc(&xg_surf_sync_waits);
++				else if (r == 0)
++					atomic64_inc(&xg_surf_sync_signaled);
++				else {
++					atomic64_inc(&xg_surf_sync_errs);
++					err = r;
++				}
++			}
++		}
++		dma_fence_put(deps[i]);
++	}
++	return err;
++}
++
+ void
+ xg_i915_map_init(void)
+ {
++	unsigned int i;
++
++	spin_lock_init(&xg_surfobj_ht_lock);
++	for (i = 0; i < XG_SURF_SYNC_BUCKETS; i++) {
++		INIT_HLIST_HEAD(&xg_surf_sync_ht[i]);
++		INIT_HLIST_HEAD(&xg_surfobj_ht[i]);
++	}
+ 	xg_fd_map_close = xg_map_close;
+ 	xg_fd_map_ioctl = xg_map_ioctl;
+ }
+diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
+index e7b5629..ae9c257 100644
+--- a/kexts/NVRM/accel/nvrm-accel.cpp
++++ b/kexts/NVRM/accel/nvrm-accel.cpp
+@@ -355,11 +355,122 @@ static IOReturn nvXeCcsUnregister(unsigned int sid, unsigned int token);
+ // are taken, so no other process can hold a flip.
+ class IOAccelXeGfxDRMClient : public IOUserClient {
+     OSDeclareDefaultStructors(IOAccelXeGfxDRMClient)
++    IOLock *fDrmLock = nullptr;
++    IOService *fRes = nullptr;
++    int fDrmMinors[32];
++    int fDrmOwnerPid = 0;
++    bool ensureDrmInit() {
++        if (!fDrmLock) {
++            fDrmLock = IOLockAlloc();
++            if (!fDrmLock) return false;
++            for (int i = 0; i < 32; i++) fDrmMinors[i] = -1;
++            fDrmOwnerPid = 0;
++            fRes = nullptr;
++        }
++        return true;
++    }
++    void dropRemoteDrmMinors() {
++        if (!fDrmLock) return;
++        int toClose[32];
++        int n = 0;
++        int owner = 0;
++        IOService *res = nullptr;
++        IOLockLock(fDrmLock);
++        owner = fDrmOwnerPid;
++        res = fRes;
++        if (res) res->retain();
++        for (int i = 0; i < 32; i++) {
++            if (fDrmMinors[i] >= 0) {
++                toClose[n++] = fDrmMinors[i];
++                fDrmMinors[i] = -1;
++            }
++        }
++        IOLockUnlock(fDrmLock);
++        if (!n || !res) {
++            if (res) res->release();
++            return;
++        }
++        const OSSymbol *fn = OSSymbol::withCStringNoCopy("xgDrmClose");
++        for (int i = 0; i < n; i++) {
++            int err = 0;
++            res->callPlatformFunction(fn, false, (void *)(uintptr_t)toClose[i], (void *)(uintptr_t)owner, &err, nullptr);
++        }
++        if (fn) fn->release();
++        res->release();
++    }
+ public:
+-    IOReturn clientClose() APPLE_KEXT_OVERRIDE { nvXePoDropClient(this); nvXeCcsDropClient(this); terminate(); return kIOReturnSuccess; }
++    bool initWithTask(task_t owningTask, void *securityToken, UInt32 type) APPLE_KEXT_OVERRIDE {
++        if (!IOUserClient::initWithTask(owningTask, securityToken, type)) return false;
++        return ensureDrmInit();
++    }
++    bool start(IOService *provider) APPLE_KEXT_OVERRIDE {
++        if (!IOUserClient::start(provider)) return false;
++        return ensureDrmInit();
++    }
++    void free() APPLE_KEXT_OVERRIDE {
++        dropRemoteDrmMinors();
++        if (fRes) { fRes->release(); fRes = nullptr; }
++        if (fDrmLock) { IOLockFree(fDrmLock); fDrmLock = nullptr; }
++        IOUserClient::free();
++    }
++    IOReturn clientClose() APPLE_KEXT_OVERRIDE { dropRemoteDrmMinors(); nvXePoDropClient(this); nvXeCcsDropClient(this); terminate(); return kIOReturnSuccess; }
+     IOReturn externalMethod(uint32_t sel, IOExternalMethodArguments *a, IOExternalMethodDispatch *,
+                             OSObject *, void *) APPLE_KEXT_OVERRIDE {
+         static IOService *res;
++        if (sel == 20) {
++            // App-sandbox renderD open: allocates a per-open DRM instance minor without /dev/dri access.
++            if (a->scalarInputCount != 0 || a->scalarOutputCount != 2) return kIOReturnBadArgument;
++            if (!fDrmLock) return kIOReturnNotReady;
++            if (!res) { OSDictionary *m = IOService::serviceMatching("XeGfxResident"); if (m) res = waitForMatchingService(m, 1000ULL * 1000 * 1000); }
++            if (!res) return kIOReturnNotAttached;
++            int minor = -1, err = EIO;
++            const OSSymbol *fn = OSSymbol::withCStringNoCopy("xgDrmOpen");
++            IOReturn r = res->callPlatformFunction(fn, false, &minor, &err, nullptr, nullptr);
++            if (fn) fn->release();
++            if (r == kIOReturnSuccess && err == 0 && minor >= 0) {
++                int slot = -1;
++                IOLockLock(fDrmLock);
++                if (!fRes) { fRes = res; fRes->retain(); }
++                if (fDrmOwnerPid == 0) fDrmOwnerPid = proc_selfpid();
++                for (int i = 0; i < 32; i++) {
++                    if (fDrmMinors[i] < 0) { fDrmMinors[i] = minor; slot = i; break; }
++                }
++                IOLockUnlock(fDrmLock);
++                if (slot < 0) {
++                    int cerr = 0;
++                    const OSSymbol *cfn = OSSymbol::withCStringNoCopy("xgDrmClose");
++                    res->callPlatformFunction(cfn, false, (void *)(uintptr_t)minor, (void *)(uintptr_t)proc_selfpid(), &cerr, nullptr);
++                    if (cfn) cfn->release();
++                    err = EMFILE;
++                    minor = -1;
++                }
++            }
++            a->scalarOutput[0] = (uint64_t)err;
++            a->scalarOutput[1] = (minor >= 0) ? (uint64_t)minor : ~0ULL;
++            return r;
++        }
++        if (sel == 21) {
++            if (a->scalarInputCount != 1 || a->scalarOutputCount != 1) return kIOReturnBadArgument;
++            if (!fDrmLock) return kIOReturnNotReady;
++            if (!res) { OSDictionary *m = IOService::serviceMatching("XeGfxResident"); if (m) res = waitForMatchingService(m, 1000ULL * 1000 * 1000); }
++            if (!res) return kIOReturnNotAttached;
++            int minor = (int)a->scalarInput[0];
++            bool owned = false;
++            int owner = proc_selfpid();
++            IOLockLock(fDrmLock);
++            for (int i = 0; i < 32; i++) {
++                if (fDrmMinors[i] == minor) { fDrmMinors[i] = -1; owned = true; break; }
++            }
++            if (fDrmOwnerPid > 0) owner = fDrmOwnerPid;
++            IOLockUnlock(fDrmLock);
++            if (!owned) { a->scalarOutput[0] = (uint64_t)EBADF; return kIOReturnSuccess; }
++            int err = EIO;
++            const OSSymbol *fn = OSSymbol::withCStringNoCopy("xgDrmClose");
++            IOReturn r = res->callPlatformFunction(fn, false, (void *)(uintptr_t)minor, (void *)(uintptr_t)owner, &err, nullptr);
++            if (fn) fn->release();
++            a->scalarOutput[0] = (uint64_t)err;
++            return r;
++        }
+         if (sel == 1) {
+             if (a->scalarInputCount != 2) return kIOReturnBadArgument;
+             if (!nvSurfGpuEnabled()) return kIOReturnUnsupported;
+@@ -469,9 +580,10 @@ public:
+             return kIOReturnSuccess;
+         }
+         if (sel == 11) {
+-            char nm[32] = { 0 };
+-            proc_selfname(nm, sizeof nm);
+-            if (strcmp(nm, "WindowServer")) return kIOReturnNotPermitted;
++            // Allow any client process to obtain a task-scoped surface ticket for its own IOSurfaces
++            // (nvXeSurfTicket enforces lookupSurface(id, current_task()) and binds the ticket to current_task()).
++            // Avoids falling back to IOMemoryDescriptor::withAddressRange() on IOSurface mappings, which
++            // leaks 100% of IOSurface backing pages into Owned physical footprint (unmapped) on macOS 26.
+             if (a->scalarInputCount != 1 || a->scalarOutputCount != 2) return kIOReturnBadArgument;
+             return nvXeSurfTicket((unsigned int)a->scalarInput[0], &a->scalarOutput[0], &a->scalarOutput[1]);
+         }

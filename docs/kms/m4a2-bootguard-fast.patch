@@ -1,0 +1,79 @@
+--- /Library/XeGfx/m4a2-bootguard.sh.bak	2026-12-08 10:12:59
++++ /usr/local/xegfx/m4a2-bootguard.sh	2026-12-08 12:40:55
+@@ -860,6 +860,7 @@
+     fi
+ 
+     # --- stage transitions (each only after the previous one) --------------
++    _prev_stage=$STAGE
+     case "$STAGE" in
+         0)
+             _ok=0
+@@ -920,6 +921,9 @@
+             ;;
+     esac
+     [ -n "$T_WS" ] && break
++    if [ "$STAGE" != "$_prev_stage" ]; then
++        continue
++    fi
+     sleep "$POLL"
+ done
+ 
+@@ -947,23 +951,27 @@
+     done
+     log "ws-handoff check (${_i}s): boot=${_ab:-0} iop=${_aiop:-0} heads_piped=${_apiped:-0} fb=${_afb:-0} ready=${_ready}"
+     if [ "$_ready" = 1 ]; then
+-        sleep 2
++        sleep 0.5
+         _aperf=$($SYSCTL -n debug.xegfxaccel_pipe_perform 2>/dev/null || echo 0)
+         log "ws-handoff probe: pipe_perform=${_aperf:-0} ws_pid=${WS_FINAL_PID:-?}"
+         if [ "${_aperf:-0}" = "0" ]; then
+             _old_pid=${WS_FINAL_PID:-}
+             if [ "$DRY_RUN" = 1 ]; then
+-                log "[DRY] touch /private/tmp/xemtl-ws-nowait && /bin/launchctl kickstart -k -p system/com.apple.WindowServer (old_pid=${_old_pid:-?})"
++                log "[DRY] touch /private/tmp/xemtl-ws-nowait && kill -9 ${_old_pid:-?} / kickstart WindowServer"
+             else
+                 : > /private/tmp/xemtl-ws-nowait 2>/dev/null || true
+                 /usr/sbin/chown root:wheel /private/tmp/xemtl-ws-nowait 2>/dev/null || true
+                 /bin/chmod 644 /private/tmp/xemtl-ws-nowait 2>/dev/null || true
+-                _ks_out=$(/bin/launchctl kickstart -k -p system/com.apple.WindowServer 2>&1 || true)
+-                log "ws-handoff: kickstart -k -p system/com.apple.WindowServer (old=${_old_pid:-?}) -> ${_ks_out:-ok}"
++                # Fast-path: stuck initial WindowServer ignores SIGTERM for ~24s under kickstart -k.
++                # SIGKILL triggers launchd respawn in <50ms; fall back to kickstart -k if not respawned in 3s.
++                if [ -n "${_old_pid:-}" ] && kill -0 "$_old_pid" 2>/dev/null; then
++                    /bin/kill -KILL "$_old_pid" 2>/dev/null || true
++                    log "ws-handoff: SIGKILL stuck WindowServer (old=${_old_pid})"
++                fi
+                 _new_pid=''
+                 _w=0
+-                while [ "$_w" -lt 30 ]; do
+-                    sleep 1
++                while [ "$_w" -lt 15 ]; do
++                    sleep 0.2
+                     _cand=$(ws_pid)
+                     if [ -n "$_cand" ] && [ "$_cand" != "${_old_pid:-}" ]; then
+                         _new_pid=$_cand
+@@ -972,9 +980,23 @@
+                     _w=$(( _w + 1 ))
+                 done
+                 if [ -z "$_new_pid" ]; then
++                    _ks_out=$(/bin/launchctl kickstart -k -p system/com.apple.WindowServer 2>&1 || true)
++                    log "ws-handoff: fallback kickstart -k -p system/com.apple.WindowServer (old=${_old_pid:-?}) -> ${_ks_out:-ok}"
++                    _w=0
++                    while [ "$_w" -lt 30 ]; do
++                        sleep 0.5
++                        _cand=$(ws_pid)
++                        if [ -n "$_cand" ] && [ "$_cand" != "${_old_pid:-}" ]; then
++                            _new_pid=$_cand
++                            break
++                        fi
++                        _w=$(( _w + 1 ))
++                    done
++                fi
++                if [ -z "$_new_pid" ]; then
+                     _new_pid=$(ws_pid)
+                 fi
+-                sleep 2
++                sleep 0.5
+                 _aperf2=$($SYSCTL -n debug.xegfxaccel_pipe_perform 2>/dev/null || echo 0)
+                 log "ws-handoff: restarted WindowServer ${_old_pid:-?} -> ${_new_pid:-?} (pipe_perform=${_aperf2:-0})"
+                 boot_stage_log "ws-handoff: restarted WindowServer ${_old_pid:-?} -> ${_new_pid:-?} (pipe_perform=${_aperf2:-0})"
