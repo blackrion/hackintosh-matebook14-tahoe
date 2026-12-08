@@ -574,7 +574,8 @@ def test_xegfx_vmap_kvcalloc() -> str:
         vm_src = (wtl / "shim/src/xnu/xg_vm.cpp").read_text(encoding="utf-8")
         map_src = (wtl / "xkpi/src/i915/xg_i915_map.c").read_text(encoding="utf-8")
         assert '"lock; orb $0, (%0)"' in vm_src and '"movb (%1), %0"' in vm_src and "__sync_fetch_and_or" not in vm_src
-        assert "task == kernel_task && n > 1 && size > PAGE_SIZE" in vm_src and "if (nr > 1 && n > 1)" in vm_src
+        assert "task == kernel_task && size > PAGE_SIZE" in vm_src and "if (n > 1)" in vm_src
+        assert "n > 1 && size > PAGE_SIZE" not in vm_src and "nr > 1 && n > 1" not in vm_src
         assert "kcalloc(" not in map_src and "kfree(pa)" not in map_src and map_src.count("kvcalloc(") == 2 and map_src.count("kvfree(pa);") == 5
         fn = re.search(r"static inline void\nxg_vm_prefault_kernel\(.*?\n\}", vm_src, re.S).group(0) + "\n"
         # Verify x86_64 codegen emits non-foldable lock; orb

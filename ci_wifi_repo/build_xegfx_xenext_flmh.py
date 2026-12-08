@@ -523,9 +523,10 @@ def patch_vmap_prefault_and_kvcalloc(wtl_dir: Path):
     """
     Port two root-cause stability fixes to XeGfx core (zero new kernel symbols):
     1. WTLIntelGfx #26 (zdienos): IOKit populateDevicePager only faults the first page of each
-       segment in a multi-segment physical IOMemoryDescriptor, so a subsequent first access under
-       lck_spin (e.g. GuC CT write) triggers a VF:5 page-fault panic. Pre-touch every page in
-       thread context via non-foldable inline asm in xg_vm_map_ranges() and xg_vm_x_map_at().
+       segment in a physical IOMemoryDescriptor, so a subsequent first access under lck_spin
+       (e.g. GuC CT write on a coalesced multi-page shmem segment, whether n == 1 or n > 1)
+       triggers a VF:5 page-fault panic. Pre-touch every page in thread context via non-foldable
+       inline asm in xg_vm_map_ranges() and xg_vm_x_map_at() whenever size > PAGE_SIZE.
     2. ArrowWhatever 0028 (Mountainatic): xg_map_ranges() used kcalloc() for per-page arrays,
        falling into IOMallocContiguous above 1 page and shrinking max GEM mmap from 152 MB to
        48-64 MB under fragmentation. Use kvcalloc()/kvfree() (virtually contiguous).
@@ -584,7 +585,7 @@ def patch_vmap_prefault_and_kvcalloc(wtl_dir: Path):
         "\t\tmd->release();\n"
         "\t\treturn nullptr;\n"
         "\t}\n"
-        "\tif (task == kernel_task && n > 1 && size > PAGE_SIZE)\n"
+        "\tif (task == kernel_task && size > PAGE_SIZE)\n"
         "\t\txg_vm_prefault_kernel(map->getAddress(), size, writable && cache != XG_VM_CACHE_UC);\n"
         "\t*addr = map->getAddress();\n"
         "\treturn xg_vm_xnew(md, map);\n"
@@ -608,7 +609,7 @@ def patch_vmap_prefault_and_kvcalloc(wtl_dir: Path):
         "\t\tmd->release();\n"
         "\t\treturn nullptr;\n"
         "\t}\n"
-        "\tif (nr > 1 && n > 1)\n"
+        "\tif (n > 1)\n"
         "\t\txg_vm_prefault_kernel((mach_vm_address_t)va, ptoa_64(n), cache != XG_VM_CACHE_UC);\n"
         "\treturn xg_vm_xnew(md, map);\n"
     )

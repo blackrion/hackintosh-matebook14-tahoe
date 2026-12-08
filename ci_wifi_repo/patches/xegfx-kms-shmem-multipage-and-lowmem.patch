@@ -504,3 +504,53 @@
  	IOLockFree(gStageLock);
  	IOSimpleLockFree(gLogLock);
  	IOLockFree(gSnapLock);
+
+--- a/gpu/xegfx/shim/src/xnu/xg_vm.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_vm.cpp
+@@ -122,6 +122,28 @@
+ 	return xm;
+ }
+ 
++/* WTLIntelGfx #26: fault every page of a multi-page kernel mapping in thread context */
++static inline void
++xg_vm_prefault_kernel(mach_vm_address_t va, mach_vm_size_t size, int write_touch)
++{
++	for (mach_vm_size_t off = 0; off < size; off += PAGE_SIZE) {
++		volatile unsigned char *p = (volatile unsigned char *)(va + off);
++#if defined(__x86_64__)
++		if (write_touch) {
++			__asm__ __volatile__("lock; orb $0, (%0)" : : "r"(p) : "memory", "cc");
++		} else {
++			unsigned char v;
++			__asm__ __volatile__("movb (%1), %0" : "=q"(v) : "r"(p) : "memory");
++			(void)v;
++		}
++#else
++		unsigned char v = *p;
++		if (write_touch)
++			*p = v;
++#endif
++	}
++}
++
+ static xg_vm_xmem_t
+ xg_vm_map_ranges(task_t task, const unsigned long long *pa, const unsigned long long *len, unsigned int n, int cache,
+     int writable, unsigned long long *addr)
+@@ -149,6 +171,8 @@
+ 		md->release();
+ 		return nullptr;
+ 	}
++	if (task == kernel_task && size > PAGE_SIZE)
++		xg_vm_prefault_kernel(map->getAddress(), size, writable && cache != XG_VM_CACHE_UC);
+ 	*addr = map->getAddress();
+ 	return xg_vm_xnew(md, map);
+ }
+@@ -208,6 +232,8 @@
+ 		md->release();
+ 		return nullptr;
+ 	}
++	if (n > 1)
++		xg_vm_prefault_kernel((mach_vm_address_t)va, ptoa_64(n), cache != XG_VM_CACHE_UC);
+ 	return xg_vm_xnew(md, map);
+ }
+ 
