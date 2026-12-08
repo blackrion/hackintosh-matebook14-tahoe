@@ -1,11 +1,9 @@
 --- a/m4a2-bootguard.sh
 +++ b/m4a2-bootguard.sh
-@@ -618,6 +618,23 @@
-         capture_diag "$_faildir/diag" 45
-     fi
+@@ -620,6 +620,23 @@
      finish "$_action"
-+}
-+
+ }
+ 
 +WS_NOWAIT_FILE="${M4A2_WS_NOWAIT_FILE:-/private/tmp/xemtl-ws-nowait}"
 +maybe_clean_ws_nowait() { # [context] [force]
 +    _ctx=${1:-ws-handoff}
@@ -21,8 +19,10 @@
 +            log "${_ctx}: cleaned $WS_NOWAIT_FILE (pipe_perform=${_cp:-0}, surface_gpu_on=${_cs:-0})"
 +        fi
 +    fi
- }
- 
++}
++
+ # ---------------------------------------------------------------------------
+ # 7. success path (docs/18 acceptance, docs/20 §4)
  # ---------------------------------------------------------------------------
 @@ -630,6 +647,7 @@
              "${M4A2_HEALTH_CHECK:-/usr/local/xegfx/m3db-health.py}" >"$LOG/claim-health.json" 2>&1 ||
@@ -50,7 +50,7 @@
      sleep "$POLL"
  done
  
-@@ -947,23 +969,27 @@
+@@ -947,23 +969,39 @@
      done
      log "ws-handoff check (${_i}s): boot=${_ab:-0} iop=${_aiop:-0} heads_piped=${_apiped:-0} fb=${_afb:-0} ready=${_ready}"
      if [ "$_ready" = 1 ]; then
@@ -62,7 +62,7 @@
              _old_pid=${WS_FINAL_PID:-}
              if [ "$DRY_RUN" = 1 ]; then
 -                log "[DRY] touch /private/tmp/xemtl-ws-nowait && /bin/launchctl kickstart -k -p system/com.apple.WindowServer (old_pid=${_old_pid:-?})"
-+                log "[DRY] touch /private/tmp/xemtl-ws-nowait && kill -9 ${_old_pid:-?} / kickstart WindowServer"
++                log "[DRY] touch /private/tmp/xemtl-ws-nowait && kill -9 ${_old_pid:-?} (+ loginwindow/SecurityAgent) / kickstart WindowServer"
              else
                  : > /private/tmp/xemtl-ws-nowait 2>/dev/null || true
                  /usr/sbin/chown root:wheel /private/tmp/xemtl-ws-nowait 2>/dev/null || true
@@ -70,10 +70,22 @@
 -                _ks_out=$(/bin/launchctl kickstart -k -p system/com.apple.WindowServer 2>&1 || true)
 -                log "ws-handoff: kickstart -k -p system/com.apple.WindowServer (old=${_old_pid:-?}) -> ${_ks_out:-ok}"
 +                # Fast-path: stuck initial WindowServer ignores SIGTERM for ~24s under kickstart -k.
-+                # SIGKILL triggers launchd respawn in <50ms; fall back to kickstart -k if not respawned in 3s.
++                # SIGKILL initial loginwindow + SecurityAgent in the same syscall batch as WindowServer:
++                # with autoLoginUser enabled, leaving loginwindow alive while WindowServer dies causes
++                # CGSSetLoginName() error 1010 -> sessionManagementStartFinalLogout -> duplicate launchd
++                # loginwindow jobs looping XPC_EXIT_REASON_FAST_LOGOUT every 10s, which forces WindowServer
++                # to exit(0) ("loginwindow connection closed; closing server.") and trip ws-crash-loop.
++                _old_lw_pids=$(/usr/bin/pgrep -x loginwindow 2>/dev/null | /usr/bin/tr '\n' ' ' | /usr/bin/sed 's/[[:space:]]*$//')
++                _old_sa_pids=$(/usr/bin/pgrep -x SecurityAgent 2>/dev/null | /usr/bin/tr '\n' ' ' | /usr/bin/sed 's/[[:space:]]*$//')
++                _kill_list=''
++                [ -n "${_old_lw_pids:-}" ] && _kill_list="$_kill_list $_old_lw_pids"
++                [ -n "${_old_sa_pids:-}" ] && _kill_list="$_kill_list $_old_sa_pids"
 +                if [ -n "${_old_pid:-}" ] && kill -0 "$_old_pid" 2>/dev/null; then
-+                    /bin/kill -KILL "$_old_pid" 2>/dev/null || true
-+                    log "ws-handoff: SIGKILL stuck WindowServer (old=${_old_pid})"
++                    _kill_list="$_kill_list $_old_pid"
++                fi
++                if [ -n "${_kill_list:-}" ]; then
++                    /bin/kill -KILL $_kill_list 2>/dev/null || true
++                    log "ws-handoff: SIGKILL stuck WindowServer=${_old_pid:-none} loginwindow=[${_old_lw_pids:-none}] SecurityAgent=[${_old_sa_pids:-none}]"
 +                fi
                  _new_pid=''
                  _w=0
@@ -84,7 +96,7 @@
                      _cand=$(ws_pid)
                      if [ -n "$_cand" ] && [ "$_cand" != "${_old_pid:-}" ]; then
                          _new_pid=$_cand
-@@ -972,12 +998,27 @@
+@@ -972,9 +1010,23 @@
                      _w=$(( _w + 1 ))
                  done
                  if [ -z "$_new_pid" ]; then
@@ -109,15 +121,3 @@
                  _aperf2=$($SYSCTL -n debug.xegfxaccel_pipe_perform 2>/dev/null || echo 0)
                  log "ws-handoff: restarted WindowServer ${_old_pid:-?} -> ${_new_pid:-?} (pipe_perform=${_aperf2:-0})"
                  boot_stage_log "ws-handoff: restarted WindowServer ${_old_pid:-?} -> ${_new_pid:-?} (pipe_perform=${_aperf2:-0})"
-+                maybe_clean_ws_nowait ws-handoff 0
-                 WS_FINAL_PID="$_new_pid"
-                 _ws_last="$_new_pid"
-                 WS_RESTARTS=0
-@@ -1024,6 +1065,7 @@
-     if [ "$WS_RESTARTS" -ge "$WS_MAX_CRASH" ]; then
-         fail_run ws-crash-loop "WindowServer restarted ${WS_RESTARTS} times within ${WS_SETTLE}s"
-     fi
-+    [ "$SIM" != 1 ] && maybe_clean_ws_nowait ws-settle 0
- done
- 
- success_run
