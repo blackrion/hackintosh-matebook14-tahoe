@@ -1,0 +1,175 @@
+--- a/src/intel/vulkan/anv_nir_apply_pipeline_layout.c
++++ b/src/intel/vulkan/anv_nir_apply_pipeline_layout.c
+@@ -216,7 +216,8 @@
+ 
+    if (state->pdevice->xemtl_ssbo_push &&
+        is_set_pushable && is_binding_pushable &&
+-       set_layout->binding[binding].type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
++       (set_layout->binding[binding].type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
++        set_layout->binding[binding].type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) &&
+        type == nir_descriptor_type_storage_buffer)
+       state->set[set].binding[binding].properties |= BINDING_PROPERTY_PUSHABLE;
+ }
+--- a/src/intel/vulkan/genX_cmd_draw.c
++++ b/src/intel/vulkan/genX_cmd_draw.c
+@@ -283,11 +283,17 @@
+             return anv_address_add(desc->buffer->address,
+                                    desc->offset);
+          }
+-      } else if (desc->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
++      } else if (desc->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
++                 desc->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
+          assert(range->ssbo);
+          if (desc->buffer) {
++            uint64_t off = desc->offset;
++            if (desc->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
++               off += bind_state->dynamic_offsets[
++                  range->set].offsets[range->dynamic_offset_index];
++            }
+             struct anv_address addr =
+-               anv_address_add(desc->buffer->address, desc->offset);
++               anv_address_add(desc->buffer->address, off);
+             addr.offset -= anv_address_physical(addr) & 31;
+             return addr;
+          }
+@@ -368,16 +374,26 @@
+             return 0;
+ 
+          return desc->bind_range;
+-      } else if (desc->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
++      } else if (desc->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
++                 desc->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
+          if (!desc->buffer)
+             return 0;
+ 
++         uint64_t off = desc->offset;
++         uint64_t brange = desc->bind_range;
++         if (desc->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
++            off += bind_state->dynamic_offsets[
++               range->set].offsets[range->dynamic_offset_index];
++            if (off >= desc->buffer->vk.size)
++               return 0;
++            brange = MIN2(desc->range, desc->buffer->vk.size - off);
++         }
+          const uint64_t shift = anv_address_physical(
+-            anv_address_add(desc->buffer->address, desc->offset)) & 31;
+-         if (range->start * 32 > desc->bind_range + shift)
++            anv_address_add(desc->buffer->address, off)) & 31;
++         if (range->start * 32 > brange + shift)
+             return 0;
+ 
+-         return desc->bind_range + shift;
++         return brange + shift;
+       } else {
+          if (!desc->buffer)
+             return 0;
+@@ -585,9 +601,16 @@
+          } else {
+             struct anv_descriptor_set *set = bind_state->descriptors[range->set];
+             const struct anv_descriptor *desc = &set->descriptors[range->index];
+-            if (desc->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && desc->buffer) {
++            if ((desc->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
++                 desc->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) &&
++                desc->buffer) {
++               uint64_t off = desc->offset;
++               if (desc->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
++                  off += bind_state->dynamic_offsets[
++                     range->set].offsets[range->dynamic_offset_index];
++               }
+                shift = anv_address_physical(
+-                  anv_address_add(desc->buffer->address, desc->offset)) & 31;
++                  anv_address_add(desc->buffer->address, off)) & 31;
+             }
+          }
+ 
+--- a/src/intel/vulkan/anv_descriptor_set.c
++++ b/src/intel/vulkan/anv_descriptor_set.c
+@@ -2548,6 +2548,35 @@
+       uint32_t copy_sampler_element_size =
+          MIN2(src_layout->descriptor_sampler_stride,
+               dst_layout->descriptor_sampler_stride);
++      if (src->layout == dst->layout &&
++          copy->srcBinding == copy->dstBinding &&
++          copy->srcArrayElement == copy->dstArrayElement &&
++          copy->descriptorCount > 0 &&
++          !(src_layout->data & ANV_DESCRIPTOR_BUFFER_VIEW)) {
++         const size_t cnt = copy->descriptorCount;
++         if (copy_surface_element_size > 0) {
++            memcpy(dst->desc_surface_mem.map +
++                   dst_layout->descriptor_surface_offset +
++                   (size_t)copy->dstArrayElement * dst_layout->descriptor_surface_stride,
++                   src->desc_surface_mem.map +
++                   src_layout->descriptor_surface_offset +
++                   (size_t)copy->srcArrayElement * src_layout->descriptor_surface_stride,
++                   cnt * copy_surface_element_size);
++         }
++         if (copy_sampler_element_size > 0) {
++            memcpy(dst->desc_sampler_mem.map +
++                   dst_layout->descriptor_sampler_offset +
++                   (size_t)copy->dstArrayElement * dst_layout->descriptor_sampler_stride,
++                   src->desc_sampler_mem.map +
++                   src_layout->descriptor_sampler_offset +
++                   (size_t)copy->srcArrayElement * src_layout->descriptor_sampler_stride,
++                   cnt * copy_sampler_element_size);
++         }
++         memcpy(&dst->descriptors[dst_layout->descriptor_index + copy->dstArrayElement],
++                &src->descriptors[src_layout->descriptor_index + copy->srcArrayElement],
++                cnt * sizeof(struct anv_descriptor));
++         continue;
++      }
+       for (uint32_t j = 0; j < copy->descriptorCount; j++) {
+          struct anv_descriptor *src_desc =
+             &src->descriptors[src_layout->descriptor_index +
+--- a/src/intel/vulkan/anv_allocator.c
++++ b/src/intel/vulkan/anv_allocator.c
+@@ -1747,8 +1747,9 @@
+       .alloc_flags = alloc_flags,
+    };
+ 
+-   if ((alloc_flags & ANV_BO_ALLOC_MAPPED) &&
+-       ((alloc_flags & ANV_BO_ALLOC_SLAB_PARENT) == 0)) {
++   /* Allow slab parents with ANV_BO_ALLOC_MAPPED to be mapped once up-front
++    * so all child slab BOs reuse parent->map with zero per-BO mmap/munmap ioctls. */
++   if (alloc_flags & ANV_BO_ALLOC_MAPPED) {
+       VkResult result = anv_device_map_bo(device, &new_bo, 0, size,
+                                           NULL, &new_bo.map);
+       if (unlikely(result != VK_SUCCESS)) {
+@@ -1843,6 +1844,15 @@
+       if (placed_addr)
+          return map_placed_addr_slab(device, bo, offset, size, placed_addr, map_out);
+ 
++      /* Reuse parent slab mapping directly to avoid per-sub-BO kernel mmap ioctls */
++      if (real->map != NULL) {
++         const uint64_t slab_off = (bo->offset - real->offset) + offset;
++         assert(slab_off + size <= real->size);
++         if (map_out)
++            *map_out = (uint8_t *)real->map + slab_off;
++         return VK_SUCCESS;
++      }
++
+       offset += (bo->offset - real->offset);
+ 
+       const uint64_t page_size = device->physical->page_size;
+@@ -1886,6 +1896,11 @@
+ 
+    struct anv_bo *real = anv_bo_get_real(bo);
+    if (real != bo) {
++      if (real->map != NULL && !replace &&
++          (uintptr_t)map >= (uintptr_t)real->map &&
++          (uintptr_t)map < (uintptr_t)real->map + real->size) {
++         return VK_SUCCESS;
++      }
+       const uint64_t page_size = device->physical->page_size;
+       uint64_t slab_offset = bo->offset - real->offset;
+ 
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -5016,7 +5016,7 @@
+    uint32_t                                     internal_compute_command;
+ };
+ 
+-#define ANV_MIN_CMD_BUFFER_BATCH_SIZE 8192
++#define ANV_MIN_CMD_BUFFER_BATCH_SIZE 65536
+ #define ANV_MAX_CMD_BUFFER_BATCH_SIZE (16 * 1024 * 1024)
+ 
+ enum anv_cmd_buffer_exec_mode {

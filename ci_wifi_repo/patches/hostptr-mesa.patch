@@ -28,20 +28,19 @@
     /* Don't unlock until we've actually closed the BO.  The whole point of
 --- a/src/intel/vulkan/i915/anv_batch_chain.c
 +++ b/src/intel/vulkan/i915/anv_batch_chain.c
-@@ -30,6 +30,14 @@
- #include "util/u_debug.h"
- 
+@@ -30,6 +30,13 @@
  #include "drm-uapi/i915_drm.h"
+ #include "util/set.h"
+ #include "util/simple_mtx.h"
 +
 +#ifdef __APPLE__
 +#include <errno.h>
 +#include <string.h>
 +#include <os/log.h>
-+#include "util/simple_mtx.h"
 +#include "util/u_atomic.h"
 +#endif
  
- struct anv_execbuf {
+ static int32_t anv_xemtl_marked_count;
     struct drm_i915_gem_execbuffer2           execbuf;
 @@ -687,6 +695,79 @@
     return VK_SUCCESS;

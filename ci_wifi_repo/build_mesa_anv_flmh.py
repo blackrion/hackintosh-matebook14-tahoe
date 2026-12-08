@@ -3,8 +3,11 @@
 Build libvulkan_intel.dylib (flmh-zero-weak) for HUAWEI MateBook 14 2024
 (FLMH-XX-PCB, 8086:7D55, macOS 26 Tahoe).
 
-Applies WTLIntelGfx Darwin+XeGfx patches, hostptr-mesa.patch, mesa-anv-perf-fastpath.patch,
-and performs a 2-pass zero-weak-import entrypoint relink (native LC_DYLD_CHAINED_FIXUPS).
+Applies WTLIntelGfx Darwin+XeGfx patches, ArrowWhatever 0033 (explicit residency + SSBO/pointer push),
+Fromnowon 0025 (dynamic SSBO push + bulk desc copy + slab parent mmap + 64K batch),
+Fromnowon 0027 (mesa-anv-perf-fastpath.patch: lock-free residency + offscreen CCS_E fast clear),
+hostptr-mesa.patch, and Fromnowon 0031 (mesa-anv-video-decode.patch),
+then performs a 2-pass zero-weak-import entrypoint relink (native LC_DYLD_CHAINED_FIXUPS).
 """
 from pathlib import Path
 import hashlib
@@ -36,18 +39,24 @@ WTL_XENEXT_REV = "380043070b2a34c25f336b416832d3f0f89ac61d"
 DRM_REV = "b97cbde15c5c3abfe44d78e8f57139e50f612fec"
 MESA_REV = "bffd91947efc1932da99aca69fc540d6d4201b0c"
 SPIRV_LLVM_TAG = "v20.1.19"
+AW0033_PATCH = ROOT / "patches" / "aw-0033-mesa-anv-xemtl-residency-pointer-push.patch"
+FN0025_PATCH = ROOT / "patches" / "fn-0025-mesa-anv-dyn-ssbo-push-and-bulk-desc-copy.patch"
 HOSTPTR_PATCH = ROOT / "patches" / "hostptr-mesa.patch"
 PERF_PATCH = ROOT / "patches" / "mesa-anv-perf-fastpath.patch"
 VIDEO_PATCH = ROOT / "patches" / "mesa-anv-video-decode.patch"
 VIDEO_CODECS = ("h264dec", "h265dec", "av1dec", "vp9dec")
 
-INSTALL_ID = "/Library/GPUBundles/nvmtl/libvulkan_intel.dylib"
-LIBDRM_INSTALL_ID = "/Library/GPUBundles/nvmtl/libdrm.2.dylib"
+INSTALL_ID = "@loader_path/libvulkan_intel.dylib"
+LIBDRM_INSTALL_ID = "@loader_path/libdrm.2.dylib"
 
 REQUIRED_EXPORTS = {
     "_vk_icdGetInstanceProcAddr",
     "_vk_icdGetPhysicalDeviceProcAddr",
     "_vk_icdNegotiateLoaderICDInterfaceVersion",
+    "_anv_xemtl_cmd_exclusive",
+    "_anv_xemtl_cmd_use_memory",
+    "_anv_xemtl_memory_explicit",
+    "_anv_xemtl_stats",
 }
 REQUIRED_STRINGS = [
     b"Mesa 26.3.0-devel",
@@ -176,9 +185,13 @@ def build_host_mesa_clc(llvm_config: Path, sdk: Path, jobs: int) -> None:
 def main() -> None:
     WORK.mkdir(parents=True, exist_ok=True)
     DIST.mkdir(parents=True, exist_ok=True)
-    assert HOSTPTR_PATCH.is_file() and PERF_PATCH.is_file() and VIDEO_PATCH.is_file(), (
-        f"Missing patches under {ROOT / 'patches'}"
-    )
+    assert (
+        AW0033_PATCH.is_file()
+        and FN0025_PATCH.is_file()
+        and HOSTPTR_PATCH.is_file()
+        and PERF_PATCH.is_file()
+        and VIDEO_PATCH.is_file()
+    ), f"Missing patches under {ROOT / 'patches'}"
 
     sdk = find_sdk()
     jobs = max(2, os.cpu_count() or 4)
@@ -193,13 +206,12 @@ def main() -> None:
     build_target_libdrm(wtl_patches, sdk, jobs)
 
     mesa_sha = git_shallow_clone(MESA_DIR, "https://gitlab.freedesktop.org/mesa/mesa.git", rev=MESA_REV)
-    for patch_path in (wtl_patches / "mesa-macos.patch", wtl_patches / "mesa-xegfx.patch", HOSTPTR_PATCH):
+    for patch_path in (wtl_patches / "mesa-macos.patch", wtl_patches / "mesa-xegfx.patch"):
         run(["git", "-C", str(MESA_DIR), "apply", str(patch_path)])
         print(f"Applied {patch_path.name}")
-    run(["patch", "--batch", "-N", "-p1", "-d", str(MESA_DIR), "-i", str(PERF_PATCH)])
-    print(f"Applied {PERF_PATCH.name}")
-    run(["patch", "--batch", "-N", "-p1", "-d", str(MESA_DIR), "-i", str(VIDEO_PATCH)])
-    print(f"Applied {VIDEO_PATCH.name}")
+    for patch_path in (AW0033_PATCH, FN0025_PATCH, PERF_PATCH, HOSTPTR_PATCH, VIDEO_PATCH):
+        run(["patch", "--batch", "-N", "-p1", "-d", str(MESA_DIR), "-i", str(patch_path)])
+        print(f"Applied {patch_path.name}")
 
     build_host_mesa_clc(llvm_config, sdk, jobs)
 

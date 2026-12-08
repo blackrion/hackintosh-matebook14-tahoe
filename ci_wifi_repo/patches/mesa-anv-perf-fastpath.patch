@@ -1,100 +1,3 @@
-Subject: [PATCH] anv: standalone compositor hot-path optimizations (bulk desc copy, slab parent mmap, 64K batch, reloc bitset fastpath, runtime/dynamic state registerization, and offscreen CCS_E fast clear)
-
-Ports standalone upstream-clean Mesa ANV performance fastpaths from Fromnowon 0025 + 0027
-onto pinned Mesa bffd91947e (zero external XeMTL symbol dependencies):
-1. anv_descriptor_set.c: bulk memcpy fastpath for contiguous descriptor copies;
-2. anv_allocator.c: map slab parents up-front so child slab BOs skip per-BO mmap/munmap ioctls;
-3. anv_private.h: inline bitset fastpath for anv_reloc_list_add_bo + 64 KiB min cmd batch size;
-4. anv_cmd_buffer.c: skip empty reloc list appends on shader scratch;
-5. genX_gfx_state.c & genX_cmd_draw.c: registerized dirty flags + zero-dirty early-out + unlikely() tess/mesh guards;
-6. vk_graphics_state.c: registerized dynamic graphics state copy with group bitset fast-skips;
-7. anv_image.c & anv_blorp.c: narrow INTEL_DEBUG=nofc to DRM_FORMAT_MODIFIER_EXT / external images so
-   private VK_IMAGE_TILING_OPTIMAL offscreen render targets unlock hardware 0-cost CCS_E fast clear
-   (escape hatch: /Library/GPUBundles/anv-force-nofc or /private/tmp/anv-force-nofc).
----
-
---- a/src/intel/vulkan/anv_descriptor_set.c
-+++ b/src/intel/vulkan/anv_descriptor_set.c
-@@ -2548,6 +2548,37 @@
-       uint32_t copy_sampler_element_size =
-          MIN2(src_layout->descriptor_sampler_stride,
-               dst_layout->descriptor_sampler_stride);
-+      if (src != dst &&
-+          src->layout == dst->layout &&
-+          src_layout->type != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK &&
-+          copy->srcBinding == copy->dstBinding &&
-+          copy->srcArrayElement == copy->dstArrayElement &&
-+          copy->descriptorCount > 0 &&
-+          !(src_layout->data & ANV_DESCRIPTOR_BUFFER_VIEW)) {
-+         const size_t cnt = copy->descriptorCount;
-+         if (copy_surface_element_size > 0) {
-+            memcpy(dst->desc_surface_mem.map +
-+                   dst_layout->descriptor_surface_offset +
-+                   (size_t)copy->dstArrayElement * dst_layout->descriptor_surface_stride,
-+                   src->desc_surface_mem.map +
-+                   src_layout->descriptor_surface_offset +
-+                   (size_t)copy->srcArrayElement * src_layout->descriptor_surface_stride,
-+                   cnt * copy_surface_element_size);
-+         }
-+         if (copy_sampler_element_size > 0) {
-+            memcpy(dst->desc_sampler_mem.map +
-+                   dst_layout->descriptor_sampler_offset +
-+                   (size_t)copy->dstArrayElement * dst_layout->descriptor_sampler_stride,
-+                   src->desc_sampler_mem.map +
-+                   src_layout->descriptor_sampler_offset +
-+                   (size_t)copy->srcArrayElement * src_layout->descriptor_sampler_stride,
-+                   cnt * copy_sampler_element_size);
-+         }
-+         memcpy(&dst->descriptors[dst_layout->descriptor_index + copy->dstArrayElement],
-+                &src->descriptors[src_layout->descriptor_index + copy->srcArrayElement],
-+                cnt * sizeof(struct anv_descriptor));
-+         continue;
-+      }
-       for (uint32_t j = 0; j < copy->descriptorCount; j++) {
-          struct anv_descriptor *src_desc =
-             &src->descriptors[src_layout->descriptor_index +
---- a/src/intel/vulkan/anv_allocator.c
-+++ b/src/intel/vulkan/anv_allocator.c
-@@ -1747,8 +1747,9 @@
-       .alloc_flags = alloc_flags,
-    };
- 
--   if ((alloc_flags & ANV_BO_ALLOC_MAPPED) &&
--       ((alloc_flags & ANV_BO_ALLOC_SLAB_PARENT) == 0)) {
-+   /* Allow slab parents with ANV_BO_ALLOC_MAPPED to be mapped once up-front
-+    * so all child slab BOs reuse parent->map with zero per-BO mmap/munmap ioctls. */
-+   if (alloc_flags & ANV_BO_ALLOC_MAPPED) {
-       VkResult result = anv_device_map_bo(device, &new_bo, 0, size,
-                                           NULL, &new_bo.map);
-       if (unlikely(result != VK_SUCCESS)) {
-@@ -1843,6 +1844,15 @@
-       if (placed_addr)
-          return map_placed_addr_slab(device, bo, offset, size, placed_addr, map_out);
- 
-+      /* Reuse parent slab mapping directly to avoid per-sub-BO kernel mmap ioctls */
-+      if (real->map != NULL) {
-+         const uint64_t slab_off = (bo->offset - real->offset) + offset;
-+         assert(slab_off + size <= real->size);
-+         if (map_out)
-+            *map_out = (uint8_t *)real->map + slab_off;
-+         return VK_SUCCESS;
-+      }
-+
-       offset += (bo->offset - real->offset);
- 
-       const uint64_t page_size = device->physical->page_size;
-@@ -1886,6 +1896,11 @@
- 
-    struct anv_bo *real = anv_bo_get_real(bo);
-    if (real != bo) {
-+      if (real->map != NULL && !replace &&
-+          (uintptr_t)map >= (uintptr_t)real->map &&
-+          (uintptr_t)map < (uintptr_t)real->map + real->size) {
-+         return VK_SUCCESS;
-+      }
-       const uint64_t page_size = device->physical->page_size;
-       uint64_t slab_offset = bo->offset - real->offset;
- 
 --- a/src/intel/vulkan/anv_private.h
 +++ b/src/intel/vulkan/anv_private.h
 @@ -978,7 +978,17 @@
@@ -106,7 +9,7 @@ onto pinned Mesa bffd91947e (zero external XeMTL symbol dependencies):
 +      return VK_SUCCESS;
 +   const uint32_t idx = target_bo->gem_handle;
 +   const uint32_t w = idx / BITSET_WORDBITS;
-+   if (likely(idx != 0 && w < list->dep_words)) {
++   if (likely(w < list->dep_words)) {
 +      const BITSET_WORD bit = (BITSET_WORD)1u << (idx % BITSET_WORDBITS);
 +      if (!(list->deps[w] & bit))
 +         list->deps[w] |= bit;
@@ -116,15 +19,251 @@ onto pinned Mesa bffd91947e (zero external XeMTL symbol dependencies):
  }
  
  VkResult anv_reloc_list_append(struct anv_reloc_list *list,
-@@ -5016,7 +5026,7 @@
-    uint32_t                                     internal_compute_command;
+@@ -3572,6 +3582,7 @@
+    uint64_t                                     map_delta;
+ 
+    struct anv_image                             *dedicated_image;
++   bool                                         xemtl_explicit;
  };
  
--#define ANV_MIN_CMD_BUFFER_BATCH_SIZE 8192
-+#define ANV_MIN_CMD_BUFFER_BATCH_SIZE 65536
- #define ANV_MAX_CMD_BUFFER_BATCH_SIZE (16 * 1024 * 1024)
+ /**
+@@ -5070,6 +5081,7 @@
  
- enum anv_cmd_buffer_exec_mode {
+    /* Serial for tracking buffer completion */
+    uint32_t                                     serial;
++   bool                                         xemtl_exclusive;
+ 
+    /* Stream objects for storing temporary data */
+    struct anv_state_stream                      surface_state_stream;
+--- a/src/intel/vulkan/i915/anv_batch_chain.c
++++ b/src/intel/vulkan/i915/anv_batch_chain.c
+@@ -33,9 +33,7 @@
+ #include "util/set.h"
+ #include "util/simple_mtx.h"
+ 
+-static simple_mtx_t anv_xemtl_mtx = SIMPLE_MTX_INITIALIZER;
+-static struct set *anv_xemtl_set;
+-static struct set *anv_xemtl_excl;
++static int32_t anv_xemtl_marked_count;
+ static uint64_t anv_xemtl_stat[3];
+ 
+ void anv_xemtl_memory_explicit(VkDeviceMemory _mem, int on);
+@@ -50,26 +48,26 @@
+    ANV_FROM_HANDLE(anv_device_memory, mem, _mem);
+    if (mem == NULL)
+       return;
+-   simple_mtx_lock(&anv_xemtl_mtx);
+-   if (anv_xemtl_set == NULL)
+-      anv_xemtl_set = _mesa_pointer_set_create(NULL);
+-   if (on) {
+-      _mesa_set_add(anv_xemtl_set, mem);
+-      anv_xemtl_stat[0]++;
+-   } else if (anv_xemtl_set != NULL) {
+-      _mesa_set_remove_key(anv_xemtl_set, mem);
++   bool want = (on != 0);
++   if (mem->xemtl_explicit != want) {
++      mem->xemtl_explicit = want;
++      if (want) {
++         p_atomic_inc(&anv_xemtl_marked_count);
++         p_atomic_inc(&anv_xemtl_stat[0]);
++      } else {
++         p_atomic_dec(&anv_xemtl_marked_count);
++      }
+    }
+-   simple_mtx_unlock(&anv_xemtl_mtx);
+ }
+ 
+ void anv_xemtl_memory_forget(const struct anv_device_memory *mem);
+ void
+ anv_xemtl_memory_forget(const struct anv_device_memory *mem)
+ {
+-   simple_mtx_lock(&anv_xemtl_mtx);
+-   if (anv_xemtl_set != NULL)
+-      _mesa_set_remove_key(anv_xemtl_set, mem);
+-   simple_mtx_unlock(&anv_xemtl_mtx);
++   if (mem != NULL && mem->xemtl_explicit) {
++      ((struct anv_device_memory *)mem)->xemtl_explicit = false;
++      p_atomic_dec(&anv_xemtl_marked_count);
++   }
+ }
+ 
+ __attribute__((visibility("default"))) void
+@@ -91,30 +89,23 @@
+    ANV_FROM_HANDLE(anv_cmd_buffer, cmd_buffer, _cmd);
+    if (cmd_buffer == NULL)
+       return;
+-   simple_mtx_lock(&anv_xemtl_mtx);
+-   if (anv_xemtl_excl == NULL)
+-      anv_xemtl_excl = _mesa_pointer_set_create(NULL);
+-   _mesa_set_add(anv_xemtl_excl, cmd_buffer);
+-   simple_mtx_unlock(&anv_xemtl_mtx);
++   cmd_buffer->xemtl_exclusive = true;
+ }
+ 
+ void
+ anv_xemtl_cmd_forget(const struct anv_cmd_buffer *cmd_buffer)
+ {
+-   simple_mtx_lock(&anv_xemtl_mtx);
+-   if (anv_xemtl_excl != NULL)
+-      _mesa_set_remove_key(anv_xemtl_excl, cmd_buffer);
+-   simple_mtx_unlock(&anv_xemtl_mtx);
++   if (cmd_buffer != NULL)
++      ((struct anv_cmd_buffer *)cmd_buffer)->xemtl_exclusive = false;
+ }
+ 
+ __attribute__((visibility("default"))) void
+ anv_xemtl_stats(uint64_t out[3])
+ {
+-   simple_mtx_lock(&anv_xemtl_mtx);
+-   out[0] = anv_xemtl_set != NULL ? anv_xemtl_set->entries : 0;
+-   out[1] = anv_xemtl_stat[1];
+-   out[2] = anv_xemtl_stat[2];
+-   simple_mtx_unlock(&anv_xemtl_mtx);
++   int32_t c = p_atomic_read(&anv_xemtl_marked_count);
++   out[0] = c > 0 ? (uint64_t)c : 0;
++   out[1] = p_atomic_read(&anv_xemtl_stat[1]);
++   out[2] = p_atomic_read(&anv_xemtl_stat[2]);
+ }
+ 
+ struct anv_execbuf {
+@@ -541,23 +532,22 @@
+     * track after binding updates of VK_EXT_descriptor_indexing and due to how
+     * sparse resources work.
+     */
+-   simple_mtx_lock(&anv_xemtl_mtx);
+-   bool xemtl_skip = anv_xemtl_set != NULL && anv_xemtl_set->entries && anv_xemtl_excl != NULL && num_cmd_buffers > 0;
++   bool xemtl_skip = p_atomic_read(&anv_xemtl_marked_count) > 0 && num_cmd_buffers > 0;
+    for (uint32_t i = 0; xemtl_skip && i < num_cmd_buffers; i++)
+-      xemtl_skip = _mesa_set_search(anv_xemtl_excl, cmd_buffers[i]) != NULL;
++      xemtl_skip = cmd_buffers[i]->xemtl_exclusive;
++   uint64_t xemtl_left_out = 0;
+    list_for_each_entry(struct anv_device_memory, mem,
+                        &device->memory_objects, link) {
+-      if (xemtl_skip && _mesa_set_search(anv_xemtl_set, mem) != NULL) {
+-         anv_xemtl_stat[2]++;
++      if (xemtl_skip && mem->xemtl_explicit) {
++         xemtl_left_out++;
+          continue;
+       }
+       result = anv_execbuf_add_bo(device, execbuf, mem->bo, NULL, 0);
+-      if (result != VK_SUCCESS) {
+-         simple_mtx_unlock(&anv_xemtl_mtx);
++      if (result != VK_SUCCESS)
+          return result;
+-      }
+    }
+-   simple_mtx_unlock(&anv_xemtl_mtx);
++   if (xemtl_left_out)
++      p_atomic_add(&anv_xemtl_stat[2], xemtl_left_out);
+ 
+    result = anv_execbuf_add_trtt_bos(device, execbuf);
+    if (result != VK_SUCCESS)
+--- a/src/intel/vulkan/anv_image.c
++++ b/src/intel/vulkan/anv_image.c
+@@ -4046,6 +4046,31 @@
+  * @param usage The usage which describes how the image will be accessed.
+  * @param layout The current layout of the image aspect(s).
+  */
++bool anv_xemtl_force_nofc_all = false;
++
++static void __attribute__((constructor))
++anv_xemtl_init_nofc_mode(void)
++{
++   anv_xemtl_force_nofc_all = (access("/Library/GPUBundles/anv-force-nofc", F_OK) == 0 || access("/private/tmp/anv-force-nofc", F_OK) == 0);
++}
++
++/* ANV v5: INTEL_DEBUG=nofc is enabled on WindowServer solely to keep
++ * compressed scanout / external images free of fast-cleared blocks (MTL_RC_CCS
++ * cannot decode them).  Private VK_IMAGE_TILING_OPTIMAL offscreen render targets
++ * stay strictly inside ANV's aux state machine and use hardware 0-cost CCS_E
++ * fast clears.  Escape hatch: /private/tmp/anv-force-nofc (read once at init).
++ */
++static inline bool
++anv_xemtl_disable_fast_clear(const struct anv_image *image)
++{
++   if (!INTEL_DEBUG(DEBUG_NO_FAST_CLEAR))
++      return false;
++   if (anv_xemtl_force_nofc_all || image == NULL)
++      return true;
++   return image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
++          image->vk.external_handle_types != 0;
++}
++
+ enum anv_fast_clear_type ATTRIBUTE_PURE
+ anv_layout_to_fast_clear_type(const struct intel_device_info * const devinfo,
+                               const struct anv_image * const image,
+@@ -4058,7 +4083,7 @@
+    /* Even without fast-clearing, some aux-usages may still end up with
+     * fast-cleared blocks.
+     */
+-   if (INTEL_DEBUG(DEBUG_NO_FAST_CLEAR)) {
++   if (anv_xemtl_disable_fast_clear(image)) {
+       return image->planes[plane].aux_usage == ISL_AUX_USAGE_FCV_CCS_E ?
+              ANV_FAST_CLEAR_DEFAULT_VALUE : ANV_FAST_CLEAR_NONE;
+    }
+@@ -4160,7 +4185,7 @@
+                          struct isl_swizzle view_swizzle,
+                          union isl_color_value clear_color)
+ {
+-   if (INTEL_DEBUG(DEBUG_NO_FAST_CLEAR)) {
++   if (anv_xemtl_disable_fast_clear(image)) {
+       anv_perf_warn(VK_LOG_OBJS(&image->vk.base),
+                     "DEBUG_NO_FAST_CLEAR. Slow clearing.");
+       return false;
+@@ -4336,7 +4361,7 @@
+    const struct anv_device *device = cmd_buffer->device;
+    const VkQueueFlagBits queue_flags = cmd_buffer->queue_family->queueFlags;
+ 
+-   if (INTEL_DEBUG(DEBUG_NO_FAST_CLEAR)) {
++   if (anv_xemtl_disable_fast_clear(image)) {
+       anv_perf_warn(VK_LOG_OBJS(&image->vk.base),
+                     "DEBUG_NO_FAST_CLEAR. Slow depth clearing.");
+       return false;
+--- a/src/intel/vulkan/anv_blorp.c
++++ b/src/intel/vulkan/anv_blorp.c
+@@ -1851,6 +1851,24 @@
+ 
+    *bt_offset = bt_state.offset;
+    return VK_SUCCESS;
++}
++
++extern bool anv_xemtl_force_nofc_all;
++/* ANV v5: INTEL_DEBUG=nofc is enabled on WindowServer solely to keep
++ * compressed scanout / external images free of fast-cleared blocks (MTL_RC_CCS
++ * cannot decode them).  Private VK_IMAGE_TILING_OPTIMAL offscreen render targets
++ * stay strictly inside ANV's aux state machine and use hardware 0-cost CCS_E
++ * fast clears.  Escape hatch: /private/tmp/anv-force-nofc (read once at init).
++ */
++static inline bool
++anv_xemtl_disable_fast_clear(const struct anv_image *image)
++{
++   if (!INTEL_DEBUG(DEBUG_NO_FAST_CLEAR))
++      return false;
++   if (anv_xemtl_force_nofc_all || image == NULL)
++      return true;
++   return image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
++          image->vk.external_handle_types != 0;
+ }
+ 
+ static bool
+@@ -1863,7 +1881,7 @@
+    union isl_color_value clear_color =
+       vk_to_isl_color(attachment->clearValue.color);
+ 
+-   if (INTEL_DEBUG(DEBUG_NO_FAST_CLEAR)) {
++   if (anv_xemtl_disable_fast_clear(att->iview ? att->iview->image : NULL)) {
+       anv_perf_warn(VK_LOG_OBJS(&cmd_buffer->device->vk.base),
+                     "Fast color clear rejected: DEBUG_NO_FAST_CLEAR");
+       return false;
+@@ -2146,7 +2164,7 @@
+                   const VkClearAttachment *attachment,
+                   uint32_t rectCount, const VkClearRect *pRects)
+ {
+-   if (INTEL_DEBUG(DEBUG_NO_FAST_CLEAR)) {
++   if (anv_xemtl_disable_fast_clear(ds_att->iview ? ds_att->iview->image : NULL)) {
+       anv_perf_warn(VK_LOG_OBJS(&cmd_buffer->device->vk.base),
+                     "Fast depth/stencil clear rejected: DEBUG_NO_FAST_CLEAR");
+       return false;
 --- a/src/intel/vulkan/anv_cmd_buffer.c
 +++ b/src/intel/vulkan/anv_cmd_buffer.c
 @@ -1750,10 +1750,12 @@
@@ -749,110 +888,3 @@ onto pinned Mesa bffd91947e (zero external XeMTL symbol dependencies):
     }
  }
  
---- a/src/intel/vulkan/anv_image.c
-+++ b/src/intel/vulkan/anv_image.c
-@@ -4046,6 +4046,32 @@
-  * @param usage The usage which describes how the image will be accessed.
-  * @param layout The current layout of the image aspect(s).
-  */
-+bool anv_xemtl_force_nofc_all = false;
-+
-+static void __attribute__((constructor))
-+anv_xemtl_init_nofc_mode(void)
-+{
-+   anv_xemtl_force_nofc_all = (access("/Library/GPUBundles/anv-force-nofc", F_OK) == 0 ||
-+                               access("/private/tmp/anv-force-nofc", F_OK) == 0);
-+}
-+
-+/* ANV v5: INTEL_DEBUG=nofc is enabled on WindowServer solely to keep
-+ * compressed scanout / external images free of fast-cleared blocks (MTL_RC_CCS
-+ * cannot decode them).  Private VK_IMAGE_TILING_OPTIMAL offscreen render targets
-+ * stay strictly inside ANV's aux state machine and use hardware 0-cost CCS_E
-+ * fast clears.  Escape hatch: /Library/GPUBundles/anv-force-nofc or /private/tmp/anv-force-nofc.
-+ */
-+static inline bool
-+anv_xemtl_disable_fast_clear(const struct anv_image *image)
-+{
-+   if (!INTEL_DEBUG(DEBUG_NO_FAST_CLEAR))
-+      return false;
-+   if (anv_xemtl_force_nofc_all || image == NULL)
-+      return true;
-+   return image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
-+          image->vk.external_handle_types != 0;
-+}
-+
- enum anv_fast_clear_type ATTRIBUTE_PURE
- anv_layout_to_fast_clear_type(const struct intel_device_info * const devinfo,
-                               const struct anv_image * const image,
-@@ -4058,7 +4084,7 @@
-    /* Even without fast-clearing, some aux-usages may still end up with
-     * fast-cleared blocks.
-     */
--   if (INTEL_DEBUG(DEBUG_NO_FAST_CLEAR)) {
-+   if (anv_xemtl_disable_fast_clear(image)) {
-       return image->planes[plane].aux_usage == ISL_AUX_USAGE_FCV_CCS_E ?
-              ANV_FAST_CLEAR_DEFAULT_VALUE : ANV_FAST_CLEAR_NONE;
-    }
-@@ -4160,7 +4186,7 @@
-                          struct isl_swizzle view_swizzle,
-                          union isl_color_value clear_color)
- {
--   if (INTEL_DEBUG(DEBUG_NO_FAST_CLEAR)) {
-+   if (anv_xemtl_disable_fast_clear(image)) {
-       anv_perf_warn(VK_LOG_OBJS(&image->vk.base),
-                     "DEBUG_NO_FAST_CLEAR. Slow clearing.");
-       return false;
-@@ -4336,7 +4362,7 @@
-    const struct anv_device *device = cmd_buffer->device;
-    const VkQueueFlagBits queue_flags = cmd_buffer->queue_family->queueFlags;
- 
--   if (INTEL_DEBUG(DEBUG_NO_FAST_CLEAR)) {
-+   if (anv_xemtl_disable_fast_clear(image)) {
-       anv_perf_warn(VK_LOG_OBJS(&image->vk.base),
-                     "DEBUG_NO_FAST_CLEAR. Slow depth clearing.");
-       return false;
---- a/src/intel/vulkan/anv_blorp.c
-+++ b/src/intel/vulkan/anv_blorp.c
-@@ -1851,6 +1851,24 @@
- 
-    *bt_offset = bt_state.offset;
-    return VK_SUCCESS;
-+}
-+
-+extern bool anv_xemtl_force_nofc_all;
-+/* ANV v5: INTEL_DEBUG=nofc is enabled on WindowServer solely to keep
-+ * compressed scanout / external images free of fast-cleared blocks (MTL_RC_CCS
-+ * cannot decode them).  Private VK_IMAGE_TILING_OPTIMAL offscreen render targets
-+ * stay strictly inside ANV's aux state machine and use hardware 0-cost CCS_E
-+ * fast clears.  Escape hatch: /Library/GPUBundles/anv-force-nofc or /private/tmp/anv-force-nofc.
-+ */
-+static inline bool
-+anv_xemtl_disable_fast_clear(const struct anv_image *image)
-+{
-+   if (!INTEL_DEBUG(DEBUG_NO_FAST_CLEAR))
-+      return false;
-+   if (anv_xemtl_force_nofc_all || image == NULL)
-+      return true;
-+   return image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
-+          image->vk.external_handle_types != 0;
- }
- 
- static bool
-@@ -1863,7 +1881,7 @@
-    union isl_color_value clear_color =
-       vk_to_isl_color(attachment->clearValue.color);
- 
--   if (INTEL_DEBUG(DEBUG_NO_FAST_CLEAR)) {
-+   if (anv_xemtl_disable_fast_clear(att->iview ? att->iview->image : NULL)) {
-       anv_perf_warn(VK_LOG_OBJS(&cmd_buffer->device->vk.base),
-                     "Fast color clear rejected: DEBUG_NO_FAST_CLEAR");
-       return false;
-@@ -2146,7 +2164,7 @@
-                   const VkClearAttachment *attachment,
-                   uint32_t rectCount, const VkClearRect *pRects)
- {
--   if (INTEL_DEBUG(DEBUG_NO_FAST_CLEAR)) {
-+   if (anv_xemtl_disable_fast_clear(ds_att->iview ? ds_att->iview->image : NULL)) {
-       anv_perf_warn(VK_LOG_OBJS(&cmd_buffer->device->vk.base),
-                     "Fast depth/stencil clear rejected: DEBUG_NO_FAST_CLEAR");
-       return false;

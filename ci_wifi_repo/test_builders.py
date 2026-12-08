@@ -804,8 +804,15 @@ def test_mesa_zero_weak() -> str:
         )
         mesa_mod.strip_darwin_b_lundef_override(mf)
         assert "b_lundef" not in mf.read_text(encoding="utf-8")
-    # Also verify Mesa ANV offscreen fast-clear narrowing (Fromnowon 0027) is present in fastpath patch
+    # Also verify Mesa ANV AW 0033 + FN 0025 + FN 0027 (offscreen fast-clear) invariants
+    aw0033_patch = (HERE / "patches/aw-0033-mesa-anv-xemtl-residency-pointer-push.patch").read_text(encoding="utf-8")
+    fn0025_patch = (HERE / "patches/fn-0025-mesa-anv-dyn-ssbo-push-and-bulk-desc-copy.patch").read_text(encoding="utf-8")
     perf_patch = (HERE / "patches/mesa-anv-perf-fastpath.patch").read_text(encoding="utf-8")
+    for sym in ("_anv_xemtl_cmd_exclusive", "_anv_xemtl_cmd_use_memory", "_anv_xemtl_memory_explicit", "_anv_xemtl_stats"):
+        assert sym in mesa_mod.REQUIRED_EXPORTS, f"Missing AW 0033 required export: {sym}"
+        assert sym.lstrip("_") in aw0033_patch, f"Missing AW 0033 symbol in patch: {sym}"
+    assert "VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC" in fn0025_patch, "Missing FN 0025 dynamic SSBO push"
+    assert mesa_mod.INSTALL_ID == "@loader_path/libvulkan_intel.dylib" and mesa_mod.LIBDRM_INSTALL_ID == "@loader_path/libdrm.2.dylib"
     for needle in (
         "--- a/src/intel/vulkan/anv_image.c",
         "--- a/src/intel/vulkan/anv_blorp.c",
@@ -814,7 +821,7 @@ def test_mesa_zero_weak() -> str:
         "VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT",
     ):
         assert needle in perf_patch, f"Missing Mesa ANV offscreen fast-clear needle: {needle}"
-    return "PASS: Mesa ANV zero-weak-import + cast regex + b_lundef strip + offscreen fast-clear"
+    return "PASS: Mesa ANV zero-weak-import + AW 0033 + FN 0025/0027 fast-clear + @loader_path"
 
 
 def test_xegfx_irqoff_and_v2c_lpss() -> str:
