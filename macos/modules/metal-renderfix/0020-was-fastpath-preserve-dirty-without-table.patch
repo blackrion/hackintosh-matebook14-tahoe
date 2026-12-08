@@ -1,0 +1,48 @@
+Subject: [PATCH 0020] vk: preserve dirty/chg in was fastpath when address table or direct buffers are unrefreshed
+
+Fixes stale uniform/vertex-buffer flicker in multi-pipeline render passes (e.g. Alma
+partial redraws alternating passVS/down with vs/ps in the same command buffer):
+1. When t->lastw[which] covers NVMTL_ADDRESS_BINDING (from an earlier address-table
+   draw) and buffers 0..31 change, a subsequent buffer-free draw (table == 0, such as
+   a fullscreen clear pass) hit the `was` fast path without calling
+   nvmtl_address_snapshot(), yet cleared t->dirty[which] and t->chg[which]. The next
+   address-table draw then hit `live` and reused the stale dynamic UBO offset from
+   the previous render pass (wrong viewport size / wrong vertex buffer).
+2. Also guards against t->lastw[which][0] covering direct buffer descriptors (0..31)
+   so `was` never clears dirty/chg while a direct buffer descriptor in t->last is stale.
+
+Now `was` only clears dirty/chg when the address table was actually snapshotted
+(`table != 0`) or `t->lastw` does not cover `NVMTL_ADDRESS_BINDING`, and skips `was`
+when `t->lastw[which][0]` holds direct buffer bindings.
+Orthogonal to 0008..0019 (clean independent reverse-apply).
+---
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -3985,18 +3985,25 @@
+     // what changed is the table. On the same table page that is a new dynamic offset, not a new set.
+     const int was = sametb && t->last[which] && t->dirty[which] && t->last_idx[which] < c->nsets
+                     && (VkDescriptorSet)c->sets[t->last_idx[which]].set == t->last[which];
++    /* <was0020> Do not clear dirty/chg if lastw still covers direct buffers or an unrefreshed address table. */
+     if (was && nvmtl_table_ubo() && hi <= t->last_hi[which] && !(pm[0] & 0xffffffffull)
++        && !(t->lastw[which][0] & 0xffffffffull)
+         && !(t->chg[which][0] >> 32) && !t->chg[which][1] && !t->chg[which][2] && !t->chg[which][3]) {
+         int covered = 1;
+         for (int k = 0; k < 4; k++) if (pm[k] & ~t->lastw[which][k]) covered = 0;
+         const int table = NVMTL_E78_HAS(pm, NVMTL_ADDRESS_BINDING);
++        const int last_table = NVMTL_E78_HAS(t->lastw[which], NVMTL_ADDRESS_BINDING);
+         const nvmtl_address_page *page = (const nvmtl_address_page *)c->address_pages;
+         const int samePage = !table || (t->lasttab[which] && page && (c->address_count % NVMTL_TABLES_PER_PAGE) != 0
+                                         && (void *)page->buffer.buf == t->lasttab[which]);
+         VkDescriptorBufferInfo ai;
+         if (covered && samePage && (!table || !nvmtl_address_snapshot(c, which, &ai))) {
+-            if (table) t->lastdyn[which] = (uint32_t)ai.offset;
+-            t->dirty[which] = 0; memset(t->chg[which], 0, sizeof t->chg[which]);
++            if (table) {
++                t->lastdyn[which] = (uint32_t)ai.offset;
++                t->dirty[which] = 0; memset(t->chg[which], 0, sizeof t->chg[which]);
++            } else if (!last_table) {
++                t->dirty[which] = 0; memset(t->chg[which], 0, sizeof t->chg[which]);
++            }
+             c->dyn_out[which] = t->lastdyn[which]; c->tab_out[which] = t->lasttab[which];
+             nvmtl_enc78_count(E78C_SETREUSE, 1);
+             return t->last[which];

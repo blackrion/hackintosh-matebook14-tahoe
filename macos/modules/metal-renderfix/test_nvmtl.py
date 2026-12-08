@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified fast parallel regression suite for NVMTL metal-renderfix patches (0004..0018).
+"""Unified fast parallel regression suite for NVMTL metal-renderfix patches (0004..0020).
 
 Preserves 100% of structural, reverse-patch, and C/ObjC ARC ASan/UBSan tests from the 7
 legacy shell harnesses, running --prep-only once (cached by input SHA-256) and compiling/running
@@ -103,7 +103,7 @@ def get_prepped_tree() -> Path:
     try:
         env = {**os.environ, "HACKINTOSH_ROOT": str(WORKSPACE), "WTL_DIR": str(WTL_DIR), "SAMWU_DIR": str(SAMWU_DIR)}
         subprocess.run(["bash", str(HERE / "build_nvmtl_bundle.sh"), "--prep-only", str(tmp)], env=env, check=True)
-        # Verify reverse-patch cleanliness for 0006..0018 on fresh prep
+        # Verify reverse-patch cleanliness for 0006..0020 on fresh prep
         for pname in (
             "0006-iosurface-host-cache-and-exec-qos.patch",
             "0008-compositor-fastpath-and-witness-guard.patch",
@@ -117,6 +117,8 @@ def get_prepped_tree() -> Path:
             "0016-descriptor-update-template.patch",
             "0017-async-cache-io-and-fcwarm.patch",
             "0018-per-cb-descriptor-set-cache.patch",
+            "0019-commit-wait-execution-not-callbacks.patch",
+            "0020-was-fastpath-preserve-dirty-without-table.patch",
         ):
             r = subprocess.run(
                 ["patch", "--batch", "-R", "-p1", "--dry-run", "-d", str(tmp), "-i", str(HERE / pname)],
@@ -1838,6 +1840,323 @@ int main(int argc, char **argv) {{
     return f"{out_on} (+ kill-switch)"
 
 
+def test_0019(plug: Path) -> str:
+    ev_m = (plug / "NVMTLEventSync.m").read_text(encoding="utf-8")
+    ob_m = (plug / "NVMTLObjects.m").read_text(encoding="utf-8")
+    for needle in (
+        "nvmtl_cb_queue_tls",
+        "nvmtl_cb_queue_tls = (__bridge const void *)self->_queue;",
+        "nvmtl_cb_queue_tls = prev_q;",
+    ):
+        assert needle in ev_m, f"0019: missing expected invariant in NVMTLEventSync.m: {needle}"
+    for needle in (
+        "NVMTL_COMMIT_WAIT_CALLBACKS",
+        "/Library/GPUBundles/nocommitexecwait",
+        "nvmtlWaitUntilExecutionDone",
+        "nvmtl_cb_queue_tls != (__bridge const void *)_queue",
+    ):
+        assert needle in ob_m, f"0019: missing expected invariant in NVMTLObjects.m: {needle}"
+
+    src = r"""
+#import <Foundation/Foundation.h>
+#include <assert.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static _Thread_local const void *nvmtl_cb_queue_tls;
+
+@interface MockQueue : NSObject {
+@public
+    dispatch_queue_t _callbackOrderQueue;
+    dispatch_queue_t _execQueue;
+}
+@end
+@implementation MockQueue
+- (instancetype)init {
+    self = [super init];
+    _callbackOrderQueue = dispatch_queue_create("com.nvmtl.test.callbacks", DISPATCH_QUEUE_SERIAL);
+    _execQueue = dispatch_queue_create("com.nvmtl.test.exec", DISPATCH_QUEUE_SERIAL);
+    return self;
+}
+@end
+
+@interface MockCB : NSObject {
+@public
+    MockQueue *_queue;
+    NSCondition *_completionCondition;
+    dispatch_group_t _callbackGroup;
+    BOOL _completionReady;
+    NSMutableArray<void (^)(MockCB *)> *_handlers;
+}
+- (instancetype)initWithQueue:(MockQueue *)q;
+- (void)addCompletedHandler:(void (^)(MockCB *))h;
+- (void)commitExecOnlyWait;
+- (void)waitUntilCompleted;
+@end
+
+@implementation MockCB
+- (instancetype)initWithQueue:(MockQueue *)q {
+    self = [super init];
+    _queue = q;
+    _completionCondition = [NSCondition new];
+    _callbackGroup = dispatch_group_create();
+    _handlers = [NSMutableArray new];
+    return self;
+}
+- (void)addCompletedHandler:(void (^)(MockCB *))h {
+    [_handlers addObject:[h copy]];
+}
+- (void)nvmtlWaitUntilExecutionDone {
+    [_completionCondition lock];
+    while (!_completionReady) [_completionCondition wait];
+    [_completionCondition unlock];
+}
+- (void)waitUntilCompleted {
+    [_completionCondition lock];
+    while (!_completionReady) [_completionCondition wait];
+    [_completionCondition unlock];
+    if (nvmtl_cb_queue_tls != (__bridge const void *)_queue)
+        dispatch_group_wait(_callbackGroup, DISPATCH_TIME_FOREVER);
+}
+- (void)commitExecOnlyWait {
+    dispatch_async(_queue->_execQueue, ^{
+        [_completionCondition lock];
+        NSArray *hs = [_handlers copy];
+        [_handlers removeAllObjects];
+        for (NSUInteger i = 0; i < hs.count; i++) dispatch_group_enter(_callbackGroup);
+        if (hs.count) {
+            dispatch_async(_queue->_callbackOrderQueue, ^{
+                const void *prev_q = nvmtl_cb_queue_tls;
+                nvmtl_cb_queue_tls = (__bridge const void *)self->_queue;
+                @try {
+                    for (void (^h)(MockCB *) in hs) {
+                        h(self);
+                        dispatch_group_leave(self->_callbackGroup);
+                    }
+                } @finally {
+                    nvmtl_cb_queue_tls = prev_q;
+                }
+            });
+        }
+        _completionReady = YES;
+        [_completionCondition broadcast];
+        [_completionCondition unlock];
+    });
+    [self nvmtlWaitUntilExecutionDone];
+}
+@end
+
+int main(void) {
+    @autoreleasepool {
+        // Watchdog: deadlock must fail fast instead of hanging CI
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            fprintf(stderr, "FAIL: 0019 callback re-entrant commit deadlocked!\n");
+            _exit(99);
+        });
+
+        MockQueue *q = [MockQueue new];
+        __block atomic_int seq = 0;
+        __block int cb1_ord = 0, cb2_ord = 0, cb3_ord = 0;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+
+        MockCB *cb1 = [[MockCB alloc] initWithQueue:q];
+        [cb1 addCompletedHandler:^(MockCB *b1) {
+            (void)b1;
+            cb1_ord = atomic_fetch_add(&seq, 1) + 1;
+            // Re-entrant commit from inside completedHandler (UURemote libstreamer pattern)
+            MockCB *cb2 = [[MockCB alloc] initWithQueue:q];
+            [cb2 addCompletedHandler:^(MockCB *b2) {
+                (void)b2;
+                cb2_ord = atomic_fetch_add(&seq, 1) + 1;
+                // Explicit re-entrant waitUntilCompleted from inside completedHandler
+                MockCB *cb3 = [[MockCB alloc] initWithQueue:q];
+                [cb3 addCompletedHandler:^(MockCB *b3) {
+                    (void)b3;
+                    cb3_ord = atomic_fetch_add(&seq, 1) + 1;
+                    dispatch_semaphore_signal(done);
+                }];
+                [cb3 commitExecOnlyWait];
+                [cb3 waitUntilCompleted];
+            }];
+            [cb2 commitExecOnlyWait];
+        }];
+        [cb1 commitExecOnlyWait];
+        assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+        assert(cb1_ord == 1 && cb2_ord == 2 && cb3_ord == 3);
+
+        // External waitUntilCompleted must still wait for handlers to finish
+        __block atomic_int ext_ran = 0;
+        MockCB *cb4 = [[MockCB alloc] initWithQueue:q];
+        [cb4 addCompletedHandler:^(MockCB *b4) {
+            (void)b4;
+            usleep(10000);
+            atomic_store(&ext_ran, 1);
+        }];
+        [cb4 commitExecOnlyWait];
+        [cb4 waitUntilCompleted];
+        assert(atomic_load(&ext_ran) == 1);
+
+        puts("PASS: 0019 execution-only commit wait + callback-queue TLS guard (FIFO re-entrant commit & waitUntilCompleted)");
+    }
+    return 0;
+}
+"""
+    flags = ["-fobjc-arc", "-O2", "-Wall", "-Wextra", "-Werror", "-framework", "Foundation"]
+    return cached_compile_and_run("0019", src, "m", flags)
+
+
+def test_0020(plug: Path) -> str:
+    vk = (plug / "nvmtl_vk.c").read_text(encoding="utf-8")
+    for needle in (
+        "/* <was0020>",
+        "&& !(t->lastw[which][0] & 0xffffffffull)",
+        "const int last_table = NVMTL_E78_HAS(t->lastw[which], NVMTL_ADDRESS_BINDING);",
+        "} else if (!last_table) {",
+    ):
+        assert needle in vk, f"0020: missing expected invariant in nvmtl_vk.c: {needle}"
+
+    src = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define NVMTL_ADDRESS_BINDING 192
+#define NVMTL_E78_HAS(m, i) (!(m) || (((m)[(i) >> 6] >> ((i) & 63)) & 1ull))
+#define NVMTL_TABLES_PER_PAGE 256u
+#define NVMTL_TABLE_BYTES 1536u
+
+typedef struct { uint32_t offset; void *buf; } fake_ai;
+typedef struct {
+    void *set;
+    uint32_t dyn;
+    uint64_t snap_val;
+} draw_res;
+
+typedef struct {
+    uint8_t dirty;
+    void *last;
+    uint64_t lastw[4];
+    uint64_t chg[4];
+    uint32_t lastdyn;
+    void *lasttab;
+    uint64_t cur_buf0;
+    uint64_t table_slots[NVMTL_TABLES_PER_PAGE];
+    unsigned addr_count;
+    unsigned new_sets;
+    void *page_buf;
+} sim_state;
+
+static int sim_addr_snapshot(sim_state *st, fake_ai *ai) {
+    unsigned slot = st->addr_count % NVMTL_TABLES_PER_PAGE;
+    st->table_slots[slot] = st->cur_buf0;
+    ai->offset = slot * NVMTL_TABLE_BYTES;
+    ai->buf = st->page_buf;
+    st->addr_count++;
+    return 0;
+}
+
+static draw_res sim_snapshot(sim_state *st, const uint64_t pm[4]) {
+    /* 1. live fastpath */
+    if (st->last && !st->dirty) {
+        int covered = 1;
+        for (int k = 0; k < 4; k++) if (pm[k] & ~st->lastw[k]) covered = 0;
+        if (covered) {
+            unsigned slot = st->lastdyn / NVMTL_TABLE_BYTES;
+            return (draw_res){ st->last, st->lastdyn, st->table_slots[slot] };
+        }
+    }
+    /* 2. was fastpath (with 0020 fix) */
+    if (st->last && st->dirty && !(pm[0] & 0xffffffffull)
+        && !(st->lastw[0] & 0xffffffffull)
+        && !(st->chg[0] >> 32) && !st->chg[1] && !st->chg[2] && !st->chg[3]) {
+        int covered = 1;
+        for (int k = 0; k < 4; k++) if (pm[k] & ~st->lastw[k]) covered = 0;
+        const int table = NVMTL_E78_HAS(pm, NVMTL_ADDRESS_BINDING);
+        const int last_table = NVMTL_E78_HAS(st->lastw, NVMTL_ADDRESS_BINDING);
+        const int samePage = !table || (st->lasttab && (st->addr_count % NVMTL_TABLES_PER_PAGE) != 0
+                                        && st->page_buf == st->lasttab);
+        fake_ai ai;
+        if (covered && samePage && (!table || !sim_addr_snapshot(st, &ai))) {
+            if (table) {
+                st->lastdyn = ai.offset;
+                st->dirty = 0; memset(st->chg, 0, sizeof st->chg);
+            } else if (!last_table) {
+                st->dirty = 0; memset(st->chg, 0, sizeof st->chg);
+            }
+            unsigned slot = st->lastdyn / NVMTL_TABLE_BYTES;
+            return (draw_res){ st->last, st->lastdyn, st->table_slots[slot] };
+        }
+    }
+    /* 3. slowpath: allocate new set */
+    st->new_sets++;
+    st->last = (void *)(uintptr_t)(0x1000u + st->new_sets);
+    fake_ai ai = { 0, NULL };
+    if (NVMTL_E78_HAS(pm, NVMTL_ADDRESS_BINDING)) {
+        sim_addr_snapshot(st, &ai);
+        st->lastdyn = ai.offset;
+        st->lasttab = ai.buf;
+    } else {
+        st->lastdyn = 0;
+        st->lasttab = NULL;
+    }
+    st->dirty = 0;
+    memset(st->chg, 0, sizeof st->chg);
+    memcpy(st->lastw, pm, sizeof st->lastw);
+    unsigned slot = st->lastdyn / NVMTL_TABLE_BYTES;
+    return (draw_res){ st->last, st->lastdyn, st->table_slots[slot] };
+}
+
+int main(void) {
+    const uint64_t pm_addr[4]  = { 0, 0, 0, 1ull }; /* vs/ps: address table only */
+    const uint64_t pm_empty[4] = { 0, 0, 0, 0 };    /* passVS: no buffers, no address table */
+    const uint64_t pm_dbuf[4]  = { 1ull, 0, 0, 0 }; /* direct buffer 0 descriptor */
+
+    /* Scenario 1 (Alma partial redraw): vs(bufA) -> bind bufB -> passVS(empty) -> vs(must see bufB!) */
+    sim_state st; memset(&st, 0, sizeof st);
+    st.page_buf = (void *)0xBEEF;
+    st.cur_buf0 = 0x5761920ull; /* Pass 1: 576x1920 sidebar */
+    draw_res d1 = sim_snapshot(&st, pm_addr);
+    assert(d1.snap_val == 0x5761920ull && st.new_sets == 1);
+
+    /* Rebind VBYTES[1] / VB[0] for Pass 2: 2880x1860 main surface */
+    st.cur_buf0 = 0x28801860ull;
+    st.dirty = 1; st.chg[0] = 0x3ull;
+
+    /* First draw of Pass 2 is passVS (pm_empty): reuses set, MUST keep dirty/chg set! */
+    draw_res d2 = sim_snapshot(&st, pm_empty);
+    assert(d2.set == d1.set && st.new_sets == 1);
+    assert(st.dirty == 1 && st.chg[0] == 0x3ull);
+
+    /* Second draw of Pass 2 is vs/ps (pm_addr): MUST snapshot fresh buf0, NOT stale Pass 1! */
+    draw_res d3 = sim_snapshot(&st, pm_addr);
+    assert(d3.set == d1.set && d3.dyn != d1.dyn && d3.snap_val == 0x28801860ull);
+    assert(st.dirty == 0 && st.chg[0] == 0);
+
+    /* Scenario 2 (direct buffer in lastw): dbuf(bufA) -> bind bufB -> empty -> dbuf(must rebuild set!) */
+    memset(&st, 0, sizeof st);
+    st.page_buf = (void *)0xBEEF;
+    st.cur_buf0 = 0x1111ull;
+    draw_res b1 = sim_snapshot(&st, pm_dbuf);
+    st.cur_buf0 = 0x2222ull;
+    st.dirty = 1; st.chg[0] = 1ull;
+    draw_res b2 = sim_snapshot(&st, pm_empty);
+    assert(b2.set != b1.set); /* skipped was because lastw[0] covered direct buffer 0 */
+    draw_res b3 = sim_snapshot(&st, pm_dbuf);
+    assert(b3.set != b1.set && b3.set != b2.set);
+
+    puts("PASS: 0020 was-fastpath preserves dirty/chg across buffer-free draws and guards direct buffer lastw");
+    return 0;
+}
+"""
+    return cached_compile_and_run(
+        "0020", src, "c",
+        ["-O2", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined"],
+    )
+
+
 def main(argv: list[str]) -> int:
     ci_only = "--ci" in argv
     if ci_only:
@@ -1858,6 +2177,8 @@ def main(argv: list[str]) -> int:
         ("0016", lambda: test_0016(plug)),
         ("0017", lambda: test_0017(plug)),
         ("0018", lambda: test_0018(plug)),
+        ("0019", lambda: test_0019(plug)),
+        ("0020", lambda: test_0020(plug)),
     ]
     with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
         futs = [(name, pool.submit(fn)) for name, fn in tasks]
