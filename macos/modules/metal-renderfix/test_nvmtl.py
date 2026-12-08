@@ -2261,10 +2261,533 @@ int main(void) {
     )
 
 
+def test_kms_xemtl_opt() -> str:
+    """KMS XeMTL opt-patch regressions: Issue #17 (IOSurface alias layout) + Issue #19 (fence retirement)."""
+    patch_file = REPO / "docs/kms/xemtl-mem-and-cpu-opt.patch"
+    txt = patch_file.read_text(encoding="utf-8")
+
+    # Issue #17 structural invariants on the active KMS XeMTL patch:
+    assert "got.layout = VK_IMAGE_LAYOUT_PREINITIALIZED;" not in txt, "Issue #17: must not overwrite layout on take"
+    assert "e->imgs[dst].img.layout = VK_IMAGE_LAYOUT_PREINITIALIZED;" not in txt, "Issue #17: must not overwrite layout on put"
+    assert "uint8_t host_dirty;" in txt, "Issue #17: missing host_dirty flag on nvk_image"
+    assert "got.host_dirty = 1;" in txt, "Issue #17: missing host_dirty mark in surface_img_take"
+    assert "r->_hcImgParkable = NO; to->_hcImgParkable = NO;" in txt, "Issue #17: missing _hcImgParkable clear on Tile4/PO/CCS swap"
+    assert "_hcImgKey.tile4 == (_tile4 ? 1u : 0u)" in txt, "Issue #17: missing tile4 key guard in dealloc"
+
+    # Issue #19 structural invariants on the active KMS XeMTL patch:
+    assert "X(vkGetFenceStatus)" in txt, "Issue #19: missing vkGetFenceStatus device proc"
+    assert "nvmtl_fence_reap_deferred" in txt and "nvmtl_fence_defer_retire" in txt, "Issue #19: missing bounded deferred fence retirement"
+    assert "nvmtl_vk_sparse_bind(b, 0, m, mr.size, b, m)" in txt, "Issue #19: buffer_create_sparse must pass defer_buf/defer_mem"
+    assert "if (copy_rc != -2 && g_state == 1)" in txt, "Issue #19: buffer_migrate must not free in-flight copy resources after -2/loss"
+
+    # Issue #17 behavioral C regression: previously GPU-used parked IOSurface alias -> host write ->
+    # re-acquire -> barrier preserves actual layout, emits HOST_WRITE visibility sync even on same-layout
+    # reuse, transitions cleanly on Load render pass, and blocks Tile4/linear key confusion after swap.
+    src_17 = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+enum {
+    VK_IMAGE_LAYOUT_UNDEFINED = 0,
+    VK_IMAGE_LAYOUT_GENERAL = 1,
+    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL = 5,
+    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL = 6,
+    VK_IMAGE_LAYOUT_PREINITIALIZED = 8
+};
+enum {
+    VK_ACCESS_SHADER_READ_BIT = 0x20,
+    VK_ACCESS_COLOR_ATTACHMENT_READ_BIT = 0x80,
+    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT = 0x100,
+    VK_ACCESS_TRANSFER_READ_BIT = 0x800,
+    VK_ACCESS_HOST_WRITE_BIT = 0x4000,
+    VK_ACCESS_MEMORY_READ_BIT = 0x8000,
+    VK_ACCESS_MEMORY_WRITE_BIT = 0x10000
+};
+enum {
+    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT = 0x400,
+    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT = 0x800,
+    VK_PIPELINE_STAGE_TRANSFER_BIT = 0x1000,
+    VK_PIPELINE_STAGE_HOST_BIT = 0x4000,
+    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT = 0x10000
+};
+
+typedef struct {
+    void *img;
+    void *mem;
+    void *view;
+    uint32_t layout;
+    uint8_t host_dirty;
+    uint32_t *backing_pixels;
+    uint32_t gpu_cached_pixel;
+} mock_image;
+
+typedef struct {
+    uint32_t w, h, vkfmt, bpp;
+    uint8_t tile4;
+} mock_key;
+
+typedef struct {
+    int count;
+    uint32_t last_old;
+    uint32_t last_new;
+    uint32_t last_srcA;
+    uint32_t last_srcS;
+    int invalid_preinit;
+} barrier_log;
+
+static barrier_log g_bar;
+
+static void mock_barrier(mock_image *img, uint32_t oldL, uint32_t newL, uint32_t srcA, uint32_t srcS) {
+    /* Vulkan spec: PREINITIALIZED is illegal as oldLayout after an image has already transitioned. */
+    if (oldL == VK_IMAGE_LAYOUT_PREINITIALIZED) g_bar.invalid_preinit++;
+    assert(oldL != VK_IMAGE_LAYOUT_UNDEFINED);
+    g_bar.count++;
+    g_bar.last_old = oldL;
+    g_bar.last_new = newL;
+    g_bar.last_srcA = srcA;
+    g_bar.last_srcS = srcS;
+    if ((srcA & VK_ACCESS_HOST_WRITE_BIT) && (srcS & VK_PIPELINE_STAGE_HOST_BIT)) {
+        /* Host write visibility invalidates GPU cache so GPU observes latest host-produced pixel. */
+        img->gpu_cached_pixel = *img->backing_pixels;
+    }
+}
+
+static void img_to(mock_image *img, uint32_t to, uint32_t srcA, uint32_t dstA, uint32_t srcS, uint32_t dstS) {
+    (void)dstA; (void)dstS;
+    const int dirty = img->host_dirty != 0;
+    if (img->layout == to && !dirty) return;
+    if (dirty) {
+        srcA |= VK_ACCESS_HOST_WRITE_BIT;
+        srcS |= VK_PIPELINE_STAGE_HOST_BIT;
+    }
+    mock_barrier(img, img->layout, to, srcA, srcS);
+    img->layout = to;
+    img->host_dirty = 0;
+}
+
+static void begin_render_load(mock_image *img) {
+    if (img->host_dirty) {
+        mock_barrier(img, img->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                     VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
+                     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT);
+        img->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        img->host_dirty = 0;
+    }
+}
+
+typedef struct { int valid; mock_key key; mock_image img; } cache_slot;
+static cache_slot g_slot;
+
+static int park_put(const mock_key *k, mock_image *img, int parkable, int is_tile4) {
+    if (!parkable || k->tile4 != (is_tile4 ? 1u : 0u)) return 0;
+    g_slot.valid = 1;
+    g_slot.key = *k;
+    g_slot.img = *img;
+    g_slot.img.host_dirty = 0; /* Preserve actual layout! */
+    memset(img, 0, sizeof *img);
+    return 1;
+}
+
+static int park_take(const mock_key *k, mock_image *out) {
+    if (!g_slot.valid || memcmp(&g_slot.key, k, sizeof *k) != 0) return -1;
+    *out = g_slot.img;
+    out->host_dirty = 1; /* Preserve actual layout; require explicit host-write sync */
+    memset(&g_slot, 0, sizeof g_slot);
+    return 0;
+}
+
+int main(void) {
+    uint32_t host_pixel = 0x11223344u;
+    mock_key linear_k = { 256, 256, 44, 4, 0 };
+    mock_key tile4_k  = { 256, 256, 44, 4, 1 };
+
+    /* 1. Previously GPU-used image ends in SHADER_READ_ONLY_OPTIMAL, then gets parked. */
+    mock_image tex1 = { (void *)0x100, (void *)0x200, (void *)0x300,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, &host_pixel, 0x11223344u };
+    assert(park_put(&linear_k, &tex1, 1, 0) == 1);
+    assert(g_slot.img.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    /* Host writes new pixel content into the IOSurface while parked. */
+    host_pixel = 0xAABBCCDDu;
+
+    /* 2. Re-acquire: layout MUST stay SHADER_READ_ONLY_OPTIMAL (not PREINITIALIZED), host_dirty=1. */
+    mock_image tex2 = {0};
+    assert(park_take(&linear_k, &tex2) == 0);
+    assert(tex2.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    assert(tex2.host_dirty == 1);
+
+    /* 3. Same-layout use (SHADER_READ_ONLY -> SHADER_READ_ONLY) MUST still emit HOST_WRITE barrier. */
+    memset(&g_bar, 0, sizeof g_bar);
+    img_to(&tex2, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+           VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    assert(g_bar.count == 1 && g_bar.invalid_preinit == 0);
+    assert(g_bar.last_old == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    assert(g_bar.last_new == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    assert((g_bar.last_srcA & VK_ACCESS_HOST_WRITE_BIT) != 0);
+    assert((g_bar.last_srcS & VK_PIPELINE_STAGE_HOST_BIT) != 0);
+    assert(tex2.gpu_cached_pixel == 0xAABBCCDDu);
+    assert(tex2.host_dirty == 0);
+
+    /* Subsequent same-layout use is a no-op once synced. */
+    img_to(&tex2, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+           VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    assert(g_bar.count == 1);
+
+    /* 4. Re-park from SHADER_READ_ONLY, host updates again, next consumer is a Load render pass. */
+    assert(park_put(&linear_k, &tex2, 1, 0) == 1);
+    host_pixel = 0x55667788u;
+    mock_image tex3 = {0};
+    assert(park_take(&linear_k, &tex3) == 0);
+    memset(&g_bar, 0, sizeof g_bar);
+    begin_render_load(&tex3);
+    assert(g_bar.count == 1 && g_bar.invalid_preinit == 0);
+    assert(g_bar.last_old == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    assert(g_bar.last_new == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    assert(tex3.layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    assert(tex3.gpu_cached_pixel == 0x55667788u);
+
+    /* 5. Tile4 in-place swap safety: swapped old linear image with stale tile4=1 key MUST NOT park. */
+    assert(park_put(&tile4_k, &tex3, 1, 0) == 0);
+    assert(park_put(&tile4_k, &tex3, 0, 1) == 0);
+    assert(g_slot.valid == 0);
+
+    puts("PASS: KMS Issue #17 parked IOSurface alias layout preservation + HOST_WRITE sync + Tile4 swap guard");
+    return 0;
+}
+"""
+
+    # Issue #19 behavioral C regression: strict Vulkan VUID-01120/01123 mock driver verifying
+    # fence pooling, timeout -> deferred retirement -> late completion reaping, clean rejection,
+    # device-loss quarantine (zero destroy/reset on lost device), and bounded overflow quarantine.
+    src_19 = r"""
+#include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef int VkResult;
+typedef uintptr_t VkFence;
+typedef uintptr_t VkBuffer;
+typedef uintptr_t VkDeviceMemory;
+typedef uintptr_t VkCommandPool;
+#define VK_NULL_HANDLE ((uintptr_t)0)
+#define VK_SUCCESS 0
+#define VK_NOT_READY 1
+#define VK_TIMEOUT 2
+#define VK_ERROR_OUT_OF_HOST_MEMORY (-1)
+#define VK_ERROR_DEVICE_LOST (-4)
+
+typedef struct {
+    int alive;
+    int inflight;
+    int completed;
+    VkBuffer bound_buf;
+    VkDeviceMemory bound_mem;
+    VkCommandPool bound_pool;
+} mock_fence_obj;
+
+#define MAX_OBJS 256
+static mock_fence_obj g_objs[MAX_OBJS];
+static int g_next_obj = 1;
+static int g_dev_lost = 0;
+static int g_destroy_fence_calls, g_reset_fence_calls, g_destroy_buf_calls, g_free_mem_calls, g_destroy_pool_calls;
+static int g_buf_alive[MAX_OBJS], g_mem_alive[MAX_OBJS], g_pool_alive[MAX_OBJS];
+static int g_next_res = 1;
+
+static VkBuffer mock_new_buf(void) { int id = g_next_res++; g_buf_alive[id] = 1; return (VkBuffer)id; }
+static VkDeviceMemory mock_new_mem(void) { int id = g_next_res++; g_mem_alive[id] = 1; return (VkDeviceMemory)id; }
+static VkCommandPool mock_new_pool(void) { int id = g_next_res++; g_pool_alive[id] = 1; return (VkCommandPool)id; }
+
+static VkResult pvkCreateFence(void *d, const void *ci, const void *a, VkFence *out) {
+    (void)d; (void)ci; (void)a;
+    if (g_dev_lost) return VK_ERROR_DEVICE_LOST;
+    int id = g_next_obj++;
+    assert(id < MAX_OBJS);
+    memset(&g_objs[id], 0, sizeof g_objs[id]);
+    g_objs[id].alive = 1;
+    *out = (VkFence)id;
+    return VK_SUCCESS;
+}
+static VkResult pvkResetFences(void *d, uint32_t n, const VkFence *fs) {
+    (void)d; assert(n == 1);
+    assert(!g_dev_lost); /* Must never reset fences after device loss */
+    mock_fence_obj *o = &g_objs[*fs];
+    assert(o->alive && !o->inflight); /* VUID-01123 */
+    o->completed = 0;
+    g_reset_fence_calls++;
+    return VK_SUCCESS;
+}
+static void pvkDestroyFence(void *d, VkFence f, const void *a) {
+    (void)d; (void)a;
+    assert(!g_dev_lost); /* Must not destroy fences on lost device */
+    mock_fence_obj *o = &g_objs[f];
+    assert(o->alive && !o->inflight); /* VUID-01120 */
+    o->alive = 0;
+    g_destroy_fence_calls++;
+}
+static VkResult pvkGetFenceStatus(void *d, VkFence f) {
+    (void)d;
+    if (g_dev_lost) return VK_ERROR_DEVICE_LOST;
+    mock_fence_obj *o = &g_objs[f];
+    assert(o->alive);
+    if (o->inflight) return VK_NOT_READY;
+    return o->completed ? VK_SUCCESS : VK_NOT_READY;
+}
+static void pvkDestroyBuffer(void *d, VkBuffer b, const void *a) {
+    (void)d; (void)a;
+    assert(!g_dev_lost);
+    assert(g_buf_alive[b]);
+    /* Ensure no in-flight fence still references this buffer */
+    for (int i = 1; i < g_next_obj; i++) assert(!(g_objs[i].inflight && g_objs[i].bound_buf == b));
+    g_buf_alive[b] = 0;
+    g_destroy_buf_calls++;
+}
+static void pvkFreeMemory(void *d, VkDeviceMemory m, const void *a) {
+    (void)d; (void)a;
+    assert(!g_dev_lost);
+    assert(g_mem_alive[m]);
+    for (int i = 1; i < g_next_obj; i++) assert(!(g_objs[i].inflight && g_objs[i].bound_mem == m));
+    g_mem_alive[m] = 0;
+    g_free_mem_calls++;
+}
+static void pvkDestroyCommandPool(void *d, VkCommandPool p, const void *a) {
+    (void)d; (void)a;
+    assert(!g_dev_lost);
+    assert(g_pool_alive[p]);
+    for (int i = 1; i < g_next_obj; i++) assert(!(g_objs[i].inflight && g_objs[i].bound_pool == p));
+    g_pool_alive[p] = 0;
+    g_destroy_pool_calls++;
+}
+
+/* Replicate exact bounded pool + deferred retirement state machine from nvmtl_vk.c */
+static _Atomic int g_state = 1;
+static void *g_dev = (void *)0x1;
+#define NVMTL_FENCE_POOL_MAX 32
+#define NVMTL_DEFER_RET_MAX 64
+typedef struct { VkFence fence; VkBuffer buf; VkDeviceMemory mem; VkCommandPool pool; } nvmtl_defer_ret;
+static pthread_mutex_t g_fence_pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static VkFence g_fence_pool[NVMTL_FENCE_POOL_MAX];
+static unsigned g_fence_pool_n;
+static nvmtl_defer_ret g_defer_ret[NVMTL_DEFER_RET_MAX];
+static unsigned g_defer_ret_n;
+static _Atomic unsigned g_defer_ret_pending;
+static _Atomic int g_defer_reaping;
+static _Atomic uint64_t g_pool_hits, g_pool_misses, g_pool_recycled;
+static _Atomic uint64_t g_defer_queued, g_defer_reaped, g_defer_quarantined;
+
+static void mark_down(void) { atomic_exchange(&g_state, -1); }
+
+static void fence_release(VkFence f) {
+    if (f == VK_NULL_HANDLE || g_state != 1) return;
+    int kept = 0;
+    pthread_mutex_lock(&g_fence_pool_mu);
+    if (g_fence_pool_n < NVMTL_FENCE_POOL_MAX) { g_fence_pool[g_fence_pool_n++] = f; kept = 1; }
+    pthread_mutex_unlock(&g_fence_pool_mu);
+    if (kept) { atomic_fetch_add(&g_pool_recycled, 1); return; }
+    if (g_state == 1) pvkDestroyFence(g_dev, f, NULL);
+}
+
+static void fence_reap_deferred(void) {
+    if (g_state != 1) return;
+    if (!atomic_load(&g_defer_ret_pending)) return;
+    if (atomic_exchange(&g_defer_reaping, 1)) return;
+    nvmtl_defer_ret work[NVMTL_DEFER_RET_MAX], still[NVMTL_DEFER_RET_MAX];
+    unsigned nw = 0, ns = 0; int lost = 0;
+    pthread_mutex_lock(&g_fence_pool_mu);
+    nw = g_defer_ret_n;
+    if (nw) { memcpy(work, g_defer_ret, nw * sizeof work[0]); g_defer_ret_n = 0; atomic_store(&g_defer_ret_pending, 0); }
+    pthread_mutex_unlock(&g_fence_pool_mu);
+    for (unsigned i = 0; i < nw; i++) {
+        if (g_state != 1 || lost) { atomic_fetch_add(&g_defer_quarantined, 1); continue; }
+        VkResult st = pvkGetFenceStatus(g_dev, work[i].fence);
+        if (st == VK_SUCCESS) {
+            if (work[i].buf) pvkDestroyBuffer(g_dev, work[i].buf, NULL);
+            if (work[i].mem) pvkFreeMemory(g_dev, work[i].mem, NULL);
+            if (work[i].pool) pvkDestroyCommandPool(g_dev, work[i].pool, NULL);
+            fence_release(work[i].fence);
+            atomic_fetch_add(&g_defer_reaped, 1);
+        } else if (st == VK_NOT_READY) {
+            still[ns++] = work[i];
+        } else {
+            mark_down();
+            atomic_fetch_add(&g_defer_quarantined, 1);
+            lost = 1;
+        }
+    }
+    if (ns && !lost && g_state == 1) {
+        int overflow = 0;
+        pthread_mutex_lock(&g_fence_pool_mu);
+        for (unsigned i = 0; i < ns; i++) {
+            if (g_defer_ret_n < NVMTL_DEFER_RET_MAX) g_defer_ret[g_defer_ret_n++] = still[i];
+            else { overflow = 1; atomic_fetch_add(&g_defer_quarantined, 1); }
+        }
+        atomic_store(&g_defer_ret_pending, g_defer_ret_n);
+        pthread_mutex_unlock(&g_fence_pool_mu);
+        if (overflow) mark_down();
+    } else if (ns) {
+        atomic_fetch_add(&g_defer_quarantined, ns);
+    }
+    atomic_store(&g_defer_reaping, 0);
+}
+
+static void fence_defer_retire(VkFence f, VkBuffer b, VkDeviceMemory m, VkCommandPool p) {
+    if (f == VK_NULL_HANDLE) return;
+    if (g_state != 1) { atomic_fetch_add(&g_defer_quarantined, 1); return; }
+    int parked = 0;
+    pthread_mutex_lock(&g_fence_pool_mu);
+    if (g_defer_ret_n < NVMTL_DEFER_RET_MAX) {
+        g_defer_ret[g_defer_ret_n++] = (nvmtl_defer_ret){ f, b, m, p };
+        atomic_store(&g_defer_ret_pending, g_defer_ret_n);
+        parked = 1;
+    }
+    pthread_mutex_unlock(&g_fence_pool_mu);
+    if (parked) { atomic_fetch_add(&g_defer_queued, 1); return; }
+    mark_down();
+    atomic_fetch_add(&g_defer_quarantined, 1);
+}
+
+static VkResult fence_acquire(VkFence *out) {
+    if (g_state != 1) return VK_ERROR_DEVICE_LOST;
+    fence_reap_deferred();
+    if (g_state != 1) return VK_ERROR_DEVICE_LOST;
+    VkFence f = VK_NULL_HANDLE;
+    pthread_mutex_lock(&g_fence_pool_mu);
+    if (g_fence_pool_n > 0) f = g_fence_pool[--g_fence_pool_n];
+    pthread_mutex_unlock(&g_fence_pool_mu);
+    if (f != VK_NULL_HANDLE) {
+        VkResult rr = pvkResetFences(g_dev, 1, &f);
+        if (rr == VK_SUCCESS) { atomic_fetch_add(&g_pool_hits, 1); *out = f; return VK_SUCCESS; }
+        if (rr == VK_ERROR_DEVICE_LOST) { mark_down(); return rr; }
+        if (g_state == 1) pvkDestroyFence(g_dev, f, NULL);
+    }
+    VkResult cr = pvkCreateFence(g_dev, NULL, NULL, out);
+    if (cr == VK_SUCCESS) atomic_fetch_add(&g_pool_misses, 1);
+    return cr;
+}
+
+static int run_sparse_bind_case(VkResult submit_res, VkResult wait_res, VkBuffer b, VkDeviceMemory m, VkFence *out_f) {
+    VkFence f = VK_NULL_HANDLE;
+    if (fence_acquire(&f) != VK_SUCCESS) return g_state == 1 ? -1 : -2;
+    if (out_f) *out_f = f;
+    if (submit_res != VK_SUCCESS) {
+        if (submit_res == VK_ERROR_DEVICE_LOST || g_state != 1) { mark_down(); return -2; }
+        fence_release(f);
+        return -1;
+    }
+    g_objs[f].inflight = 1; g_objs[f].bound_buf = b; g_objs[f].bound_mem = m;
+    if (wait_res == VK_SUCCESS) {
+        g_objs[f].inflight = 0; g_objs[f].completed = 1;
+        fence_release(f);
+        return 0;
+    }
+    if (wait_res == VK_TIMEOUT && g_state == 1) {
+        fence_defer_retire(f, b, m, VK_NULL_HANDLE);
+        return -2;
+    }
+    mark_down();
+    return -2;
+}
+
+int main(void) {
+    /* 1. Normal acquire -> submit -> complete -> release -> pooled re-acquire. */
+    VkFence f1 = 0, f2 = 0;
+    VkBuffer b0 = mock_new_buf(); VkDeviceMemory m0 = mock_new_mem();
+    assert(run_sparse_bind_case(VK_SUCCESS, VK_SUCCESS, b0, m0, &f1) == 0);
+    assert(atomic_load(&g_pool_misses) == 1 && atomic_load(&g_pool_recycled) == 1);
+    assert(fence_acquire(&f2) == VK_SUCCESS && f2 == f1);
+    assert(atomic_load(&g_pool_hits) == 1 && g_reset_fence_calls == 1);
+    fence_release(f2);
+    pvkDestroyBuffer(g_dev, b0, NULL); pvkFreeMemory(g_dev, m0, NULL);
+
+    /* 2. Clean pre-submit rejection: returns -1, fence recycled, caller may safely free buf/mem. */
+    VkBuffer b1 = mock_new_buf(); VkDeviceMemory m1 = mock_new_mem();
+    assert(run_sparse_bind_case(VK_ERROR_OUT_OF_HOST_MEMORY, VK_SUCCESS, b1, m1, NULL) == -1);
+    pvkDestroyBuffer(g_dev, b1, NULL); pvkFreeMemory(g_dev, m1, NULL);
+    assert(g_state == 1);
+
+    /* 3. Timeout followed by late completion: MUST NOT destroy/reset while in flight; reaps once done. */
+    VkBuffer b2 = mock_new_buf(); VkDeviceMemory m2 = mock_new_mem();
+    VkFence ft = 0;
+    int df_before = g_destroy_fence_calls, db_before = g_destroy_buf_calls, fm_before = g_free_mem_calls;
+    assert(run_sparse_bind_case(VK_SUCCESS, VK_TIMEOUT, b2, m2, &ft) == -2);
+    assert(g_state == 1 && atomic_load(&g_defer_queued) == 1);
+    assert(g_destroy_fence_calls == df_before && g_destroy_buf_calls == db_before && g_free_mem_calls == fm_before);
+    assert(g_buf_alive[b2] && g_mem_alive[m2] && g_objs[ft].inflight);
+
+    /* Still in flight: acquire polls VK_NOT_READY and keeps resources untouched. */
+    VkFence f_other = 0;
+    assert(fence_acquire(&f_other) == VK_SUCCESS && f_other != ft);
+    assert(g_buf_alive[b2] && g_mem_alive[m2] && atomic_load(&g_defer_reaped) == 0);
+    fence_release(f_other);
+
+    /* Now GPU completes late: next acquire reaps b2, m2 and recycles ft safely! */
+    g_objs[ft].inflight = 0; g_objs[ft].completed = 1;
+    VkFence f_after = 0;
+    assert(fence_acquire(&f_after) == VK_SUCCESS);
+    assert(atomic_load(&g_defer_reaped) == 1);
+    assert(!g_buf_alive[b2] && !g_mem_alive[m2]);
+    assert(g_objs[ft].alive); /* recycled into pool, not destroyed */
+    fence_release(f_after);
+
+    /* 4. Deferred pool cleanup on dummy zero-fill timeout -> late completion. */
+    VkFence fd = 0; VkCommandPool p0 = mock_new_pool();
+    assert(fence_acquire(&fd) == VK_SUCCESS);
+    g_objs[fd].inflight = 1; g_objs[fd].bound_pool = p0;
+    fence_defer_retire(fd, VK_NULL_HANDLE, VK_NULL_HANDLE, p0);
+    assert(g_pool_alive[p0]);
+    g_objs[fd].inflight = 0; g_objs[fd].completed = 1;
+    fence_reap_deferred();
+    assert(!g_pool_alive[p0] && g_destroy_pool_calls == 1);
+
+    /* 5. Device loss during deferred reap quarantines everything with ZERO destroy/reset calls. */
+    VkFence fl = 0; VkBuffer b3 = mock_new_buf(); VkDeviceMemory m3 = mock_new_mem();
+    assert(run_sparse_bind_case(VK_SUCCESS, VK_TIMEOUT, b3, m3, &fl) == -2);
+    int df_loss = g_destroy_fence_calls, rf_loss = g_reset_fence_calls, db_loss = g_destroy_buf_calls, fm_loss = g_free_mem_calls;
+    g_dev_lost = 1;
+    VkFence f_fail = 0;
+    assert(fence_acquire(&f_fail) == VK_ERROR_DEVICE_LOST);
+    assert(g_state == -1);
+    assert(g_destroy_fence_calls == df_loss && g_reset_fence_calls == rf_loss);
+    assert(g_destroy_buf_calls == db_loss && g_free_mem_calls == fm_loss);
+    assert(g_buf_alive[b3] && g_mem_alive[m3]); /* Quarantined, not freed on lost device */
+
+    /* 6. Bounded deferred table overflow cleanly quarantines instead of overflowing or destroying. */
+    atomic_store(&g_state, 1); g_dev_lost = 0;
+    pthread_mutex_lock(&g_fence_pool_mu); g_defer_ret_n = 0; atomic_store(&g_defer_ret_pending, 0); pthread_mutex_unlock(&g_fence_pool_mu);
+    for (int i = 0; i < NVMTL_DEFER_RET_MAX; i++) {
+        VkFence fx = 0; assert(fence_acquire(&fx) == VK_SUCCESS);
+        g_objs[fx].inflight = 1;
+        fence_defer_retire(fx, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
+    }
+    assert(g_state == 1 && g_defer_ret_n == NVMTL_DEFER_RET_MAX);
+    VkFence f_over = 0; assert(fence_acquire(&f_over) == VK_SUCCESS);
+    g_objs[f_over].inflight = 1;
+    fence_defer_retire(f_over, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
+    assert(g_state == -1); /* Overflow transitioned cleanly to device-loss quarantine */
+
+    puts("PASS: KMS Issue #19 fence pool + bounded deferred retirement + device-loss quarantine (VUID-01120/01123)");
+    return 0;
+}
+"""
+
+    flags = ["-O2", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined"]
+    r17 = cached_compile_and_run("kms_17_layout", src_17, "c", flags, extra_hash="v1")
+    r19 = cached_compile_and_run("kms_19_fence", src_19, "c", flags, extra_hash="v1")
+    return f"{r17}\n{r19}"
+
+
 def main(argv: list[str]) -> int:
     ci_only = "--ci" in argv
     if ci_only:
         print(test_0010())
+        print(test_kms_xemtl_opt())
         return 0
     plug = get_prepped_tree() / "plugin"
     tasks = [
@@ -2284,6 +2807,7 @@ def main(argv: list[str]) -> int:
         ("0019", lambda: test_0019(plug)),
         ("0020", lambda: test_0020(plug)),
         ("0021", lambda: test_0021(plug)),
+        ("kms_opt", test_kms_xemtl_opt),
     ]
     with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
         futs = [(name, pool.submit(fn)) for name, fn in tasks]

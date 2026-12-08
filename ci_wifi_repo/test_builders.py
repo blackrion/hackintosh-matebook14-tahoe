@@ -591,6 +591,10 @@ def test_xegfx_vmap_kvcalloc() -> str:
             assert re.search(r"lock|orb", ot), "x86_64 codegen folded lock; orb"
             CACHE_ROOT.mkdir(parents=True, exist_ok=True)
             probe_stamp.write_text("ok", encoding="utf-8")
+    kms_patch = (HERE / "patches" / "xegfx-kms-shmem-multipage-and-lowmem.patch").read_text(encoding="utf-8")
+    assert "if (task == kernel_task && size > PAGE_SIZE)" in kms_patch and "if (n > 1)" in kms_patch
+    assert "xg_vm_prefault_kernel(map->getAddress(), size, writable && cache != XG_VM_CACHE_UC);" in kms_patch
+    assert "xg_vm_prefault_kernel((mach_vm_address_t)va, ptoa_64(n), cache != XG_VM_CACHE_UC);" in kms_patch
     cpp = r"""#include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -599,7 +603,35 @@ typedef uintptr_t mach_vm_address_t; typedef size_t mach_vm_size_t;
 #ifndef PAGE_SIZE
 #define PAGE_SIZE 4096
 #endif
+#define XG_VM_CACHE_DEFAULT 0
+#define XG_VM_CACHE_WB 1
+#define XG_VM_CACHE_WC 2
+#define XG_VM_CACHE_UC 3
 #include "prefault.inc"
+static int g_prefault_calls;
+static size_t g_prefault_pages;
+static int g_last_write_touch;
+static void sim_map_ranges(int is_kernel, unsigned int n_segs, const size_t *seg_lens, int cache, int writable, void *va) {
+    size_t total = 0;
+    for (unsigned int i = 0; i < n_segs; i++) total += seg_lens[i];
+    if (is_kernel && total > PAGE_SIZE) {
+        int wt = writable && cache != XG_VM_CACHE_UC;
+        xg_vm_prefault_kernel((mach_vm_address_t)va, total, wt);
+        g_prefault_calls++;
+        g_prefault_pages = total / PAGE_SIZE;
+        g_last_write_touch = wt;
+    }
+}
+static void sim_map_at(unsigned int nr_segs, unsigned int n_pages, int cache, void *va) {
+    (void)nr_segs;
+    if (n_pages > 1) {
+        int wt = cache != XG_VM_CACHE_UC;
+        xg_vm_prefault_kernel((mach_vm_address_t)va, (mach_vm_size_t)n_pages * PAGE_SIZE, wt);
+        g_prefault_calls++;
+        g_prefault_pages = n_pages;
+        g_last_write_touch = wt;
+    }
+}
 int main() {
     const size_t np = 9, tot = np * PAGE_SIZE;
     void *buf = mmap(nullptr, tot, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); assert(buf != MAP_FAILED);
@@ -607,10 +639,38 @@ int main() {
     for (size_t i = 0; i < np; i++) { b[i * PAGE_SIZE] = (unsigned char)(0xA0 + i); b[i * PAGE_SIZE + 17] = (unsigned char)(0x31 + i); }
     xg_vm_prefault_kernel((mach_vm_address_t)buf, tot, 1);
     for (size_t i = 0; i < np; i++) assert(b[i * PAGE_SIZE] == (unsigned char)(0xA0 + i) && b[i * PAGE_SIZE + 17] == (unsigned char)(0x31 + i));
+
+    /* Issue #18 regression: single coalesced multi-page segment (n=1, 16 KiB + GuC CT 0x6000 shape) MUST prefault all pages. */
+    const size_t single_16k[1] = { 4 * PAGE_SIZE };
+    g_prefault_calls = 0;
+    sim_map_ranges(1, 1, single_16k, XG_VM_CACHE_WC, 1, buf);
+    assert(g_prefault_calls == 1 && g_prefault_pages == 4 && g_last_write_touch == 1);
+
+    /* User task mapping (task != kernel_task) MUST NOT prefault in kernel path. */
+    sim_map_ranges(0, 1, single_16k, XG_VM_CACHE_WB, 1, buf);
+    assert(g_prefault_calls == 1);
+
+    /* Single coalesced segment in xg_vm_x_map_at (nr=1, n=4) MUST prefault all 4 pages. */
+    sim_map_at(1, 4, XG_VM_CACHE_WC, buf);
+    assert(g_prefault_calls == 2 && g_prefault_pages == 4 && g_last_write_touch == 1);
+
+    /* Single-page mapping (n=1, size=PAGE_SIZE) does not need multi-page prefault loop. */
+    const size_t one_4k[1] = { PAGE_SIZE };
+    sim_map_ranges(1, 1, one_4k, XG_VM_CACHE_WB, 1, buf);
+    sim_map_at(1, 1, XG_VM_CACHE_WB, buf);
+    assert(g_prefault_calls == 2);
+
+    /* Read-only / UC mappings MUST use movb read-touch (write_touch == 0), never lock; orb. */
     assert(mprotect(buf, tot, PROT_READ) == 0);
+    sim_map_ranges(1, 1, single_16k, XG_VM_CACHE_UC, 1, buf);
+    assert(g_prefault_calls == 3 && g_last_write_touch == 0);
+    sim_map_ranges(1, 1, single_16k, XG_VM_CACHE_WB, 0, buf);
+    assert(g_prefault_calls == 4 && g_last_write_touch == 0);
+    sim_map_at(1, 4, XG_VM_CACHE_UC, buf);
+    assert(g_prefault_calls == 5 && g_last_write_touch == 0);
     xg_vm_prefault_kernel((mach_vm_address_t)buf, tot, 0);
     assert(munmap(buf, tot) == 0);
-    puts("PASS: XeGfx vmap prefault + kvcalloc/kvfree"); return 0;
+    puts("PASS: XeGfx vmap prefault (incl. single-segment multi-page + UC/RO/user guards) + kvcalloc/kvfree"); return 0;
 }"""
     return run_native("prefault", cpp, "cpp", ["-std=c++17", "-O2", "-g", "-fsanitize=address,undefined", "-Wall", "-Wextra"], {"prefault.inc": fn})
 
