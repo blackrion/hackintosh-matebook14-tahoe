@@ -27,6 +27,8 @@ BASE_EFI=""
 S0IX_SRC="${FLMH_S0IX_SRC:-$WORKSPACE_ROOT/firmware/staged-kexts/s0ix-experimental}"
 OCVAL_BIN="${FLMH_OCVAL_BIN:-$WORKSPACE_ROOT/tools/bin/ocvalidate}"
 KEEP_SMBIOS=0
+XEGFX_KEXT=""
+XEGFX_S0IX_PM=0
 
 usage() {
   cat <<'EOF'
@@ -38,6 +40,8 @@ Options:
   --out <dir>         Target removable USB mount or local staging directory (never OC_ESP or system ESP)
   --base-efi <dir>    Source EFI directory (default: newest firmware/golden/baseline-*/EFI, else efi_reference)
   --s0ix-src <dir>    Override s0ix-experimental directory
+  --xegfx-kext <dir>  Overlay an experimental XeGfx.kext bundle onto the staged USB EFI
+  --xegfx-s0ix-pm     Add boot-arg xegfx.s0ix_pm=1 on USB EFI only (arms XeGfx i915 S0ix suspend/resume)
   --keep-smbios       Keep SMBIOS fields from --base-efi instead of zeroing (only when copying from golden/live)
   -h, --help          Show this help
 EOF
@@ -45,13 +49,15 @@ EOF
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --stage)       [ $# -ge 2 ] || { echo "ERROR: --stage requires 1|2|3" >&2; exit 2; }; STAGE="$2"; shift 2 ;;
-    --out)         [ $# -ge 2 ] || { echo "ERROR: --out requires a directory" >&2; exit 2; }; OUT_DIR="$2"; shift 2 ;;
-    --base-efi)    [ $# -ge 2 ] || { echo "ERROR: --base-efi requires a directory" >&2; exit 2; }; BASE_EFI="$2"; shift 2 ;;
-    --s0ix-src)    [ $# -ge 2 ] || { echo "ERROR: --s0ix-src requires a directory" >&2; exit 2; }; S0IX_SRC="$2"; shift 2 ;;
-    --keep-smbios) KEEP_SMBIOS=1; shift ;;
-    -h|--help)     usage; exit 0 ;;
-    *)             echo "ERROR: Unknown option: $1" >&2; usage >&2; exit 2 ;;
+    --stage)         [ $# -ge 2 ] || { echo "ERROR: --stage requires 1|2|3" >&2; exit 2; }; STAGE="$2"; shift 2 ;;
+    --out)           [ $# -ge 2 ] || { echo "ERROR: --out requires a directory" >&2; exit 2; }; OUT_DIR="$2"; shift 2 ;;
+    --base-efi)      [ $# -ge 2 ] || { echo "ERROR: --base-efi requires a directory" >&2; exit 2; }; BASE_EFI="$2"; shift 2 ;;
+    --s0ix-src)      [ $# -ge 2 ] || { echo "ERROR: --s0ix-src requires a directory" >&2; exit 2; }; S0IX_SRC="$2"; shift 2 ;;
+    --xegfx-kext)    [ $# -ge 2 ] || { echo "ERROR: --xegfx-kext requires a XeGfx.kext directory" >&2; exit 2; }; XEGFX_KEXT="$2"; shift 2 ;;
+    --xegfx-s0ix-pm) XEGFX_S0IX_PM=1; shift ;;
+    --keep-smbios)   KEEP_SMBIOS=1; shift ;;
+    -h|--help)       usage; exit 0 ;;
+    *)               echo "ERROR: Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 
@@ -126,6 +132,9 @@ if [ "$STAGE" -ge 3 ]; then
   [ -f "$FLMH_EXACT/SSDT-LID-PRW0.aml" ] || { echo "ERROR: Missing $FLMH_EXACT/SSDT-LID-PRW0.aml" >&2; exit 1; }
   [ -f "$FLMH_EXACT/SSDT-PWRB-PRW0.aml" ] || { echo "ERROR: Missing $FLMH_EXACT/SSDT-PWRB-PRW0.aml" >&2; exit 1; }
 fi
+if [ -n "$XEGFX_KEXT" ]; then
+  [ -f "$XEGFX_KEXT/Contents/MacOS/XeGfx" ] || { echo "ERROR: Invalid --xegfx-kext (missing Contents/MacOS/XeGfx): $XEGFX_KEXT" >&2; exit 1; }
+fi
 
 mkdir -p "$OUT_DIR"
 rm -rf "$OUT_DIR/EFI" "$OUT_DIR/S0ixTools"
@@ -156,9 +165,33 @@ if [ "$STAGE" -ge 2 ]; then
   rm -rf "$OUT_DIR/EFI/OC/Kexts/S0ixStandby.kext"
   ditto --norsrc --noextattr "$S0IX_KEXT" "$OUT_DIR/EFI/OC/Kexts/S0ixStandby.kext"
   chmod -R u+w "$OUT_DIR/EFI/OC/Kexts/S0ixStandby.kext"
-  if ! codesign --verify --strict "$OUT_DIR/EFI/OC/Kexts/S0ixStandby.kext" >/dev/null 2>&1; then
-    codesign --force --sign - "$OUT_DIR/EFI/OC/Kexts/S0ixStandby.kext" >/dev/null
-  fi
+  # Inject Meteor Lake SoC-M (CPU model 0xAA = 170) PMC gating map from Linux drivers/platform/x86/intel/pmc/mtl.c
+  # (CNP_PMC_HOST_PPFEAR0A 0x1D90 - CNP_PMC_SLP_S0_RES_COUNTER_OFFSET 0x193C = 1108, 8 bytes = 64 IPs).
+  /usr/bin/python3 - "$OUT_DIR/EFI/OC/Kexts/S0ixStandby.kext/Contents/Info.plist" <<'PYEOF'
+import pathlib, plistlib, sys
+p = pathlib.Path(sys.argv[1])
+info = plistlib.loads(p.read_bytes())
+plats = info.setdefault("IOKitPersonalities", {}).setdefault("S0ixStandby", {}).setdefault("S0ixPlatforms", {})
+if "cpu-aa" not in plats:
+    plats["cpu-aa"] = {
+        "Name": "Meteor Lake SoC-M (Linux mtl_socm_pfear_map)",
+        "Gating offset from SLP_S0 counter": 1108,
+        "Gating bytes": 8,
+        "Non-blocking IPs": ["ISH"],
+        "IP names": [
+            "PMC", "OPI", "SPI", "XHCI", "SPA", "SPB", "SPC", "GBE",
+            "SATA", "DSP0", "DSP1", "DSP2", "DSP3", "SPD", "LPSS", "LPC",
+            "SMB", "ISH", "P2SB", "NPK_VNN", "SDX", "SPE", "FUSE", "SBR8",
+            "RSVD24", "OTG", "EXI", "CSE", "CSME_KVM", "CSME_PMT", "CSME_CLINK", "CSME_PTIO",
+            "CSME_USBR", "CSME_SUSRAM", "CSME_SMT1", "RSVD35", "CSME_SMS2", "CSME_SMS", "CSME_RTC", "CSME_PSF",
+            "SBR0", "SBR1", "SBR2", "SBR3", "SBR4", "SBR5", "RSVD46", "PSF1",
+            "PSF2", "PSF3", "PSF4", "CNVI", "UFSX2", "EMMC", "SPF", "SBR6",
+            "SBR7", "NPK_AON", "HDA4", "HDA5", "HDA6", "PSF6", "RSVD62", "RSVD63",
+        ],
+    }
+    p.write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_XML, sort_keys=False))
+PYEOF
+  codesign --force --sign - "$OUT_DIR/EFI/OC/Kexts/S0ixStandby.kext" >/dev/null
   if [ -d "$S0IX_SRC/tools" ]; then
     mkdir -p "$OUT_DIR/S0ixTools"
     ditto --norsrc --noextattr "$S0IX_SRC/tools" "$OUT_DIR/S0ixTools"
@@ -172,8 +205,16 @@ if [ "$STAGE" -ge 3 ]; then
   cp -f "$FLMH_EXACT/SSDT-PWRB-PRW0.aml" "$OUT_DIR/EFI/OC/ACPI/SSDT-PWRB-PRW0.aml"
 fi
 
+# Optional experimental XeGfx.kext overlay (USB-only; never touches internal OC_ESP or /Library/Extensions)
+if [ -n "$XEGFX_KEXT" ]; then
+  mkdir -p "$OUT_DIR/EFI/OC/Kexts"
+  rm -rf "$OUT_DIR/EFI/OC/Kexts/XeGfx.kext"
+  ditto --norsrc --noextattr "$XEGFX_KEXT" "$OUT_DIR/EFI/OC/Kexts/XeGfx.kext"
+  chmod -R u+w "$OUT_DIR/EFI/OC/Kexts/XeGfx.kext"
+fi
+
 # Mutate staged config.plist atomically and emit S0IX-STAGE-MANIFEST.json
-/usr/bin/python3 - "$OUT_DIR" "$STAGE" "$KEEP_SMBIOS" "$BASE_EFI" "$SYNC_NMTRUST" "$SYNC_USBMAP" <<'PYEOF'
+/usr/bin/python3 - "$OUT_DIR" "$STAGE" "$KEEP_SMBIOS" "$BASE_EFI" "$SYNC_NMTRUST" "$SYNC_USBMAP" "$XEGFX_S0IX_PM" <<'PYEOF'
 import base64, hashlib, json, os, pathlib, plistlib, tempfile, sys
 
 out_dir = pathlib.Path(sys.argv[1])
@@ -182,6 +223,7 @@ keep_smbios = sys.argv[3] == "1"
 base_efi = sys.argv[4]
 sync_nmtrust = sys.argv[5] == "1"
 sync_usbmap = sys.argv[6] == "1"
+xegfx_s0ix_pm = sys.argv[7] == "1"
 cfg_path = out_dir / "EFI/OC/config.plist"
 cfg = plistlib.loads(cfg_path.read_bytes())
 
@@ -277,6 +319,9 @@ if stage >= 2:
 if stage >= 3:
     ensure_acpi("SSDT-LID-PRW0.aml", "FLMH HWEC.LID PRW0 GPE 0x6E (USB stage 3)")
     ensure_acpi("SSDT-PWRB-PRW0.aml", "FLMH HWEC.PWRB PRW0 GPE 0x6E (USB stage 3)")
+if xegfx_s0ix_pm:
+    toks = [t for t in toks if t.split("=", 1)[0] != "xegfx.s0ix_pm"]
+    toks.append("xegfx.s0ix_pm=1")
 ba_dict["boot-args"] = " ".join(toks)
 
 if not keep_smbios:
@@ -311,11 +356,18 @@ manifest = {
         "SSDT-LID-PRW0.aml": sha(out_dir / "EFI/OC/ACPI/SSDT-LID-PRW0.aml"),
         "SSDT-PWRB-PRW0.aml": sha(out_dir / "EFI/OC/ACPI/SSDT-PWRB-PRW0.aml"),
         "S0ixStandby": sha(out_dir / "EFI/OC/Kexts/S0ixStandby.kext/Contents/MacOS/S0ixStandby"),
+        "XeGfx": sha(out_dir / "EFI/OC/Kexts/XeGfx.kext/Contents/MacOS/XeGfx"),
     },
 }
 (out_dir / "S0IX-STAGE-MANIFEST.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 print(f"Staged S0ix USB EFI stage={stage} ({stage_names[stage]}) -> {out_dir}")
 PYEOF
+
+# Clean AppleDouble / .DS_Store files on FAT32 USB volumes before validation
+find "$OUT_DIR/EFI" \( -name '._*' -o -name '.DS_Store' \) -delete 2>/dev/null || true
+if [ -d "$OUT_DIR/S0ixTools" ]; then
+  find "$OUT_DIR/S0ixTools" \( -name '._*' -o -name '.DS_Store' \) -delete 2>/dev/null || true
+fi
 
 # Post-stage validation: plutil + ocvalidate + check_invariants plist
 plutil -lint "$OUT_DIR/EFI/OC/config.plist" >/dev/null
