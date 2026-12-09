@@ -1,7 +1,15 @@
 diff -ruN base/gpu/xegfx/shim/src/xnu/xg_kext.cpp new/gpu/xegfx/shim/src/xnu/xg_kext.cpp
---- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp	2026-12-09 13:05:08
-+++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp	2026-12-09 13:05:08
-@@ -77,6 +77,40 @@
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp	2026-12-09 13:45:30
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp	2026-12-09 13:45:30
+@@ -49,6 +49,7 @@
+ void xg_display_set_measured_timing(const void *data, unsigned int len);
+ void xg_display_set_boot_mode(unsigned int refresh_mhz, unsigned int width, unsigned int height);
+ int xg_display_aux_probe(void);
++int xg_display_kms_plane_config(void *req);
+ unsigned int xg_display_edid_get(const void **data);
+ unsigned int xg_display_dpcd_get(const void **data);
+ kern_return_t _start(kmod_info_t *ki, void *d);
+@@ -77,6 +78,58 @@
  }
  
  extern "C" int
@@ -39,10 +47,28 @@ diff -ruN base/gpu/xegfx/shim/src/xnu/xg_kext.cpp new/gpu/xegfx/shim/src/xnu/xg_
 +}
 +
 +extern "C" int
++xg_atomic_handoff_enabled(void)
++{
++	static int cached = -1;
++	if (cached < 0) {
++		int en = 1;
++		if (!xg_boot_fb_preserve_enabled())
++			en = 0;
++		else if (PE_parse_boot_argn("xegfx_atomic_handoff", &en, sizeof(en)))
++			en = (en != 0);
++		else
++			en = 1;
++		cached = en;
++		IOLog("XeGfx: atomic plane handoff=%d (boot-arg xegfx_atomic_handoff)\n", en);
++	}
++	return cached;
++}
++
++extern "C" int
  xg_p11_slpc_mtl_enabled(void)
  {
  	static int cached = -1;
-@@ -185,6 +219,7 @@
+@@ -185,6 +238,7 @@
  extern unsigned int xg_spin_long;
  /* the firmware's console image, when pipe A scans it out at probe; i915's stolen allocator starts after it */
  unsigned long long xg_boot_fb_phys, xg_boot_fb_size;
@@ -50,7 +76,19 @@ diff -ruN base/gpu/xegfx/shim/src/xnu/xg_kext.cpp new/gpu/xegfx/shim/src/xnu/xg_
  }
  
  class XeGfxResident : public IOService {
-@@ -1097,8 +1132,15 @@
+@@ -369,6 +423,11 @@
+ 		    (unsigned int)(uintptr_t)p4);
+ 		return (err == 0 ? kIOReturnSuccess : err == -EAGAIN ? kIOReturnNotReady : kIOReturnError);
+ 	}
++	/* "xgPlaneConfig" (struct xg_plane_config_req *req): atomic plane geometry + layout + real PLANE_SURF handoff */
++	if (name && name->isEqualTo("xgPlaneConfig") && p1) {
++		int err = xg_display_kms_plane_config(p1);
++		return (err == 0 ? kIOReturnSuccess : err == -EAGAIN ? kIOReturnNotReady : kIOReturnError);
++	}
+ 	/* "xgFlipQuery" (int *idle out): 1 when the GPU finished everything it was given (0 busy, -ENODEV only when
+ 	 * no i915 device is bound); the accelerator's deferred flip worker polls this before it arms a frame. */
+ 	if (name && name->isEqualTo("xgFlipQuery") && p1) {
+@@ -1097,8 +1156,15 @@
  				xg_put(d, "ggtt-pte-surf", gSurfPte, 64);
  				if (gPipeLit && (gSurfPte & 1)) {
  					/* linear stride is in 64-byte units; PLANE_SIZE holds height - 1 in bits 31:16 */
@@ -68,8 +106,8 @@ diff -ruN base/gpu/xegfx/shim/src/xnu/xg_kext.cpp new/gpu/xegfx/shim/src/xnu/xg_
  				}
  			}
 diff -ruN base/gpu/xkpi/src/i915/i915_gem_stolen.c new/gpu/xkpi/src/i915/i915_gem_stolen.c
---- a/gpu/xkpi/src/i915/i915_gem_stolen.c	2026-12-09 13:05:08
-+++ b/gpu/xkpi/src/i915/i915_gem_stolen.c	2026-12-09 13:05:08
+--- a/gpu/xkpi/src/i915/i915_gem_stolen.c	2026-12-09 13:45:30
++++ b/gpu/xkpi/src/i915/i915_gem_stolen.c	2026-12-09 13:45:30
 @@ -196,11 +196,18 @@
  	return 0;
  }
@@ -179,9 +217,296 @@ diff -ruN base/gpu/xkpi/src/i915/i915_gem_stolen.c new/gpu/xkpi/src/i915/i915_ge
  
  static int init_stolen_smem(struct intel_memory_region *mem)
 diff -ruN base/gpu/xkpi/src/i915/xg_display_hook.c new/gpu/xkpi/src/i915/xg_display_hook.c
---- a/gpu/xkpi/src/i915/xg_display_hook.c	2026-12-09 13:05:08
-+++ b/gpu/xkpi/src/i915/xg_display_hook.c	2026-12-09 13:05:08
-@@ -2575,6 +2575,310 @@
+--- a/gpu/xkpi/src/i915/xg_display_hook.c	2026-12-09 13:45:30
++++ b/gpu/xkpi/src/i915/xg_display_hook.c	2026-12-09 13:45:30
+@@ -1382,6 +1382,10 @@
+ /* K4: the mode to boot into, from NVRAM (xg_kext.cpp, before stage 4); 0 = the panel's preferred mode */
+ static unsigned int		 gXgBootReqMHz, gXgBootReqW, gXgBootReqH;
+ static int			 gXgBootSaved;	/* the boot commit ran the saved mode */
++/* Atomic zero-black-frame handoff: optional PLANE_SURF_1_A override and deferred A1 setPlane target */
++unsigned int			 xg_kms_plane_surf_override;
++static unsigned int		 gXgPendingW, gXgPendingH, gXgPendingPitch;
++extern int			 xg_atomic_handoff_enabled(void);
+ 
+ void xg_display_set_boot_mode(unsigned int refresh_mhz, unsigned int width, unsigned int height);
+ void
+@@ -1776,6 +1780,7 @@
+ 		return (XG_KMS_OK);
+ 	}
+ 	gXgKmsCommitted = 2;	/* set_mode in flight; the commit below sets it back to 1 */
++	gXgPendingW = gXgPendingH = gXgPendingPitch = 0;
+ 	/* J1: join when this raster or the desktop on the plane is too much for one pipe (300 Hz, HiDPI at 240) */
+ 	gXgKmsEdp->force_joined_pipes = xg_kms_needs_joiner(m, gXgKmsFb->width, gXgKmsFb->height) ? 2 : 0;
+ 	{
+@@ -1839,9 +1844,18 @@
+ 	if (percent_out != NULL)
+ 		*percent_out = xg_kms_backlight_pct(panel);
+ 	if (set_percent >= 0) {
+-		snprintf(line, sizeof(line), "kms: B1 backlight %d%% -> level %u (min %u max %u, enabled %d)", set_percent,
+-		    panel->backlight.level, panel->backlight.min, panel->backlight.max, panel->backlight.enabled ? 1 : 0);
+-		pr_info("XEGFX_DISP: %s\n", line);
++		static u64 last_log_ns;
++		static int last_log_pct = -1;
++		u64 now_ns = ktime_get_ns();
++
++		if (last_log_pct < 0 || set_percent == 0 || set_percent == 100 ||
++		    (now_ns - last_log_ns) >= 5000000000ULL) {
++			last_log_ns = now_ns;
++			last_log_pct = set_percent;
++			snprintf(line, sizeof(line), "kms: B1 backlight %d%% -> level %u (min %u max %u, enabled %d)", set_percent,
++			    panel->backlight.level, panel->backlight.min, panel->backlight.max, panel->backlight.enabled ? 1 : 0);
++			pr_info("XEGFX_DISP: %s\n", line);
++		}
+ 	}
+ 	drm_modeset_unlock(&dev->mode_config.connection_mutex);
+ 	return (XG_KMS_OK);
+@@ -1882,9 +1896,9 @@
+ 	return (c != last ? XG_KMS_OK : XG_KMS_ERR_BUSY);
+ }
+ 
+-/* one plane-only commit: fb on the primary plane, its whole size as the source, the current raster as the target */
++/* one plane-only commit: fb on the primary plane, optional real-frame PLANE_SURF_1_A override (zero black frames) */
+ static int
+-xg_kms_plane_commit(struct drm_framebuffer *fb)
++xg_kms_plane_commit_surf(struct drm_framebuffer *fb, unsigned int surf_ggtt)
+ {
+ 	struct intel_display *display = gXgKmsDisplay;
+ 	struct intel_crtc *crtc = gXgKmsCrtc;
+@@ -1917,7 +1931,9 @@
+ 	ps->crtc_x = ps->crtc_y = 0;
+ 	ps->crtc_w = mode->hdisplay;
+ 	ps->crtc_h = mode->vdisplay;
++	xg_kms_plane_surf_override = (!gXgKmsJoined && surf_ggtt != 0 && (surf_ggtt & 0xfffU) == 0) ? surf_ggtt : 0;
+ 	ret = drm_atomic_commit(state);
++	xg_kms_plane_surf_override = 0;
+ out:
+ 	if (ret == -EDEADLK) {
+ 		drm_atomic_state_clear(state);
+@@ -1930,6 +1946,12 @@
+ 	return (ret);
+ }
+ 
++static int
++xg_kms_plane_commit(struct drm_framebuffer *fb)
++{
++	return (xg_kms_plane_commit_surf(fb, 0));
++}
++
+ /*
+  * A1: a scaled desktop.  The adapter's scanout and WindowServer's frames are width x height at `pitch`; the plane
+  * reads them at that size (the accel still writes only PLANE_SURF, and refuses a frame whose pitch is not the plane's
+@@ -1954,9 +1976,38 @@
+ 	mutex_lock(&gXgKmsModeLock);
+ 	if (gXgKmsFb->width == width && gXgKmsFb->height == height && gXgKmsFb->pitches[0] == pitch &&
+ 	    gXgKmsFb->modifier == DRM_FORMAT_MOD_LINEAR) {
++		gXgPendingW = gXgPendingH = gXgPendingPitch = 0;
+ 		mutex_unlock(&gXgKmsModeLock);
+ 		return (XG_KMS_OK);
+ 	}
++	/*
++	 * White-Mac atomic handoff: for single-pipe scaling transitions (join unchanged), defer committing
++	 * the new plane geometry until the compositor's first real frame of that size arrives in
++	 * xg_display_kms_plane_config().  This keeps the previous live frame on screen instead of flashing
++	 * the all-zero shmem placeholder (0x2cef000) while WindowServer reallocates and renders the desktop.
++	 */
++	{
++		const struct drm_display_mode *m = gXgKmsModeCurrent >= 0 ? gXgKmsModes[gXgKmsModeCurrent] : NULL;
++		int join = m != NULL && xg_kms_needs_joiner(m, width, height);
++
++		if (xg_atomic_handoff_enabled() && (m == NULL || join == gXgKmsJoined) && !gXgKmsJoined) {
++			if (gXgKmsFb->width == width && gXgKmsFb->height == height && gXgKmsFb->pitches[0] == pitch) {
++				gXgPendingW = gXgPendingH = gXgPendingPitch = 0;
++			} else {
++				gXgPendingW = width;
++				gXgPendingH = height;
++				gXgPendingPitch = pitch;
++				snprintf(line, sizeof(line),
++				    "kms: A1 setPlane %ux%u pitch %u -> raster %dx%d: deferred until first matching frame",
++				    width, height, pitch, gXgKmsCrtc->base.state->mode.hdisplay,
++				    gXgKmsCrtc->base.state->mode.vdisplay);
++				xg_disp_line(gXgKmsDisplay, line);
++			}
++			mutex_unlock(&gXgKmsModeLock);
++			return (XG_KMS_OK);
++		}
++	}
++	gXgPendingW = gXgPendingH = gXgPendingPitch = 0;
+ 	cmd.width = width;
+ 	cmd.height = height;
+ 	cmd.pixel_format = DRM_FORMAT_XRGB8888;
+@@ -2129,6 +2180,171 @@
+ }
+ 
+ /*
++ * Atomic zero-black-frame plane handoff ("xgPlaneConfig"): combines deferred A1 setPlane geometry
++ * updates and Tile4/linear/RC-CCS layout switches into a single vblank-atomic DRM commit whose
++ * PLANE_SURF_1_A write points directly at the caller's already-mapped real frame GGTT address.
++ */
++struct xg_plane_config_req {
++	unsigned int width;
++	unsigned int height;
++	unsigned int pitch;
++	int          layout;
++	unsigned int ccs_off;
++	unsigned int ccs_pitch;
++	unsigned int surf_ggtt;
++	int          cur_layout;
++	unsigned int cur_w;
++	unsigned int cur_h;
++	unsigned int cur_pitch;
++	unsigned int pend_w;
++	unsigned int pend_h;
++	unsigned int pend_pitch;
++	unsigned int flags;
++};
++
++int xg_display_kms_plane_config(void *arg);
++int
++xg_display_kms_plane_config(void *arg)
++{
++	struct xg_plane_config_req *req = (struct xg_plane_config_req *)arg;
++	struct drm_mode_fb_cmd2 cmd = {};
++	struct drm_framebuffer *fb, *old;
++	struct drm_i915_gem_object *obj;
++	unsigned int w, h, pitch, surf;
++	int want, geom_changed, ret;
++	char line[220];
++	u64 t0, mod;
++
++	if (req == NULL)
++		return (-EINVAL);
++	if (!gXgKmsCommitted || gXgKmsObj == NULL || gXgKmsFb == NULL)
++		return (-EAGAIN);
++	mutex_lock(&gXgKmsModeLock);
++	old = gXgKmsFb;
++	req->flags = 0;
++	if (req->layout < 0) {
++		req->cur_layout = xg_kms_layout_of(old);
++		req->cur_w = old->width;
++		req->cur_h = old->height;
++		req->cur_pitch = old->pitches[0];
++		req->pend_w = gXgPendingW;
++		req->pend_h = gXgPendingH;
++		req->pend_pitch = gXgPendingPitch;
++		mutex_unlock(&gXgKmsModeLock);
++		return (0);
++	}
++	want = req->layout;
++	if (want > 2) {
++		mutex_unlock(&gXgKmsModeLock);
++		return (-EINVAL);
++	}
++	w = req->width ? req->width : old->width;
++	h = req->height ? req->height : old->height;
++	pitch = req->pitch ? req->pitch : old->pitches[0];
++	geom_changed = (w != old->width || h != old->height || pitch != old->pitches[0]);
++	if (geom_changed) {
++		if (gXgPendingW == 0 || w != gXgPendingW || h != gXgPendingH || pitch != gXgPendingPitch) {
++			req->cur_layout = xg_kms_layout_of(old);
++			req->cur_w = old->width;
++			req->cur_h = old->height;
++			req->cur_pitch = old->pitches[0];
++			req->pend_w = gXgPendingW;
++			req->pend_h = gXgPendingH;
++			req->pend_pitch = gXgPendingPitch;
++			mutex_unlock(&gXgKmsModeLock);
++			return (-EINVAL);
++		}
++	}
++	if (!geom_changed && want == xg_kms_layout_of(old) &&
++	    (want != 2 || (old->offsets[1] == req->ccs_off && old->pitches[1] == req->ccs_pitch))) {
++		req->cur_layout = xg_kms_layout_of(old);
++		req->cur_w = old->width;
++		req->cur_h = old->height;
++		req->cur_pitch = old->pitches[0];
++		req->pend_w = gXgPendingW;
++		req->pend_h = gXgPendingH;
++		req->pend_pitch = gXgPendingPitch;
++		mutex_unlock(&gXgKmsModeLock);
++		return (0);
++	}
++	if (want && (pitch % 128U) != 0) {
++		mutex_unlock(&gXgKmsModeLock);
++		return (-EINVAL);
++	}
++	mod = want == 2 ? I915_FORMAT_MOD_4_TILED_MTL_RC_CCS : want ? I915_FORMAT_MOD_4_TILED : DRM_FORMAT_MOD_LINEAR;
++	cmd.width = w;
++	cmd.height = h;
++	cmd.pixel_format = DRM_FORMAT_XRGB8888;
++	cmd.pitches[0] = pitch;
++	cmd.flags = DRM_MODE_FB_MODIFIERS;
++	cmd.modifier[0] = mod;
++	obj = gXgKmsObj;
++	if (want == 2) {
++		const u64 need = PAGE_ALIGN((u64)req->ccs_off + (u64)req->ccs_pitch * DIV_ROUND_UP(cmd.height, 32U));
++
++		if (req->ccs_pitch != DIV_ROUND_UP(cmd.pitches[0], 4U * 128U) * 64U || (req->ccs_off % 4096U) != 0 ||
++		    req->ccs_off < (u64)cmd.pitches[0] * cmd.height) {
++			mutex_unlock(&gXgKmsModeLock);
++			snprintf(line, sizeof(line), "kms: atomic RC CCS refused: ccs at %u pitch %u for %ux%u pitch %u",
++			    req->ccs_off, req->ccs_pitch, cmd.width, cmd.height, cmd.pitches[0]);
++			xg_disp_line(gXgKmsDisplay, line);
++			return (-EINVAL);
++		}
++		if (gXgKmsCcsObj == NULL || gXgKmsCcsObjBytes < need) {
++			struct drm_i915_gem_object *n = i915_gem_object_create_shmem(to_i915(gXgKmsFb->dev), need);
++
++			if (IS_ERR(n)) {
++				mutex_unlock(&gXgKmsModeLock);
++				xg_disp_line(gXgKmsDisplay, "kms: atomic RC CCS: placeholder object failed");
++				return ((int)PTR_ERR(n));
++			}
++			if (gXgKmsCcsObj != NULL)
++				i915_gem_object_put(gXgKmsCcsObj);
++			gXgKmsCcsObj = n;
++			gXgKmsCcsObjBytes = need;
++		}
++		obj = gXgKmsCcsObj;
++		cmd.offsets[1] = req->ccs_off;
++		cmd.pitches[1] = req->ccs_pitch;
++		cmd.modifier[1] = mod;
++		cmd.handles[1] = cmd.handles[0];
++	}
++	fb = intel_framebuffer_create(intel_bo_to_drm_bo(obj), &cmd);
++	if (IS_ERR(fb)) {
++		mutex_unlock(&gXgKmsModeLock);
++		snprintf(line, sizeof(line), "kms: atomic plane %ux%u layout %d: fb create failed (%ld)",
++		    w, h, want, PTR_ERR(fb));
++		xg_disp_line(gXgKmsDisplay, line);
++		return ((int)PTR_ERR(fb));
++	}
++	surf = xg_atomic_handoff_enabled() ? req->surf_ggtt : 0;
++	t0 = ktime_get_ns();
++	ret = xg_kms_plane_commit_surf(fb, surf);
++	if (ret == 0) {
++		gXgKmsFb = fb;
++		if (geom_changed)
++			gXgPendingW = gXgPendingH = gXgPendingPitch = 0;
++		xg_kms_update_joiner();
++		req->flags = 1;
++	}
++	snprintf(line, sizeof(line), "kms: atomic %s %ux%u pitch %u %s surf 0x%x: %d in %llu us",
++	    geom_changed ? "setPlane+layout" : "layout", w, h, pitch,
++	    want == 2 ? "Tile4+CCS" : want ? "Tile4" : "linear", surf, ret,
++	    (unsigned long long)((ktime_get_ns() - t0) / 1000));
++	xg_disp_line(gXgKmsDisplay, line);
++	drm_framebuffer_put(fb);
++	req->cur_layout = xg_kms_layout_of(gXgKmsFb);
++	req->cur_w = gXgKmsFb->width;
++	req->cur_h = gXgKmsFb->height;
++	req->cur_pitch = gXgKmsFb->pitches[0];
++	req->pend_w = gXgPendingW;
++	req->pend_h = gXgPendingH;
++	req->pend_pitch = gXgPendingPitch;
++	mutex_unlock(&gXgKmsModeLock);
++	return (ret);
++}
++
++/*
+  * C1 hardware cursor (native-display docs/32-FRAME-RATE.md §32.18).  Without one WindowServer draws the pointer into
+  * every 3840x2400 composite, so it moves only as often as a whole frame completes.  The cursor plane is i915's, but
+  * i915 moves it with a full atomic commit while the pipe is joined (intel_legacy_cursor_update has no joiner fast
+@@ -2575,6 +2791,310 @@
  	xg_disp_line(display, line);
  }
  
@@ -492,7 +817,7 @@ diff -ruN base/gpu/xkpi/src/i915/xg_display_hook.c new/gpu/xkpi/src/i915/xg_disp
  void
  xg_display_kms_check(struct intel_display *display)
  {
-@@ -2632,15 +2936,48 @@
+@@ -2632,15 +3152,48 @@
  	if (IS_ERR(obj))
  		xg_disp_line(display, "kms: placeholder fb: shmem object failed; checking with the plane off");
  	else {
@@ -549,7 +874,7 @@ diff -ruN base/gpu/xkpi/src/i915/xg_display_hook.c new/gpu/xkpi/src/i915/xg_disp
  	}
  
  	/* drm.debug only for the K2a checks: at kms=3 its output made the boot commit take 12.7 s instead of 1 s */
-@@ -2736,9 +3073,27 @@
+@@ -2736,9 +3289,27 @@
  				}
  			}
  			if (booted == NULL) {
@@ -581,8 +906,8 @@ diff -ruN base/gpu/xkpi/src/i915/xg_display_hook.c new/gpu/xkpi/src/i915/xg_disp
  		}
  	}
 diff -ruN base/kexts/NVRM/accel/nvrm-accel.cpp new/kexts/NVRM/accel/nvrm-accel.cpp
---- a/kexts/NVRM/accel/nvrm-accel.cpp	2026-12-09 13:05:08
-+++ b/kexts/NVRM/accel/nvrm-accel.cpp	2026-12-09 13:05:08
+--- a/kexts/NVRM/accel/nvrm-accel.cpp	2026-12-09 13:45:30
++++ b/kexts/NVRM/accel/nvrm-accel.cpp	2026-12-09 13:45:30
 @@ -183,8 +183,9 @@
  #define NVXE_PRESENT_WAIT_LATCH   0x1u     // (in) wait for the panel to latch; flags==0 also waits (default)
  #define NVXE_PRESENT_NO_WAIT      0x2u     // (in) write and return immediately (interrupt-safe, no IOSleep); for version-1 requests bit 0 also means no-wait (the adapter's spelling)
@@ -602,7 +927,272 @@ diff -ruN base/kexts/NVRM/accel/nvrm-accel.cpp new/kexts/NVRM/accel/nvrm-accel.c
  static bool nvXePublishPresentAPI(IOService *fb, const char *why, IOService *accel);
  static IOReturn nvXeKmsScanoutInfo(IOService *fb, struct NVRMVramRequest *r);
  #endif
-@@ -2960,12 +2962,27 @@
+@@ -2132,9 +2134,30 @@
+ // switches it at run time.
+ static int gIopXeTile4 = 1;
+ static int gXePlaneTile4 = -1;		// the plane's layout: -1 not read yet, 0 linear, 1 Tile4, 2 Tile4 + RC CCS (§37.14)
++static unsigned int gXePlaneW, gXePlaneH, gXePlanePitch;
++static unsigned int gXePendingW, gXePendingH, gXePendingPitch;
++static int gXePlaneCfgSupported = -1;	// -1 unknown, 0 legacy xgPlaneLayout only, 1 atomic xgPlaneConfig available
+ static SInt64 gCntXeTile4Frames, gCntXeTile4Switches, gCntXeTile4Fail;
+ static uint64_t gXeTile4WindowAbs; static int gXeTile4WindowSwitches;
+ 
++struct NVXePlaneConfigReq {
++    unsigned int width;
++    unsigned int height;
++    unsigned int pitch;
++    int          layout;
++    unsigned int ccs_off;
++    unsigned int ccs_pitch;
++    unsigned int surf_ggtt;
++    int          cur_layout;
++    unsigned int cur_w;
++    unsigned int cur_h;
++    unsigned int cur_pitch;
++    unsigned int pend_w;
++    unsigned int pend_h;
++    unsigned int pend_pitch;
++    unsigned int flags;
++};
++
+ // --- §37.14 phase 2: compressed scanout (native-display docs/37-RENDER-COMPRESSION.md).  The plugin draws a scanout
+ // surface into a private MTL_RC_CCS image of its own (a GEM object in WindowServer's DRM file, pinned by the core's
+ // BO_SCANOUT ioctl, which gives it a token) and registers it here with selector 9: (surface ID, token, main pitch, CCS
+@@ -2204,6 +2227,86 @@
+         ALOG("iop: Tile4: plane now %s (%lld us, switch %lld)", cur == 2 ? "Tile4 + CCS" : cur ? "Tile4" : "linear", (long long)us, (long long)n + 1);
+     return gXePlaneTile4;
+ }
++static bool nvXePlaneConfigQuery(void)
++{
++    if (gXePlaneCfgSupported == 0) return false;
++    NVXePlaneConfigReq req = {};
++    req.layout = -1;
++    const IOReturn rc = nvAccelResidentCall("xgPlaneConfig", &req, nullptr, nullptr, nullptr);
++    if (rc == kIOReturnUnsupported) {
++        gXePlaneCfgSupported = 0;
++        return false;
++    }
++    if (rc != kIOReturnSuccess) return false;
++    gXePlaneCfgSupported = 1;
++    gXePlaneTile4 = req.cur_layout;
++    gXePlaneW = req.cur_w;
++    gXePlaneH = req.cur_h;
++    gXePlanePitch = req.cur_pitch;
++    gXePendingW = req.pend_w;
++    gXePendingH = req.pend_h;
++    gXePendingPitch = req.pend_pitch;
++    return true;
++}
++static IOReturn nvXePlaneConfigCommit(unsigned int w, unsigned int h, unsigned int pitch, int want,
++                                      unsigned int ccsOff, unsigned int ccsPitch, uint32_t surfGgtt,
++                                      bool *atomicLatchedOut)
++{
++    if (atomicLatchedOut) *atomicLatchedOut = false;
++    const bool geomChanged = (w != gXePlaneW || h != gXePlaneH || pitch != gXePlanePitch);
++    const bool layoutChanged = (want != gXePlaneTile4 || (want == 2 && (ccsOff != gXeCcsPlaneOff || ccsPitch != gXeCcsPlanePitch)));
++    NVXePlaneConfigReq req = {};
++    req.width = w;
++    req.height = h;
++    req.pitch = pitch;
++    req.layout = want;
++    req.ccs_off = ccsOff;
++    req.ccs_pitch = ccsPitch;
++    req.surf_ggtt = surfGgtt;
++    const uint64_t t0 = mach_absolute_time();
++    const IOReturn rc = nvAccelResidentCall("xgPlaneConfig", &req, nullptr, nullptr, nullptr);
++    const SInt64 us = nvIopUsBetween(t0, mach_absolute_time());
++    if (rc != kIOReturnSuccess) {
++        if (layoutChanged && !geomChanged) {
++            OSAddAtomic64(1, &gCntXeTile4Fail);
++            if (want == 2) { gIopXeCcs = 0; ALOG("iop: CCS: atomic plane layout 2 refused (0x%x) -- compressed scanout off", rc); }
++            else if (want == 1) { gIopXeTile4 = 0; ALOG("iop: Tile4: atomic plane layout 1 refused (0x%x) -- Tile4 scanout off", rc); }
++        }
++        return rc;
++    }
++    gXePlaneTile4 = req.cur_layout;
++    gXePlaneW = req.cur_w;
++    gXePlaneH = req.cur_h;
++    gXePlanePitch = req.cur_pitch;
++    gXePendingW = req.pend_w;
++    gXePendingH = req.pend_h;
++    gXePendingPitch = req.pend_pitch;
++    if (req.cur_layout == 2) { gXeCcsPlaneOff = ccsOff; gXeCcsPlanePitch = ccsPitch; }
++    if ((req.flags & 1u) != 0) {
++        nvXeJoinerRefresh("atomic plane config");
++        if (layoutChanged && !geomChanged) {
++            const SInt64 n = OSAddAtomic64(1, &gCntXeTile4Switches);
++            uint64_t winNs = 0; absolutetime_to_nanoseconds(t0 - gXeTile4WindowAbs, &winNs);
++            if (!gXeTile4WindowAbs || winNs > 10000000000ull) { gXeTile4WindowAbs = t0; gXeTile4WindowSwitches = 0; }
++            if (++gXeTile4WindowSwitches > 20 && (gIopXeTile4 || gIopXeCcs)) {
++                if (gIopXeCcs) { gIopXeCcs = 0; ALOG("iop: CCS: %d atomic layout switches in 10 s -- compressed scanout off", gXeTile4WindowSwitches); }
++                else { gIopXeTile4 = 0; ALOG("iop: Tile4: %d atomic layout switches in 10 s -- Tile4 scanout off", gXeTile4WindowSwitches); }
++                gXeTile4WindowSwitches = 0;
++            }
++            if (n < 16 || (n & 0xff) == 0)
++                ALOG("iop: atomic plane now %ux%u %s surf 0x%x (%lld us, switch %lld)", req.cur_w, req.cur_h,
++                     req.cur_layout == 2 ? "Tile4+CCS" : req.cur_layout ? "Tile4" : "linear", surfGgtt,
++                     (long long)us, (long long)n + 1);
++        } else {
++            ALOG("iop: atomic plane resize+layout -> %ux%u pitch %u %s surf 0x%x (%lld us)", req.cur_w, req.cur_h,
++                 req.cur_pitch, req.cur_layout == 2 ? "Tile4+CCS" : req.cur_layout ? "Tile4" : "linear",
++                 surfGgtt, (long long)us);
++        }
++        if (atomicLatchedOut && surfGgtt != 0 && nvXeRd(NV_PLANE_SURF_A) == surfGgtt)
++            *atomicLatchedOut = true;
++    }
++    return kIOReturnSuccess;
++}
+ // A registered compressed image of this surface, marked busy for the caller's arm: 0 none (or switched off)
+ static int nvXeCcsTake(unsigned int sid, NVXeCcsImg *out)
+ {
+@@ -2328,8 +2431,8 @@
+     return r;
+ }
+ static int nvSurfLayoutGet(unsigned int id);
+-// a mode change's setPlane put a linear placeholder on the plane: read the layout again before the next flip
+-static void nvXeTile4Reread(void) { gXePlaneTile4 = -1; }
++// a mode change's setPlane put a linear placeholder (or deferred target) on the plane: re-query before the next flip
++static void nvXeTile4Reread(void) { gXePlaneTile4 = -1; gXePlaneW = gXePlaneH = gXePlanePitch = 0; }
+ static void nvAccelXeFlipDrop(IOSurface **s)
+ {
+     /* getMemoryDescriptor() returns an unretained descriptor: never release it.
+@@ -2467,26 +2570,43 @@
+     if (useCcs && (ccs.mainPitch != pitch || (gXeFlipSlots && ccs.bytes > gXeFlipBytes) || ccs.bytes > NV_XE_FLIP_SLOT_BYTES)) {
+         nvXeCcsGive(ccs.token); useCcs = false; OSAddAtomic64(1, &gCntXeCcsFail);
+     }
+-    int tile4 = -1;
+-    if (useCcs) {
+-        tile4 = nvXePlaneLayoutEnsure(2, ccs.ccsOff, ccs.ccsPitch);
+-        if (tile4 != 2) { nvXeCcsGive(ccs.token); useCcs = false; OSAddAtomic64(1, &gCntXeCcsFail); }
+-    }
++    // from here every return releases the compressed image's busy mark (the scope guard below)
++    struct CcsGuard { unsigned int tok; ~CcsGuard() { if (tok) nvXeCcsGive(tok); } } ccsGuard = { useCcs ? ccs.token : 0u };
+ #ifdef NMX_XEGFX
+     if (!useCcs) nvXePoBeforeScan(s->getSurfaceID(), "flip");   // §36.12: the pages must hold the newest frame before they are scanned
+ #endif
+     const unsigned long long bytes = useCcs ? ccs.bytes : (unsigned long long)pitch * (unsigned long long)h;
+-    if (bytes == 0 || bytes > 64ull * 1024 * 1024) { if (useCcs) nvXeCcsGive(ccs.token); return (false); }
++    if (bytes == 0 || bytes > 64ull * 1024 * 1024) return (false);
+     // The reserved GGTT slots are a fixed window each (xg_flip_init sized them); mapping a larger surface into one
+     // would write the PTE range of the next slot.  The adapter can reserve them first with its own size, so check.
+-    if (gXeFlipSlots && bytes > gXeFlipBytes) { if (useCcs) nvXeCcsGive(ccs.token); OSAddAtomic64(1, &gCntXeFlipFail); return (false); }
+-    // §32.16: scan this frame with the layout its surface's newest content was drawn in
+-    if (!useCcs) tile4 = nvXePlaneLayoutEnsure(gIopXeTile4 && nvSurfLayoutGet(s->getSurfaceID()) ? 1 : 0);
+-    // from here every return releases the compressed image's busy mark (the scope guard below)
+-    struct CcsGuard { unsigned int tok; ~CcsGuard() { if (tok) nvXeCcsGive(tok); } } ccsGuard = { useCcs ? ccs.token : 0u };
+-    {
+-        // PLANE_STRIDE_1_A: 64-byte units when linear, 128-byte Tile4 rows when tiled.  The accel writes only PLANE_SURF;
+-        // the stride is whatever the plane's owner (the firmware, or i915 since K2) programmed for the desktop size.
++    if (gXeFlipSlots && bytes > gXeFlipBytes) { OSAddAtomic64(1, &gCntXeFlipFail); return (false); }
++
++    const bool useAtomic = (gXePlaneCfgSupported != 0) &&
++                           ((gXePlaneTile4 >= 0 && gXePlaneW != 0 && w == gXePlaneW && h == gXePlaneH && pitch == gXePlanePitch) ||
++                            nvXePlaneConfigQuery());
++    int tile4 = -1;
++    int wantLayout = useCcs ? 2 : (gIopXeTile4 && nvSurfLayoutGet(s->getSurfaceID()) ? 1 : 0);
++    bool geomMatchesPend = false;
++    if (useAtomic) {
++        const bool geomMatchesCur = (w == gXePlaneW && h == gXePlaneH && pitch == gXePlanePitch);
++        geomMatchesPend = (gXePendingW != 0 && w == gXePendingW && h == gXePendingH && pitch == gXePendingPitch);
++        if (!geomMatchesCur && !geomMatchesPend) {
++            const SInt64 n = OSAddAtomic64(1, &gCntXeFlipStride);
++            if (n < 8 || (n & 0xfff) == 0)
++                ALOG("iop: zero-copy flip refused: frame %ux%u pitch %u, plane %ux%u pitch %u (pend %ux%u) (%lld so far)",
++                     w, h, pitch, gXePlaneW, gXePlaneH, gXePlanePitch, gXePendingW, gXePendingH, (long long)n + 1);
++            return (false);
++        }
++        tile4 = wantLayout;
++    } else {
++        if (useCcs) {
++            tile4 = nvXePlaneLayoutEnsure(2, ccs.ccsOff, ccs.ccsPitch);
++            if (tile4 != 2) {
++                nvXeCcsGive(ccsGuard.tok); ccsGuard.tok = 0; useCcs = false; OSAddAtomic64(1, &gCntXeCcsFail);
++                nvXePoBeforeScan(s->getSurfaceID(), "flip");
++            }
++        }
++        if (!useCcs) tile4 = nvXePlaneLayoutEnsure(gIopXeTile4 && nvSurfLayoutGet(s->getSurfaceID()) ? 1 : 0);
+         const unsigned int strideBytes = (nvXeRd(NV_PLANE_STRIDE_A) & 0x3fffu) * (tile4 > 0 ? 128u : 64u);
+         if (strideBytes && strideBytes != pitch) {
+             const SInt64 n = OSAddAtomic64(1, &gCntXeFlipStride);
+@@ -2585,28 +2705,53 @@
+         }
+         gXeDeferIdleLastUs = idleUs; if (idleUs > gXeDeferIdleMaxUs) gXeDeferIdleMaxUs = idleUs;
+     }
+-    const uint32_t f0 = nvXeRd(NV_DISP_FRAME_COUNTER);
+-    const uint32_t previousSurf = nvXeRd(NV_PLANE_SURF_A);
+-    nvXeSurfWrite((uint32_t)gXeFlipGgtt[slot]);	/* the arming write (both halves when joined) */
+-    const uint64_t t0 = mach_absolute_time();
+-    nvXeTlNote(&NVXeTl::arm);	// §37.9
+-    if (armed) armed(armedArg);
++    bool atomicLatched = false;
++    if (useAtomic) {
++        const bool needCfg = geomMatchesPend ||
++                             (wantLayout != gXePlaneTile4) ||
++                             (wantLayout == 2 && (ccs.ccsOff != gXeCcsPlaneOff || ccs.ccsPitch != gXeCcsPlanePitch));
++        if (needCfg) {
++            const IOReturn cfgRc = nvXePlaneConfigCommit(w, h, pitch, wantLayout,
++                                                         useCcs ? ccs.ccsOff : 0u,
++                                                         useCcs ? ccs.ccsPitch : 0u,
++                                                         (uint32_t)gXeFlipGgtt[slot], &atomicLatched);
++            if (cfgRc != kIOReturnSuccess) {
++                OSAddAtomic64(1, &gCntXeFlipFail);
++                return false;
++            }
++            tile4 = gXePlaneTile4;
++        }
++    }
++    uint64_t t0 = mach_absolute_time();
+     bool latched = false;
+-    while (nvIopUsBetween(t0, mach_absolute_time()) < 25000) {
+-        if (nvXeRd(NV_DISP_FRAME_COUNTER) != f0) { latched = true; nvXeTlNote(&NVXeTl::latch); break; }
+-        IODelay(250);
++    if (atomicLatched) {
++        nvXeTlNote(&NVXeTl::arm);
++        if (armed) armed(armedArg);
++        nvXeTlNote(&NVXeTl::latch);
++        latched = true;
++    } else {
++        const uint32_t f0 = nvXeRd(NV_DISP_FRAME_COUNTER);
++        const uint32_t previousSurf = nvXeRd(NV_PLANE_SURF_A);
++        nvXeSurfWrite((uint32_t)gXeFlipGgtt[slot]);	/* the arming write (both halves when joined) */
++        t0 = mach_absolute_time();
++        nvXeTlNote(&NVXeTl::arm);	// §37.9
++        if (armed) armed(armedArg);
++        while (nvIopUsBetween(t0, mach_absolute_time()) < 25000) {
++            if (nvXeRd(NV_DISP_FRAME_COUNTER) != f0) { latched = true; nvXeTlNote(&NVXeTl::latch); break; }
++            IODelay(250);
++        }
++        if (!latched) {
++            // The display may still be scanning the previous front. Preserve its
++            // reference chain and restore the arming register before returning.
++            nvXeSurfWrite(previousSurf);
++            (void)nvXeRd(NV_PLANE_SURF_A);
++            gXeFlipUncertain = s; ((OSObject *)s)->retain();
++            gXeCcsUncertainTok = useCcs ? ccs.token : 0;	// §37.14: its object stays registered until home is confirmed
++            gIopXeFlip = 0; gIopXeDefer = 0;
++            OSAddAtomic64(1, &gCntXeFlipFail);
++            return false;
++        }
+     }
+-    if (!latched) {
+-        // The display may still be scanning the previous front. Preserve its
+-        // reference chain and restore the arming register before returning.
+-        nvXeSurfWrite(previousSurf);
+-        (void)nvXeRd(NV_PLANE_SURF_A);
+-        gXeFlipUncertain = s; ((OSObject *)s)->retain();
+-        gXeCcsUncertainTok = useCcs ? ccs.token : 0;	// §37.14: its object stays registered until home is confirmed
+-        gIopXeFlip = 0; gIopXeDefer = 0;
+-        OSAddAtomic64(1, &gCntXeFlipFail);
+-        return false;
+-    }
+     nvAccelXeFlipDrop(&gXeFlipPrev);
+     gXeFlipPrev = gXeFlipFront;
+     gXeFlipFront = s; ((OSObject *)s)->retain();
+@@ -2956,20 +3101,44 @@
+         return kIOReturnBusy;
+     }
+     IOReturn rc = kIOReturnSuccess;
+-    (void)nvXePlaneLayoutEnsure(0);	// §32.16: a copied frame and the boot scanout are linear
      const uint64_t tStart = mach_absolute_time();
      const uint32_t prevSurf = nvXeRd(NV_PLANE_SURF_A);
      const uint32_t f0 = nvXeRd(NV_DISP_FRAME_COUNTER);
@@ -620,6 +1210,7 @@ diff -ruN base/kexts/NVRM/accel/nvrm-accel.cpp new/kexts/NVRM/accel/nvrm-accel.c
      unsigned int wroteGgtt = 0;
      unsigned int presentSlot = ~0u;	/* the reserved slot this present mapped, if any */
      bool latched = false;
++    bool atomicPresentLatched = false;
      static unsigned long long pages[NV_XE_FLIP_MAX_PAGES];
      do {
 -        if (p->ggtt) {
@@ -630,8 +1221,41 @@ diff -ruN base/kexts/NVRM/accel/nvrm-accel.cpp new/kexts/NVRM/accel/nvrm-accel.c
 +        } else if (p->ggtt) {
              if (p->ggtt & 0xffu) { rc = kIOReturnBadArgument; break; }
              wroteGgtt = p->ggtt;
-             nvXeSurfWrite(wroteGgtt);
-@@ -3008,7 +3025,7 @@
+-            nvXeSurfWrite(wroteGgtt);
+-            OSAddAtomic64(1, &gCntPresentGgttWrites);
++            if (gXePlaneCfgSupported != 0 && (gXePlaneTile4 != 0 || p->width != gXePlaneW || p->height != gXePlaneH || p->pitch != gXePlanePitch) &&
++                nvXePlaneConfigQuery() &&
++                (gXePlaneTile4 != 0 || (gXePendingW != 0 && p->width == gXePendingW && p->height == gXePendingH && p->pitch == gXePendingPitch))) {
++                (void)nvXePlaneConfigCommit(p->width, p->height, p->pitch, 0, 0, 0, wroteGgtt, &atomicPresentLatched);
++            } else if (gXePlaneCfgSupported == 0) {
++                (void)nvXePlaneLayoutEnsure(0);
++            }
++            if (!atomicPresentLatched) {
++                nvXeSurfWrite(wroteGgtt);
++                OSAddAtomic64(1, &gCntPresentGgttWrites);
++            }
+         } else if (p->phys) {
+             if (p->phys >= 0x100000000ull || (p->phys & 0xfffull)) { rc = kIOReturnBadArgument; break; }
+             if (!gXeFlipSlots) {
+@@ -3001,21 +3170,32 @@
+                                                        (void *)(uintptr_t)npages, (void *)(uintptr_t)bytes);
+             if (mapRc != kIOReturnSuccess) { rc = mapRc; break; }
+             wroteGgtt = (unsigned int)gXeFlipGgtt[slot];
+-            nvXeSurfWrite(wroteGgtt);
++            if (gXePlaneCfgSupported != 0 && (gXePlaneTile4 != 0 || p->width != gXePlaneW || p->height != gXePlaneH || p->pitch != gXePlanePitch) &&
++                nvXePlaneConfigQuery() &&
++                (gXePlaneTile4 != 0 || (gXePendingW != 0 && p->width == gXePendingW && p->height == gXePendingH && p->pitch == gXePendingPitch))) {
++                (void)nvXePlaneConfigCommit(p->width, p->height, p->pitch, 0, 0, 0, wroteGgtt, &atomicPresentLatched);
++            } else if (gXePlaneCfgSupported == 0) {
++                (void)nvXePlaneLayoutEnsure(0);
++            }
++            if (!atomicPresentLatched) {
++                nvXeSurfWrite(wroteGgtt);
++                OSAddAtomic64(1, &gCntPresentPhysWrites);
++            }
+             presentSlot = slot;
+-            OSAddAtomic64(1, &gCntPresentPhysWrites);
+         } else {
              rc = kIOReturnBadArgument;
              break;
          }
@@ -640,7 +1264,17 @@ diff -ruN base/kexts/NVRM/accel/nvrm-accel.cpp new/kexts/NVRM/accel/nvrm-accel.c
              const uint32_t got = nvXeRd(NV_PLANE_SURF_A);
              if (prevSurf) nvXeSurfWrite(prevSurf);
              rc = kIOReturnNoDevice;
-@@ -3047,8 +3064,9 @@
+             ALOG("present: PLANE_SURF_1_A read back 0x%x, expected 0x%x -- previous frame put back", got, wroteGgtt);
+             break;
+         }
+-        if (!noWait) {
++        if (atomicPresentLatched) {
++            latched = true;
++        } else if (!noWait) {
+             while (nvIopUsBetween((uint64_t)tStart, mach_absolute_time()) < 25000) {
+                 if (nvXeRd(NV_DISP_FRAME_COUNTER) != f0) { latched = true; break; }
+                 IOSleep(1);
+@@ -3047,8 +3227,9 @@
          gXePresentLastUs = us;
          if (us > gXePresentMaxUs) gXePresentMaxUs = us;
          if (gCntPresentOk == 1)
@@ -652,7 +1286,7 @@ diff -ruN base/kexts/NVRM/accel/nvrm-accel.cpp new/kexts/NVRM/accel/nvrm-accel.c
      } while (0);
      if (gXeFlipLock) IOLockLock(gXeFlipLock);
      __atomic_store_n(&gXePresentActive, 0, __ATOMIC_RELEASE);
-@@ -4366,8 +4384,9 @@
+@@ -4366,8 +4547,9 @@
      sysctl_register_oid(&sysctl__debug_nvaccel_boot_delay_ms);    sysctl_register_oid(&sysctl__debug_nvaccel_boot_head_wait_ms);
      sysctl_register_oid(&sysctl__debug_nvaccel_boot_pipe_wait_ms); sysctl_register_oid(&sysctl__debug_nvaccel_boot_budget_ms);
      // M3d: the adapter present path (docs/20-M3D-ACCEL.md)
@@ -664,7 +1298,7 @@ diff -ruN base/kexts/NVRM/accel/nvrm-accel.cpp new/kexts/NVRM/accel/nvrm-accel.c
      { extern struct sysctl_oid sysctl__debug_nvaccel_present_ok, sysctl__debug_nvaccel_present_fail,
            sysctl__debug_nvaccel_present_busy, sysctl__debug_nvaccel_present_not_ready,
            sysctl__debug_nvaccel_present_badarg, sysctl__debug_nvaccel_present_latch_timeouts,
-@@ -5927,6 +5946,8 @@
+@@ -5927,6 +6109,8 @@
  // adapter's register writes off without touching anything else; the counters say what the adapter asked for.
  SYSCTL_INT(_debug, OID_AUTO, nvaccel_present, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXePresent, 0,
             "M3d: accept adapter xgFlipPresent calls (1) or leave the plane untouched (0)");
@@ -674,8 +1308,8 @@ diff -ruN base/kexts/NVRM/accel/nvrm-accel.cpp new/kexts/NVRM/accel/nvrm-accel.c
  SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_present_fail, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntPresentFail, "adapter presents that failed (previous frame kept)");
  SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_present_busy, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntPresentBusy, "adapter presents refused because the K9b flip worker owns the plane");
 diff -ruN base/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp new/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp
---- a/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp	2026-12-09 13:05:08
-+++ b/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp	2026-12-09 13:05:08
+--- a/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp	2026-12-09 13:45:30
++++ b/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp	2026-12-09 13:45:30
 @@ -2544,7 +2544,7 @@
      req.regionW   = fScanout[0].width;
      req.regionH   = fScanout[0].height;
@@ -686,8 +1320,8 @@ diff -ruN base/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp new/kexts/XeGfxDisplay/sr
      fLastPresentRc = m3dPresent(&req);
      if (fLastPresentRc == kIOReturnSuccess) {
 diff -ruN base/kexts/XeGfxDisplay/src/XeGfxDisplay.h new/kexts/XeGfxDisplay/src/XeGfxDisplay.h
---- a/kexts/XeGfxDisplay/src/XeGfxDisplay.h	2026-12-09 13:05:08
-+++ b/kexts/XeGfxDisplay/src/XeGfxDisplay.h	2026-12-09 13:05:08
+--- a/kexts/XeGfxDisplay/src/XeGfxDisplay.h	2026-12-09 13:45:30
++++ b/kexts/XeGfxDisplay/src/XeGfxDisplay.h	2026-12-09 13:45:30
 @@ -238,8 +238,9 @@
  #define XEGFX_M3D_PRESENT_VERSION        2u
  #define XEGFX_M3D_PRESENT_VERSION_LEGACY 1u  /* long-term accepted by accel */

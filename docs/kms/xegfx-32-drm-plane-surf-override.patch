@@ -1,0 +1,39 @@
+diff --git a/drivers/gpu/drm/i915/display/skl_universal_plane.c b/drivers/gpu/drm/i915/display/skl_universal_plane.c
+index 80e5580..90f4874 100644
+--- a/drivers/gpu/drm/i915/display/skl_universal_plane.c
++++ b/drivers/gpu/drm/i915/display/skl_universal_plane.c
+@@ -1403,8 +1403,14 @@ skl_plane_update_arm(struct intel_dsb *dsb,
+ 	 */
+ 	intel_de_write_dsb(display, dsb, PLANE_CTL(pipe, plane_id),
+ 			   plane_ctl);
+-	intel_de_write_dsb(display, dsb, PLANE_SURF(pipe, plane_id),
+-			   skl_plane_surf(plane_state, 0));
++	{
++		extern unsigned int xg_kms_plane_surf_override;
++		u32 surf = skl_plane_surf(plane_state, 0);
++
++		if (pipe == PIPE_A && plane_id == PLANE_1 && xg_kms_plane_surf_override != 0)
++			surf = xg_kms_plane_surf_override;
++		intel_de_write_dsb(display, dsb, PLANE_SURF(pipe, plane_id), surf);
++	}
+ }
+ 
+ static void icl_plane_update_sel_fetch_noarm(struct intel_dsb *dsb,
+@@ -1586,8 +1592,15 @@ icl_plane_update_arm(struct intel_dsb *dsb,
+ 	 */
+ 	intel_de_write_dsb(display, dsb, PLANE_CTL(pipe, plane_id),
+ 			   plane_ctl);
+-	intel_de_write_dsb(display, dsb, PLANE_SURF(pipe, plane_id),
+-			   skl_plane_surf(plane_state, color_plane));
++	{
++		extern unsigned int xg_kms_plane_surf_override;
++		u32 surf = skl_plane_surf(plane_state, color_plane);
++
++		if (pipe == PIPE_A && plane_id == PLANE_1 && color_plane == 0 &&
++		    xg_kms_plane_surf_override != 0)
++			surf = xg_kms_plane_surf_override;
++		intel_de_write_dsb(display, dsb, PLANE_SURF(pipe, plane_id), surf);
++	}
+ }
+ 
+ static void
