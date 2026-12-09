@@ -1,0 +1,354 @@
+diff --git a/gpu/xegfx/shim/src/xnu/xg_kext.cpp b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+@@ -72,6 +72,22 @@
+ 			en = 1;
+ 		cached = en;
+ 		IOLog("XeGfx: P1.1 MTL render-PG=%d (boot-arg xegfx_rpg)\n", en);
++	}
++	return cached;
++}
++
++extern "C" int
++xg_boot_fb_preserve_enabled(void)
++{
++	static int cached = -1;
++	if (cached < 0) {
++		int en = 1;
++		if (PE_parse_boot_argn("xegfx_bootfb_preserve", &en, sizeof(en)))
++			en = (en != 0);
++		else
++			en = 1;
++		cached = en;
++		IOLog("XeGfx: boot-fb preserve=%d (boot-arg xegfx_bootfb_preserve)\n", en);
+ 	}
+ 	return cached;
+ }
+@@ -185,6 +201,7 @@
+ extern unsigned int xg_spin_long;
+ /* the firmware's console image, when pipe A scans it out at probe; i915's stolen allocator starts after it */
+ unsigned long long xg_boot_fb_phys, xg_boot_fb_size;
++unsigned int xg_boot_fb_width, xg_boot_fb_height, xg_boot_fb_stride, xg_boot_fb_ctl;
+ }
+ 
+ class XeGfxResident : public IOService {
+@@ -1097,8 +1114,15 @@
+ 				xg_put(d, "ggtt-pte-surf", gSurfPte, 64);
+ 				if (gPipeLit && (gSurfPte & 1)) {
+ 					/* linear stride is in 64-byte units; PLANE_SIZE holds height - 1 in bits 31:16 */
++					uint32_t ctl = r[0x70180 / 4];
++					uint32_t stride = (r[0x70188 / 4] & 0x7ffu) * 64u;
++					uint32_t sz = r[0x70190 / 4];
+ 					xg_boot_fb_phys = gSurfPte & 0x3ffffffff000ull;	/* GEN12_GGTT_PTE_ADDR_MASK */
+-					xg_boot_fb_size = (uint64_t)(r[0x70188 / 4] & 0x7ff) * 64 * ((r[0x70190 / 4] >> 16) + 1);
++					xg_boot_fb_width = (sz & 0xffffu) + 1u;
++					xg_boot_fb_height = (sz >> 16) + 1u;
++					xg_boot_fb_stride = stride;
++					xg_boot_fb_ctl = ctl;
++					xg_boot_fb_size = (uint64_t)stride * xg_boot_fb_height;
+ 					xg_put(d, "boot-fb-size", xg_boot_fb_size, 64);
+ 				}
+ 			}
+diff --git a/gpu/xkpi/src/i915/i915_gem_stolen.c b/gpu/xkpi/src/i915/i915_gem_stolen.c
+--- a/gpu/xkpi/src/i915/i915_gem_stolen.c
++++ b/gpu/xkpi/src/i915/i915_gem_stolen.c
+@@ -196,11 +196,18 @@
+ 	return 0;
+ }
+ 
++static struct drm_mm_node gXgBootFbReserved;
++static int gXgBootFbReservedValid;
++
+ static void i915_gem_cleanup_stolen(struct drm_i915_private *i915)
+ {
+ 	if (!drm_mm_initialized(&i915->mm.stolen))
+ 		return;
+ 
++	if (gXgBootFbReservedValid) {
++		drm_mm_remove_node(&gXgBootFbReserved);
++		gXgBootFbReservedValid = 0;
++	}
+ 	drm_mm_takedown(&i915->mm.stolen);
+ }
+ 
+@@ -589,9 +596,23 @@
+ 	if (i915->dsm.usable_size == 0)
+ 		return -ENOSPC;
+ 
+-	/* Basic memrange allocator for stolen space. */
++	/* Basic memrange allocator for stolen space; reserve [0..start) so nothing overwrites the boot FB while
++	 * still allowing xg_i915_gem_object_create_bootfb() to hand that exact range to a preallocated stolen BO. */
+ 	start = xg_stolen_start(i915, mem);
+-	drm_mm_init(&i915->mm.stolen, start, i915->dsm.usable_size - start);
++	drm_mm_init(&i915->mm.stolen, 0, i915->dsm.usable_size);
++	if (start > 0) {
++		memset(&gXgBootFbReserved, 0, sizeof(gXgBootFbReserved));
++		gXgBootFbReserved.start = 0;
++		gXgBootFbReserved.size = start;
++		if (drm_mm_reserve_node(&i915->mm.stolen, &gXgBootFbReserved) == 0) {
++			gXgBootFbReservedValid = 1;
++		} else {
++			drm_notice(&i915->drm, "xegfx: boot-fb stolen reserve failed; falling back to start=0x%llx\n",
++				   (u64)start);
++			drm_mm_takedown(&i915->mm.stolen);
++			drm_mm_init(&i915->mm.stolen, start, i915->dsm.usable_size - start);
++		}
++	}
+ 
+ 	/*
+ 	 * Access to stolen lmem beyond certain size for MTL A0 stepping
+@@ -834,6 +855,62 @@
+ 	return i915_gem_object_create_region(i915->mm.stolen_region, size, 0, 0);
+ }
+ 
++/*
++ * Wrap the firmware's preallocated stolen boot framebuffer in a GPU-only GEM object (zero CPU reads of BAR2/stolen,
++ * honoring Wa_22018444074 on Meteor Lake).  Transfers the [0..start) reservation to the returned object's drm_mm_node.
++ */
++struct drm_i915_gem_object *
++xg_i915_gem_object_create_bootfb(struct drm_i915_private *i915)
++{
++	struct intel_memory_region *mem = i915->mm.stolen_region;
++	struct drm_i915_gem_object *obj;
++	resource_size_t base, phys, offset, size, min_pg;
++
++	if (!mem || !drm_mm_initialized(&i915->mm.stolen) || xg_boot_fb_size == 0)
++		return ERR_PTR(-ENOENT);
++
++	base = i915->dsm.stolen.start;
++	phys = intel_uncore_read64(&i915->uncore, GEN6_DSMBASE) & GEN11_BDSM_MASK;
++	if (HAS_LMEMBAR_SMEM_STOLEN(i915) && phys != 0 && xg_boot_fb_phys >= phys)
++		base = phys;
++	if (xg_boot_fb_phys < base)
++		return ERR_PTR(-ERANGE);
++
++	min_pg = mem->min_page_size ? mem->min_page_size : PAGE_SIZE;
++	offset = xg_boot_fb_phys - base;
++	if (!IS_ALIGNED(offset, min_pg))
++		return ERR_PTR(-EINVAL);
++	size = round_up(xg_boot_fb_size, min_pg);
++	if (size == 0 || offset + size > i915->dsm.usable_size)
++		return ERR_PTR(-ERANGE);
++
++	mutex_lock(&i915->mm.stolen_lock);
++	if (!gXgBootFbReservedValid || offset + size > gXgBootFbReserved.size) {
++		mutex_unlock(&i915->mm.stolen_lock);
++		return ERR_PTR(-EBUSY);
++	}
++	drm_mm_remove_node(&gXgBootFbReserved);
++	gXgBootFbReservedValid = 0;
++	mutex_unlock(&i915->mm.stolen_lock);
++
++	obj = i915_gem_object_create_region_at(mem, offset, size,
++					       I915_BO_ALLOC_USER |
++					       I915_BO_PREALLOC |
++					       I915_BO_ALLOC_GPU_ONLY);
++	if (IS_ERR(obj)) {
++		mutex_lock(&i915->mm.stolen_lock);
++		if (!gXgBootFbReservedValid &&
++		    drm_mm_reserve_node(&i915->mm.stolen, &gXgBootFbReserved) == 0)
++			gXgBootFbReservedValid = 1;
++		mutex_unlock(&i915->mm.stolen_lock);
++		return obj;
++	}
++
++	i915_gem_object_set_cache_coherency(obj, HAS_WT(i915) ?
++					    I915_CACHE_WT : I915_CACHE_NONE);
++	return obj;
++}
++
+ static int init_stolen_smem(struct intel_memory_region *mem)
+ {
+ 	int err;
+diff --git a/gpu/xkpi/src/i915/xg_display_hook.c b/gpu/xkpi/src/i915/xg_display_hook.c
+--- a/gpu/xkpi/src/i915/xg_display_hook.c
++++ b/gpu/xkpi/src/i915/xg_display_hook.c
+@@ -2574,6 +2574,11 @@
+ 	}
+ 	xg_disp_line(display, line);
+ }
++
++extern int xg_boot_fb_preserve_enabled(void);
++extern unsigned long long xg_boot_fb_size;
++extern unsigned int xg_boot_fb_width, xg_boot_fb_height, xg_boot_fb_stride, xg_boot_fb_ctl;
++extern struct drm_i915_gem_object *xg_i915_gem_object_create_bootfb(struct drm_i915_private *i915);
+ 
+ void
+ xg_display_kms_check(struct intel_display *display)
+@@ -2632,15 +2637,48 @@
+ 	if (IS_ERR(obj))
+ 		xg_disp_line(display, "kms: placeholder fb: shmem object failed; checking with the plane off");
+ 	else {
+-		fb = intel_framebuffer_create(intel_bo_to_drm_bo(obj), &cmd);
+-		if (xg_display_kms_level() >= 3 && !IS_ERR(fb))
+-			gXgKmsObj = obj;	/* keep our reference for setPlane */
+-		else
+-			i915_gem_object_put(obj);
+-		if (IS_ERR(fb)) {
+-			xg_disp_line(display, "kms: placeholder fb: framebuffer create failed; checking with the plane off");
+-			fb = NULL;
++		if (xg_display_kms_level() >= 3)
++			gXgKmsObj = obj;	/* keep our reference for setPlane / setLayout */
++		/*
++		 * #32: preserve the firmware's real EFI boot framebuffer across K4/K2 modeset by wrapping the
++		 * preallocated stolen memory zero-copy (no BAR2 CPU read) whenever geometry, stride, format
++		 * (XRGB8888) and linear tiling match 100%; fall back silently to the zeroed shmem placeholder
++		 * on any mismatch or error.
++		 */
++		if (xg_display_kms_level() >= 3 && xg_boot_fb_preserve_enabled() &&
++		    xg_boot_fb_size >= (u64)cmd.pitches[0] * cmd.height &&
++		    xg_boot_fb_width == cmd.width && xg_boot_fb_height == cmd.height &&
++		    xg_boot_fb_stride == cmd.pitches[0] &&
++		    (xg_boot_fb_ctl & 0x80000000u) != 0 &&
++		    (xg_boot_fb_ctl & 0x0f000000u) == 0x04000000u &&
++		    (xg_boot_fb_ctl & 0x00101c00u) == 0) {
++			struct drm_i915_gem_object *bobj = xg_i915_gem_object_create_bootfb(i915);
++			if (!IS_ERR(bobj)) {
++				struct drm_framebuffer *bfb = intel_framebuffer_create(intel_bo_to_drm_bo(bobj), &cmd);
++				i915_gem_object_put(bobj);
++				if (!IS_ERR(bfb)) {
++					fb = bfb;
++					snprintf(tag, sizeof(tag), "%ux%u pitch %u", cmd.width, cmd.height, cmd.pitches[0]);
++					xg_disp_line(display, "kms: boot fb preserved from stolen memory (zero-copy)");
++				} else {
++					xg_disp_line(display, "kms: boot fb wrap failed; falling back to zeroed placeholder");
++				}
++			} else {
++				xg_disp_line(display, "kms: boot fb stolen prealloc unavailable; falling back to zeroed placeholder");
++			}
+ 		}
++		if (fb == NULL) {
++			fb = intel_framebuffer_create(intel_bo_to_drm_bo(obj), &cmd);
++			if (IS_ERR(fb)) {
++				if (gXgKmsObj == obj)
++					gXgKmsObj = NULL;
++				i915_gem_object_put(obj);
++				xg_disp_line(display, "kms: placeholder fb: framebuffer create failed; checking with the plane off");
++				fb = NULL;
++			} else if (xg_display_kms_level() < 3) {
++				i915_gem_object_put(obj);
++			}
++		}
+ 	}
+ 
+ 	/* drm.debug only for the K2a checks: at kms=3 its output made the boot commit take 12.7 s instead of 1 s */
+diff --git a/kexts/XeGfxDisplay/src/XeGfxDisplay.h b/kexts/XeGfxDisplay/src/XeGfxDisplay.h
+--- a/kexts/XeGfxDisplay/src/XeGfxDisplay.h
++++ b/kexts/XeGfxDisplay/src/XeGfxDisplay.h
+@@ -238,8 +238,9 @@
+ #define XEGFX_M3D_PRESENT_VERSION        2u
+ #define XEGFX_M3D_PRESENT_VERSION_LEGACY 1u  /* long-term accepted by accel */
+ #define XEGFX_M3D_PRESENT_BYTES          80u
+-#define XEGFX_M3D_PRESENT_WAIT_LATCH 0u      /* flags bit1: 0 = wait for latch */
+-#define XEGFX_M3D_PRESENT_NO_WAIT    (1u << 1)
++#define XEGFX_M3D_PRESENT_WAIT_LATCH    0u       /* flags bit1: 0 = wait for latch */
++#define XEGFX_M3D_PRESENT_NO_WAIT       (1u << 1)
++#define XEGFX_M3D_PRESENT_PRESERVE_BOOT (1u << 5) /* #32: handshake without blanking live EFI boot FB */
+ 
+ struct XeGfxPresent {
+     uint32_t version;          /*  0 = 2 (1 = legacy, accepted)         */
+diff --git a/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp b/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp
+--- a/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp
++++ b/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp
+@@ -2544,7 +2544,7 @@
+     req.regionW   = fScanout[0].width;
+     req.regionH   = fScanout[0].height;
+     req.flipCount = ++fFlipCount;
+-    req.flags     = XEGFX_M3D_PRESENT_WAIT_LATCH;
++    req.flags     = XEGFX_M3D_PRESENT_WAIT_LATCH | XEGFX_M3D_PRESENT_PRESERVE_BOOT;
+ 
+     fLastPresentRc = m3dPresent(&req);
+     if (fLastPresentRc == kIOReturnSuccess) {
+diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
+--- a/kexts/NVRM/accel/nvrm-accel.cpp
++++ b/kexts/NVRM/accel/nvrm-accel.cpp
+@@ -183,8 +183,9 @@
+ #define NVXE_PRESENT_WAIT_LATCH   0x1u     // (in) wait for the panel to latch; flags==0 also waits (default)
+ #define NVXE_PRESENT_NO_WAIT      0x2u     // (in) write and return immediately (interrupt-safe, no IOSleep); for version-1 requests bit 0 also means no-wait (the adapter's spelling)
+ #define NVXE_PRESENT_DONE         0x4u     // (out) PLANE_SURF_1_A now points at this frame
+-#define NVXE_PRESENT_LATCHED      0x8u     // (out) the panel latched it at a vblank
++#define NVXE_PRESENT_LATCHED       0x8u    // (out) the panel latched it at a vblank
+ #define NVXE_PRESENT_LATCH_TIMEOUT 0x10u   // (out) written but no vblank was seen: the previous frame was put back
++#define NVXE_PRESENT_PRESERVE_BOOT 0x20u   // (in) #32: initial boot handshake -- keep live EFI boot PLANE_SURF until first real flip
+ struct XeGfxPresentInfo {                  // B: 72 bytes, version 2 (diagnostics only)
+     unsigned int version;
+     unsigned int size;
+@@ -210,6 +211,7 @@
+     unsigned int reserved;
+ };
+ static int gXePresent = 1;                 // debug.xegfxaccel_present: master switch for the B direction
++static int gXePresentKeepBoot = 1;         // debug.nvaccel_present_keep_boot: #32 preserve EFI boot FB across first handshake
+ static bool nvXePublishPresentAPI(IOService *fb, const char *why, IOService *accel);
+ static IOReturn nvXeKmsScanoutInfo(IOService *fb, struct NVRMVramRequest *r);
+ #endif
+@@ -2960,12 +2962,27 @@
+     const uint64_t tStart = mach_absolute_time();
+     const uint32_t prevSurf = nvXeRd(NV_PLANE_SURF_A);
+     const uint32_t f0 = nvXeRd(NV_DISP_FRAME_COUNTER);
++    static int keepBootInit = 0;
++    if (!keepBootInit) {
++        int en = 1;
++        if (PE_parse_boot_argn("xegfx_bootfb_preserve", &en, sizeof(en)))
++            gXePresentKeepBoot = (en != 0);
++        keepBootInit = 1;
++    }
++    const bool keepBoot = (gXePresentKeepBoot != 0) &&
++                          ((p->flags & NVXE_PRESENT_PRESERVE_BOOT) != 0) &&
++                          (prevSurf != 0) &&
++                          (gCntPresentOk == 0);
+     unsigned int wroteGgtt = 0;
+     unsigned int presentSlot = ~0u;	/* the reserved slot this present mapped, if any */
+     bool latched = false;
+     static unsigned long long pages[NV_XE_FLIP_MAX_PAGES];
+     do {
+-        if (p->ggtt) {
++        if (keepBoot) {
++            if (p->ggtt && (p->ggtt & 0xffu)) { rc = kIOReturnBadArgument; break; }
++            if (!p->ggtt && (p->phys >= 0x100000000ull || (p->phys & 0xfffull))) { rc = kIOReturnBadArgument; break; }
++            wroteGgtt = prevSurf;
++        } else if (p->ggtt) {
+             if (p->ggtt & 0xffu) { rc = kIOReturnBadArgument; break; }
+             wroteGgtt = p->ggtt;
+             nvXeSurfWrite(wroteGgtt);
+@@ -3008,7 +3025,7 @@
+             rc = kIOReturnBadArgument;
+             break;
+         }
+-        if (nvXeRd(NV_PLANE_SURF_A) != wroteGgtt) {
++        if (!keepBoot && nvXeRd(NV_PLANE_SURF_A) != wroteGgtt) {
+             const uint32_t got = nvXeRd(NV_PLANE_SURF_A);
+             if (prevSurf) nvXeSurfWrite(prevSurf);
+             rc = kIOReturnNoDevice;
+@@ -3047,8 +3064,9 @@
+         gXePresentLastUs = us;
+         if (us > gXePresentMaxUs) gXePresentMaxUs = us;
+         if (gCntPresentOk == 1)
+-            ALOG("present: first adapter frame on head 4: %ux%u pitch %u -> ggtt 0x%x (flip %llu, %lld us, latched %d)",
+-                 w, h, pitch, wroteGgtt, (unsigned long long)p->flipCount, (long long)us, latched ? 1 : 0);
++            ALOG("present: first adapter frame on head 4: %ux%u pitch %u -> ggtt 0x%x%s (flip %llu, %lld us, latched %d)",
++                 w, h, pitch, wroteGgtt, keepBoot ? " (boot-fb preserved)" : "",
++                 (unsigned long long)p->flipCount, (long long)us, latched ? 1 : 0);
+     } while (0);
+     if (gXeFlipLock) IOLockLock(gXeFlipLock);
+     __atomic_store_n(&gXePresentActive, 0, __ATOMIC_RELEASE);
+@@ -4366,8 +4384,9 @@
+     sysctl_register_oid(&sysctl__debug_nvaccel_boot_delay_ms);    sysctl_register_oid(&sysctl__debug_nvaccel_boot_head_wait_ms);
+     sysctl_register_oid(&sysctl__debug_nvaccel_boot_pipe_wait_ms); sysctl_register_oid(&sysctl__debug_nvaccel_boot_budget_ms);
+     // M3d: the adapter present path (docs/20-M3D-ACCEL.md)
+-    { extern struct sysctl_oid sysctl__debug_nvaccel_present;
+-      sysctl_register_oid(&sysctl__debug_nvaccel_present); }
++    { extern struct sysctl_oid sysctl__debug_nvaccel_present, sysctl__debug_nvaccel_present_keep_boot;
++      sysctl_register_oid(&sysctl__debug_nvaccel_present);
++      sysctl_register_oid(&sysctl__debug_nvaccel_present_keep_boot); }
+     { extern struct sysctl_oid sysctl__debug_nvaccel_present_ok, sysctl__debug_nvaccel_present_fail,
+           sysctl__debug_nvaccel_present_busy, sysctl__debug_nvaccel_present_not_ready,
+           sysctl__debug_nvaccel_present_badarg, sysctl__debug_nvaccel_present_latch_timeouts,
+@@ -5927,6 +5946,8 @@
+ // adapter's register writes off without touching anything else; the counters say what the adapter asked for.
+ SYSCTL_INT(_debug, OID_AUTO, nvaccel_present, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXePresent, 0,
+            "M3d: accept adapter xgFlipPresent calls (1) or leave the plane untouched (0)");
++SYSCTL_INT(_debug, OID_AUTO, nvaccel_present_keep_boot, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXePresentKeepBoot, 0,
++           "M3d #32: preserve live EFI boot PLANE_SURF across initial adapter handshake (1) or overwrite with scanout (0)");
+ SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_present_ok, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntPresentOk, "adapter frames programmed on head 4");
+ SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_present_fail, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntPresentFail, "adapter presents that failed (previous frame kept)");
+ SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_present_busy, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntPresentBusy, "adapter presents refused because the K9b flip worker owns the plane");
