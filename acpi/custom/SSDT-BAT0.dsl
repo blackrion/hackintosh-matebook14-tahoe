@@ -22,7 +22,7 @@
 // This SSDT runs ONLY under _OSI("Darwin") (Windows 11 transparently falls through to
 // XSTA/XBIX/XBST/XPSR/XLID renamed in DSDT-FLMH-SCOPE.aml via patch_dsdt_bat0.py).
 
-DefinitionBlock ("", "SSDT", 2, "FLMH", "BAT0FIX", 0x00002000)
+DefinitionBlock ("", "SSDT", 2, "FLMH", "BAT0FIX", 0x00002001)
 {
     External (_SB_.PC00.LPCB.HWEC, DeviceObj)
     External (_SB_.PC00.LPCB.HWEC.ECAV, IntObj)
@@ -278,6 +278,22 @@ DefinitionBlock ("", "SSDT", 2, "FLMH", "BAT0FIX", 0x00002000)
                 {
                     Local2 = (0xFFFF - Local2)
                     Local2 += One
+                }
+
+                // Avoid macOS AC DarkWake storm (S0ixStandby BATTERY-FULL): Huawei EC stops
+                // charging ~1-2% below B0FC (e.g. 4422/4490 mAh) leaving FullyCharged=No.
+                // When on AC and neither charging nor discharging within 3% of B0FC, clamp
+                // remaining capacity to B0FC so SMCBatteryManager reports FullyCharged=Yes.
+                If (((Local6 & One) && ((Local0 & 0x03) == Zero)))
+                {
+                    Local5 = B1B2 (\_SB.PC00.LPCB.HWEC.FC00, \_SB.PC00.LPCB.HWEC.FC01)
+                    If (((Local5 > Zero) && (Local3 < Local5)))
+                    {
+                        If (((Local3 * 0x64) >= (Local5 * 0x61)))
+                        {
+                            Local3 = Local5
+                        }
+                    }
                 }
 
                 PKG1 [Zero] = Local0

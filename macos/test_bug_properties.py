@@ -269,6 +269,8 @@ def prop_dsdt_patcher() -> None:
         assert off in bat_code, f"Missing verified FLMH ECW1 offset {off} in SSDT-BAT0.dsl"
     for legacy16 in ("B0VL", "B0RC", "B0FC", "B0ST", "B0CC", "B0DC", "B0DV", "B0CT"):
         assert legacy16 not in bat_code, f"16-bit EC field {legacy16} must not appear in 8-bit NoLock SSDT-BAT0.dsl"
+    # Verify AC full-charge 97% (0x61/0x64) DarkWake mitigation is present in _BST
+    assert "(Local3 * 0x64) >= (Local5 * 0x61)" in bat_code, "Missing AC 97% full-charge DarkWake clamp in SSDT-BAT0.dsl"
     bat_aml = (REPO / "efi_reference/OC/ACPI/SSDT-BAT0.aml").read_bytes()
     assert bat_aml[:4] == b"SSDT" and int.from_bytes(bat_aml[4:8], "little") == len(bat_aml) and (sum(bat_aml) & 0xFF) == 0
     lid_prw0 = (REPO / "acpi/custom/s0ix/SSDT-LID-PRW0.dsl").read_text(encoding="utf-8")

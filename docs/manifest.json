@@ -32,8 +32,8 @@
     "L3_protocol_alignment": {
       "display_kms": "active",
       "touchpad_gpio_irq": "active",
-      "wifi_continuity": "baseline-airportitlwm",
-      "s0ix_standby": "ec-nolock-ready-pending-usb-s0ix-test"
+      "wifi_continuity": "baseline-airportitlwm-cnvi-pm-verified",
+      "s0ix_standby": "usb-3stage-0.6.29-ready-pending-i915-pm-resume"
     },
     "L4_source_of_truth_gates": {
       "status": "active",
@@ -216,7 +216,8 @@
       "ci_wifi_repo/patches/xegfx-kms-shmem-multipage-and-lowmem.patch",
       "ci_wifi_repo/patches/xegfx-kms-mtl-pg-and-mediagt.patch",
       "docs/kms/xegfx-31-boot-handoff-event.patch",
-      "docs/kms/xegfx-32-boot-fb-preserve.patch"
+      "docs/kms/xegfx-32-boot-fb-preserve.patch",
+      "docs/kms/xegfx-s0ix-dup-willsleep-guard.patch"
     ],
     "kms_drm": [
       "ci_wifi_repo/patches/xegfx-drm-shmem-multipage.patch",
@@ -309,6 +310,7 @@
       "macos/nmtrust-sync.sh",
       "macos/nmtrust-ctl.sh",
       "macos/nmtrust-recover.sh",
+      "macos/stage-s0ix-usb.sh",
       "macos/perf-kpi.sh",
       "macos/desktop-ready-probe.sh"
     ],

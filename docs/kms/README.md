@@ -14,6 +14,7 @@
    4. `ci_wifi_repo/patches/xegfx-kms-mtl-pg-and-mediagt.patch` — MTL Render PG、SLPC Balancer/DCC 与 `xegfx-media-gt` 一次性 NVRAM 熔断控制的 Media GT1（VCS/VECS/GSC + HuC）
    5. `docs/kms/xegfx-31-boot-handoff-event.patch` — 事件驱动的 `XeGfxDisplay` L0Ready 发布与 `XeGfxAccel` boot-armed 早期依赖检查（`#31`）
    6. `docs/kms/xegfx-32-boot-fb-preserve.patch` — 零拷贝保留 EFI 开机帧缓冲（遵循 MTL `Wa_22018444074`）、无闪屏 `fastset` 接管与原子真实帧 `PLANE_SURF` 交接（`#32`，支持 `xegfx_bootfb_preserve=0` / `xegfx_fastset=0` / `xegfx_atomic_handoff=0` 一键回退）
+   7. `docs/kms/xegfx-s0ix-dup-willsleep-guard.patch` — 移植 `Fromnowon 0007`：`NVDisplayMachine::display_mode_will_change` 拦截 `DarkWake -> Maintenance Sleep` 重复 `WillSleep` 导致 `fModeChangeCount` 失配黑屏，并暴露只读 `debug.xegfxaccel_dm_dup_sleep_skip` / `debug.xegfxaccel_dm_state` 诊断 sysctl
 4. **配套 `drm-kmod` 补丁（`manifest.json` `patches.kms_drm`）**：
    1. `ci_wifi_repo/patches/xegfx-drm-shmem-multipage.patch` — `i915_gem_shmem` 批量连续页接入与 4K 计数
    2. `docs/kms/xegfx-32-drm-plane-surf-override.patch` — `PLANE_SURF` 原子交接 4 行覆写

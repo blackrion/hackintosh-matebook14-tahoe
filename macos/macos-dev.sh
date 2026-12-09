@@ -22,6 +22,7 @@ usage() {
 Usage:
   bash macos/macos-dev.sh status | doctor | manifest | logs [minutes] | stream | build-wifi
   bash macos/macos-dev.sh nmtrust <status|sync|arm-step1|on|off> [args...]
+  bash macos/macos-dev.sh stage-s0ix-usb --stage <1|2|3> --out <usb_or_dir> [options]
   bash macos/macos-dev.sh fetch-ci <run_id> [--commit <sha>] [--artifact <name>]
   sudo bash macos/macos-dev.sh mount-esp | verify-esp [--allow-dirty]
   sudo bash macos/macos-dev.sh deploy-wifi [options]
@@ -232,6 +233,10 @@ cmd_nmtrust() {
     -h|--help) echo "Usage: bash $0 nmtrust <status|sync|arm-step1|on|off> [args...]" >&2; return 0 ;;
     *) echo "ERROR: Unknown nmtrust subcommand: $sub" >&2; return 2 ;;
   esac
+}
+
+cmd_stage_s0ix_usb() {
+  exec bash "$SCRIPT_DIR/stage-s0ix-usb.sh" "$@"
 }
 
 cmd_doctor() {
@@ -710,6 +715,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     doctor)       cmd_doctor ;;
     manifest)     cmd_manifest ;;
     nmtrust)      shift; cmd_nmtrust "$@" ;;
+    stage-s0ix-usb) shift; cmd_stage_s0ix_usb "$@" ;;
     logs)         cmd_logs "${2:-3}" ;;
     stream)       cmd_stream ;;
     mount-esp)    cmd_mount_esp ;;

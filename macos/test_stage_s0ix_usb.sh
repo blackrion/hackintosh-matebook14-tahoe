@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Non-destructive unit tests for macos/stage-s0ix-usb.sh (safety guards + Stage 1/2/3 staging).
+set -euo pipefail
+export LC_ALL=C
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+WORKSPACE_ROOT="${HACKINTOSH_ROOT:-$(cd "$REPO_ROOT/.." && pwd)}"
+STAGE_SH="$SCRIPT_DIR/stage-s0ix-usb.sh"
+S0IX_SRC="$WORKSPACE_ROOT/firmware/staged-kexts/s0ix-experimental"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/flmh-stage-s0ix-test.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+reject() { if "$@" >/dev/null 2>&1; then fail "unexpectedly succeeded: $*"; fi; }
+
+# 1. Safety guards: must refuse OC_ESP, /System, /Library, and invalid stages
+reject bash "$STAGE_SH" --stage 2 --out /Volumes/OC_ESP
+reject bash "$STAGE_SH" --stage 2 --out /Volumes/OC_ESP/sub
+reject bash "$STAGE_SH" --stage 2 --out /System/Library
+reject bash "$STAGE_SH" --stage 2 --out /Library/Extensions
+reject bash "$STAGE_SH" --stage 9 --out "$TMP/bad"
+
+# Build a synthetic s0ix-experimental fixture if running in standalone CI without outer workspace
+if [ ! -d "$S0IX_SRC/unpacked-0.6.29/S0ixStandby.kext" ]; then
+  S0IX_SRC="$TMP/s0ix-fixture"
+  mkdir -p "$S0IX_SRC/flmh-exact" "$S0IX_SRC/unpacked-0.6.29/S0ixStandby.kext/Contents/MacOS" "$S0IX_SRC/tools"
+  # Copy valid ACPI AML header (checksum=0) from SSDT-BAT0.aml as fixture stand-ins
+  cp "$REPO_ROOT/efi_reference/OC/ACPI/SSDT-BAT0.aml" "$S0IX_SRC/flmh-exact/SSDT-DEEPIDLE.aml"
+  cp "$REPO_ROOT/efi_reference/OC/ACPI/SSDT-BAT0.aml" "$S0IX_SRC/flmh-exact/SSDT-LID-PRW0.aml"
+  cp "$REPO_ROOT/efi_reference/OC/ACPI/SSDT-BAT0.aml" "$S0IX_SRC/flmh-exact/SSDT-PWRB-PRW0.aml"
+  cat > "$S0IX_SRC/unpacked-0.6.29/S0ixStandby.kext/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.labrouss.S0ixStandby</string>
+  <key>CFBundleExecutable</key><string>S0ixStandby</string>
+  <key>CFBundleShortVersionString</key><string>0.6.29</string>
+</dict></plist>
+EOF
+  printf 'int s0ix_stub(void) { return 0; }\n' > "$TMP/stub.c"
+  xcrun clang -arch x86_64 -dynamiclib "$TMP/stub.c" -o "$S0IX_SRC/unpacked-0.6.29/S0ixStandby.kext/Contents/MacOS/S0ixStandby"
+  printf '#!/bin/bash\necho ok\n' > "$S0IX_SRC/tools/s0ix-status.sh"
+fi
+
+# 2. Stage 1: ec-nolock (no ECEnabler, Ice Lake CPUID, no S0ixStandby)
+bash "$STAGE_SH" --stage 1 --base-efi "$REPO_ROOT/efi_reference" --s0ix-src "$S0IX_SRC" --out "$TMP/stage1" >/dev/null
+# 3. Stage 2: deepidle (SSDT-DEEPIDLE + S0ixStandby after NMTrust/Lilu + -s0ixpwrbtnwake + S0ixTools)
+bash "$STAGE_SH" --stage 2 --base-efi "$REPO_ROOT/efi_reference" --s0ix-src "$S0IX_SRC" --out "$TMP/stage2" >/dev/null
+# 4. Stage 3: wake-prw0 (Stage 2 + SSDT-LID-PRW0 + SSDT-PWRB-PRW0)
+bash "$STAGE_SH" --stage 3 --base-efi "$REPO_ROOT/efi_reference" --s0ix-src "$S0IX_SRC" --out "$TMP/stage3" >/dev/null
+
+/usr/bin/python3 - "$TMP" <<'PYEOF'
+import base64, json, pathlib, plistlib, sys
+
+tmp = pathlib.Path(sys.argv[1])
+GUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
+
+def load_cfg(stage_dir: pathlib.Path):
+    return plistlib.loads((stage_dir / "EFI/OC/config.plist").read_bytes())
+
+# Stage 1 checks
+c1 = load_cfg(tmp / "stage1")
+assert base64.b64encode(c1["Kernel"]["Emulate"]["Cpuid1Data"]).decode() == "5QYHAAAAAAAAAAAAAAAAAA=="
+k1_on = [k["BundlePath"] for k in c1["Kernel"]["Add"] if k.get("Enabled")]
+assert "ECEnabler.kext" not in k1_on and "S0ixStandby.kext" not in k1_on
+a1_on = [a["Path"] for a in c1["ACPI"]["Add"] if a.get("Enabled")]
+assert "SSDT-BAT0.aml" in a1_on and "SSDT-DEEPIDLE.aml" not in a1_on
+
+# Stage 2 checks
+c2 = load_cfg(tmp / "stage2")
+k2_on = [k["BundlePath"] for k in c2["Kernel"]["Add"] if k.get("Enabled")]
+assert "S0ixStandby.kext" in k2_on
+assert k2_on.index("S0ixStandby.kext") > k2_on.index("Lilu.kext")
+assert k2_on.index("S0ixStandby.kext") > k2_on.index("NMTrust.kext")
+a2_on = [a["Path"] for a in c2["ACPI"]["Add"] if a.get("Enabled")]
+assert "SSDT-DEEPIDLE.aml" in a2_on and "SSDT-LID-PRW0.aml" not in a2_on
+ba2 = c2["NVRAM"]["Add"][GUID]["boot-args"].split()
+assert "-s0ixpwrbtnwake" in ba2
+assert (tmp / "stage2/S0ixTools/s0ix-status.sh").is_file()
+assert (tmp / "stage2/EFI/OC/Kexts/S0ixStandby.kext/Contents/MacOS/S0ixStandby").is_file()
+
+# Stage 3 checks
+c3 = load_cfg(tmp / "stage3")
+a3_on = [a["Path"] for a in c3["ACPI"]["Add"] if a.get("Enabled")]
+assert "SSDT-DEEPIDLE.aml" in a3_on and "SSDT-LID-PRW0.aml" in a3_on and "SSDT-PWRB-PRW0.aml" in a3_on
+m3 = json.loads((tmp / "stage3/S0IX-STAGE-MANIFEST.json").read_text(encoding="utf-8"))
+assert m3["stage"] == 3 and m3["stage_name"] == "wake-prw0"
+assert all(len(m3["sha256"][k]) == 64 for k in ("SSDT-BAT0.aml", "SSDT-DEEPIDLE.aml", "SSDT-LID-PRW0.aml", "SSDT-PWRB-PRW0.aml", "S0ixStandby"))
+PYEOF
+
+echo "PASS: stage-s0ix-usb.sh safety guards + Stage 1/2/3 EFI generation & validation (8 scenarios)"

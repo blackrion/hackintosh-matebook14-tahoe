@@ -1,0 +1,104 @@
+--- a/kexts/NVRM/accel/iofam/IOAccelDisplayMachine.h
++++ b/kexts/NVRM/accel/iofam/IOAccelDisplayMachine.h
+@@ -26,7 +26,7 @@
+     virtual void _RESERVEDIOAccelDisplayMachine5();
+     virtual void framebuffer_will_power_off(unsigned int);
+     virtual void framebuffer_did_power_on(unsigned int);
+-    virtual void display_mode_will_change(unsigned int);
++    virtual bool display_mode_will_change(unsigned int);
+     virtual void display_mode_did_change(unsigned int);
+     virtual void found_framebuffer(IOFramebuffer *);
+ 
+--- a/kexts/NVRM/accel/iofam/IOAccelLegacyDisplayMachine.h
++++ b/kexts/NVRM/accel/iofam/IOAccelLegacyDisplayMachine.h
+@@ -15,7 +15,7 @@
+     virtual void stop() APPLE_KEXT_OVERRIDE;
+     virtual void framebuffer_will_power_off(unsigned int) APPLE_KEXT_OVERRIDE;
+     virtual void framebuffer_did_power_on(unsigned int) APPLE_KEXT_OVERRIDE;
+-    virtual void display_mode_will_change(unsigned int) APPLE_KEXT_OVERRIDE;
++    virtual bool display_mode_will_change(unsigned int) APPLE_KEXT_OVERRIDE;
+     virtual void display_mode_did_change(unsigned int) APPLE_KEXT_OVERRIDE;
+     virtual void found_framebuffer(IOFramebuffer *) APPLE_KEXT_OVERRIDE;
+     virtual bool initScanoutResource(unsigned int, unsigned int, IOFramebuffer *, IOAccelResource2 *);
+--- a/kexts/NVRM/accel/nvrm-accel.cpp
++++ b/kexts/NVRM/accel/nvrm-accel.cpp
+@@ -250,12 +250,15 @@
+ static void nvXeJoinerRefresh(const char *why);   // J1, defined with the PLANE_SURF writers
+ static void nvXeTile4Reread(void);                 // §32.16, the same
+ static void nvXeE2Hold(unsigned ms, const char *why);   // §37.13, with the E2 state
++static SInt64 gCntDmWillChange = 0, gCntDmDidChange = 0, gCntDmDupSleepSkip = 0;
+ class NVDisplayMachine : public IOAccelLegacyDisplayMachine {
+     OSDeclareDefaultStructors(NVDisplayMachine)
+     NM_TAHOE_FWD(NVDisplayMachine)
+ public:
++    bool display_mode_will_change(unsigned int fbIndex) APPLE_KEXT_OVERRIDE;
+     bool displayModeWillChange() APPLE_KEXT_OVERRIDE { ALOG("DM displayModeWillChange"); nvXeE2Hold(10000, "mode change"); return true; }
+     bool displayModeDidChange() APPLE_KEXT_OVERRIDE {
++        OSAddAtomic64(1, &gCntDmDidChange);
+         ALOG("DM displayModeDidChange -> true");
+         nvXeE2Hold(10000, "mode changed");
+ #ifdef NMX_XEGFX
+@@ -1529,7 +1532,28 @@
+ OSDefineMetaClassAndStructors(NVAccel, IOGraphicsAccelerator2)
+ NVAccel *NVAccel::gAccel = nullptr;
+ 
++bool NVDisplayMachine::display_mode_will_change(unsigned int fbIndex)
++{
++    OSAddAtomic64(1, &gCntDmWillChange);
+ #ifdef NMX_XEGFX
++    const uint8_t *self = reinterpret_cast<const uint8_t *>(this);
++    void *const dmAccel = *reinterpret_cast<void *const volatile *>(self + 0x128);
++    const uint32_t mc = *reinterpret_cast<const volatile uint32_t *>(self + 0x10c);
++    if (dmAccel && dmAccel == static_cast<void *>(NVAccel::gAccel)) {
++        const uint32_t aflags = *reinterpret_cast<const volatile uint32_t *>(
++            reinterpret_cast<const uint8_t *>(dmAccel) + 0xc78);
++        if ((aflags & 0x1u) != 0u && mc > 0u) {
++            const SInt64 n = OSAddAtomic64(1, &gCntDmDupSleepSkip);
++            ALOG("DM display_mode_will_change(%u): already asleep (flags=0x%x, mc=%u) -- skipping duplicate WillSleep (#%lld)",
++                 fbIndex, aflags, mc, (long long)n);
++            return true;
++        }
++    }
++#endif
++    return IOAccelLegacyDisplayMachine::display_mode_will_change(fbIndex);
++}
++
++#ifdef NMX_XEGFX
+ bool NVResource::init(IOGraphicsAccelerator2 *accel, IOAccelShared2 *shared, unsigned int flags)
+ {
+     const bool trace = !shared && (flags & 0x40u);
+@@ -4429,6 +4453,9 @@
+           sysctl__debug_nvaccel_pipe_complete, sysctl__debug_nvaccel_pipe_perform;
+       sysctl_register_oid(&sysctl__debug_nvaccel_pipe_init);     sysctl_register_oid(&sysctl__debug_nvaccel_pipe_validate);
+       sysctl_register_oid(&sysctl__debug_nvaccel_pipe_complete); sysctl_register_oid(&sysctl__debug_nvaccel_pipe_perform); }
++    { extern struct sysctl_oid sysctl__debug_xegfxaccel_dm_dup_sleep_skip, sysctl__debug_xegfxaccel_dm_state;
++      sysctl_register_oid(&sysctl__debug_xegfxaccel_dm_dup_sleep_skip);
++      sysctl_register_oid(&sysctl__debug_xegfxaccel_dm_state); }
+     { extern struct sysctl_oid sysctl__debug_nvaccel_iop_copy_last_us, sysctl__debug_nvaccel_iop_copy_max_us,
+           sysctl__debug_nvaccel_iop_copy_sum_us, sysctl__debug_nvaccel_iop_txn_last_us, sysctl__debug_nvaccel_iop_txn_max_us,
+           sysctl__debug_nvaccel_iop_txn_sum_us, sysctl__debug_nvaccel_iop_gap_last_us, sysctl__debug_nvaccel_iop_gap_max_us,
+@@ -6131,6 +6158,24 @@
+ SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_pipe_validate, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntPipeValidate, "validateTransaction calls");
+ SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_pipe_complete, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntPipeComplete, "isTransactionComplete calls");
+ SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_pipe_perform, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntPipePerform, "performTransaction calls");
++SYSCTL_QUAD(_debug, OID_AUTO, xegfxaccel_dm_dup_sleep_skip, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntDmDupSleepSkip, "duplicate display_mode_will_change skipped while asleep");
++static int xegfxaccel_dm_state_sysctl SYSCTL_HANDLER_ARGS
++{
++    char buf[128];
++    uint32_t mc = 0xffffffffu, aflags = 0u, fbc = 0xffffffffu;
++    if (NVAccel *a = NVAccel::gAccel) {
++        aflags = *reinterpret_cast<const volatile uint32_t *>(reinterpret_cast<const uint8_t *>(a) + 0xc78);
++        if (NVDisplayMachine *dm = a->fDM) {
++            fbc = *reinterpret_cast<const volatile uint32_t *>(reinterpret_cast<const uint8_t *>(dm) + 0x108);
++            mc  = *reinterpret_cast<const volatile uint32_t *>(reinterpret_cast<const uint8_t *>(dm) + 0x10c);
++        }
++    }
++    snprintf(buf, sizeof(buf), "fbc=%u mc=%u flags=0x%x will=%lld did=%lld dup_skip=%lld",
++             fbc, mc, aflags, (long long)gCntDmWillChange, (long long)gCntDmDidChange, (long long)gCntDmDupSleepSkip);
++    return sysctl_handle_string(oidp, buf, sizeof(buf), req);
++}
++SYSCTL_PROC(_debug, OID_AUTO, xegfxaccel_dm_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++            NULL, 0, xegfxaccel_dm_state_sysctl, "A", "DisplayMachine mode-change counter & accel flags");
+ #endif
+ #ifdef NMX_XEGFX
+ // Every 5 s the counters go to XeGfx's NVRAM trace (xegfx-accel) when they changed: N-258 and N-260 froze with the

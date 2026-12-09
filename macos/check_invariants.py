@@ -1187,6 +1187,7 @@ def main(argv: list[str] | None = None) -> int:
     p_plist.add_argument("--kext-dir", type=pathlib.Path, default=None)
     p_plist.add_argument("--max-kexts", type=int, default=int(os.environ.get("MAX_ENABLED_KEXTS", "27")))
     p_plist.add_argument("--allow-quarantined", action="store_true", default=os.environ.get("ALLOW_QUARANTINED_KEXT", "0") == "1")
+    p_plist.add_argument("--allow-missing-kext-dir", action="store_true", default=False)
 
     p_allow = sub.add_parser("nvmtl-allow")
     p_allow.add_argument("allow_path", type=pathlib.Path)
@@ -1213,7 +1214,17 @@ def main(argv: list[str] | None = None) -> int:
 
     args = ap.parse_args(argv)
     if args.cmd == "plist":
-        return _emit(*check_plist(args.config_plist, args.acpi_dir, args.kext_dir, args.max_kexts, args.allow_quarantined), "plist")
+        return _emit(
+            *check_plist(
+                args.config_plist,
+                args.acpi_dir,
+                args.kext_dir,
+                args.max_kexts,
+                args.allow_quarantined,
+                allow_missing_kext_dir=args.allow_missing_kext_dir,
+            ),
+            "plist",
+        )
     if args.cmd == "nvmtl-allow":
         return _emit(*check_nvmtl_allow(args.allow_path, args.live), "nvmtl-allow")
     if args.cmd == "auxkc":

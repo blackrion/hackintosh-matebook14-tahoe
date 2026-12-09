@@ -49,11 +49,13 @@
 
 ### L3：原生协议对齐层（🔄 分阶段单变量演进）
 - **显示与输入（✅ 稳定）**：`EDO142` OLED 原生 DPCD 背光、3:2 HiDPI、`INTC1083` 原生 GPIO 触控板（`VoodooI2C 2.9.2` + `VoodooI2CHID`）。
-- **无线与生态接力（受上游固件边界约束）**：现网基线为自研 `AirportItlwm-Tahoe.kext`（AX201 `8086:7E40` MA-B0 API83，`160 MHz`）+ `IntelBTPatcher 2.5.4` + `BlueToolFixup 2.7.2`。上游 `ForbiddenItlwm 0.7.0-beta.3` 已将 `8086:7E40 / iwlwifi-ma-*` 标为 `unsupported`；后续若攻 AirDrop，需将 `tahoe-ax201.patch` 的 MA-B0 API83/MLD 链路适配移植至 AWDL 分支。
-- **S0ix 深度待机（EC 与 FLMH 精确唤醒表已就位）**：
-  1. ✅ `SSDT-BAT0` 已重构为原生 8-bit `NoLock` 拆字节读写（原厂 `DSDT.aml` 偏移 `0x80..0xAB`），`efi_reference` 禁用 `ECEnabler.kext`（保留回滚位）；
-  2. ✅ `acpi/custom/s0ix/` 已按 FLMH 真实路径（`\_SB.PC00.LPCB.HWEC.{LID,PWRB}`、`GPE 0x6E`）生成独立 U 盘实验表；
-  3. 🔄 待单变量 U 盘验证：合入 KMS DarkWake 门禁（防重复 `WillSleep` 与 PCI D3 态 MMIO/ioctl 误触）并配合 Ice Lake CPUID + `S0ixStandby >= 0.6.29` 做纯电池短睡/过夜实测。
+- **无线与生态接力（CNVi S0ix 电源路径已源码确认 / AWDL 受上游固件边界约束）**：现网基线为自研 `AirportItlwm-Tahoe.kext`（AX201 `8086:7E40` MA-B0 API83，`160 MHz`）+ `IntelBTPatcher 2.5.4` + `BlueToolFixup 2.7.2`。已审计上游锁定源码（`VedCloud @ 62de794b` `AirportItlwm::setPowerStateOff() -> disableAdapter() -> iwx_stop`），确认睡前完整停止 CNVi 固件、不阻塞 `SLP_S0`；上游 `ForbiddenItlwm 0.7.0-beta.3` 已将 `8086:7E40 / iwlwifi-ma-*` 标为 `unsupported`，后续若攻 AirDrop 需将 `tahoe-ax201.patch` 的 MA-B0 API83/MLD 链路适配移植至 AWDL 分支。
+- **S0ix 深度待机（U 盘三阶段工具链与前置条件已齐备，待上游 i915 display suspend/resume）**：现网基线维持 `pmset sleep 0 disablesleep 1`。已核实与落地项：
+  1. ✅ 实机与 `efi_reference` 已启用 Ice Lake CPUID `0x000706E5`（`model=126 stepping=5`），`AirportItlwm-Tahoe` 睡前正常停网卡，本机无独显 / 无 I219-V / 无物理 SD 读卡器，`I2C0` 已合入 LPSS D3 PM 补丁；
+  2. ✅ `SSDT-BAT0` 已重构为原生 8-bit `NoLock` 拆字节读写（原厂 `DSDT.aml` 偏移 `0x80..0xAB`），`efi_reference` 禁用 `ECEnabler.kext`（保留回滚位）；
+  3. ✅ 已按 FLMH 真实路径（`\_SB.PC00.LPCB.HWEC.{LID,PWRB}`、`GPE 0x6E`）生成 `acpi/custom/s0ix/` 实验表，升级 `S0ixStandby v0.6.29`（含 `wake-ssdt-gen.sh`），并提供防误写三阶段 U 盘生成工具 `macos/stage-s0ix-usb.sh`（自动 `ocvalidate` + `check_invariants` 校验）；
+  4. ✅ 已移植 `XeGfxAccel` 重复 `WillSleep` 防黑屏门禁补丁（[docs/kms/xegfx-s0ix-dup-willsleep-guard.patch](./kms/xegfx-s0ix-dup-willsleep-guard.patch)）；
+  5. 🔄 剩余阻塞项：公开 `WTLNvidiaGfx @ 5a19a73f` + `ArrowWhatever @ 555fbb2f` 尚未合入 `XeGfx` 内核态 i915 display/GT suspend-resume（`xg_i915_pm.c` / `gSleepGateClosed` 仍在未公开分支）；待上游发布或补齐 i915 PM suspend/resume 后即可用 `stage-s0ix-usb.sh` 完成纯电池过夜闭环。
 
 ### L4：清单驱动真源、公共运行时与活跃/历史隔离（✅ 强制执行）
 1. **可执行清单驱动构建**：
