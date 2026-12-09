@@ -87,7 +87,7 @@
  bool
  XeGfxFramebuffer::m3dGateEnabled() const
  {
-@@ -4110,6 +4188,8 @@
+@@ -4069,6 +4147,8 @@
      if (fS0ixPm)
          setProperty("XeGfxDisplayS0ixPM", kOSBooleanTrue);
      publishBacklight();
