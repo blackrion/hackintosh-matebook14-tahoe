@@ -25,8 +25,9 @@ need_root() { [ "${XEMTL_GPUBUNDLES:-}" ] || [ "$(id -u)" -eq 0 ] || die "needs 
 check_binary() {
   local f="$1"
   [ -f "$f" ] || die "not a file: $f"
-  file -b "$f" | grep -q 'Mach-O 64-bit bundle x86_64' || die "not an x86_64 Mach-O bundle: $f"
-  strings -a "$f" | grep -q 'XeMTLDevice' || die "no XeMTLDevice class in $f (wrong plugin?)"
+  # no 'grep -q' on a pipe: under pipefail its early exit SIGPIPEs the producer and the check fails on a large binary
+  case "$(file -b "$f")" in *'Mach-O 64-bit bundle x86_64'*) ;; *) die "not an x86_64 Mach-O bundle: $f" ;; esac
+  [ "$(strings -a "$f" | grep -c 'XeMTLDevice')" -gt 0 ] || die "no XeMTLDevice class in $f (wrong plugin?)"
 }
 
 sync_trust() {

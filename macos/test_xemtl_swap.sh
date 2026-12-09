@@ -23,4 +23,12 @@ strings -a "$live" | grep -q marker_1 || fail "a refused install changed the liv
 # keeps at most 3 backups
 for i in 1 2 3 4; do bash ./xemtl-swap.sh install "$s/p2" >/dev/null; sleep 1; done
 [ "$(ls "$XEMTL_GPUBUNDLES/.xemtl-backup" | wc -l | tr -d ' ')" -le 3 ] || fail "backup rotation"
+# a large real-size binary must pass the class check too (pipefail + early-exit grep regression)
+# the class name early in the string table, then ~1.5 MB of printable strings after it, as in the real plugin
+{ printf '#import <Foundation/Foundation.h>\n@interface XeMTLDevice : NSObject @end\n@implementation XeMTLDevice @end\n'
+  printf 'const char *const early = "XeMTLDevice early marker";\nconst char *const pad[] = {\n'
+  awk 'BEGIN { for (i = 0; i < 60000; i++) printf "\"padding string number %08d\",\n", i }'
+  printf '};\n'; } > "$s/big.m"
+xcrun clang -arch x86_64 -bundle -fobjc-arc -framework Foundation "$s/big.m" -o "$s/big" || fail "fixture build (big)"
+bash ./xemtl-swap.sh install "$s/big" >/dev/null || fail "large plugin binary refused"
 echo "PASS: xemtl-swap.sh install / rollback / refusal / rotation"
