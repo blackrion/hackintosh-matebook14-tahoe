@@ -1,0 +1,37 @@
+--- a/gpu/xegfx/shim/src/fbsd/xg_mem.c
++++ b/gpu/xegfx/shim/src/fbsd/xg_mem.c
+@@ -7,6 +7,7 @@
+ #include <sys/systm.h>
+ #include <sys/kernel.h>
+ #include <sys/malloc.h>
++#include <sys/proc.h>
+ #include <vm/vm.h>
+ #include <vm/uma.h>
+ #include <machine/atomic.h>
+@@ -179,16 +180,24 @@
+ (malloc)(size_t size, struct malloc_type *type, int flags)
+ {
+ 	struct xg_hdr *h;
++	bool use_nw = (flags & M_NOWAIT) != 0;
+ 
+ 	if (size > SIZE_MAX - XG_HDR)
+ 		return (NULL);
+-	if ((flags & M_NOWAIT) && atomic_load_acq_int(&xg_nw_state) == 2 &&
++	/*
++	 * FreeBSD sched_pin() (used by linux_idr.c idr_preload(GFP_KERNEL)) is implemented via critical_enter(),
++	 * which holds a per-thread XNU lck_spin (preemption_level >= 1). Blocking in IOMalloc/IOMallocZero while
++	 * td_critnest > 0 panics XNU ("thread_invoke: preemption_level 1"), so route these through xg_nw too.
++	 */
++	if (!use_nw && curthread->td_critnest != 0)
++		use_nw = true;
++	if (use_nw && atomic_load_acq_int(&xg_nw_state) == 2 &&
+ 	    (h = xg_nw_take(size + XG_HDR)) != NULL) {
+ 		if (flags & M_ZERO)
+ 			memset(h, 0, size + XG_HDR);
+ 		h->pool = (uint32_t)xg_nw_class_of(size + XG_HDR) + 1;
+ 	} else {
+-		if ((flags & M_NOWAIT) == 0 && xg_nw_state == 0)
++		if (!use_nw && xg_nw_state == 0)
+ 			xg_nw_start();
+ 		/* still IOMalloc for M_NOWAIT before the reserve exists and above 4 KiB */
+ 		h = (flags & M_ZERO) ? IOMallocZero(size + XG_HDR) : IOMalloc(size + XG_HDR);

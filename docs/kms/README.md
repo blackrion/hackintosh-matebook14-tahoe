@@ -16,6 +16,7 @@
    6. `docs/kms/xegfx-32-boot-fb-preserve.patch` — 零拷贝保留 EFI 开机帧缓冲（遵循 MTL `Wa_22018444074`）、无闪屏 `fastset` 接管与原子真实帧 `PLANE_SURF` 交接（`#32`，支持 `xegfx_bootfb_preserve=0` / `xegfx_fastset=0` / `xegfx_atomic_handoff=0` 一键回退）
    7. `docs/kms/xegfx-s0ix-dup-willsleep-guard.patch` — 移植 `Fromnowon 0007`：`NVDisplayMachine::display_mode_will_change` 拦截 `DarkWake -> Maintenance Sleep` 重复 `WillSleep` 导致 `fModeChangeCount` 失配黑屏，并暴露只读 `debug.xegfxaccel_dm_dup_sleep_skip` / `debug.xegfxaccel_dm_state` 诊断 sysctl
    8. `docs/kms/xegfx-s0ix-pm-suspend-resume.patch` — 默认关闭、由 `xegfx.s0ix_pm=1` boot-arg 门控的 `XeGfx` L3 S0ix 电源桥接：`XeGfxResident` 挂入 `GFX0@2` PM 树并驱动 Linux `i915_pm_ops`（display DC9 + GT/GuC 停泊 + PCI D3hot / 唤醒 D0 + 持久化 scanout/cursor GGTT PTE 重绑 + `Fromnowon 0005` 硬件光标重放），同时内置 `Fromnowon 0008` D3 ioctl/sysctl 闸门与只读 `debug.xegfx_pm_state` 诊断 sysctl
+   9. `docs/kms/xegfx-malloc-critnest-nowait.patch` — 修复 `XeGfx` FreeBSD shim 临界区阻塞分配内核崩溃：`sched_pin()`（如 `linux_idr.c::idr_preload(GFP_KERNEL)`）通过 `critical_enter()` 持有每线程 XNU `lck_spin`（`td_critnest > 0` / `preemption_level >= 1`），`xg_mem.c::malloc()` 原仅对 `M_NOWAIT` 走无锁预留池 `xg_nw`；补充 `td_critnest != 0` 判定，避免 `IOMallocZero` 触发 `thread_invoke: preemption_level 1` panic
 4. **配套 `drm-kmod` 补丁（`manifest.json` `patches.kms_drm`）**：
    1. `ci_wifi_repo/patches/xegfx-drm-shmem-multipage.patch` — `i915_gem_shmem` 批量连续页接入与 4K 计数
    2. `docs/kms/xegfx-32-drm-plane-surf-override.patch` — `PLANE_SURF` 原子交接 4 行覆写
