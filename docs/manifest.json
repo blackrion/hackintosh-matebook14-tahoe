@@ -220,7 +220,8 @@
       "docs/kms/xegfx-s0ix-dup-willsleep-guard.patch",
       "docs/kms/xegfx-s0ix-pm-suspend-resume.patch",
       "docs/kms/xegfx-malloc-critnest-nowait.patch",
-      "docs/kms/xegfxdisplay-s0ix-pm-and-oled-blank.patch"
+      "docs/kms/xegfxdisplay-s0ix-pm-and-oled-blank.patch",
+      "docs/kms/xegfxdisplay-wait-accel-before-fb-start.patch"
     ],
     "kms_drm": [
       "ci_wifi_repo/patches/xegfx-drm-shmem-multipage.patch",
