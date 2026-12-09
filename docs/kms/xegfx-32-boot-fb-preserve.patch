@@ -1,15 +1,10 @@
-diff --git a/gpu/xegfx/shim/src/xnu/xg_kext.cpp b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
---- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
-+++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
-@@ -72,6 +72,22 @@
- 			en = 1;
- 		cached = en;
- 		IOLog("XeGfx: P1.1 MTL render-PG=%d (boot-arg xegfx_rpg)\n", en);
-+	}
-+	return cached;
-+}
-+
-+extern "C" int
+diff -ruN base/gpu/xegfx/shim/src/xnu/xg_kext.cpp new/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp	2026-12-09 13:05:08
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp	2026-12-09 13:05:08
+@@ -77,6 +77,40 @@
+ }
+ 
+ extern "C" int
 +xg_boot_fb_preserve_enabled(void)
 +{
 +	static int cached = -1;
@@ -21,10 +16,33 @@ diff --git a/gpu/xegfx/shim/src/xnu/xg_kext.cpp b/gpu/xegfx/shim/src/xnu/xg_kext
 +			en = 1;
 +		cached = en;
 +		IOLog("XeGfx: boot-fb preserve=%d (boot-arg xegfx_bootfb_preserve)\n", en);
- 	}
- 	return cached;
- }
-@@ -185,6 +201,7 @@
++	}
++	return cached;
++}
++
++extern "C" int
++xg_boot_fastset_enabled(void)
++{
++	static int cached = -1;
++	if (cached < 0) {
++		int en = 1;
++		if (!xg_boot_fb_preserve_enabled())
++			en = 0;
++		else if (PE_parse_boot_argn("xegfx_fastset", &en, sizeof(en)))
++			en = (en != 0);
++		else
++			en = 1;
++		cached = en;
++		IOLog("XeGfx: boot fastset=%d (boot-arg xegfx_fastset)\n", en);
++	}
++	return cached;
++}
++
++extern "C" int
+ xg_p11_slpc_mtl_enabled(void)
+ {
+ 	static int cached = -1;
+@@ -185,6 +219,7 @@
  extern unsigned int xg_spin_long;
  /* the firmware's console image, when pipe A scans it out at probe; i915's stolen allocator starts after it */
  unsigned long long xg_boot_fb_phys, xg_boot_fb_size;
@@ -32,7 +50,7 @@ diff --git a/gpu/xegfx/shim/src/xnu/xg_kext.cpp b/gpu/xegfx/shim/src/xnu/xg_kext
  }
  
  class XeGfxResident : public IOService {
-@@ -1097,8 +1114,15 @@
+@@ -1097,8 +1132,15 @@
  				xg_put(d, "ggtt-pte-surf", gSurfPte, 64);
  				if (gPipeLit && (gSurfPte & 1)) {
  					/* linear stride is in 64-byte units; PLANE_SIZE holds height - 1 in bits 31:16 */
@@ -49,9 +67,9 @@ diff --git a/gpu/xegfx/shim/src/xnu/xg_kext.cpp b/gpu/xegfx/shim/src/xnu/xg_kext
  					xg_put(d, "boot-fb-size", xg_boot_fb_size, 64);
  				}
  			}
-diff --git a/gpu/xkpi/src/i915/i915_gem_stolen.c b/gpu/xkpi/src/i915/i915_gem_stolen.c
---- a/gpu/xkpi/src/i915/i915_gem_stolen.c
-+++ b/gpu/xkpi/src/i915/i915_gem_stolen.c
+diff -ruN base/gpu/xkpi/src/i915/i915_gem_stolen.c new/gpu/xkpi/src/i915/i915_gem_stolen.c
+--- a/gpu/xkpi/src/i915/i915_gem_stolen.c	2026-12-09 13:05:08
++++ b/gpu/xkpi/src/i915/i915_gem_stolen.c	2026-12-09 13:05:08
 @@ -196,11 +196,18 @@
  	return 0;
  }
@@ -97,10 +115,12 @@ diff --git a/gpu/xkpi/src/i915/i915_gem_stolen.c b/gpu/xkpi/src/i915/i915_gem_st
  
  	/*
  	 * Access to stolen lmem beyond certain size for MTL A0 stepping
-@@ -834,6 +855,62 @@
+@@ -832,6 +853,62 @@
+ 			      resource_size_t size)
+ {
  	return i915_gem_object_create_region(i915->mm.stolen_region, size, 0, 0);
- }
- 
++}
++
 +/*
 + * Wrap the firmware's preallocated stolen boot framebuffer in a GPU-only GEM object (zero CPU reads of BAR2/stolen,
 + * honoring Wa_22018444074 on Meteor Lake).  Transfers the [0..start) reservation to the returned object's drm_mm_node.
@@ -155,27 +175,324 @@ diff --git a/gpu/xkpi/src/i915/i915_gem_stolen.c b/gpu/xkpi/src/i915/i915_gem_st
 +	i915_gem_object_set_cache_coherency(obj, HAS_WT(i915) ?
 +					    I915_CACHE_WT : I915_CACHE_NONE);
 +	return obj;
-+}
-+
+ }
+ 
  static int init_stolen_smem(struct intel_memory_region *mem)
- {
- 	int err;
-diff --git a/gpu/xkpi/src/i915/xg_display_hook.c b/gpu/xkpi/src/i915/xg_display_hook.c
---- a/gpu/xkpi/src/i915/xg_display_hook.c
-+++ b/gpu/xkpi/src/i915/xg_display_hook.c
-@@ -2574,6 +2574,11 @@
- 	}
+diff -ruN base/gpu/xkpi/src/i915/xg_display_hook.c new/gpu/xkpi/src/i915/xg_display_hook.c
+--- a/gpu/xkpi/src/i915/xg_display_hook.c	2026-12-09 13:05:08
++++ b/gpu/xkpi/src/i915/xg_display_hook.c	2026-12-09 13:05:08
+@@ -2575,6 +2575,310 @@
  	xg_disp_line(display, line);
  }
-+
+ 
 +extern int xg_boot_fb_preserve_enabled(void);
++extern int xg_boot_fastset_enabled(void);
 +extern unsigned long long xg_boot_fb_size;
 +extern unsigned int xg_boot_fb_width, xg_boot_fb_height, xg_boot_fb_stride, xg_boot_fb_ctl;
 +extern struct drm_i915_gem_object *xg_i915_gem_object_create_bootfb(struct drm_i915_private *i915);
- 
++
++/*
++ * #32 Part 2: flicker-free initial takeover when GOP is already driving the exact target raster,
++ * refresh rate and 8 bpc depth.
++ *
++ * Stage 1: sync conn->base.state->max_requested_bpc = 8 before state duplication (avoiding
++ * drm_atomic_helper_check_modeset() setting connectors_changed = true) and probe a genuine i915
++ * fastset (internal = false so inherited transitions true -> false and intel_crtc_check_fastset()
++ * runs) via drm_atomic_check_only().  If i915 clears mode_changed (no full modeset), commit it.
++ *
++ * Stage 2: if intel_pipe_config_compare() still requested a full modeset on some GOP-vs-i915
++ * sub-field quirk, fall back to upstream Linux's intel_initial_commit() path (internal = true,
++ * mode = NULL, encoder->initial_fastset_check(), color_mgmt_changed = true) with our preserved
++ * stolen boot FB attached to the primary plane.  Returns 0 on a flicker-free commit, or non-zero
++ * so the caller falls back cleanly to the classic full modeset.
++ */
++static int
++xg_kms_try_fastset(struct intel_display *display, struct intel_crtc *crtc, struct intel_connector *conn,
++    struct drm_framebuffer *fb, const struct drm_display_mode *mode)
++{
++	struct intel_plane *primary = to_intel_plane(crtc->base.primary);
++	struct drm_modeset_acquire_ctx ctx;
++	struct drm_atomic_state *state;
++	struct intel_crtc_state *cs;
++	struct drm_connector_state *cn;
++	struct drm_plane_state *ps;
++	struct intel_encoder *encoder;
++	bool fastset_ready = false;
++	int fastset_ok = -1;
++	char line[320];
++	char tag[64];
++	int ret;
++
++	/*
++	 * Pre-sync max_requested_bpc to 8 (matching GOP's 24 bpp) so the atomic check sees no
++	 * connector property change and leaves uapi.connectors_changed false.
++	 */
++	drm_modeset_lock(&display->drm->mode_config.connection_mutex, NULL);
++	if (conn->base.state != NULL)
++		conn->base.state->max_requested_bpc = 8;
++	drm_modeset_unlock(&display->drm->mode_config.connection_mutex);
++
++	/* Stage 1a: dry-run check for genuine i915 fastset (internal = false) */
++	state = drm_atomic_state_alloc(display->drm);
++	if (state == NULL)
++		return (-ENOMEM);
++	drm_modeset_acquire_init(&ctx, 0);
++	state->acquire_ctx = &ctx;
++	to_intel_atomic_state(state)->internal = false;
++retry1a:
++	cs = intel_atomic_get_crtc_state(state, crtc);
++	if (IS_ERR(cs)) {
++		ret = PTR_ERR(cs);
++		goto out1a;
++	}
++	ret = drm_atomic_add_affected_planes(state, &crtc->base);
++	if (ret)
++		goto out1a;
++	cn = drm_atomic_get_connector_state(state, &conn->base);
++	if (IS_ERR(cn)) {
++		ret = PTR_ERR(cn);
++		goto out1a;
++	}
++	ret = drm_atomic_set_crtc_for_connector(cn, &crtc->base);
++	if (ret == 0)
++		ret = drm_atomic_set_mode_for_crtc(&cs->uapi, mode);
++	if (ret)
++		goto out1a;
++	cn->max_requested_bpc = 8;
++	cs->uapi.active = true;
++	cs->uapi.color_mgmt_changed = true;
++	ps = drm_atomic_get_plane_state(state, &primary->base);
++	if (IS_ERR(ps)) {
++		ret = PTR_ERR(ps);
++		goto out1a;
++	}
++	ret = drm_atomic_set_crtc_for_plane(ps, &crtc->base);
++	if (ret)
++		goto out1a;
++	drm_atomic_set_fb_for_plane(ps, fb);
++	ps->src_x = ps->src_y = 0;
++	ps->src_w = (u32)fb->width << 16;
++	ps->src_h = (u32)fb->height << 16;
++	ps->crtc_x = ps->crtc_y = 0;
++	ps->crtc_w = mode->hdisplay;
++	ps->crtc_h = mode->vdisplay;
++	ret = drm_atomic_check_only(state);
++out1a:
++	if (ret == -EDEADLK) {
++		drm_atomic_state_clear(state);
++		drm_modeset_backoff(&ctx);
++		goto retry1a;
++	}
++	if (ret == 0) {
++		cs = intel_atomic_get_new_crtc_state(to_intel_atomic_state(state), crtc);
++		fastset_ready = !intel_crtc_needs_modeset(cs);
++		if (!fastset_ready) {
++			snprintf(line, sizeof(line),
++			    "kms: fastset probe %dx%d@%d -> needs_ms 1 (mc %d ac %d cc %d upd %d); trying initial_commit",
++			    mode->hdisplay, mode->vdisplay, drm_mode_vrefresh(mode),
++			    cs->uapi.mode_changed ? 1 : 0, cs->uapi.active_changed ? 1 : 0,
++			    cs->uapi.connectors_changed ? 1 : 0, cs->update_pipe ? 1 : 0);
++			xg_disp_line(display, line);
++		}
++	} else {
++		snprintf(line, sizeof(line), "kms: fastset probe %dx%d@%d failed: %d; trying initial_commit",
++		    mode->hdisplay, mode->vdisplay, drm_mode_vrefresh(mode), ret);
++		xg_disp_line(display, line);
++	}
++	drm_atomic_state_put(state);
++	drm_modeset_drop_locks(&ctx);
++	drm_modeset_acquire_fini(&ctx);
++
++	/* Stage 1b: commit the verified genuine i915 fastset */
++	if (fastset_ready) {
++		u64 t0;
++
++		snprintf(tag, sizeof(tag), "%dx%d@%d/8bpc+fastset", mode->hdisplay, mode->vdisplay,
++		    drm_mode_vrefresh(mode));
++		state = drm_atomic_state_alloc(display->drm);
++		if (state == NULL)
++			return (-ENOMEM);
++		drm_modeset_acquire_init(&ctx, 0);
++		state->acquire_ctx = &ctx;
++		to_intel_atomic_state(state)->internal = false;
++retry1b:
++		cs = intel_atomic_get_crtc_state(state, crtc);
++		if (IS_ERR(cs)) {
++			ret = PTR_ERR(cs);
++			goto out1b;
++		}
++		ret = drm_atomic_add_affected_planes(state, &crtc->base);
++		if (ret)
++			goto out1b;
++		cn = drm_atomic_get_connector_state(state, &conn->base);
++		if (IS_ERR(cn)) {
++			ret = PTR_ERR(cn);
++			goto out1b;
++		}
++		ret = drm_atomic_set_crtc_for_connector(cn, &crtc->base);
++		if (ret == 0)
++			ret = drm_atomic_set_mode_for_crtc(&cs->uapi, mode);
++		if (ret)
++			goto out1b;
++		cn->max_requested_bpc = 8;
++		cs->uapi.active = true;
++		cs->uapi.color_mgmt_changed = true;
++		ps = drm_atomic_get_plane_state(state, &primary->base);
++		if (IS_ERR(ps)) {
++			ret = PTR_ERR(ps);
++			goto out1b;
++		}
++		ret = drm_atomic_set_crtc_for_plane(ps, &crtc->base);
++		if (ret)
++			goto out1b;
++		drm_atomic_set_fb_for_plane(ps, fb);
++		ps->src_x = ps->src_y = 0;
++		ps->src_w = (u32)fb->width << 16;
++		ps->src_h = (u32)fb->height << 16;
++		ps->crtc_x = ps->crtc_y = 0;
++		ps->crtc_w = mode->hdisplay;
++		ps->crtc_h = mode->vdisplay;
++		t0 = ktime_get_ns();
++		ret = drm_atomic_commit(state);
++		gXgKmsLastCommitRet = ret;
++		if (ret == 0)
++			gXgKmsCommitted = 1;
++		if (ret != -EDEADLK) {
++			snprintf(line, sizeof(line), "kms: commit %s -> %d in %llu us", tag, ret,
++			    (unsigned long long)((ktime_get_ns() - t0) / 1000));
++			xg_disp_line(display, line);
++		}
++out1b:
++		if (ret == -EDEADLK) {
++			drm_atomic_state_clear(state);
++			drm_modeset_backoff(&ctx);
++			goto retry1b;
++		}
++		if (ret == 0) {
++			struct intel_atomic_state *is = to_intel_atomic_state(state);
++			const struct intel_cdclk_state *cd = intel_atomic_get_new_cdclk_state(is);
++			const struct drm_connector_state *ncs = drm_atomic_get_new_connector_state(state, &conn->base);
++			const struct intel_plane_state *pps = intel_atomic_get_new_plane_state(is, primary);
++			const struct skl_ddb_entry *ddb;
++
++			cs = intel_atomic_get_new_crtc_state(is, crtc);
++			ddb = &cs->wm.skl.plane_ddb[primary->id];
++			snprintf(line, sizeof(line), "kms: committed %s ok: %s initial_fastset %d clock %d kHz "
++			    "port_clock %d lanes %d bpp %d max_bpc %d dsc %d bpp_x16 %u slices %u joiner 0x%x "
++			    "psr %d cdclk %d%s plane %s ddb %u..%u",
++			    tag, intel_crtc_needs_modeset(cs) ? "modeset" : cs->update_pipe ? "fastset" : "unchanged",
++			    fastset_ok, cs->hw.adjusted_mode.crtc_clock, cs->port_clock, cs->lane_count, cs->pipe_bpp,
++			    ncs != NULL ? ncs->max_bpc : -1, cs->dsc.compression_enable ? 1 : 0,
++			    cs->dsc.compressed_bpp_x16, cs->dsc.slice_count, cs->joiner_pipes,
++			    cs->has_psr ? 1 : 0, cd != NULL ? cd->logical.cdclk : display->cdclk.hw.cdclk,
++			    cd != NULL ? "" : " (unchanged)",
++			    pps == NULL ? "-" : pps->uapi.visible ? "visible" : "off", ddb->start, ddb->end);
++			xg_disp_line(display, line);
++		}
++		drm_atomic_state_put(state);
++		drm_modeset_drop_locks(&ctx);
++		drm_modeset_acquire_fini(&ctx);
++		if (ret == 0)
++			return (0);
++	}
++
++	/* Stage 2: upstream Linux intel_initial_commit() + preserved boot FB (internal = true, mode = NULL) */
++	snprintf(tag, sizeof(tag), "%dx%d@%d/initial", mode->hdisplay, mode->vdisplay, drm_mode_vrefresh(mode));
++	state = drm_atomic_state_alloc(display->drm);
++	if (state == NULL)
++		return (-ENOMEM);
++	drm_modeset_acquire_init(&ctx, 0);
++	state->acquire_ctx = &ctx;
++	to_intel_atomic_state(state)->internal = true;
++retry2:
++	fastset_ok = 1;
++	cs = intel_atomic_get_crtc_state(state, crtc);
++	if (IS_ERR(cs)) {
++		ret = PTR_ERR(cs);
++		goto out2;
++	}
++	ret = drm_atomic_add_affected_planes(state, &crtc->base);
++	if (ret)
++		goto out2;
++	cs->uapi.color_mgmt_changed = true;
++	for_each_intel_encoder_mask(display->drm, encoder, cs->uapi.encoder_mask) {
++		if (encoder->initial_fastset_check == NULL)
++			continue;
++		if (!encoder->initial_fastset_check(encoder, cs)) {
++			fastset_ok = 0;
++			ret = -EAGAIN;
++			goto out2;
++		}
++	}
++	ps = drm_atomic_get_plane_state(state, &primary->base);
++	if (IS_ERR(ps)) {
++		ret = PTR_ERR(ps);
++		goto out2;
++	}
++	ret = drm_atomic_set_crtc_for_plane(ps, &crtc->base);
++	if (ret)
++		goto out2;
++	drm_atomic_set_fb_for_plane(ps, fb);
++	ps->src_x = ps->src_y = 0;
++	ps->src_w = (u32)fb->width << 16;
++	ps->src_h = (u32)fb->height << 16;
++	ps->crtc_x = ps->crtc_y = 0;
++	ps->crtc_w = fb->width;
++	ps->crtc_h = fb->height;
++	{
++		u64 t0 = ktime_get_ns();
++
++		ret = drm_atomic_commit(state);
++		gXgKmsLastCommitRet = ret;
++		if (ret == 0)
++			gXgKmsCommitted = 1;
++		if (ret != -EDEADLK) {
++			snprintf(line, sizeof(line), "kms: commit %s -> %d in %llu us", tag, ret,
++			    (unsigned long long)((ktime_get_ns() - t0) / 1000));
++			xg_disp_line(display, line);
++		}
++	}
++out2:
++	if (ret == -EDEADLK) {
++		drm_atomic_state_clear(state);
++		drm_modeset_backoff(&ctx);
++		goto retry2;
++	}
++	if (ret == 0) {
++		struct intel_atomic_state *is = to_intel_atomic_state(state);
++		const struct intel_cdclk_state *cd = intel_atomic_get_new_cdclk_state(is);
++		const struct drm_connector_state *ncs = drm_atomic_get_new_connector_state(state, &conn->base);
++		const struct intel_plane_state *pps = intel_atomic_get_new_plane_state(is, primary);
++		const struct skl_ddb_entry *ddb;
++
++		cs = intel_atomic_get_new_crtc_state(is, crtc);
++		ddb = &cs->wm.skl.plane_ddb[primary->id];
++		snprintf(line, sizeof(line), "kms: committed %s ok: %s initial_fastset %d clock %d kHz "
++		    "port_clock %d lanes %d bpp %d max_bpc %d dsc %d bpp_x16 %u slices %u joiner 0x%x "
++		    "psr %d cdclk %d%s plane %s ddb %u..%u",
++		    tag, intel_crtc_needs_modeset(cs) ? "modeset" : cs->update_pipe ? "fastset" : "unchanged",
++		    fastset_ok, cs->hw.adjusted_mode.crtc_clock, cs->port_clock, cs->lane_count, cs->pipe_bpp,
++		    ncs != NULL ? ncs->max_bpc : -1, cs->dsc.compression_enable ? 1 : 0,
++		    cs->dsc.compressed_bpp_x16, cs->dsc.slice_count, cs->joiner_pipes,
++		    cs->has_psr ? 1 : 0, cd != NULL ? cd->logical.cdclk : display->cdclk.hw.cdclk,
++		    cd != NULL ? "" : " (unchanged)",
++		    pps == NULL ? "-" : pps->uapi.visible ? "visible" : "off", ddb->start, ddb->end);
++		xg_disp_line(display, line);
++	} else {
++		snprintf(line, sizeof(line), "kms: initial_commit %s skipped/failed: %d (fastset_ok %d)",
++		    tag, ret, fastset_ok);
++		xg_disp_line(display, line);
++	}
++	drm_atomic_state_put(state);
++	drm_modeset_drop_locks(&ctx);
++	drm_modeset_acquire_fini(&ctx);
++	return (ret);
++}
++
  void
  xg_display_kms_check(struct intel_display *display)
-@@ -2632,15 +2637,48 @@
+ {
+@@ -2632,15 +2936,48 @@
  	if (IS_ERR(obj))
  		xg_disp_line(display, "kms: placeholder fb: shmem object failed; checking with the plane off");
  	else {
@@ -232,36 +549,40 @@ diff --git a/gpu/xkpi/src/i915/xg_display_hook.c b/gpu/xkpi/src/i915/xg_display_
  	}
  
  	/* drm.debug only for the K2a checks: at kms=3 its output made the boot commit take 12.7 s instead of 1 s */
-diff --git a/kexts/XeGfxDisplay/src/XeGfxDisplay.h b/kexts/XeGfxDisplay/src/XeGfxDisplay.h
---- a/kexts/XeGfxDisplay/src/XeGfxDisplay.h
-+++ b/kexts/XeGfxDisplay/src/XeGfxDisplay.h
-@@ -238,8 +238,9 @@
- #define XEGFX_M3D_PRESENT_VERSION        2u
- #define XEGFX_M3D_PRESENT_VERSION_LEGACY 1u  /* long-term accepted by accel */
- #define XEGFX_M3D_PRESENT_BYTES          80u
--#define XEGFX_M3D_PRESENT_WAIT_LATCH 0u      /* flags bit1: 0 = wait for latch */
--#define XEGFX_M3D_PRESENT_NO_WAIT    (1u << 1)
-+#define XEGFX_M3D_PRESENT_WAIT_LATCH    0u       /* flags bit1: 0 = wait for latch */
-+#define XEGFX_M3D_PRESENT_NO_WAIT       (1u << 1)
-+#define XEGFX_M3D_PRESENT_PRESERVE_BOOT (1u << 5) /* #32: handshake without blanking live EFI boot FB */
- 
- struct XeGfxPresent {
-     uint32_t version;          /*  0 = 2 (1 = legacy, accepted)         */
-diff --git a/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp b/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp
---- a/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp
-+++ b/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp
-@@ -2544,7 +2544,7 @@
-     req.regionW   = fScanout[0].width;
-     req.regionH   = fScanout[0].height;
-     req.flipCount = ++fFlipCount;
--    req.flags     = XEGFX_M3D_PRESENT_WAIT_LATCH;
-+    req.flags     = XEGFX_M3D_PRESENT_WAIT_LATCH | XEGFX_M3D_PRESENT_PRESERVE_BOOT;
- 
-     fLastPresentRc = m3dPresent(&req);
-     if (fLastPresentRc == kIOReturnSuccess) {
-diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
---- a/kexts/NVRM/accel/nvrm-accel.cpp
-+++ b/kexts/NVRM/accel/nvrm-accel.cpp
+@@ -2736,9 +3073,27 @@
+ 				}
+ 			}
+ 			if (booted == NULL) {
+-				snprintf(tag, sizeof(tag), "%dx%d@%d/8bpc", m->hdisplay, m->vdisplay, drm_mode_vrefresh(m));
+-				xg_kms_check_one(display, active, edp, fb, m, false, 8, true, tag);
+-				booted = m;
++				const struct intel_crtc_state *cur = to_intel_crtc_state(active->base.state);
++				int cur_hz = drm_mode_vrefresh(&cur->hw.adjusted_mode);
++				int want_hz = drm_mode_vrefresh(m);
++				bool gop_matches = xg_boot_fastset_enabled() &&
++				    cur->hw.active &&
++				    !cur->dsc.compression_enable &&
++				    cur->joiner_pipes == 0 &&
++				    cur->pipe_bpp == 24 &&
++				    cur->hw.adjusted_mode.crtc_hdisplay == m->hdisplay &&
++				    cur->hw.adjusted_mode.crtc_vdisplay == m->vdisplay &&
++				    cur_hz + 1 >= want_hz && want_hz + 1 >= cur_hz &&
++				    fb->width == (unsigned int)m->hdisplay &&
++				    fb->height == (unsigned int)m->vdisplay;
++
++				if (gop_matches && xg_kms_try_fastset(display, active, edp, fb, m) == 0) {
++					booted = m;
++				} else {
++					snprintf(tag, sizeof(tag), "%dx%d@%d/8bpc", m->hdisplay, m->vdisplay, want_hz);
++					xg_kms_check_one(display, active, edp, fb, m, false, 8, true, tag);
++					booted = m;
++				}
+ 			}
+ 		}
+ 	}
+diff -ruN base/kexts/NVRM/accel/nvrm-accel.cpp new/kexts/NVRM/accel/nvrm-accel.cpp
+--- a/kexts/NVRM/accel/nvrm-accel.cpp	2026-12-09 13:05:08
++++ b/kexts/NVRM/accel/nvrm-accel.cpp	2026-12-09 13:05:08
 @@ -183,8 +183,9 @@
  #define NVXE_PRESENT_WAIT_LATCH   0x1u     // (in) wait for the panel to latch; flags==0 also waits (default)
  #define NVXE_PRESENT_NO_WAIT      0x2u     // (in) write and return immediately (interrupt-safe, no IOSleep); for version-1 requests bit 0 also means no-wait (the adapter's spelling)
@@ -352,3 +673,30 @@ diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
  SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_present_ok, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntPresentOk, "adapter frames programmed on head 4");
  SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_present_fail, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntPresentFail, "adapter presents that failed (previous frame kept)");
  SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_present_busy, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntPresentBusy, "adapter presents refused because the K9b flip worker owns the plane");
+diff -ruN base/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp new/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp
+--- a/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp	2026-12-09 13:05:08
++++ b/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp	2026-12-09 13:05:08
+@@ -2544,7 +2544,7 @@
+     req.regionW   = fScanout[0].width;
+     req.regionH   = fScanout[0].height;
+     req.flipCount = ++fFlipCount;
+-    req.flags     = XEGFX_M3D_PRESENT_WAIT_LATCH;
++    req.flags     = XEGFX_M3D_PRESENT_WAIT_LATCH | XEGFX_M3D_PRESENT_PRESERVE_BOOT;
+ 
+     fLastPresentRc = m3dPresent(&req);
+     if (fLastPresentRc == kIOReturnSuccess) {
+diff -ruN base/kexts/XeGfxDisplay/src/XeGfxDisplay.h new/kexts/XeGfxDisplay/src/XeGfxDisplay.h
+--- a/kexts/XeGfxDisplay/src/XeGfxDisplay.h	2026-12-09 13:05:08
++++ b/kexts/XeGfxDisplay/src/XeGfxDisplay.h	2026-12-09 13:05:08
+@@ -238,8 +238,9 @@
+ #define XEGFX_M3D_PRESENT_VERSION        2u
+ #define XEGFX_M3D_PRESENT_VERSION_LEGACY 1u  /* long-term accepted by accel */
+ #define XEGFX_M3D_PRESENT_BYTES          80u
+-#define XEGFX_M3D_PRESENT_WAIT_LATCH 0u      /* flags bit1: 0 = wait for latch */
+-#define XEGFX_M3D_PRESENT_NO_WAIT    (1u << 1)
++#define XEGFX_M3D_PRESENT_WAIT_LATCH    0u       /* flags bit1: 0 = wait for latch */
++#define XEGFX_M3D_PRESENT_NO_WAIT       (1u << 1)
++#define XEGFX_M3D_PRESENT_PRESERVE_BOOT (1u << 5) /* #32: handshake without blanking live EFI boot FB */
+ 
+ struct XeGfxPresent {
+     uint32_t version;          /*  0 = 2 (1 = legacy, accepted)         */

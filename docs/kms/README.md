@@ -11,7 +11,7 @@
    1. `docs/kms/flmh-mtl-core.patch` — Meteor Lake `8086:7D55` / `EDO142` OLED / GGTT 引导帧缓冲搬移（`xg_fbreloc.h`）
    2. `docs/kms/fromnowon-core-flmh.patch` — 适配 FLMH 的 Fromnowon 核心/显示/加速补丁
    3. `docs/kms/xegfx-31-boot-handoff-event.patch` — 事件驱动的 `XeGfxDisplay` L0Ready 发布与 `XeGfxAccel` boot-armed 早期依赖检查（`#31`）
-   4. `docs/kms/xegfx-32-boot-fb-preserve.patch` — 零拷贝预分配 stolen 内存保留 EFI 开机帧缓冲（遵循 MTL `Wa_22018444074`，不从 CPU 读 BAR2）与 `XeGfxDisplay`/`XeGfxAccel` 首次握手不覆写黑帧（`#32`，支持 `xegfx_bootfb_preserve=0` 一键回退）
+   4. `docs/kms/xegfx-32-boot-fb-preserve.patch` — 零拷贝预分配 stolen 内存保留 EFI 开机帧缓冲（遵循 MTL `Wa_22018444074`，不从 CPU 读 BAR2）、`XeGfxDisplay`/`XeGfxAccel` 首次握手不覆写黑帧，以及 GOP 匹配目标时序时的无闪屏 `fastset` / `initial_commit` 接管（`#32`，支持 `xegfx_bootfb_preserve=0`、`xegfx_fastset=0` 一键回退）
 4. **Bootguard 脚本补丁**（应用于 `m4a2-bootguard.sh`）：
    - `docs/kms/m4a2-bootguard-fast.patch` — 快速阶段轮询、有界首帧等待、主动 handoff / 崩溃分账、已登录会话免杀与 settle 期自动清理 `xemtl-ws-nowait`（`#31` / `#33`）
 
