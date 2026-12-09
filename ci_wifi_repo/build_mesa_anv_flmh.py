@@ -18,10 +18,13 @@ import shutil
 import subprocess
 
 from _ci_lib import (
+    apply_patch_series,
     build_libdrm_meson,
     codesign_bundle,
     find_sdk,
     git_shallow_clone,
+    manifest_patches,
+    manifest_upstream,
     run,
     toolchain_info,
     verify_macho_dylib,
@@ -36,16 +39,12 @@ WTL_DIR, DRM_DIR, MESA_DIR, SPIRV_DIR = WORK / "WTLIntelGfx", WORK / "drm", WORK
 HOST_PREFIX, SPIRV_PREFIX, TARGET_PREFIX, SDK_PC = WORK / "host", WORK / "spirv-llvm", WORK / "prefix", WORK / "sdk-pc"
 DIST = ROOT / "dist"
 
-WTL_XENEXT_REV = "380043070b2a34c25f336b416832d3f0f89ac61d"
-DRM_REV = "b97cbde15c5c3abfe44d78e8f57139e50f612fec"
-MESA_REV = "bffd91947efc1932da99aca69fc540d6d4201b0c"
-SPIRV_LLVM_TAG = "v20.1.19"
-AW0033_PATCH = ROOT / "patches" / "aw-0033-mesa-anv-xemtl-residency-pointer-push.patch"
-FN0025_PATCH = ROOT / "patches" / "fn-0025-mesa-anv-dyn-ssbo-push-and-bulk-desc-copy.patch"
-HOSTPTR_PATCH = ROOT / "patches" / "hostptr-mesa.patch"
-PERF_PATCH = ROOT / "patches" / "mesa-anv-perf-fastpath.patch"
-VIDEO_PATCH = ROOT / "patches" / "mesa-anv-video-decode.patch"
-BO_POOL_CAP_PATCH = ROOT / "patches" / "mesa-anv-bo-pool-cap.patch"
+WTL_REPO, WTL_XENEXT_REV = manifest_upstream("wtl_intel_gfx_xenext")
+DRM_REPO, DRM_REV = manifest_upstream("libdrm")
+MESA_REPO, MESA_REV = manifest_upstream("mesa")
+SPIRV_LLVM_REPO, SPIRV_LLVM_TAG = manifest_upstream("spirv_llvm_translator")
+MESA_PATCHES = manifest_patches("mesa_anv")
+AW0033_PATCH, FN0025_PATCH, PERF_PATCH, HOSTPTR_PATCH, VIDEO_PATCH, BO_POOL_CAP_PATCH = MESA_PATCHES
 VIDEO_CODECS = ("h264dec", "h265dec", "av1dec", "vp9dec")
 
 INSTALL_ID = "@loader_path/libvulkan_intel.dylib"
@@ -137,8 +136,7 @@ def build_spirv_llvm_translator(llvm_config: Path, sdk: Path, jobs: int) -> None
         return
     if SPIRV_DIR.exists():
         shutil.rmtree(SPIRV_DIR)
-    run(["git", "clone", "--depth", "1", "--branch", SPIRV_LLVM_TAG,
-         "https://github.com/KhronosGroup/SPIRV-LLVM-Translator.git", str(SPIRV_DIR)])
+    run(["git", "clone", "--depth", "1", "--branch", SPIRV_LLVM_TAG, SPIRV_LLVM_REPO, str(SPIRV_DIR)])
     llvm_cmakedir = subprocess.check_output([str(llvm_config), "--cmakedir"], text=True).strip()
     bdir = SPIRV_DIR / "build"
     shutil.rmtree(bdir, ignore_errors=True)
@@ -151,9 +149,8 @@ def build_spirv_llvm_translator(llvm_config: Path, sdk: Path, jobs: int) -> None
 
 
 def build_target_libdrm(wtl_patches: Path, sdk: Path, jobs: int) -> None:
-    git_shallow_clone(DRM_DIR, "https://gitlab.freedesktop.org/mesa/libdrm.git", rev=DRM_REV)
-    for p in ("libdrm-macos.patch", "libdrm-xegfx.patch"):
-        run(["git", "-C", str(DRM_DIR), "apply", str(wtl_patches / p)])
+    git_shallow_clone(DRM_DIR, DRM_REPO, rev=DRM_REV)
+    apply_patch_series(DRM_DIR, [wtl_patches / "libdrm-macos.patch", wtl_patches / "libdrm-xegfx.patch"], use_git=True)
     cross_ini = write_x86_64_cross_ini(WORK / "x86_64-darwin-drm.ini", min_ver="13.0")
     build_libdrm_meson(DRM_DIR, TARGET_PREFIX, cross_ini, sdk, jobs=jobs)
     assert (TARGET_PREFIX / "lib" / "pkgconfig" / "libdrm.pc").is_file()
@@ -188,34 +185,22 @@ def build_host_mesa_clc(llvm_config: Path, sdk: Path, jobs: int) -> None:
 def main() -> None:
     WORK.mkdir(parents=True, exist_ok=True)
     DIST.mkdir(parents=True, exist_ok=True)
-    assert (
-        AW0033_PATCH.is_file()
-        and FN0025_PATCH.is_file()
-        and HOSTPTR_PATCH.is_file()
-        and PERF_PATCH.is_file()
-        and VIDEO_PATCH.is_file()
-        and BO_POOL_CAP_PATCH.is_file()
-    ), f"Missing patches under {ROOT / 'patches'}"
+    assert all(p.is_file() for p in MESA_PATCHES), f"Missing patches under {ROOT / 'patches'}"
 
     sdk = find_sdk()
     jobs = max(2, os.cpu_count() or 4)
     llvm_config = find_brew_llvm20()
     print(f"SDK={sdk} jobs={jobs} llvm-config={llvm_config}")
 
-    wtl_sha = git_shallow_clone(WTL_DIR, "https://github.com/watchthelight-labs/WTLIntelGfx.git",
-                                rev=WTL_XENEXT_REV, sparse_paths=["userland/patches"])
+    wtl_sha = git_shallow_clone(WTL_DIR, WTL_REPO, rev=WTL_XENEXT_REV, sparse_paths=["userland/patches"])
     wtl_patches = WTL_DIR / "userland" / "patches"
 
     build_spirv_llvm_translator(llvm_config, sdk, jobs)
     build_target_libdrm(wtl_patches, sdk, jobs)
 
-    mesa_sha = git_shallow_clone(MESA_DIR, "https://gitlab.freedesktop.org/mesa/mesa.git", rev=MESA_REV)
-    for patch_path in (wtl_patches / "mesa-macos.patch", wtl_patches / "mesa-xegfx.patch"):
-        run(["git", "-C", str(MESA_DIR), "apply", str(patch_path)])
-        print(f"Applied {patch_path.name}")
-    for patch_path in (AW0033_PATCH, FN0025_PATCH, PERF_PATCH, HOSTPTR_PATCH, VIDEO_PATCH, BO_POOL_CAP_PATCH):
-        run(["patch", "--batch", "-N", "-p1", "-d", str(MESA_DIR), "-i", str(patch_path)])
-        print(f"Applied {patch_path.name}")
+    mesa_sha = git_shallow_clone(MESA_DIR, MESA_REPO, rev=MESA_REV)
+    apply_patch_series(MESA_DIR, [wtl_patches / "mesa-macos.patch", wtl_patches / "mesa-xegfx.patch"], use_git=True)
+    apply_patch_series(MESA_DIR, MESA_PATCHES, use_git=False)
 
     build_host_mesa_clc(llvm_config, sdk, jobs)
 

@@ -3,6 +3,7 @@ name: Build FLMH Wi-Fi (AirportItlwm-Tahoe AX201)
 on:
   push:
     paths:
+      - "docs/manifest.json"
       - "ci_wifi_repo/_ci_lib.py"
       - "ci_wifi_repo/patch_and_build_tahoe_ax201.py"
       - "ci_wifi_repo/baseline_undef_symbols.json"

@@ -27,6 +27,7 @@ from _ci_lib import (
     codesign_bundle,
     git_shallow_clone,
     macho_uuid,
+    manifest_upstream,
     nm_undef_symbols,
     run,
     sha256_file,
@@ -39,10 +40,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 WORK = SCRIPT_DIR / "build_nmtrust"
 DIST = SCRIPT_DIR / "dist"
 
-NULLMOTH_REPO = "https://github.com/nullmoth/nvidia-macos-driver.git"
-NULLMOTH_COMMIT = "8e5351e1367fa00663312415f3a371cf7aebfa05"
-MACKERNELSDK_REPO = "https://github.com/acidanthera/MacKernelSDK.git"
-MACKERNELSDK_COMMIT = "3f750085caa17ec3a7880f11c11bf4f48cd6a164"
+NULLMOTH_REPO, NULLMOTH_COMMIT = manifest_upstream("nullmoth_nmtrust")
+MACKERNELSDK_REPO, MACKERNELSDK_COMMIT = manifest_upstream("mackernelsdk_nmtrust")
 LILU_DEBUG_URL = "https://github.com/dortania/build-repo/releases/download/Lilu-0515f40/Lilu-1.7.3-DEBUG.zip"
 LILU_DEBUG_SHA256 = "d7223d5084c00f73b836f37350b1e606a0061fe03f00af955b97339326b2d9af"
 NMTRUST_VER = "1.0.0"

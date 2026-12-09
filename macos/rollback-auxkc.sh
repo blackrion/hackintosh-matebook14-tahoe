@@ -4,23 +4,14 @@
 set -euo pipefail
 export LC_ALL=C
 
+_FLMH_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_lib.sh"
+if [ -f "$_FLMH_LIB" ]; then
+  # shellcheck source=_lib.sh
+  source "$_FLMH_LIB"
+fi
+
 usage() { echo "Usage: sudo bash $0 [--backup <dir>] [--keep-bootarg] [--force-legacy-prekms]" >&2; }
 inspect_kc() { kmutil inspect -a x86_64 -A "$1" 2>/dev/null || true; }
-has_boot_arg() {
-  local want="$1" args tok noglob=0
-  args="$(sysctl -n kern.bootargs 2>/dev/null || true)"; [ -n "$args" ] || return 1
-  case "$-" in *f*) noglob=1 ;; *) set -f ;; esac
-  for tok in $args; do
-    if [ "$tok" = "$want" ]; then [ "$noglob" -eq 1 ] || set +f; return 0; fi
-  done
-  [ "$noglob" -eq 1 ] || set +f
-  return 1
-}
-kms_stack_active() {
-  has_boot_arg -xedisp=1 && return 0
-  kmutil showloaded --list-only 2>/dev/null | grep -Eq 'org\.watchthelight\.XeGfxDisplay \(' && return 0
-  return 1
-}
 verify_kc_contents() {
   local ins="$1" label="$2"
   ! printf '%s\n' "$ins" | grep -q '^org\.watchthelight\.XeGfx[[:space:]]' || { echo "ABORT: $label contains org.watchthelight.XeGfx." >&2; return 1; }
@@ -39,12 +30,9 @@ while [ $# -gt 0 ]; do
     *)                     echo "ERROR: Unknown option: $1" >&2; usage; exit 2 ;;
   esac
 done
-if [ "$FORCE_LEGACY_PREKMS" -ne 1 ] && kms_stack_active; then
-  echo "REFUSED (rollback-auxkc.sh): Active KMS display stack detected (-xedisp=1 in kern.bootargs or XeGfxDisplay loaded)." >&2
-  echo "  rollback-auxkc.sh targets the legacy pre-KMS baseline (XeGfxAccel 0.9.7 + XeGfxIntelFB 0.10.9 + XeGfxAGDC 0.1.1) and would leave XeGfxDisplay.kext / -xedisp=1 in a broken hybrid state." >&2
-  echo "  Re-run with --force-legacy-prekms only if you intentionally reverted to the pre-KMS stack." >&2
-  exit 1
-fi
+flmh_guard_legacy_prekms "rollback-auxkc.sh" \
+  "targets the legacy pre-KMS baseline (XeGfxAccel 0.9.7 + XeGfxIntelFB 0.10.9 + XeGfxAGDC 0.1.1) and would leave XeGfxDisplay.kext / -xedisp=1 in a broken hybrid state" \
+  "$FORCE_LEGACY_PREKMS" || exit 1
 [ "$(id -u)" -eq 0 ] || { usage; exit 2; }
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"

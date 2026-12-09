@@ -23,6 +23,8 @@ from _ci_lib import (
     codesign_bundle,
     git_shallow_clone,
     macho_uuid,
+    manifest_patches,
+    manifest_upstream,
     run,
     sha256_file,
     toolchain_info,
@@ -39,10 +41,10 @@ WORK = SCRIPT_DIR / "build_voodooi2c"
 V2C_DIR = WORK / "VoodooI2C"
 DIST = SCRIPT_DIR / "dist"
 
-VOODOOI2C_COMMIT = "1b660b65a9d82965c07df7be49c9ab468fb666b9"
-MACKERNELSDK_COMMIT = "a2ba595133100d5d3bba02c54819b46b792ed6aa"
-VOODOOINPUT_REPO = "https://github.com/acidanthera/VoodooInput.git"
-VOODOOINPUT_COMMIT = "d897813718c2ef9ad143b6a86240fe52dcb1693e"
+VOODOOI2C_REPO, VOODOOI2C_COMMIT = manifest_upstream("voodooi2c")
+MACKERNELSDK_REPO, MACKERNELSDK_COMMIT = manifest_upstream("mackernelsdk_voodooi2c")
+VOODOOINPUT_REPO, VOODOOINPUT_COMMIT = manifest_upstream("voodooinput")
+TOUCHPAD_PATCHES = manifest_patches("touchpad")
 FLMH_VER = "2.9.2"
 REQUIRED_MTL_GPIO_MATCH = ("INTC105E", "INTC1083")
 
@@ -99,24 +101,17 @@ def verify_mtl_voodoogpio_plugin(gpio_kext: Path) -> dict:
 
 
 def main():
-    glitch_patch = PATCH_DIR / "VoodooI2CHID-glitch-guard.patch"
-    ptp_patch = PATCH_DIR / "VoodooI2CHID-ptp-switches.patch"
-    lpss_patch = PATCH_DIR / "VoodooI2C-mtl-lpss-d3-pm.patch"
-    gpio_mtl_patch = MTL_GPIO_DIR / "0001-voodoogpio-intel-rebased-fa247b0.patch"
-    assert glitch_patch.is_file(), f"Missing {glitch_patch}"
-    assert ptp_patch.is_file(), f"Missing {ptp_patch}"
-    assert lpss_patch.is_file(), f"Missing {lpss_patch}"
+    gpio_mtl_patch, lpss_patch, glitch_patch, ptp_patch = TOUCHPAD_PATCHES
     assert MTL_GPIO_BUILDER.is_file(), f"Missing {MTL_GPIO_BUILDER}"
-    assert gpio_mtl_patch.is_file(), f"Missing {gpio_mtl_patch}"
 
     if WORK.exists():
         shutil.rmtree(WORK)
     WORK.mkdir(parents=True, exist_ok=True)
     DIST.mkdir(parents=True, exist_ok=True)
 
-    # 1. Clone VoodooI2C pinned to 1b660b6 with recursive submodules & MacKernelSDK pinned to a2ba595
-    v2c_sha = git_shallow_clone(V2C_DIR, "https://github.com/VoodooI2C/VoodooI2C.git", VOODOOI2C_COMMIT, recursive=True)
-    mks_sha = git_shallow_clone(V2C_DIR / "MacKernelSDK", "https://github.com/acidanthera/MacKernelSDK.git", MACKERNELSDK_COMMIT)
+    # 1. Clone VoodooI2C with recursive submodules & MacKernelSDK (pinned via docs/manifest.json)
+    v2c_sha = git_shallow_clone(V2C_DIR, VOODOOI2C_REPO, VOODOOI2C_COMMIT, recursive=True)
+    mks_sha = git_shallow_clone(V2C_DIR / "MacKernelSDK", MACKERNELSDK_REPO, MACKERNELSDK_COMMIT)
 
     # 2. Build pinned VoodooInput Debug + Release SDKs (matches VoodooI2C CI layout)
     vi_sha = build_pinned_voodooinput(WORK / "VoodooInput", V2C_DIR / "MacKernelSDK", V2C_DIR / "Dependencies" / "VoodooInput")

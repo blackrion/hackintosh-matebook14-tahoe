@@ -12,10 +12,16 @@ GH_REPO="blackrion/hackintosh-matebook14-tahoe"
 ARTIFACT_NAME="AirportItlwm-Tahoe-FLMH-AX201"
 ESP_MNT="/Volumes/OC_ESP"
 
+if [ -f "$SCRIPT_DIR/_lib.sh" ]; then
+  # shellcheck source=_lib.sh
+  source "$SCRIPT_DIR/_lib.sh"
+fi
+
 usage() {
   cat <<'EOF'
 Usage:
-  bash macos/macos-dev.sh status | logs [minutes] | stream | build-wifi
+  bash macos/macos-dev.sh status | doctor | manifest | logs [minutes] | stream | build-wifi
+  bash macos/macos-dev.sh nmtrust <status|sync|arm-step1|on|off> [args...]
   bash macos/macos-dev.sh fetch-ci <run_id> [--commit <sha>] [--artifact <name>]
   sudo bash macos/macos-dev.sh mount-esp | verify-esp [--allow-dirty]
   sudo bash macos/macos-dev.sh deploy-wifi [options]
@@ -28,46 +34,11 @@ EOF
 }
 
 need_val() { [ "$2" -ge 2 ] || { echo "ERROR: $1 requires a value" >&2; exit 2; }; }
-sha256_of() { openssl dgst -sha256 -r "$1" | awk '{print $1}'; }
-
-has_boot_arg() {
-  local want="$1" args tok noglob=0
-  args="$(sysctl -n kern.bootargs 2>/dev/null || true)"; [ -n "$args" ] || return 1
-  case "$-" in *f*) noglob=1 ;; *) set -f ;; esac
-  for tok in $args; do
-    if [ "$tok" = "$want" ]; then [ "$noglob" -eq 1 ] || set +f; return 0; fi
-  done
-  [ "$noglob" -eq 1 ] || set +f
-  return 1
-}
-
-kms_stack_active() {
-  has_boot_arg -xedisp=1 && return 0
-  kmutil showloaded --list-only 2>/dev/null | grep -Eq 'org\.watchthelight\.XeGfxDisplay \(' && return 0
-  return 1
-}
-
-esp_plist_has_kms() {
-  local cfg="$1"
-  [ -f "$cfg" ] || return 1
-  /usr/bin/python3 - "$cfg" <<'PY' 2>/dev/null
-import pathlib, plistlib, sys
-cfg = plistlib.loads(pathlib.Path(sys.argv[1]).read_bytes())
-ba = str(cfg.get("NVRAM", {}).get("Add", {}).get("7C436110-AB2A-4BBB-A880-FE41995C9F82", {}).get("boot-args", ""))
-raise SystemExit(0 if "-xedisp=1" in ba.split() else 1)
-PY
-}
 
 require_legacy_prekms_guard() {
-  local caller="${1:-legacy-deploy-xegfx}" force="${2:-${FORCE_LEGACY_PREKMS:-0}}"
-  [ "$force" = "1" ] && return 0
-  if kms_stack_active; then
-    echo "REFUSED ($caller): Active KMS display stack detected (-xedisp=1 in kern.bootargs or XeGfxDisplay loaded)." >&2
-    echo "  $caller deploys legacy Track-1 pre-KMS XeGfx 0.0.48 and would overwrite active KMS XeGfx 0.0.44 on OC_ESP." >&2
-    echo "  Re-run with --force-legacy-prekms only if you intentionally rolled back to Track-1 pre-KMS." >&2
-    return 1
-  fi
-  return 0
+  flmh_guard_legacy_prekms "${1:-legacy-deploy-xegfx}" \
+    "deploys legacy Track-1 pre-KMS XeGfx 0.0.48 and would overwrite active KMS XeGfx 0.0.44 on OC_ESP" \
+    "${2:-${FORCE_LEGACY_PREKMS:-0}}"
 }
 
 format_kms_late_cumulative() {
@@ -92,10 +63,12 @@ format_kms_late_cumulative() {
 cmd_status() {
   echo "=== System ==="; sw_vers
   echo "boot-args: $(nvram boot-args 2>/dev/null || echo '(unreadable)')"
-  local loaded_kexts l1_amfi l1_audio l2_kms l2_media l3_awdl l3_sleep
+  local loaded_kexts l1_amfi l1_audio l2_kms l2_media l3_awdl l3_sleep l3_ec l4_man nmt_r nmt_h
   loaded_kexts="$(kmutil showloaded --list-only 2>/dev/null || true)"
   if printf '%s\n' "$loaded_kexts" | grep -q 'NMTrust'; then
-    l1_amfi="native AMFI (NMTrust)"
+    nmt_r="$(sysctl -n debug.nmtrust_routed 2>/dev/null || echo '?')"
+    nmt_h="$(sysctl -n debug.nmtrust_hashes 2>/dev/null || echo '?')"
+    l1_amfi="native AMFI (NMTrust routed=${nmt_r} hashes=${nmt_h})"
   elif printf '%s\n' "$loaded_kexts" | grep -q 'AMFIPass'; then
     l1_amfi="AMFIPass rollback"
   else
@@ -118,13 +91,15 @@ cmd_status() {
     l2_media="Media GT1 n/a"
   fi
   l3_awdl="$(ifconfig awdl0 >/dev/null 2>&1 && echo "awdl0 present" || echo "no awdl0 (AirportItlwm baseline)")"
+  l3_ec="$(printf '%s\n' "$loaded_kexts" | grep -q 'ECEnabler' && echo "ECEnabler loaded (legacy)" || echo "EC 8-bit NoLock (no ECEnabler)")"
   l3_sleep="$(pmset -g 2>/dev/null | awk '/SleepDisabled/{print ($2=="1"?"disablesleep=1 (daily safe)":"sleep enabled"); exit}')"
   echo ""; echo "=== 4-Layer White-Mac Alignment ==="
   printf "  %-34s = %s | %s\n" "L1 Sealed Base (SSV/AMFI/Audio)" "$l1_amfi" "$l1_audio"
   printf "  %-34s = %s | %s\n" "L2 Thin Kernel + Userspace" "$l2_kms" "${l2_media:-Media GT1 n/a}"
-  printf "  %-34s = %s | %s\n" "L3 Protocol Alignment (Net/S0ix)" "$l3_awdl" "${l3_sleep:-unknown}"
+  printf "  %-34s = %s | %s | %s\n" "L3 Protocol (Net/EC/S0ix)" "$l3_awdl" "$l3_ec" "${l3_sleep:-unknown}"
   if [ -f "$REPO_ROOT/docs/manifest.json" ]; then
-    printf "  %-34s = %s\n" "L4 Source-of-Truth Manifest" "docs/manifest.json (present)"
+    l4_man="$(/usr/bin/python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sv=d.get("schema_version"); up=len(d.get("upstreams",{})); pa=sum(len(v) for v in d.get("patches",{}).values()); print("schema v%s (%d upstreams, %d patches)" % (sv, up, pa))' "$REPO_ROOT/docs/manifest.json" 2>/dev/null || echo "present")"
+    printf "  %-34s = docs/manifest.json %s\n" "L4 Source-of-Truth Manifest" "$l4_man"
   fi
   local kms_pipe k val first_line rest line
   local -a sysctl_keys
@@ -224,7 +199,7 @@ cmd_status() {
     echo "  [WARN] SleepDisabled=${pm_dis:-unknown} != 1 -- violates AGENTS.md S0ix safety guardrail! Fix: sudo pmset -a sleep 0 disablesleep 1"
   fi
   echo "  Idle Residency (PC6)  : unknown here (run 'sudo bash macos/perf-kpi.sh' to measure; idle != sleep support)"
-  echo "  Standby / Wake Resume : UNSUPPORTED (waiting on upstream XeGfx display resume; do not enable sleep)"
+  echo "  Standby / Wake Resume : S0ix EC 8-bit NoLock + FLMH wake tables staged; daily disablesleep=1 pending USB S0ix test"
   ioreg -r -c VoodooI2CHIDDevice -d 1 2>/dev/null | grep -E 'VoodooI2CHIDDevice|name|Product|VendorID' | head -12 || echo "  (VoodooI2CHIDDevice not loaded)"
   ioreg -r -c IOUSBHostDevice -l 2>/dev/null | grep -E '"idVendor" = 32903|"idProduct" = 38|IntelBluetoothFirmware' | head -8 || true
   system_profiler SPBluetoothDataType 2>/dev/null | grep -E 'State:|Chipset:|Address:|Firmware Version:' | head -8 || true
@@ -244,20 +219,103 @@ cmd_stream() {
     --predicate 'processID == 0 AND (eventMessage CONTAINS[c] "itlwm" OR eventMessage CONTAINS[c] "iwx" OR eventMessage CONTAINS[c] "eapol" OR eventMessage CONTAINS[c] "80211")'
 }
 
+cmd_manifest() {
+  /usr/bin/python3 "$SCRIPT_DIR/check_invariants.py" manifest "$REPO_ROOT"
+}
+
+cmd_nmtrust() {
+  local sub="${1:-status}"
+  shift || true
+  case "$sub" in
+    sync) exec bash "$SCRIPT_DIR/nmtrust-sync.sh" "$@" ;;
+    status|arm-step1|on|off) exec bash "$SCRIPT_DIR/nmtrust-ctl.sh" "$sub" "$@" ;;
+    -h|--help) echo "Usage: bash $0 nmtrust <status|sync|arm-step1|on|off> [args...]" >&2; return 0 ;;
+    *) echo "ERROR: Unknown nmtrust subcommand: $sub" >&2; return 2 ;;
+  esac
+}
+
+cmd_doctor() {
+  local fails=0 warns=0 loaded_kexts shmem_line want_contig live_contig live_slow kms_to pm_dis nmt_r nmt_h
+  ok()   { printf "  [OK]   %s\n" "$*"; }
+  warn() { printf "  [WARN] %s\n" "$*"; warns=$((warns + 1)); }
+  fail() { printf "  [FAIL] %s\n" "$*"; fails=$((fails + 1)); }
+
+  echo "=== FLMH 4-Layer Architecture Doctor ==="
+  if [ -f "$REPO_ROOT/docs/manifest.json" ] && /usr/bin/python3 "$SCRIPT_DIR/check_invariants.py" manifest "$REPO_ROOT" >/dev/null 2>&1; then
+    ok "L4 Manifest & patch/SHA/OpenCore parity (docs/manifest.json)"
+  else
+    fail "L4 Manifest check failed (run: python3 macos/check_invariants.py manifest .)"
+  fi
+
+  loaded_kexts="$(kmutil showloaded --list-only 2>/dev/null || true)"
+  if printf '%s\n' "$loaded_kexts" | grep -q 'NMTrust'; then
+    nmt_r="$(sysctl -n debug.nmtrust_routed 2>/dev/null || echo 0)"
+    nmt_h="$(sysctl -n debug.nmtrust_hashes 2>/dev/null || echo 0)"
+    if [ "$nmt_r" = "2" ] && [ "${nmt_h:-0}" -ge 1 ]; then
+      ok "L1 Native AMFI active via NMTrust (routed=$nmt_r hashes=$nmt_h)"
+    else
+      warn "L1 NMTrust loaded but routed=$nmt_r hashes=$nmt_h (expected routed=2, hashes>=1)"
+    fi
+  else
+    warn "L1 NMTrust not loaded (running rollback AMFIPass or non-Tahoe host)"
+  fi
+  if printf '%s\n' "$loaded_kexts" | grep -q 'SimpleHDA'; then
+    ok "L1 SimpleHDA active (SSV intact)"
+  else
+    warn "L1 SimpleHDA not loaded"
+  fi
+
+  if kms_stack_active; then
+    local stage; stage="$(sysctl -n debug.xegfx_stage 2>/dev/null || echo 0)"
+    kms_to="$(sysctl -n debug.xegfxaccel_surface_gpu_timeouts 2>/dev/null || echo n/a)"
+    if [ "$stage" = "7" ] && [ "$kms_to" = "0" ]; then
+      ok "L2 Active i915 KMS healthy (stage=7, surface_gpu_timeouts=0)"
+    else
+      warn "L2 Active i915 KMS state unexpected (stage=$stage, surface_gpu_timeouts=$kms_to)"
+    fi
+  else
+    warn "L2 Active i915 KMS not detected (-xedisp=1 / XeGfxDisplay absent)"
+  fi
+
+  want_contig="$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("layers",{}).get("L2_thin_kernel_userspace",{}).get("shmem_contig_default_pages",""))' "$REPO_ROOT/docs/manifest.json" 2>/dev/null || true)"
+  shmem_line="$(sysctl -n debug.xegfx_shmem 2>/dev/null || true)"
+  if [ -n "$shmem_line" ] && [ -n "$want_contig" ]; then
+    live_contig="$(printf '%s\n' "$shmem_line" | awk '/contig_max/{for(i=1;i<=NF;i++) if($i=="contig_max") print $(i+1); exit}')"
+    live_slow="$(printf '%s\n' "$shmem_line" | awk '/slow/{for(i=1;i<=NF;i++) if($i=="slow") print $(i+1); exit}')"
+    if [ "$live_contig" = "$want_contig" ]; then
+      ok "L2 Shmem contig_max=$live_contig matches manifest (slow=${live_slow:-0})"
+    else
+      warn "L2 Shmem contig_max=${live_contig:-?} != manifest ${want_contig} (fix live: sudo sysctl debug.xegfx_shmem_contig=${want_contig})"
+    fi
+  fi
+
+  if [ -f /Library/GPUBundles/xemtl-allow.txt ]; then
+    if /usr/bin/python3 "$SCRIPT_DIR/check_invariants.py" nvmtl-allow "$SCRIPT_DIR/nvmtl-allow.txt" --live /Library/GPUBundles/xemtl-allow.txt >/dev/null 2>&1; then
+      ok "L2 Live /Library/GPUBundles/xemtl-allow.txt synced with repo"
+    else
+      warn "L2 Live /Library/GPUBundles/xemtl-allow.txt differs from repo macos/nvmtl-allow.txt"
+    fi
+  fi
+
+  pm_dis="$(pmset -g 2>/dev/null | awk '/SleepDisabled/{print $2; exit}')"
+  if [ "$pm_dis" = "1" ]; then
+    ok "L3 Daily S0ix guardrail active (SleepDisabled=1)"
+  else
+    warn "L3 SleepDisabled=${pm_dis:-unknown} != 1 (daily guardrail expects disablesleep=1 until USB S0ix verified)"
+  fi
+
+  if printf '%s\n' "$loaded_kexts" | grep -q 'ECEnabler'; then
+    warn "L3 Live kernel still runs legacy ECEnabler.kext (repo migrated to 8-bit NoLock SSDT-BAT0)"
+  else
+    ok "L3 No ECEnabler.kext loaded (8-bit NoLock EC target)"
+  fi
+
+  echo "=== Doctor Summary: fails=$fails warns=$warns ==="
+  [ "$fails" -eq 0 ]
+}
+
 cmd_mount_esp() {
-  [ -d "$ESP_MNT" ] || diskutil mount OC_ESP >/dev/null
-  [ -d "$ESP_MNT" ] || { echo "ERROR: Failed to mount $ESP_MNT" >&2; exit 1; }
-  # Hard guard: verify OC_ESP volume name, FAT32 filesystem, and size >= 450 MB (never touch 200 MiB Windows ESP)
-  /usr/bin/python3 - "$ESP_MNT" <<'PYEOF'
-import plistlib, subprocess, sys
-info = plistlib.loads(subprocess.check_output(["diskutil", "info", "-plist", sys.argv[1]]))
-vol, fs, fs_name = info.get("VolumeName", ""), str(info.get("FilesystemType", "")).lower(), str(info.get("FilesystemName", ""))
-size, dev = int(info.get("TotalSize", 0)), info.get("DeviceIdentifier", "")
-print(f"Verified ESP: dev={dev}, VolumeName={vol!r}, FS={fs} ({fs_name}), TotalSize={size} B ({size/1048576:.1f} MiB)")
-if vol != "OC_ESP": raise SystemExit(f"ABORT: Refusing non-OC_ESP volume {vol!r} (device {dev})")
-if "msdos" not in fs and "fat32" not in fs_name.lower(): raise SystemExit(f"ABORT: Refusing non-FAT32 filesystem {fs!r} / {fs_name!r}")
-if size < 450_000_000: raise SystemExit(f"ABORT: Refusing small ESP ({size} B < 450 MB) -- possible Windows ESP {dev}!")
-PYEOF
+  mount_verified_oc_esp "$ESP_MNT"
 }
 
 cmd_verify_esp() {
@@ -649,6 +707,9 @@ PYEOF
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   case "${1:-}" in
     status)       cmd_status ;;
+    doctor)       cmd_doctor ;;
+    manifest)     cmd_manifest ;;
+    nmtrust)      shift; cmd_nmtrust "$@" ;;
     logs)         cmd_logs "${2:-3}" ;;
     stream)       cmd_stream ;;
     mount-esp)    cmd_mount_esp ;;

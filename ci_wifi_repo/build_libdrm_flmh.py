@@ -16,6 +16,7 @@ from _ci_lib import (
     codesign_bundle,
     find_sdk,
     git_shallow_clone,
+    manifest_upstream,
     nm_undef_symbols,
     run,
     toolchain_info,
@@ -32,8 +33,8 @@ WTL_DIR = WORK / "WTLIntelGfx"
 PREFIX = WORK / "prefix"
 DIST = ROOT / "dist"
 
-DRM_REV = "b97cbde15c5c3abfe44d78e8f57139e50f612fec"
-WTL_XENEXT_REV = "380043070b2a34c25f336b416832d3f0f89ac61d"
+DRM_REPO, DRM_REV = manifest_upstream("libdrm")
+WTL_REPO, WTL_XENEXT_REV = manifest_upstream("wtl_intel_gfx_xenext")
 INSTALL_ID = "@loader_path/libdrm.2.dylib"
 
 # Standalone required libdrm ABI exports (decoupled from legacy baseline_xegfxaccel_symbols.json).
@@ -747,8 +748,8 @@ def main():
     WORK.mkdir(parents=True, exist_ok=True)
     DIST.mkdir(parents=True, exist_ok=True)
 
-    drm_sha = git_shallow_clone(DRM_DIR, "https://gitlab.freedesktop.org/mesa/libdrm.git", DRM_REV)
-    wtl_sha = git_shallow_clone(WTL_DIR, "https://github.com/watchthelight-labs/WTLIntelGfx.git", WTL_XENEXT_REV)
+    drm_sha = git_shallow_clone(DRM_DIR, DRM_REPO, DRM_REV)
+    wtl_sha = git_shallow_clone(WTL_DIR, WTL_REPO, WTL_XENEXT_REV)
 
     pdir = WTL_DIR / "userland" / "patches"
     run(["git", "-C", str(DRM_DIR), "apply", str(pdir / "libdrm-macos.patch")])

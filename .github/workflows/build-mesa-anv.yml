@@ -3,6 +3,7 @@ name: Build FLMH Mesa ANV (Zero-Weak-Import libvulkan_intel)
 on:
   push:
     paths:
+      - "docs/manifest.json"
       - "ci_wifi_repo/_ci_lib.py"
       - "ci_wifi_repo/build_mesa_anv_flmh.py"
       - "ci_wifi_repo/patches/aw-0033-mesa-anv-xemtl-residency-pointer-push.patch"

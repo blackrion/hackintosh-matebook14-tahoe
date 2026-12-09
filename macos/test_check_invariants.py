@@ -426,27 +426,33 @@ def main() -> int:
                 e["Enabled"] = True
         assert not ci.check_plist(_write_plist(tmp / "amfi-legacy-ok.plist", c), acpi_dir=acpi_dir, kext_dir=kdir)[0]
 
-        # 19. Architecture manifest invariants: real repo passes; orphan patch, missing patch, SHA drift, kext drift rejected
-        man_errs, _ = ci.check_manifest(REPO)
+        # 19. Architecture manifest v2 invariants: real repo passes; orphan patches, missing patch/component, wrong binding/SHA drift, kext drift rejected
+        man_errs, man_sum = ci.check_manifest(REPO)
         assert not man_errs, f"Real repo failed check_manifest: {man_errs}"
+        assert "v2:" in man_sum and "manifest-driven" in man_sum, f"Unexpected manifest summary: {man_sum}"
 
         m_repo = tmp / "manifest_repo"
         (m_repo / "docs/kms").mkdir(parents=True)
         (m_repo / "efi_reference/OC").mkdir(parents=True)
         (m_repo / "ci_wifi_repo/patches").mkdir(parents=True)
+        (m_repo / "macos").mkdir(parents=True)
         shutil.copy(REPO / "docs/architecture.md", m_repo / "docs/architecture.md")
         shutil.copy(REPO / "efi_reference/OC/config.plist", m_repo / "efi_reference/OC/config.plist")
         shutil.copy(REPO / "ci_wifi_repo/build_libdrm_flmh.py", m_repo / "ci_wifi_repo/build_libdrm_flmh.py")
+        shutil.copy(REPO / "ci_wifi_repo/_ci_lib.py", m_repo / "ci_wifi_repo/_ci_lib.py")
         shutil.copy(REPO / "ci_wifi_repo/patches/xegfx-kms-shmem-multipage-and-lowmem.patch", m_repo / "ci_wifi_repo/patches/xegfx-kms-shmem-multipage-and-lowmem.patch")
+        for f in ("_lib.sh", "macos-dev.sh", "check_invariants.py"):
+            shutil.copy(REPO / "macos" / f, m_repo / "macos" / f)
         m_base = json.loads((REPO / "docs/manifest.json").read_text(encoding="utf-8"))
-        # Restrict fixture to a minimal valid subset pointing at files copied into m_repo
+        # Restrict fixture to a minimal valid v2 subset pointing at files copied into m_repo
         m_min = {
-            "schema_version": 1,
+            "schema_version": 2,
             "platform": m_base["platform"],
             "layers": m_base["layers"],
             "upstreams": {
                 "libdrm": {
                     "repo": "mesa/drm",
+                    "url": "https://gitlab.freedesktop.org/mesa/libdrm.git",
                     "rev": m_base["upstreams"]["libdrm"]["rev"],
                     "builder_pins": [{"file": "ci_wifi_repo/build_libdrm_flmh.py", "var": "DRM_REV"}],
                 }
@@ -454,16 +460,23 @@ def main() -> int:
             "patches": {
                 "kms_core": ["ci_wifi_repo/patches/xegfx-kms-shmem-multipage-and-lowmem.patch"],
             },
+            "components": {
+                "active_builders": {"libdrm": {"layer": "L2", "script": "ci_wifi_repo/build_libdrm_flmh.py"}},
+                "legacy_rollback_builders": {},
+                "active_ops": ["macos/_lib.sh", "macos/macos-dev.sh"],
+                "legacy_rollback_ops": [],
+            },
             "opencore": m_base["opencore"],
         }
         (m_repo / "docs/manifest.json").write_text(json.dumps(m_min, indent=2) + "\n", encoding="utf-8")
-        assert not ci.check_manifest(m_repo)[0], f"Minimal manifest fixture failed: {ci.check_manifest(m_repo)[0]}"
+        assert not ci.check_manifest(m_repo)[0], f"Minimal manifest v2 fixture failed: {ci.check_manifest(m_repo)[0]}"
 
-        # Orphan patch under docs/kms/ rejected
-        orphan = m_repo / "docs/kms/orphan-unused.patch"
-        orphan.write_text("--- a/x\n+++ b/x\n", encoding="utf-8")
-        _expect_fail(ci.check_manifest(m_repo)[0], "orphan patch", "manifest orphan patch")
-        orphan.unlink()
+        # Orphan patch under docs/kms/ and ci_wifi_repo/patches/ both rejected
+        for rel_orphan in ("docs/kms/orphan-unused.patch", "ci_wifi_repo/patches/orphan-ci.patch"):
+            orphan = m_repo / rel_orphan
+            orphan.write_text("--- a/x\n+++ b/x\n", encoding="utf-8")
+            _expect_fail(ci.check_manifest(m_repo)[0], "orphan patch", f"manifest orphan patch {rel_orphan}")
+            orphan.unlink()
 
         # Missing patch rejected
         m_bad = copy.deepcopy(m_min)
@@ -471,11 +484,28 @@ def main() -> int:
         (m_repo / "docs/manifest.json").write_text(json.dumps(m_bad, indent=2) + "\n", encoding="utf-8")
         _expect_fail(ci.check_manifest(m_repo)[0], "missing patch", "manifest missing patch")
 
-        # Builder SHA drift rejected
+        # Wrong manifest_upstream key binding rejected
         m_bad = copy.deepcopy(m_min)
-        m_bad["upstreams"]["libdrm"]["rev"] = "0" * 40
+        m_bad["upstreams"]["libdrm_renamed"] = m_bad["upstreams"].pop("libdrm")
         (m_repo / "docs/manifest.json").write_text(json.dumps(m_bad, indent=2) + "\n", encoding="utf-8")
-        _expect_fail(ci.check_manifest(m_repo)[0], "SHA drift", "manifest SHA drift")
+        _expect_fail(ci.check_manifest(m_repo)[0], "wrong upstream key", "manifest wrong upstream key")
+
+        # Literal builder SHA drift rejected
+        (m_repo / "ci_wifi_repo/build_literal_dummy.py").write_text('DUMMY_REV = "1111111111111111111111111111111111111111"\n', encoding="utf-8")
+        m_bad = copy.deepcopy(m_min)
+        m_bad["upstreams"]["dummy"] = {
+            "repo": "x/y",
+            "rev": "0" * 40,
+            "builder_pins": [{"file": "ci_wifi_repo/build_literal_dummy.py", "var": "DUMMY_REV"}],
+        }
+        (m_repo / "docs/manifest.json").write_text(json.dumps(m_bad, indent=2) + "\n", encoding="utf-8")
+        _expect_fail(ci.check_manifest(m_repo)[0], "SHA drift", "manifest literal SHA drift")
+
+        # Missing declared component script rejected
+        m_bad = copy.deepcopy(m_min)
+        m_bad["components"]["active_ops"].append("macos/does-not-exist.sh")
+        (m_repo / "docs/manifest.json").write_text(json.dumps(m_bad, indent=2) + "\n", encoding="utf-8")
+        _expect_fail(ci.check_manifest(m_repo)[0], "missing ops script", "manifest missing component script")
 
         # OpenCore kext drift rejected
         m_bad = copy.deepcopy(m_min)

@@ -3,11 +3,67 @@
 from __future__ import annotations
 import os
 from pathlib import Path
+from functools import lru_cache
 import hashlib
 import json
 import re
 import shutil
 import subprocess
+
+CI_DIR = Path(__file__).resolve().parent
+REPO_ROOT = CI_DIR.parent
+MANIFEST_PATH = REPO_ROOT / "docs" / "manifest.json"
+
+
+@lru_cache(maxsize=1)
+def load_manifest() -> dict:
+    """Load the repository single-source-of-truth architecture manifest (docs/manifest.json)."""
+    if not MANIFEST_PATH.is_file():
+        raise FileNotFoundError(f"Missing architecture manifest: {MANIFEST_PATH}")
+    return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+
+
+def manifest_upstream(name: str) -> tuple[str, str]:
+    """Return (git_url, pinned_rev) for an upstream declared in docs/manifest.json."""
+    up = load_manifest().get("upstreams", {}).get(name)
+    if not isinstance(up, dict) or not up.get("rev"):
+        raise KeyError(f"Upstream {name!r} missing from {MANIFEST_PATH}")
+    url = str(up.get("url") or f"https://github.com/{up['repo']}.git")
+    return url, str(up["rev"])
+
+
+def manifest_rev(name: str) -> str:
+    """Return the pinned commit SHA / tag for an upstream declared in docs/manifest.json."""
+    return manifest_upstream(name)[1]
+
+
+def manifest_url(name: str) -> str:
+    """Return the git clone URL for an upstream declared in docs/manifest.json."""
+    return manifest_upstream(name)[0]
+
+
+def manifest_patches(group: str) -> tuple[Path, ...]:
+    """Return ordered absolute Paths for a patch chain declared in docs/manifest.json."""
+    items = load_manifest().get("patches", {}).get(group)
+    if not isinstance(items, list) or not items:
+        raise KeyError(f"Patch group {group!r} missing or empty in {MANIFEST_PATH}")
+    paths = tuple(REPO_ROOT / rel for rel in items)
+    missing = [str(p) for p in paths if not p.is_file()]
+    if missing:
+        raise FileNotFoundError(f"Missing patch(es) for group {group!r}: {missing}")
+    return paths
+
+
+def apply_patch_series(target_dir: Path, patches: tuple[Path, ...] | list[Path], *, use_git: bool = False) -> None:
+    """Apply an ordered patch series cleanly via `git apply` or `patch --batch -N -p1`."""
+    for patch_path in patches:
+        assert patch_path.is_file(), f"Missing patch: {patch_path}"
+        if use_git:
+            run(["git", "-C", str(target_dir), "apply", "--check", str(patch_path)])
+            run(["git", "-C", str(target_dir), "apply", str(patch_path)])
+        else:
+            run(["patch", "--batch", "-N", "-p1", "-d", str(target_dir), "-i", str(patch_path)])
+        print(f"Applied {patch_path.name}", flush=True)
 
 
 def run(cmd, **kwargs):

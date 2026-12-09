@@ -18,9 +18,12 @@ import sys
 import zlib
 
 from _ci_lib import (
+    apply_patch_series,
     codesign_bundle,
     git_shallow_clone,
     macho_uuid,
+    manifest_patches,
+    manifest_upstream,
     nm_undef_symbols,
     run,
     toolchain_info,
@@ -32,9 +35,8 @@ ROOT = Path(__file__).resolve().parent
 UPSTREAM = ROOT / "upstream"
 NET_DIR = UPSTREAM / "tahoe-port" / "Sources" / "Network"
 SDK_DIR = UPSTREAM / "MacKernelSDK"
-PATCH_FILE = ROOT / "patches" / "tahoe-ax201.patch"
-HE_SAFETY_PATCH = ROOT / "patches" / "tahoe-ax201-he-and-cmd-safety.patch"
-QUIET_LQM_PATCH = ROOT / "patches" / "tahoe-ax201-quiet-lqm.patch"
+WIFI_PATCHES = manifest_patches("wifi_ax201")
+PATCH_FILE, HE_SAFETY_PATCH, QUIET_LQM_PATCH = WIFI_PATCHES
 FW_SRC = ROOT / "firmware" / "iwlwifi-ma-b0-hr-b0-83.ucode"
 BASELINE_SYMS_JSON = ROOT / "baseline_undef_symbols.json"
 OUT_OBJ = ROOT / "build_obj"
@@ -42,8 +44,7 @@ DIST = ROOT / "dist"
 
 EXPECTED_FW_SIZE = 1572104
 EXPECTED_FW_SHA = "03b67d28b4916634c544e057abdc46b15b636a85064df993ca431fd92fe4a835"
-VEDCLOUD_REPO = "https://github.com/VedCloud/Meteor-Lake-Xe-LPG-Metal-Graphics.git"
-VEDCLOUD_COMMIT = "62de794b8a810c51369901a5b98579a4dfb17db9"
+VEDCLOUD_REPO, VEDCLOUD_COMMIT = manifest_upstream("vedcloud_tahoe_wifi")
 UPSTREAM_SHA = ""
 UPSTREAM_SOURCE = ""
 
@@ -115,17 +116,10 @@ def stage_firmware():
 
 
 def apply_patch():
-    assert PATCH_FILE.is_file(), f"Missing unified patch: {PATCH_FILE}"
-    assert HE_SAFETY_PATCH.is_file(), f"Missing HE/cmd safety patch: {HE_SAFETY_PATCH}"
-    assert QUIET_LQM_PATCH.is_file(), f"Missing quiet LQM patch: {QUIET_LQM_PATCH}"
-    run(["git", "-C", str(UPSTREAM), "apply", "--check", str(PATCH_FILE)])
-    run(["git", "-C", str(UPSTREAM), "apply", str(PATCH_FILE)])
-    run(["git", "-C", str(UPSTREAM), "apply", "--check", str(HE_SAFETY_PATCH)])
-    run(["git", "-C", str(UPSTREAM), "apply", str(HE_SAFETY_PATCH)])
+    apply_patch_series(UPSTREAM, (PATCH_FILE, HE_SAFETY_PATCH), use_git=True)
     wcl_pre = (NET_DIR / "AirportItlwm" / "WCL" / "WCL.cpp").read_text(encoding="utf-8")
     assert "if (portAuthorized && (wclLqmBeacons % 8 == 0))" in wcl_pre, "P1.5 base patch guard: LqmUpdate % 8 must stay untouched in tahoe-ax201.patch"
-    run(["git", "-C", str(UPSTREAM), "apply", "--check", str(QUIET_LQM_PATCH)])
-    run(["git", "-C", str(UPSTREAM), "apply", str(QUIET_LQM_PATCH)])
+    apply_patch_series(UPSTREAM, (QUIET_LQM_PATCH,), use_git=True)
     iwx = (NET_DIR / "itlwm" / "hal_iwx" / "ItlIwx.cpp").read_text(encoding="utf-8")
     assert "if (my_resp != NULL && sc->sc_cmd_resp_pkt[idx] == my_resp)" in iwx, "Missing my_resp ownership guard in iwx_send_cmd()"
     assert "(!latitude_mld(sc) && version != 1 && version != 2)" in iwx, "Missing latitude_mld(sc) HE setup unlock in iwx_setup_he_rates()"

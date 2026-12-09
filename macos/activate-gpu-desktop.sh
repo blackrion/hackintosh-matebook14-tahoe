@@ -20,22 +20,16 @@ results() { sysctl -b debug.xegfx_results 2>/dev/null | od -An -v -t d4 | tr -s 
 sw() { sysctl -w "$1" || die "sysctl $1 failed"; }
 ws_pid() { local p; p="$(pgrep -x WindowServer 2>/dev/null || true)"; printf '%s\n' "${p%%$'\n'*}"; }
 
+if [ -f "$SCRIPT_DIR/_lib.sh" ]; then
+  # shellcheck source=_lib.sh
+  source "$SCRIPT_DIR/_lib.sh"
+fi
+
 FORCE_LEGACY_PREKMS="${FORCE_LEGACY_PREKMS:-0}"
-kms_stack_active() {
-  has_boot_arg -xedisp=1 && return 0
-  loaded 'org\.watchthelight\.XeGfxDisplay' && return 0
-  return 1
-}
 require_legacy_prekms_guard() {
-  local action="$1"
-  [ "${FORCE_LEGACY_PREKMS:-0}" = "1" ] && return 0
-  if kms_stack_active; then
-    echo "REFUSED ($action): Active KMS display stack detected (-xedisp=1 in kern.bootargs or XeGfxDisplay loaded)." >&2
-    echo "  activate-gpu-desktop.sh is a legacy pre-KMS (NVMTLDriver / debug.nvaccel*) script and conflicts with m4a2-bootguard / XeMTLDriver." >&2
-    echo "  Re-run with --force-legacy-prekms only if you intentionally reverted to the pre-KMS stack." >&2
-    return 1
-  fi
-  return 0
+  flmh_guard_legacy_prekms "$1" \
+    "is a legacy pre-KMS (NVMTLDriver / debug.nvaccel*) script and conflicts with m4a2-bootguard / XeMTLDriver" \
+    "${FORCE_LEGACY_PREKMS:-0}"
 }
 
 logged_in_user() {
@@ -48,27 +42,6 @@ logged_in_user() {
     case "$lw_u" in ""|root|_windowserver|_*) ;; *) printf '%s\n' "$lw_u"; return 0 ;; esac
   fi
   return 1
-}
-
-has_boot_arg() {
-  local want="$1" args tok noglob=0
-  args="$(sysctl -n kern.bootargs 2>/dev/null || true)"; [ -n "$args" ] || return 1
-  case "$-" in *f*) noglob=1 ;; *) set -f ;; esac
-  for tok in $args; do
-    if [ "$tok" = "$want" ]; then [ "$noglob" -eq 1 ] || set +f; return 0; fi
-  done
-  [ "$noglob" -eq 1 ] || set +f
-  return 1
-}
-
-boot_arg_val() {
-  local key="$1" args tok val="" found=0 noglob=0
-  args="$(sysctl -n kern.bootargs 2>/dev/null || true)"; [ -n "$args" ] || return 1
-  case "$-" in *f*) noglob=1 ;; *) set -f ;; esac
-  for tok in $args; do case "$tok" in "${key}="*) val="${tok#*=}"; found=1 ;; esac; done
-  [ "$noglob" -eq 1 ] || set +f
-  [ "$found" -eq 1 ] || return 1
-  printf '%s\n' "$val"
 }
 
 desired_gt_min() {
@@ -88,18 +61,6 @@ ensure_sysctl() {
   local cur; cur="$(sysctl -n "$1" 2>/dev/null || echo '')"
   if [ "$cur" = "$2" ]; then echo "$1: $cur (preset)"; return 0; fi
   sw "$1=$2"
-}
-
-atomic_install_file() {
-  local tmp; tmp="$(mktemp "${2}.XXXXXX")" || return 1
-  cp -f "$1" "$tmp" && chmod "$3" "$tmp" && mv -f "$tmp" "$2" && return 0
-  rm -f "$tmp"; return 1
-}
-
-atomic_write_file() {
-  local tmp; tmp="$(mktemp "${1}.XXXXXX")" || return 1
-  printf '%s' "$3" > "$tmp" && chmod "$2" "$tmp" && mv -f "$tmp" "$1" && return 0
-  rm -f "$tmp"; return 1
 }
 
 write_pending() { mkdir -p "$DESK" && atomic_write_file "$DESK/boot-pending" 600 "$1"$'\n' && sync; }

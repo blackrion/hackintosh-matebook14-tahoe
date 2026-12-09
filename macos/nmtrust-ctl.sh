@@ -47,21 +47,44 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-read_sysctl_int() {
-  local key="$1" raw=""
-  if [ -n "${FLMH_NMTRUST_TEST_SYSCTL:-}" ]; then
-    raw="$(/usr/bin/python3 - "$FLMH_NMTRUST_TEST_SYSCTL" "$key" <<'PYEOF'
+_FLMH_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_lib.sh"
+if [ -f "$_FLMH_LIB" ]; then
+  # shellcheck source=_lib.sh
+  source "$_FLMH_LIB"
+else
+  # Standalone fallback when deployed alone under /usr/local/xegfx/
+  read_sysctl() {
+    local key="$1"
+    if [ -n "${FLMH_NMTRUST_TEST_SYSCTL:-}" ]; then
+      /usr/bin/python3 - "$FLMH_NMTRUST_TEST_SYSCTL" "$key" <<'PYEOF'
 import json, sys
 data = json.loads(sys.argv[1])
 val = data.get(sys.argv[2], "")
 print("" if val is None else val)
 PYEOF
-)"
-  else
-    raw="$(/usr/sbin/sysctl -n "$key" 2>/dev/null || true)"
-  fi
-  case "$raw" in ''|*[!0-9]*) echo 0 ;; *) echo "$raw" ;; esac
-}
+      return 0
+    fi
+    /usr/sbin/sysctl -n "$key" 2>/dev/null || true
+  }
+  read_sysctl_int() {
+    local v; v="$(read_sysctl "$1")"
+    case "$v" in ''|*[!0-9]*) echo 0 ;; *) echo "$v" ;; esac
+  }
+  mount_verified_oc_esp() {
+    local mnt="${1:-$ESP_MNT}"
+    [ -d "$mnt" ] || /usr/sbin/diskutil mount OC_ESP >/dev/null
+    [ -d "$mnt" ] || { echo "ERROR: Failed to mount $mnt" >&2; return 1; }
+    /usr/bin/python3 - "$mnt" <<'PYEOF'
+import plistlib, subprocess, sys
+info = plistlib.loads(subprocess.check_output(["diskutil", "info", "-plist", sys.argv[1]]))
+vol, fs, fs_name = info.get("VolumeName", ""), str(info.get("FilesystemType", "")).lower(), str(info.get("FilesystemName", ""))
+size, dev = int(info.get("TotalSize", 0)), info.get("DeviceIdentifier", "")
+if vol != "OC_ESP": raise SystemExit(f"ABORT: Refusing non-OC_ESP volume {vol!r} (device {dev})")
+if "msdos" not in fs and "fat32" not in fs_name.lower(): raise SystemExit(f"ABORT: Refusing non-FAT32 filesystem {fs!r} / {fs_name!r}")
+if size < 450_000_000: raise SystemExit(f"ABORT: Refusing small EFI volume ({size} B < 450 MB) on {dev}")
+PYEOF
+  }
+fi
 
 read_os_major() {
   local v=""
@@ -73,34 +96,13 @@ read_os_major() {
   echo "${v%%.*}"
 }
 
-mount_verified_oc_esp() {
-  [ -d "$ESP_MNT" ] || /usr/sbin/diskutil mount OC_ESP >/dev/null
-  [ -d "$ESP_MNT" ] || { echo "ERROR: Failed to mount $ESP_MNT" >&2; return 1; }
-  # Triple guard: VolumeName == OC_ESP, FAT32, size >= 450 MB (never touch small Windows EFI partition)
-  /usr/bin/python3 - "$ESP_MNT" <<'PYEOF'
-import plistlib, subprocess, sys
-info = plistlib.loads(subprocess.check_output(["diskutil", "info", "-plist", sys.argv[1]]))
-vol = info.get("VolumeName", "")
-fs = str(info.get("FilesystemType", "")).lower()
-fs_name = str(info.get("FilesystemName", ""))
-size = int(info.get("TotalSize", 0))
-dev = info.get("DeviceIdentifier", "")
-if vol != "OC_ESP":
-    raise SystemExit(f"ABORT: Refusing non-OC_ESP volume {vol!r} (device {dev})")
-if "msdos" not in fs and "fat32" not in fs_name.lower():
-    raise SystemExit(f"ABORT: Refusing non-FAT32 filesystem {fs!r} / {fs_name!r}")
-if size < 450_000_000:
-    raise SystemExit(f"ABORT: Refusing small EFI volume ({size} B < 450 MB) on {dev}")
-PYEOF
-}
-
 resolve_config() {
   if [ -n "$EXPLICIT_CFG" ]; then
     [ -f "$EXPLICIT_CFG" ] || { echo "ERROR: Missing config.plist: $EXPLICIT_CFG" >&2; return 1; }
     printf '%s\n' "$EXPLICIT_CFG"
     return 0
   fi
-  mount_verified_oc_esp || return 1
+  mount_verified_oc_esp "$ESP_MNT" 1 || return 1
   local cfg="$ESP_MNT/EFI/OC/config.plist"
   [ -f "$cfg" ] || { echo "ERROR: Missing $cfg" >&2; return 1; }
   printf '%s\n' "$cfg"

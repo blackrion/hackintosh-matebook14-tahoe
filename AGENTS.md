@@ -38,4 +38,4 @@
 
 ## 目录地图
 
-`docs/architecture.md` 四层对齐白果架构 · `docs/manifest.json` 上游 SHA/补丁/Kext 唯一真源 · `efi_reference/` 公开 OpenCore 基线与 ACPI · `docs/kms/` KMS 补丁与清单 · `ci_wifi_repo/` 按组件拆分的构建配方 · `macos/` 运维脚本与测试（入口 `macos-dev.sh`） · `acpi/` OEM dump 与自定义 SSDT。
+`docs/architecture.md` 现代四层对齐白果架构（Manifest-Driven v2） · `docs/manifest.json` 上游 URL/SHA、补丁链、组件与 OpenCore 唯一真源 · `efi_reference/` 公开 OpenCore 基线与 ACPI · `docs/kms/` KMS 补丁与清单 · `ci_wifi_repo/` 清单驱动的组件构建配方（公共库 `_ci_lib.py`） · `macos/` 共享运行时 `_lib.sh`、运维脚本与测试（入口 `macos-dev.sh`） · `acpi/` OEM dump 与自定义 SSDT。

@@ -3,6 +3,7 @@ name: Build FLMH IntelXe VideoToolbox Decoders (H.264/HEVC/AV1/VP9)
 on:
   push:
     paths:
+      - "docs/manifest.json"
       - "ci_wifi_repo/_ci_lib.py"
       - "ci_wifi_repo/build_videotoolbox_flmh.py"
       - "ci_wifi_repo/patches/videotoolbox-gen12-av1-and-64-bindings.patch"

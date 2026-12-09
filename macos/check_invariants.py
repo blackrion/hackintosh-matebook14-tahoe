@@ -879,7 +879,7 @@ def check_public_privacy(plist_path: pathlib.Path) -> tuple[list[str], str]:
 
 
 def check_manifest(repo_root: pathlib.Path) -> tuple[list[str], str]:
-    """Verify docs/manifest.json stays 1:1 synchronized with docs/kms patches, config.plist, and CI builders."""
+    """Verify docs/manifest.json (schema v1/v2) stays 1:1 synchronized with patches, config.plist, components, and CI builders."""
     errors: list[str] = []
     manifest_path = repo_root / "docs/manifest.json"
     arch_doc = repo_root / "docs/architecture.md"
@@ -891,9 +891,11 @@ def check_manifest(repo_root: pathlib.Path) -> tuple[list[str], str]:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
     except Exception as exc:
         return [f"Invalid JSON in {manifest_path}: {exc}"], ""
-    if not isinstance(data, dict) or data.get("schema_version") != 1:
-        return [f"{manifest_path}: expected object with schema_version=1"], ""
-    for req_key in ("platform", "layers", "upstreams", "patches", "opencore"):
+    schema_ver = data.get("schema_version") if isinstance(data, dict) else None
+    if not isinstance(data, dict) or schema_ver not in (1, 2):
+        return [f"{manifest_path}: expected object with schema_version in (1, 2)"], ""
+    req_keys = ("platform", "layers", "upstreams", "patches", "opencore") + (("components",) if schema_ver >= 2 else ())
+    for req_key in req_keys:
         if not isinstance(data.get(req_key), dict):
             errors.append(f"manifest: missing or invalid section '{req_key}'")
     if errors:
@@ -911,8 +913,13 @@ def check_manifest(repo_root: pathlib.Path) -> tuple[list[str], str]:
             needle = f"int xg_vm_shmem_contig = {contig_def};"
             if needle not in shmem_patch.read_text(encoding="utf-8", errors="replace"):
                 errors.append(f"manifest: shmem_contig_default_pages={contig_def} mismatches {shmem_patch.name}")
+    l4 = data["layers"].get("L4_source_of_truth_gates", {})
+    for l4_key in ("shell_lib", "ci_lib", "ops_cli", "checker"):
+        rel = l4.get(l4_key)
+        if isinstance(rel, str) and not (repo_root / rel).is_file():
+            errors.append(f"manifest: missing L4 {l4_key} file '{rel}'")
 
-    # 2. Patch chains exist, no duplicates, and zero orphan patches under docs/kms/
+    # 2. Patch chains exist, no duplicates, and zero orphan patches across active patch roots
     declared_patches: set[str] = set()
     for group, items in data["patches"].items():
         if not isinstance(items, list) or not items:
@@ -927,17 +934,25 @@ def check_manifest(repo_root: pathlib.Path) -> tuple[list[str], str]:
             declared_patches.add(rel)
             if not (repo_root / rel).is_file():
                 errors.append(f"manifest: missing patch file '{rel}' (listed in patches.{group})")
-    kms_dir = repo_root / "docs/kms"
-    if kms_dir.is_dir():
-        for p in sorted(kms_dir.glob("*.patch")):
+    for p_root_rel, recursive in (
+        ("docs/kms", False),
+        ("ci_wifi_repo/patches", False),
+        ("macos/modules/touchpad", True),
+    ):
+        p_root = repo_root / p_root_rel
+        if not p_root.is_dir():
+            continue
+        it = p_root.rglob("*.patch") if recursive else p_root.glob("*.patch")
+        for p in sorted(it):
             rel = p.relative_to(repo_root).as_posix()
             if rel not in declared_patches:
-                errors.append(f"manifest: orphan patch in docs/kms/ not declared in manifest.json: {rel}")
+                errors.append(f"manifest: orphan patch in {p_root_rel}/ not declared in manifest.json: {rel}")
 
-    # 3. Upstream SHA parity with builder scripts
+    # 3. Upstream SHA parity with builder scripts (manifest-driven bindings OR literal SHA pins)
     pins_checked = 0
+    manifest_bound = 0
     for uname, info in data["upstreams"].items():
-        if not isinstance(info, dict) or not isinstance(info.get("rev"), str):
+        if not isinstance(info, dict) or not isinstance(info.get("rev"), str) or not info["rev"].strip():
             errors.append(f"manifest: upstreams.{uname} missing rev")
             continue
         rev = info["rev"]
@@ -948,17 +963,63 @@ def check_manifest(repo_root: pathlib.Path) -> tuple[list[str], str]:
                 errors.append(f"manifest: missing builder file '{pin.get('file')}' for upstreams.{uname}")
                 continue
             btxt = bf.read_text(encoding="utf-8", errors="replace")
-            m = re.search(rf"^\s*{re.escape(var)}\s*=\s*[\"']([^\"']+)[\"']", btxt, re.M)
-            if not m:
-                errors.append(f"manifest: variable {var} not found in {pin.get('file')} (upstreams.{uname})")
-            elif m.group(1) != rev:
-                errors.append(
-                    f"manifest: SHA drift for upstreams.{uname} in {pin.get('file')}:{var} "
-                    f"(manifest={rev[:12]}, builder={m.group(1)[:12]})"
-                )
+            m_dyn = re.search(
+                rf"^\s*(?:[A-Za-z0-9_]+\s*,\s*)?{re.escape(var)}\s*=\s*manifest_(?:upstream|rev)\(\s*[\"']([^\"']+)[\"']\s*\)",
+                btxt,
+                re.M,
+            )
+            if m_dyn:
+                if m_dyn.group(1) != uname:
+                    errors.append(
+                        f"manifest: builder {pin.get('file')}:{var} binds wrong upstream key "
+                        f"{m_dyn.group(1)!r} (expected {uname!r})"
+                    )
+                manifest_bound += 1
+            else:
+                m_lit = re.search(rf"^\s*{re.escape(var)}\s*=\s*[\"']([^\"']+)[\"']", btxt, re.M)
+                if not m_lit:
+                    errors.append(f"manifest: variable {var} not found in {pin.get('file')} (upstreams.{uname})")
+                elif m_lit.group(1) != rev:
+                    errors.append(
+                        f"manifest: SHA drift for upstreams.{uname} in {pin.get('file')}:{var} "
+                        f"(manifest={rev[:12]}, builder={m_lit.group(1)[:12]})"
+                    )
             pins_checked += 1
 
-    # 4. OpenCore active/rollback kexts & ACPI parity with efi_reference/OC/config.plist
+    # 4. Schema v2 component registry: active vs legacy_rollback scripts must exist and stay disjoint
+    comp_count = 0
+    if isinstance(data.get("components"), dict):
+        comps = data["components"]
+        seen_scripts: dict[str, str] = {}
+        for bucket in ("active_builders", "legacy_rollback_builders"):
+            entries = comps.get(bucket, {})
+            if not isinstance(entries, dict):
+                errors.append(f"manifest: components.{bucket} must be an object")
+                continue
+            for cname, meta in entries.items():
+                script = meta.get("script") if isinstance(meta, dict) else None
+                if not isinstance(script, str) or not (repo_root / script).is_file():
+                    errors.append(f"manifest: missing component script '{script}' (components.{bucket}.{cname})")
+                    continue
+                if script in seen_scripts:
+                    errors.append(f"manifest: duplicate component script '{script}' in {bucket} and {seen_scripts[script]}")
+                seen_scripts[script] = bucket
+                comp_count += 1
+        for bucket in ("active_ops", "legacy_rollback_ops"):
+            entries = comps.get(bucket, [])
+            if not isinstance(entries, list):
+                errors.append(f"manifest: components.{bucket} must be a list")
+                continue
+            for script in entries:
+                if not isinstance(script, str) or not (repo_root / script).is_file():
+                    errors.append(f"manifest: missing ops script '{script}' (components.{bucket})")
+                    continue
+                if script in seen_scripts:
+                    errors.append(f"manifest: duplicate ops script '{script}' in {bucket} and {seen_scripts[script]}")
+                seen_scripts[script] = bucket
+                comp_count += 1
+
+    # 5. OpenCore active/rollback kexts & ACPI parity with efi_reference/OC/config.plist
     cfg_path = repo_root / "efi_reference/OC/config.plist"
     if cfg_path.is_file():
         cfg = plistlib.loads(cfg_path.read_bytes())
@@ -973,7 +1034,8 @@ def check_manifest(repo_root: pathlib.Path) -> tuple[list[str], str]:
         if cfg_kexts_off != oc.get("kexts_rollback"):
             errors.append(f"manifest: opencore.kexts_rollback drifts from efi_reference/OC/config.plist")
 
-    return errors, f"{len(declared_patches)} patches + {pins_checked} SHA pins + OpenCore parity OK"
+    extra = f" + {comp_count} components" if comp_count else ""
+    return errors, f"v{schema_ver}: {len(declared_patches)} patches + {pins_checked} SHA pins ({manifest_bound} manifest-driven){extra} + OpenCore parity OK"
 
 
 def check_repo(repo_root: pathlib.Path, max_kexts: int = 27) -> tuple[list[str], str]:

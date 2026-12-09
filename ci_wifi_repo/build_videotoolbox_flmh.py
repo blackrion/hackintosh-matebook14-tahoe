@@ -20,9 +20,12 @@ import subprocess
 import urllib.request
 
 from _ci_lib import (
+    apply_patch_series,
     codesign_bundle,
     find_sdk,
     git_shallow_clone,
+    manifest_patches,
+    manifest_upstream,
     run,
     sha256_file,
     toolchain_info,
@@ -40,15 +43,14 @@ FFMPEG_SRC = WORK / "ffmpeg-9.0.2"
 FFMPEG_BUILD = WORK / "ffmpeg-build"
 DIST = ROOT / "dist"
 
-IGPU_REPO = "https://github.com/yusufklncc/intel-gpu-macos-driver.git"
-IGPU_REV = "990b650315b1727f825ab37186be9d1142c97bf7"
-MESA_REPO = "https://gitlab.freedesktop.org/mesa/mesa.git"
-MESA_REV = "bffd91947efc1932da99aca69fc540d6d4201b0c"
+IGPU_REPO, IGPU_REV = manifest_upstream("intel_gpu_macos_driver")
+MESA_REPO, MESA_REV = manifest_upstream("mesa")
 FFMPEG_VER = "9.0.2"
 FFMPEG_URL = f"https://ffmpeg.org/releases/ffmpeg-{FFMPEG_VER}.tar.xz"
 FFMPEG_SHA256 = "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e"
 
-VT_PATCH = ROOT / "patches" / "videotoolbox-gen12-av1-and-64-bindings.patch"
+VT_PATCHES = manifest_patches("videotoolbox")
+VT_PATCH = VT_PATCHES[0]
 INSTALL_DIR = "@loader_path"
 LIBDEC_ID = f"{INSTALL_DIR}/libintelxeav1dec.dylib"
 LIBAVCODEC_ID = f"{INSTALL_DIR}/libavcodec.63.dylib"
@@ -116,8 +118,7 @@ def main() -> None:
     print(f"SDK={sdk} jobs={jobs}", flush=True)
 
     igpu_sha = git_shallow_clone(IGPU_DIR, IGPU_REPO, rev=IGPU_REV, sparse_paths=["videotoolbox"])
-    run(["patch", "--batch", "-N", "-p1", "-d", str(IGPU_DIR), "-i", str(VT_PATCH)])
-    print(f"Applied {VT_PATCH.name}", flush=True)
+    apply_patch_series(IGPU_DIR, VT_PATCHES, use_git=False)
 
     mesa_sha = git_shallow_clone(MESA_DIR, MESA_REPO, rev=MESA_REV, sparse_paths=["include"])
     assert (MESA_DIR / "include" / "vulkan" / "vulkan.h").is_file()

@@ -40,34 +40,18 @@ STAGE="${SETUP_STAGE:-}"
 PREFLIGHT_DONE=0
 ROLLBACK_ACTIVE=0
 
+_FLMH_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_lib.sh"
+if [ -f "$_FLMH_LIB" ]; then
+  # shellcheck source=_lib.sh
+  source "$_FLMH_LIB"
+fi
+
 reset_fb_guard() { nvram -d xeintelfb-starts 2>/dev/null || true; nvram xeintelfb-starts=%00 2>/dev/null || true; }
 
-has_boot_arg() {
-  local want="$1" args tok noglob=0
-  args="$(sysctl -n kern.bootargs 2>/dev/null || true)"; [ -n "$args" ] || return 1
-  case "$-" in *f*) noglob=1 ;; *) set -f ;; esac
-  for tok in $args; do
-    if [ "$tok" = "$want" ]; then [ "$noglob" -eq 1 ] || set +f; return 0; fi
-  done
-  [ "$noglob" -eq 1 ] || set +f
-  return 1
-}
-
-kms_stack_active() {
-  has_boot_arg -xedisp=1 && return 0
-  kmutil showloaded --list-only 2>/dev/null | grep -Eq 'org\.watchthelight\.XeGfxDisplay \(' && return 0
-  return 1
-}
-
 require_legacy_prekms_guard() {
-  [ "${FORCE_LEGACY_PREKMS:-0}" = "1" ] && return 0
-  if kms_stack_active; then
-    echo "REFUSED (setup-all.sh $MODE): Active KMS display stack detected (-xedisp=1 in kern.bootargs or XeGfxDisplay loaded)." >&2
-    echo "  setup-all.sh is a legacy pre-KMS installer (NVMTLDriver + XeGfxAccel 0.9.7) and would leave XeGfxDisplay/XeMTLDriver in a broken hybrid AuxKC state." >&2
-    echo "  Re-run with --force-legacy-prekms only if you intentionally reverted to the pre-KMS stack." >&2
-    return 1
-  fi
-  return 0
+  flmh_guard_legacy_prekms "setup-all.sh $MODE" \
+    "is a legacy pre-KMS installer (NVMTLDriver + XeGfxAccel 0.9.7) and would leave XeGfxDisplay/XeMTLDriver in a broken hybrid AuxKC state" \
+    "${FORCE_LEGACY_PREKMS:-0}"
 }
 
 run_kmutil_aux() {

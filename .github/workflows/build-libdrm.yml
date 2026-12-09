@@ -3,6 +3,7 @@ name: Build FLMH libdrm (XGDR libdrm.2.dylib)
 on:
   push:
     paths:
+      - "docs/manifest.json"
       - "ci_wifi_repo/_ci_lib.py"
       - "ci_wifi_repo/build_libdrm_flmh.py"
       - ".github/workflows/build-libdrm.yml"

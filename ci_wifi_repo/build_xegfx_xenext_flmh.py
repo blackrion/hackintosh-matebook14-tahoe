@@ -23,6 +23,7 @@ from _ci_lib import (
     find_sdk,
     git_shallow_clone,
     macho_uuid,
+    manifest_rev,
     nm_undef_symbols,
     run,
     toolchain_info,
@@ -37,8 +38,8 @@ XE_SRC = WORK / "xe-src"
 DIST = ROOT / "dist"
 BASELINE_JSON = ROOT / "baseline_xegfx_symbols.json"
 
-WTL_XENEXT_REV = "380043070b2a34c25f336b416832d3f0f89ac61d"
-DRM_KMOD_REV = "c16de0f9fa84f70b9551f69fde837a7f3a73c0e9"
+WTL_XENEXT_REV = manifest_rev("wtl_intel_gfx_xenext")
+DRM_KMOD_REV = manifest_rev("drm_kmod")
 FREEBSD_SRC_REV = "6c2e1cd39ed57f75bcc612515b70907b6f33170d"
 GUC_FW_URL = "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/f2a23165093f/i915/mtl_guc_70.bin"
 GUC_LIC_URL = "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/f2a23165093f/LICENSE.i915"

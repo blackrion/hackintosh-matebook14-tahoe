@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "platform": {
     "board": "FLMH-XX-PCB",
     "model": "HUAWEI MateBook 14 2024",
@@ -15,7 +15,11 @@
       "status": "active",
       "ssv_sealed": true,
       "amfi_mode": "native-nmtrust",
-      "rollback": ["AMFIPass.kext", "VoodooHDA_BL.kext"]
+      "audio_mode": "simplehda-ssv-intact",
+      "rollback": [
+        "AMFIPass.kext",
+        "VoodooHDA_BL.kext"
+      ]
     },
     "L2_thin_kernel_userspace": {
       "status": "active",
@@ -33,60 +37,175 @@
     },
     "L4_source_of_truth_gates": {
       "status": "active",
+      "manifest": "docs/manifest.json",
       "checker": "macos/check_invariants.py",
-      "manifest": "docs/manifest.json"
+      "shell_lib": "macos/_lib.sh",
+      "ci_lib": "ci_wifi_repo/_ci_lib.py",
+      "ops_cli": "macos/macos-dev.sh"
     }
   },
   "upstreams": {
     "wtl_nvidia_gfx_core": {
       "repo": "watchthelight-labs/WTLNvidiaGfx",
+      "url": "https://github.com/watchthelight-labs/WTLNvidiaGfx.git",
       "rev": "5a19a73f36249efb99c44c3f9cb34603ef0c0eb8"
     },
     "wtl_nvidia_gfx_plugin": {
       "repo": "watchthelight-labs/WTLNvidiaGfx",
+      "url": "https://github.com/watchthelight-labs/WTLNvidiaGfx.git",
       "rev": "497d521e925bd760c8cde5bbc17d9bf96d2ee2b4"
     },
     "arrow_whatever": {
       "repo": "Mountainatic/ArrowWhatever",
+      "url": "https://github.com/Mountainatic/ArrowWhatever.git",
       "rev": "555fbb2f3c29a1a1b2c5a298ee2107222d28baf4"
     },
     "wtl_intel_gfx_xenext": {
       "repo": "watchthelight-labs/WTLIntelGfx",
+      "url": "https://github.com/watchthelight-labs/WTLIntelGfx.git",
       "rev": "380043070b2a34c25f336b416832d3f0f89ac61d",
       "builder_pins": [
-        {"file": "ci_wifi_repo/build_libdrm_flmh.py", "var": "WTL_XENEXT_REV"},
-        {"file": "ci_wifi_repo/build_mesa_anv_flmh.py", "var": "WTL_XENEXT_REV"},
-        {"file": "ci_wifi_repo/build_xegfx_xenext_flmh.py", "var": "WTL_XENEXT_REV"}
+        {
+          "file": "ci_wifi_repo/build_libdrm_flmh.py",
+          "var": "WTL_XENEXT_REV"
+        },
+        {
+          "file": "ci_wifi_repo/build_mesa_anv_flmh.py",
+          "var": "WTL_XENEXT_REV"
+        },
+        {
+          "file": "ci_wifi_repo/build_xegfx_xenext_flmh.py",
+          "var": "WTL_XENEXT_REV"
+        }
       ]
     },
     "drm_kmod": {
       "repo": "freebsd/drm-kmod",
+      "url": "https://github.com/freebsd/drm-kmod.git",
       "rev": "c16de0f9fa84f70b9551f69fde837a7f3a73c0e9",
       "builder_pins": [
-        {"file": "ci_wifi_repo/build_xegfx_xenext_flmh.py", "var": "DRM_KMOD_REV"}
+        {
+          "file": "ci_wifi_repo/build_xegfx_xenext_flmh.py",
+          "var": "DRM_KMOD_REV"
+        }
       ]
     },
     "libdrm": {
       "repo": "mesa/drm",
+      "url": "https://gitlab.freedesktop.org/mesa/libdrm.git",
       "rev": "b97cbde15c5c3abfe44d78e8f57139e50f612fec",
       "builder_pins": [
-        {"file": "ci_wifi_repo/build_libdrm_flmh.py", "var": "DRM_REV"},
-        {"file": "ci_wifi_repo/build_mesa_anv_flmh.py", "var": "DRM_REV"}
+        {
+          "file": "ci_wifi_repo/build_libdrm_flmh.py",
+          "var": "DRM_REV"
+        },
+        {
+          "file": "ci_wifi_repo/build_mesa_anv_flmh.py",
+          "var": "DRM_REV"
+        }
       ]
     },
     "mesa": {
       "repo": "mesa/mesa",
+      "url": "https://gitlab.freedesktop.org/mesa/mesa.git",
       "rev": "bffd91947efc1932da99aca69fc540d6d4201b0c",
       "builder_pins": [
-        {"file": "ci_wifi_repo/build_mesa_anv_flmh.py", "var": "MESA_REV"},
-        {"file": "ci_wifi_repo/build_videotoolbox_flmh.py", "var": "MESA_REV"}
+        {
+          "file": "ci_wifi_repo/build_mesa_anv_flmh.py",
+          "var": "MESA_REV"
+        },
+        {
+          "file": "ci_wifi_repo/build_videotoolbox_flmh.py",
+          "var": "MESA_REV"
+        }
+      ]
+    },
+    "spirv_llvm_translator": {
+      "repo": "KhronosGroup/SPIRV-LLVM-Translator",
+      "url": "https://github.com/KhronosGroup/SPIRV-LLVM-Translator.git",
+      "rev": "v20.1.19",
+      "builder_pins": [
+        {
+          "file": "ci_wifi_repo/build_mesa_anv_flmh.py",
+          "var": "SPIRV_LLVM_TAG"
+        }
       ]
     },
     "intel_gpu_macos_driver": {
       "repo": "yusufklncc/intel-gpu-macos-driver",
+      "url": "https://github.com/yusufklncc/intel-gpu-macos-driver.git",
       "rev": "990b650315b1727f825ab37186be9d1142c97bf7",
       "builder_pins": [
-        {"file": "ci_wifi_repo/build_videotoolbox_flmh.py", "var": "IGPU_REV"}
+        {
+          "file": "ci_wifi_repo/build_videotoolbox_flmh.py",
+          "var": "IGPU_REV"
+        }
+      ]
+    },
+    "nullmoth_nmtrust": {
+      "repo": "nullmoth/nvidia-macos-driver",
+      "url": "https://github.com/nullmoth/nvidia-macos-driver.git",
+      "rev": "8e5351e1367fa00663312415f3a371cf7aebfa05",
+      "builder_pins": [
+        {
+          "file": "ci_wifi_repo/build_nmtrust_flmh.py",
+          "var": "NULLMOTH_COMMIT"
+        }
+      ]
+    },
+    "mackernelsdk_nmtrust": {
+      "repo": "acidanthera/MacKernelSDK",
+      "url": "https://github.com/acidanthera/MacKernelSDK.git",
+      "rev": "3f750085caa17ec3a7880f11c11bf4f48cd6a164",
+      "builder_pins": [
+        {
+          "file": "ci_wifi_repo/build_nmtrust_flmh.py",
+          "var": "MACKERNELSDK_COMMIT"
+        }
+      ]
+    },
+    "voodooi2c": {
+      "repo": "VoodooI2C/VoodooI2C",
+      "url": "https://github.com/VoodooI2C/VoodooI2C.git",
+      "rev": "1b660b65a9d82965c07df7be49c9ab468fb666b9",
+      "builder_pins": [
+        {
+          "file": "ci_wifi_repo/build_voodooi2c_flmh.py",
+          "var": "VOODOOI2C_COMMIT"
+        }
+      ]
+    },
+    "mackernelsdk_voodooi2c": {
+      "repo": "acidanthera/MacKernelSDK",
+      "url": "https://github.com/acidanthera/MacKernelSDK.git",
+      "rev": "a2ba595133100d5d3bba02c54819b46b792ed6aa",
+      "builder_pins": [
+        {
+          "file": "ci_wifi_repo/build_voodooi2c_flmh.py",
+          "var": "MACKERNELSDK_COMMIT"
+        }
+      ]
+    },
+    "voodooinput": {
+      "repo": "acidanthera/VoodooInput",
+      "url": "https://github.com/acidanthera/VoodooInput.git",
+      "rev": "d897813718c2ef9ad143b6a86240fe52dcb1693e",
+      "builder_pins": [
+        {
+          "file": "ci_wifi_repo/build_voodooi2c_flmh.py",
+          "var": "VOODOOINPUT_COMMIT"
+        }
+      ]
+    },
+    "vedcloud_tahoe_wifi": {
+      "repo": "VedCloud/Meteor-Lake-Xe-LPG-Metal-Graphics",
+      "url": "https://github.com/VedCloud/Meteor-Lake-Xe-LPG-Metal-Graphics.git",
+      "rev": "62de794b8a810c51369901a5b98579a4dfb17db9",
+      "builder_pins": [
+        {
+          "file": "ci_wifi_repo/patch_and_build_tahoe_ax201.py",
+          "var": "VEDCLOUD_COMMIT"
+        }
       ]
     }
   },
@@ -114,8 +233,8 @@
     "mesa_anv": [
       "ci_wifi_repo/patches/aw-0033-mesa-anv-xemtl-residency-pointer-push.patch",
       "ci_wifi_repo/patches/fn-0025-mesa-anv-dyn-ssbo-push-and-bulk-desc-copy.patch",
-      "ci_wifi_repo/patches/hostptr-mesa.patch",
       "ci_wifi_repo/patches/mesa-anv-perf-fastpath.patch",
+      "ci_wifi_repo/patches/hostptr-mesa.patch",
       "ci_wifi_repo/patches/mesa-anv-video-decode.patch",
       "ci_wifi_repo/patches/mesa-anv-bo-pool-cap.patch"
     ],
@@ -132,6 +251,71 @@
       "macos/modules/touchpad/VoodooI2C-mtl-lpss-d3-pm.patch",
       "macos/modules/touchpad/VoodooI2CHID-glitch-guard.patch",
       "macos/modules/touchpad/VoodooI2CHID-ptp-switches.patch"
+    ]
+  },
+  "components": {
+    "active_builders": {
+      "nmtrust": {
+        "layer": "L1",
+        "script": "ci_wifi_repo/build_nmtrust_flmh.py"
+      },
+      "libdrm": {
+        "layer": "L2",
+        "script": "ci_wifi_repo/build_libdrm_flmh.py"
+      },
+      "mesa_anv": {
+        "layer": "L2",
+        "script": "ci_wifi_repo/build_mesa_anv_flmh.py"
+      },
+      "videotoolbox": {
+        "layer": "L2",
+        "script": "ci_wifi_repo/build_videotoolbox_flmh.py"
+      },
+      "wifi_ax201": {
+        "layer": "L3",
+        "script": "ci_wifi_repo/patch_and_build_tahoe_ax201.py"
+      },
+      "touchpad_voodooi2c": {
+        "layer": "L3",
+        "script": "ci_wifi_repo/build_voodooi2c_flmh.py"
+      },
+      "cpufriend_madt": {
+        "layer": "L3",
+        "script": "macos/modules/power/build_cpufriend_flmh.py"
+      }
+    },
+    "legacy_rollback_builders": {
+      "xegfx_xenext_0048": {
+        "layer": "L2-legacy",
+        "script": "ci_wifi_repo/build_xegfx_xenext_flmh.py"
+      },
+      "xegfxaccel_097": {
+        "layer": "L2-legacy",
+        "script": "ci_wifi_repo/build_xegfxaccel_flmh.py"
+      },
+      "xegfxintelfb_0109": {
+        "layer": "L2-legacy",
+        "script": "ci_wifi_repo/build_xegfxintelfb_flmh.py"
+      },
+      "nvmtl_bundle": {
+        "layer": "L2-legacy",
+        "script": "macos/modules/metal-renderfix/build_nvmtl_bundle.sh"
+      }
+    },
+    "active_ops": [
+      "macos/_lib.sh",
+      "macos/macos-dev.sh",
+      "macos/check_invariants.py",
+      "macos/nmtrust-sync.sh",
+      "macos/nmtrust-ctl.sh",
+      "macos/nmtrust-recover.sh",
+      "macos/perf-kpi.sh",
+      "macos/desktop-ready-probe.sh"
+    ],
+    "legacy_rollback_ops": [
+      "macos/setup-all.sh",
+      "macos/activate-gpu-desktop.sh",
+      "macos/rollback-auxkc.sh"
     ]
   },
   "opencore": {

@@ -1,56 +1,71 @@
-# FLMH-XX-PCB 四层对齐白果架构
+# FLMH-XX-PCB 现代黑果四层架构（Manifest-Driven v2）
 
-本文件定义华为 MateBook 14 2024（`FLMH-XX-PCB`，Core Ultra 5 125H / Arc Xe-LPG `8086:7D55` / `2880×1920@120Hz` OLED `EDO142` / AX201 `8086:7E40`）在 macOS 26.7.3 Tahoe（`25G342`）上的目标系统架构。所有上游基线 SHA、补丁应用顺序与活跃/回滚组件清单均以机器校验的 [docs/manifest.json](./manifest.json) 为唯一真源。
+本文件定义华为 MateBook 14 2024（`FLMH-XX-PCB`，Core Ultra 5 125H / Arc Xe-LPG `8086:7D55` / `2880×1920@120Hz` OLED `EDO142` / AX201 `8086:7E40`）在 macOS 26.7.3 Tahoe（`25G342`）上的现代黑果工程架构。
+
+核心演进原则：**把 `docs/manifest.json` 从被动文档升级为可执行单一真源（Executable Single Source of Truth）**——所有活跃构建脚本、公共运行时库、门禁校验与运维探针都围绕同一份清单与四层分层运行，消除跨脚本复制粘贴、SHA 漂移以及活跃 KMS 与历史 Track-1 逻辑混杂。
 
 ## 架构总览
 
 ```text
-+-------------------------------------------------------------------------+
-| L4 源码真源与自动化门禁                                                 |
-|    docs/manifest.json · macos/check_invariants.py · make test · CI      |
-+-------------------------------------------------------------------------+
-| L3 原生协议对齐层（决定日用白果体感）                                   |
-|    显示: i915 KMS 原子交接 / Tile4 / DPCD 背光 / 4 路 VideoToolbox 硬解 |
-|    无线: IO80211 原生栈（现网 AirportItlwm → 隔离验证 ForbiddenItlwm）  |
-|    电源: S0ix 深度待机（目标: 去 ECEnabler 8-bit NoLock + S0ixStandby） |
-+-------------------------------------------------------------------------+
-| L2 极薄内核态 + 重逻辑上移用户态（对齐 Apple DriverKit / HAL 哲学）     |
-|    内核: XeGfx 0.0.44 (ESP) + XeGfxDisplay/AGDC/Accel (AuxKC)           |
-|    用户态: XeMTLDriver + Mesa ANV + libdrm + IntelXe VideoToolbox       |
-|    音频双栈目标: SimpleHDA (扬声器) + ACE 1.5 DMIC 伴生栈 (内置麦)      |
-+-------------------------------------------------------------------------+
-| L1 封存系统卷与原生安全底座（不可妥协的白果底线）                       |
-|    /System 100% SSV 封存 · NMTrust 原生 AMFI · SimpleHDA · AuxKC 隔离   |
-+-------------------------------------------------------------------------+
++-----------------------------------------------------------------------------+
+| L4 清单驱动真源与全链路门禁（Executable SSOT）                               |
+|    docs/manifest.json (schema v2) ──▶ ci_wifi_repo/_ci_lib.py (构建消费)    |
+|                                   ├──▶ macos/check_invariants.py (双向校验) |
+|                                   └──▶ macos/_lib.sh + macos-dev.sh doctor  |
++-----------------------------------------------------------------------------+
+| L3 原生协议对齐层（决定日用白果体感）                                        |
+|    显示: i915 KMS 无闪屏 fastset / 原子 PLANE_SURF / DPCD 背光 / 3:2 HiDPI  |
+|    输入: INTC1083 原生 GPIO 中断触控板（VoodooI2C 2.9.2 + VoodooI2CHID）     |
+|    无线: IO80211 原生栈（AX201 MA-B0 API83；AWDL 需移植 MA-B0/MLD 链路）     |
+|    电源: 去 ECEnabler 8-bit NoLock SSDT-BAT0 + FLMH 精确 S0ix 唤醒表         |
++-----------------------------------------------------------------------------+
+| L2 极薄内核态 + 重逻辑上移用户态（对齐 Apple DriverKit / HAL / XPC 哲学）    |
+|    内核: XeGfx 0.0.44 (ESP) + XeGfxDisplay/AGDC/Accel (AuxKC)               |
+|    用户态: XeMTLDriver + Mesa ANV + libdrm + IntelXe VideoToolbox 4 路硬解   |
+|    扩展槽: ACE 1.5 DMIC 伴生栈 (MtlDmic) · 用户态 HEVC 硬编代理              |
++-----------------------------------------------------------------------------+
+| L1 封存系统卷与原生安全底座（不可妥协的白果底线）                             |
+|    /System 100% SSV 封存 · NMTrust 原生 AMFI · SimpleHDA · AuxKC 事务隔离   |
++-----------------------------------------------------------------------------+
 ```
 
-## 四层设计原则与现状
+## 四层设计原则与实现边界
 
 ### L1：封存系统卷与原生安全底座（✅ 已落地）
-- **红线**：绝不解封 `/System`（保持 Apple SSV 完整性），绝不禁用原生 AMFI；所有第三方图形/音频/编解码扩展仅落在 `OC_ESP`、AuxKC（`/Library/Extensions`）、`/Library/GPUBundles` 与 `/Library/Audio/Plug-Ins/HAL`。
-- **现网实现**：`NMTrust.kext`（白名单 CDHash 同步自 `macos/nmtrust-sync.sh`）替代 `AMFIPass.kext`；`SimpleHDA.kext 1.0.3` 替代 `VoodooHDA_BL.kext`；两者均在磁盘保留禁用态回滚入口与恢复看门狗。
+- **红线**：绝不解封 `/System`（保持 Apple SSV 完整性），绝不禁用原生 AMFI；所有第三方驱动与插件仅落在 `OC_ESP`、AuxKC（`/Library/Extensions`）、`/Library/GPUBundles` 与 `/Library/Audio/Plug-Ins/HAL`。
+- **现网实现**：`NMTrust.kext`（由 `macos/nmtrust-sync.sh` 生成 `NMTrustList.kext` CDHash 白名单并事务化重建 AuxKC）替代 `AMFIPass.kext`；`SimpleHDA.kext 1.0.3` 替代 `VoodooHDA_BL.kext`；两者在磁盘保留禁用态回滚入口与开机自恢复看门狗 `com.flmh.nmtrust-recover`。
 
-### L2：极薄内核态 + 重逻辑上移用户态（✅ 图形主干已落地 / 🔄 媒体与麦克风演进中）
-- **核心思路**：内核层只保留硬件寄存器/DMA/中断/电源门控与薄 `IOUserClient`；着色器编译、显存分级池、视频编解码、音频 DSP 管道与指纹协议统一留在用户态，崩了只重启单进程、不拖垮整机且支持按需断电。
+### L2：极薄内核态 + 重逻辑上移用户态（✅ 图形与硬解已落地 / 🔄 麦克风与硬编扩展槽就绪）
+- **驱动分层哲学**：内核层仅保留 MMIO/DMA、中断、电源状态回调与极薄 `IOUserClient`；着色器编译、显存分级池、视频编解码、音频 DSP（SOF IPC4）与外设协议统一留在用户态进程/插件，故障仅重启单进程、不引发整机 Kernel Panic 且支持按需断电。
 - **图形与显存治理**：
   - 活跃 i915 KMS（`XeGfx 0.0.44` + `XeGfxDisplay` + `XeGfxAGDC` + `XeGfxAccel`）+ `XeMTLDriver` + `Mesa ANV` + `libdrm`；
-  - 默认连续 shmem 上限收敛至 `16` 页（`64 KiB`）并保留 `{512, 128, 16, 4}` 阶梯与 `50 ms` 慢扫描自适应退避，消除长时碎片化触发 XNU `vm_page_find_contiguous` 卡顿；
-  - `XeMTLDriver` 实行 `WindowServer` 与普通客户端分级显存池、Tile4 `(id, w, h, row)` 四元组回收门禁、以及共享只读 Mesa FOZ / metallib 缓存；
+  - 默认连续 shmem 上限收敛至 `16` 页（`64 KiB`）并保留 `{512, 128, 16, 4}` 阶梯与 `50 ms` 慢扫描自适应退避，规避 XNU `vm_page_find_contiguous` 长时碎片卡顿；
+  - `XeMTLDriver` 实行 `WindowServer` 与普通客户端分级显存池、Tile4 `(id, w, h, row)` 四元组回收门禁及共享只读 Mesa FOZ / metallib 缓存；
   - 启动链采用零拷贝 EFI 帧缓冲保留、无闪屏 `fastset` 与原子 `PLANE_SURF` 交接。
-- **媒体与音频演进目标**：
-  - **VideoToolbox 4 路硬解（✅ 实机验证）**：`xegfx-media-gt=3` 常驻开启 Media GT1（6 引擎 + HuC 认证），实测 `H.264 / HEVC 8&10-bit / AV1 / VP9` 全部 `UsingHW=YES` 且零拷贝 `IOSurface` 输出；
-  - **内置 PDM 麦克风（目标）**：保留 `SimpleHDA` 负责 ALC256 扬声器，采用「独立 `IOMatchCategory` 伴生 kext + `root` 守护进程跑 `sof-mtl` IPC4 + CoreAudio `AudioServerPlugIn` + 全双工扬声器桥接」模式（参考上游 `ArlDmic`），录完即断电 DSP，零阻塞 S0ix；
-  - **硬件编码（远期）**：参考 `/Library/GPUBundles` 用户态代理 + 免 HuC `VDEnc/HCP` 思路，保持 `/System` 零改动并与 `NMTrust` 兼容。
+- **媒体与扩展槽**：
+  - **VideoToolbox 4 路硬解（✅ 实机验证）**：`xegfx-media-gt=3` 常驻开启 Media GT1（6 引擎 + HuC 认证），`H.264 / HEVC 8&10-bit / AV1 / VP9` 全部 `UsingHW=YES` 且零拷贝 `IOSurface` 输出；
+  - **内置 PDM 麦克风扩展槽（目标）**：保留 `SimpleHDA` 负责 ALC256 扬声器，按「独立 `IOMatchCategory` 伴生 kext + `root` 守护进程跑 `sof-mtl` IPC4 + CoreAudio `AudioServerPlugIn` + 全双工扬声器桥接」接入（参考上游 `ArlDmic`），录完彻底断电 DSP、零阻塞 S0ix；
+  - **硬件编码扩展槽（远期）**：采用 `/Library/GPUBundles` 用户态代理 + 免 HuC `VDEnc/HCP` 模式，保持 `/System` 零改动并直接受 `NMTrust` 管控。
 
 ### L3：原生协议对齐层（🔄 分阶段单变量演进）
 - **显示与输入（✅ 稳定）**：`EDO142` OLED 原生 DPCD 背光、3:2 HiDPI、`INTC1083` 原生 GPIO 触控板（`VoodooI2C 2.9.2` + `VoodooI2CHID`）。
-- **无线与生态接力（阶段二 · 受上游固件边界约束）**：现网基线为自研 `AirportItlwm-Tahoe.kext`（AX201 `8086:7E40` MA-B0 API83，`160 MHz`）+ `IntelBTPatcher 2.5.4` + `BlueToolFixup 2.7.2`。已核查上游 `ForbiddenItlwm 0.7.0-beta.3` 源码（`check_compat.sh` 明确将 `7E40 / iwlwifi-ma-*` 标为 `unsupported`、未内置 `ma` 固件），无法直接替换预编译包；后续若攻 AirDrop 需将 `tahoe-ax201.patch` 的 MA-B0 API83/MLD 链路适配移植到 AWDL 分支。
-- **S0ix 深度待机（阶段三 · EC 与唤醒表已就位）**：现网基线维持 `pmset sleep 0 disablesleep 1`。演进路径：
-  1. ✅ 已将 `SSDT-BAT0` 重构为原生 8-bit `NoLock` 拆字节读写（基于原厂 `DSDT.aml` 精确偏移 `0x80..0xAB`），`efi_reference` 禁用 `ECEnabler.kext`（保留回滚）；本机实测无 `HWEC` `AE_NO_MEMORY` 风暴，无需侵入式重命名 `_QA*`/`BPNT`；
-  2. ✅ 已按 FLMH 真实路径（`\_SB.PC00.LPCB.HWEC.{LID,PWRB}`、`GPE 0x6E`）在 `acpi/custom/s0ix/` 生成独立 U 盘测试表（`SSDT-DEEPIDLE` / `SSDT-LID-PRW0` / `SSDT-PWRB-PRW0`）；
-  3. 🔄 待单变量 U 盘验证：引入 KMS DarkWake 门禁（防重复 `WillSleep` 与 PCI D3 态 MMIO/ioctl 误触）并配合 Ice Lake CPUID + `S0ixStandby >= 0.6.29` 做纯电池短睡/过夜实测。
+- **无线与生态接力（受上游固件边界约束）**：现网基线为自研 `AirportItlwm-Tahoe.kext`（AX201 `8086:7E40` MA-B0 API83，`160 MHz`）+ `IntelBTPatcher 2.5.4` + `BlueToolFixup 2.7.2`。上游 `ForbiddenItlwm 0.7.0-beta.3` 已将 `8086:7E40 / iwlwifi-ma-*` 标为 `unsupported`；后续若攻 AirDrop，需将 `tahoe-ax201.patch` 的 MA-B0 API83/MLD 链路适配移植至 AWDL 分支。
+- **S0ix 深度待机（EC 与 FLMH 精确唤醒表已就位）**：
+  1. ✅ `SSDT-BAT0` 已重构为原生 8-bit `NoLock` 拆字节读写（原厂 `DSDT.aml` 偏移 `0x80..0xAB`），`efi_reference` 禁用 `ECEnabler.kext`（保留回滚位）；
+  2. ✅ `acpi/custom/s0ix/` 已按 FLMH 真实路径（`\_SB.PC00.LPCB.HWEC.{LID,PWRB}`、`GPE 0x6E`）生成独立 U 盘实验表；
+  3. 🔄 待单变量 U 盘验证：合入 KMS DarkWake 门禁（防重复 `WillSleep` 与 PCI D3 态 MMIO/ioctl 误触）并配合 Ice Lake CPUID + `S0ixStandby >= 0.6.29` 做纯电池短睡/过夜实测。
 
-### L4：源码真源与自动化门禁（✅ 强制执行）
-- **单一真源**：[docs/manifest.json](./manifest.json) 锁定全部上游仓库 SHA、补丁顺序、活跃/回滚 kext 与 ACPI 列表；
-- **双向门禁**：`macos/check_invariants.py repo .` 在本地与 CI 中自动核验 `manifest.json`、`efi_reference/OC/config.plist`、`docs/kms/` 补丁无孤儿/无重复、以及 `ci_wifi_repo/build_*.py` 锁定 SHA 一致性；
-- **变更红线**：高风险引导/内核/显示切换坚持单变量 + 可回滚，不触碰 Windows 原厂 ESP，不自动重启。
+### L4：清单驱动真源、公共运行时与活跃/历史隔离（✅ 强制执行）
+1. **可执行清单驱动构建**：
+   - [docs/manifest.json](./manifest.json)（`schema_version: 2`）集中锁定全部 15 项上游仓库 URL/SHA、26 份活跃补丁顺序、OpenCore 活跃/回滚表项，以及 `active` / `legacy_rollback` 组件生命周期分类；
+   - [ci_wifi_repo/_ci_lib.py](../ci_wifi_repo/_ci_lib.py) 提供 `load_manifest()`、`manifest_upstream()`、`manifest_rev()`、`manifest_patches()` 与 `apply_patch_series()`；所有活跃构建脚本直接消费清单，**不再在脚本里硬编码重复的 SHA 或补丁列表**；
+   - GitHub Actions 各组件 `build-*.yml` 均监听 `docs/manifest.json`，上游升版只需单点修改清单。
+2. **共享 Shell 运行时库**：
+   - [macos/_lib.sh](../macos/_lib.sh) 统一收敛 `OC_ESP` 三重安全守门（卷名 `OC_ESP` / FAT32 / `>= 450 MB`）、`has_boot_arg`、`kms_stack_active`、`require_legacy_prekms_guard`、`sha256_of`、`atomic_write_file`、`atomic_install_file` 与 `read_sysctl_int`，消除 `macos-dev.sh`、`nmtrust-*.sh`、`setup-all.sh`、`activate-gpu-desktop.sh`、`rollback-auxkc.sh` 之间的重复实现（同时保留独立部署脚本的兜底能力）。
+3. **活跃 KMS 与历史 Track-1 清晰隔离**：
+   - `components.active_builders` / `components.active_ops` 明确列出当前活跃 KMS + 原生 AMFI 栈；
+   - `components.legacy_rollback_builders` / `components.legacy_rollback_ops` 明确隔离历史 pre-KMS Track-1（`XeGfx 0.0.48` / `XeGfxAccel 0.9.7` / `NVMTLDriver`），并由 `require_legacy_prekms_guard` 防止误覆盖活跃 KMS。
+4. **本地与 CI 100% 门禁对齐**：
+   - `macos/check_invariants.py repo .` 自动验证 `manifest.json`（含 `docs/kms/`、`ci_wifi_repo/patches/`、`macos/modules/touchpad/` 三处零孤儿补丁、全部上游 SHA 一致性、组件文件存在性及 OpenCore `config.plist` 一致性）；
+   - `make test` 与 `.github/workflows/lint-and-test.yml` 保持 14/14 测试套件完全一致；
+   - `bash macos/macos-dev.sh doctor` 提供单命令四层离线+实机体检（自动发现实时内核参数与清单漂移）。

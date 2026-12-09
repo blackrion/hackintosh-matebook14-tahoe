@@ -3,6 +3,7 @@ name: Build FLMH Touchpad (VoodooI2C + VoodooI2CHID + VoodooGPIO-MTL)
 on:
   push:
     paths:
+      - "docs/manifest.json"
       - "ci_wifi_repo/_ci_lib.py"
       - "ci_wifi_repo/build_voodooi2c_flmh.py"
       - "macos/modules/touchpad/**"

@@ -53,25 +53,29 @@ log_msg() {
   fi
 }
 
-read_sysctl() {
-  local key="$1"
-  if [ -n "${FLMH_NMTRUST_TEST_SYSCTL:-}" ]; then
-    /usr/bin/python3 - "$FLMH_NMTRUST_TEST_SYSCTL" "$key" <<'PYEOF'
+_FLMH_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_lib.sh"
+if [ -f "$_FLMH_LIB" ]; then
+  # shellcheck source=_lib.sh
+  source "$_FLMH_LIB"
+else
+  read_sysctl() {
+    local key="$1"
+    if [ -n "${FLMH_NMTRUST_TEST_SYSCTL:-}" ]; then
+      /usr/bin/python3 - "$FLMH_NMTRUST_TEST_SYSCTL" "$key" <<'PYEOF'
 import json, sys
 data = json.loads(sys.argv[1])
 val = data.get(sys.argv[2], "")
 print("" if val is None else val)
 PYEOF
-    return 0
-  fi
-  /usr/sbin/sysctl -n "$key" 2>/dev/null || true
-}
-
-read_sysctl_int() {
-  local v
-  v="$(read_sysctl "$1")"
-  case "$v" in ''|*[!0-9]*) echo 0 ;; *) echo "$v" ;; esac
-}
+      return 0
+    fi
+    /usr/sbin/sysctl -n "$key" 2>/dev/null || true
+  }
+  read_sysctl_int() {
+    local v; v="$(read_sysctl "$1")"
+    case "$v" in ''|*[!0-9]*) echo 0 ;; *) echo "$v" ;; esac
+  }
+fi
 
 console_user() {
   if [ -n "${FLMH_NMTRUST_TEST_CONSOLE_USER:-}" ]; then

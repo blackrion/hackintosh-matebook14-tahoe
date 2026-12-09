@@ -9,9 +9,11 @@
 ## 常用命令
 
 ```bash
+bash macos/macos-dev.sh doctor                          # 四层白果架构离线+实机体检
 bash macos/macos-dev.sh status                          # 查看显卡、Wi-Fi、内存、kext 与策略状态
+bash macos/macos-dev.sh nmtrust status                  # 查看原生 AMFI / NMTrust 状态（亦支持 sync/on/off）
 sudo bash macos/macos-dev.sh verify-esp                 # 写入 OC_ESP 前的完整校验
-sudo bash /Volumes/OC_ESP/TahoeXeGfx/rollback-auxkc.sh  # 一键回滚 AuxKC
+sudo bash /Volumes/OC_ESP/TahoeXeGfx/rollback-auxkc.sh  # 一键回滚 AuxKC（仅限 Track-1 回退）
 python3 macos/check_invariants.py repo .                # 离线仓库门禁（与 CI 一致）
 ```
 
@@ -20,7 +22,7 @@ python3 macos/check_invariants.py repo .                # 离线仓库门禁（�
 - `efi_reference/` — 公开 OpenCore 基线（`-xedisp=1`、原生 `NMTrust` AMFI、`SimpleHDA 1.0.3` `layout-id=95`、KMS `XeGfx 0.0.44`）与 10 份 ACPI 表（kext 均由 CI 或本地构建复现）。
 - `docs/` — 四层对齐白果架构（[docs/architecture.md](./docs/architecture.md)）、机器校验的唯一真源清单（[docs/manifest.json](./docs/manifest.json)）以及活跃 i915 KMS / XeMTL 补丁与运行时配置（见 [docs/kms/README.md](./docs/kms/README.md)）。
 - `ci_wifi_repo/` — 按组件独立触发 CI 的构建配方（Wi-Fi、触控板 `VoodooI2C`、`libdrm`、`Mesa ANV`、`VideoToolbox`）及归档的旧版 Track-1 手动配方。
-- `macos/` — 本机运维与回归测试脚本（主入口 `macos-dev.sh`、`perf-kpi.sh`、`check_invariants.py`、`nmtrust-*.sh`）及模块补丁。
+- `macos/` — 共享运行时库（`_lib.sh`）、本机运维与门禁脚本（主入口 `macos-dev.sh`、`perf-kpi.sh`、`check_invariants.py`、`nmtrust-*.sh`）及模块补丁。
 - `acpi/` — OEM ACPI dump（`out/dump/`）与自研 Darwin 专用 SSDT 源码（`custom/`）。
 
 ## 当前探索中的能力
