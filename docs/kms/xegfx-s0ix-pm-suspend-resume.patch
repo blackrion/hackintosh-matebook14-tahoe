@@ -1,6 +1,6 @@
 --- a/gpu/xegfx/shim/include/xg_i915.h
 +++ b/gpu/xegfx/shim/include/xg_i915.h
-@@ -79,7 +79,27 @@
+@@ -79,7 +79,29 @@
  #define XG_SCANOUT_GGTT_MAX	2
  int xg_scanout_ggtt_map(unsigned long long size, unsigned long long pa, unsigned long long *ggtt_out);
  int xg_scanout_ggtt_unmap(unsigned long long ggtt_offset, unsigned long long size);
@@ -21,6 +21,8 @@
 +	unsigned int	us_complete;
 +	unsigned int	us_cursor;
 +	int		post_wedged;
++	int		pci_d_susp;	/* PCI PMCSR state read back after suspend_late (0=D0, 3/4=D3) */
++	int		pci_d_res;	/* PCI PMCSR state read back after resume */
 +};
 +int xg_i915_pm_suspend(struct xg_pm_trace *tr);
 +int xg_i915_pm_resume(struct xg_pm_trace *tr);
@@ -42,6 +44,30 @@
  #if defined(_KERNEL) && !defined(__cplusplus)
  struct thread;
  struct file;
+--- a/gpu/xegfx/shim/src/fbsd/xg_pci.c
++++ b/gpu/xegfx/shim/src/fbsd/xg_pci.c
+@@ -2013,10 +2013,11 @@
+ 		return (EOPNOTSUPP);
+ 	/* no write for no change; some devices misbehave on D3 -> D3 */
+ 	oldstate = PCI_GET_POWERSTATE(dev, child);
+-	if (oldstate == state)
++	if (oldstate == state ||
++	    (oldstate >= PCI_POWERSTATE_D3_HOT && state >= PCI_POWERSTATE_D3_HOT))
+ 		return (0);
+ 	highest = (oldstate > state) ? oldstate : state;
+-	delay = highest == PCI_POWERSTATE_D3 ? 10000 : highest == PCI_POWERSTATE_D2 ? 200 : 0;
++	delay = highest >= PCI_POWERSTATE_D3_HOT ? 10000 : highest == PCI_POWERSTATE_D2 ? 200 : 0;
+ 	status = (uint16_t)(PCI_READ_CONFIG(dev, child, cfg->pp.pp_location + PCIR_POWER_STATUS, 2) &
+ 	    ~PCIM_PSTAT_DMASK);
+ 	switch (state) {
+@@ -2033,6 +2034,7 @@
+ 			return (EOPNOTSUPP);
+ 		status |= PCIM_PSTAT_D2;
+ 		break;
++	case PCI_POWERSTATE_D3_HOT:
+ 	case PCI_POWERSTATE_D3:
+ 		status |= PCIM_PSTAT_D3;
+ 		break;
 --- a/gpu/xkpi/src/i915/xg_i915_flip.c
 +++ b/gpu/xkpi/src/i915/xg_i915_flip.c
 @@ -133,6 +133,7 @@
@@ -111,7 +137,7 @@
  xg_mmio_regs_base(void)
 --- a/gpu/xkpi/src/i915/xg_i915_exec.c
 +++ b/gpu/xkpi/src/i915/xg_i915_exec.c
-@@ -398,4 +398,152 @@
+@@ -398,4 +398,158 @@
  	for (i = 0; i < snap->n; i++)
  		dma_fence_put(snap->f[i]);
  	kfree(snap);
@@ -153,6 +179,7 @@
 +		tr->us_prepare = 0;
 +		tr->us_suspend = 0;
 +		tr->us_suspend_late = 0;
++		tr->pci_d_susp = -1;
 +	}
 +	if (i915 == NULL || pdev == NULL)
 +		return (-ENODEV);
@@ -198,6 +225,8 @@
 +		return (rc);
 +	}
 +
++	if (tr != NULL)
++		tr->pci_d_susp = pci_get_powerstate(pdev->dev.bsddev);
 +	pci_dev_put(pdev);
 +	return (0);
  }
@@ -220,6 +249,7 @@
 +		tr->us_complete = 0;
 +		tr->us_cursor = 0;
 +		tr->post_wedged = 0;
++		tr->pci_d_res = -1;
 +	}
 +	if (i915 == NULL || pdev == NULL)
 +		return (-ENODEV);
@@ -258,8 +288,10 @@
 +	for_each_gt(gt, i915, id)
 +		if (intel_gt_is_wedged(gt))
 +			wedged |= 1 << id;
-+	if (tr != NULL)
++	if (tr != NULL) {
 +		tr->post_wedged = wedged;
++		tr->pci_d_res = pci_get_powerstate(pdev->dev.bsddev);
++	}
 +
 +	pci_dev_put(pdev);
 +	return (rc_early != 0 ? rc_early : rc_res);
@@ -434,7 +466,7 @@
  static IOSimpleLock *gLogLock;
  static IOLock *gSnapLock;	/* GGTT entry behind PLANE_SURF_1_A at probe time, 0 if unknown */
 +static IOPCIDevice *xg_find_pci(uint16_t vendor, uint8_t cls, uint8_t sub);
- 
++
 +/*
 + * L3 S0ix PM gate (boot-arg xegfx.s0ix_pm=1, default 0).
 + * When armed, XeGfxResident joins GFX0@2's PM tree so setPowerState(0) drains active DRM ioctls and calls
@@ -569,7 +601,7 @@
 +	IOLog("XeGfx: S0ix PM armed and joined under %s (boot-arg xegfx.s0ix_pm=1)\n", gpu->getName());
 +	gpu->release();
 +}
-+
+ 
 +IOReturn
 +XeGfxResident::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice)
 +{
@@ -679,7 +711,7 @@
  
  	return SYSCTL_OUT(req, &v, sizeof(v));
  }
-@@ -1988,17 +2175,46 @@
+@@ -1988,17 +2175,47 @@
  static int
  xegfx_gt_min_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
  {
@@ -704,7 +736,7 @@
 +	char b[320];
 +	int n = snprintf(b, sizeof(b),
 +	    "pm_en %d joined %d state %s gate %d active %d rem %d susp %llu res %llu blocked %llu "
-+	    "susp_rc (%d,%d,%d) susp_us (%u,%u,%u) res_rc (%d,%d) res_us (%u,%u,%u,cur=%u) wedged 0x%x",
++	    "susp_rc (%d,%d,%d) susp_us (%u,%u,%u) res_rc (%d,%d) res_us (%u,%u,%u,cur=%u) pci_d (%d,%d) wedged 0x%x",
 +	    gPmEnabled ? 1 : 0, gPmJoined ? 1 : 0, gPmState ? "D0" : "D3",
 +	    gSleepGateClosed ? 1 : 0, gSleepActiveExec, gPmLastActiveRem,
 +	    (unsigned long long)gPmSuspCount, (unsigned long long)gPmResCount,
@@ -713,7 +745,8 @@
 +	    gPmLastTrace.us_prepare, gPmLastTrace.us_suspend, gPmLastTrace.us_suspend_late,
 +	    gPmLastTrace.rc_resume_early, gPmLastTrace.rc_resume,
 +	    gPmLastTrace.us_resume_early, gPmLastTrace.us_resume, gPmLastTrace.us_complete,
-+	    gPmLastTrace.us_cursor, gPmLastTrace.post_wedged);
++	    gPmLastTrace.us_cursor, gPmLastTrace.pci_d_susp, gPmLastTrace.pci_d_res,
++	    gPmLastTrace.post_wedged);
 +	if (n < 0)
 +		return EIO;
 +	if ((size_t)n >= sizeof(b))
@@ -726,7 +759,7 @@
  /* §32.10: per-stage i915 execbuffer timing (i915_gem_execbuffer.c overlay); the maxes restart at every read */
  extern "C" int xg_eb_stats_text(char *out, int max);
  static int
-@@ -2201,6 +2417,7 @@
+@@ -2201,6 +2418,7 @@
  	&sysctl__debug_xegfx_gt,
  	&sysctl__debug_xegfx_gt_act,
  	&sysctl__debug_xegfx_gt_min,
@@ -734,7 +767,7 @@
  };
  
  /* Linux's struct va_format, the argument of "%pV" */
-@@ -2761,11 +2978,12 @@
+@@ -2761,11 +2979,12 @@
  	gStageLock = IOLockAlloc();
  	gLogLock = IOSimpleLockAlloc();
  	gSnapLock = IOLockAlloc();
@@ -748,7 +781,7 @@
  		return KERN_FAILURE;
  	/*
  	 * i915 stays off the display until XeGfx owns it, and gets the GuC explicitly: drm-kmod leaves enable_guc at -1 on
-@@ -2882,5 +3100,6 @@
+@@ -2882,5 +3101,6 @@
  	IOLockFree(gStageLock);
  	IOSimpleLockFree(gLogLock);
  	IOLockFree(gSnapLock);
