@@ -408,11 +408,21 @@ def main() -> int:
         c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] = ba_step2 + " amfi=0x80"
         _expect_fail(ci.check_plist(_write_plist(tmp / "nm-step2-bad.plist", c))[0], "must not retain AMFI-disable boot-arg", "Step-2 lingering amfi")
 
-        # Legacy AMFIPass-only config (NMTrust disabled) still passes
+        # Step-1 proof config (NMTrust on, AMFIPass on) still passes
+        c = copy.deepcopy(base_cfg)
+        for e in c["Kernel"]["Add"]:
+            if e["BundlePath"] in ("NMTrust.kext", "AMFIPass.kext"):
+                e["Enabled"] = True
+        _build_full_kext_tree(c, kdir)
+        assert not ci.check_plist(_write_plist(tmp / "nm-step1-ok.plist", c), acpi_dir=acpi_dir, kext_dir=kdir)[0]
+
+        # Legacy AMFIPass-only config (NMTrust disabled, AMFIPass enabled) still passes
         c = copy.deepcopy(base_cfg)
         for e in c["Kernel"]["Add"]:
             if e["BundlePath"] == "NMTrust.kext":
                 e["Enabled"] = False
+            elif e["BundlePath"] == "AMFIPass.kext":
+                e["Enabled"] = True
         assert not ci.check_plist(_write_plist(tmp / "amfi-legacy-ok.plist", c), acpi_dir=acpi_dir, kext_dir=kdir)[0]
 
     print("PASS: check_invariants.py positive + negative regression tests (18 groups)")
