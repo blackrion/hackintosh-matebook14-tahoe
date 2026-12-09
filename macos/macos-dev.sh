@@ -109,7 +109,14 @@ cmd_status() {
     l1_audio="unknown"
   fi
   l2_kms="$(kms_stack_active && echo "active i915 KMS (XeGfxDisplay)" || echo "pre-KMS / fallback")"
-  l2_media="$(ioreg -r -c XeGfxResident -d 1 2>/dev/null | awk -F= '/media-gt-on/{gsub(/[^0-9]/,"",$2); print ($2=="1"?"Media GT1 ON":"Media GT1 fused/off"); exit}')"
+  l2_media="$(ioreg -r -c XeGfxResident -d 1 2>/dev/null | sed -n 's/.*"media-gt-on"=\([0-9]*\).*/\1/p' | head -n 1)"
+  if [ "$l2_media" = "1" ]; then
+    l2_media="Media GT1 ON (4-codec VT HW decode)"
+  elif [ "$l2_media" = "0" ]; then
+    l2_media="Media GT1 fused/off"
+  else
+    l2_media="Media GT1 n/a"
+  fi
   l3_awdl="$(ifconfig awdl0 >/dev/null 2>&1 && echo "awdl0 present" || echo "no awdl0 (AirportItlwm baseline)")"
   l3_sleep="$(pmset -g 2>/dev/null | awk '/SleepDisabled/{print ($2=="1"?"disablesleep=1 (daily safe)":"sleep enabled"); exit}')"
   echo ""; echo "=== 4-Layer White-Mac Alignment ==="

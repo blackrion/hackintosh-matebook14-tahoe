@@ -25,6 +25,6 @@ python3 macos/check_invariants.py repo .                # 离线仓库门禁（�
 
 ## 当前探索中的能力
 
-- **KMS 原生视频硬解（VideoToolbox）**：内核 Media GT1 与用户态解码库已就位，正通过一次性 NVRAM 熔断（`xegfx-media-gt`）验证 QuickTime 4K60 HEVC Main10 原生硬解。
+- **KMS 原生视频硬解（VideoToolbox，✅ 已验证）**：`xegfx-media-gt=3` 常驻开启 Media GT1（6 引擎 + HuC），`H.264 / HEVC 8&10-bit / AV1 / VP9` 零拷贝 `IOSurface` 硬件解码实机全通。
 - **S0ix 待机与显示恢复**：日常先维持 `pmset sleep 0 disablesleep 1`，同步追踪合盖唤醒与上游 KMS 显示恢复链路。
 - **USB-C DP 外接显示 / AirDrop（AWDL）/ 内置数字麦克风**：持续单点验证，成熟后再并入日常基线。

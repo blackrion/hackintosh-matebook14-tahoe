@@ -21,7 +21,7 @@
       "status": "active",
       "graphics_mode": "active-i915-kms",
       "shmem_contig_default_pages": 16,
-      "video_decode": "staged-nvram-fuse",
+      "video_decode": "active-verified-4codec",
       "dmic_ace15": "planned-companion-hal",
       "video_encode": "planned-userspace-proxy"
     },

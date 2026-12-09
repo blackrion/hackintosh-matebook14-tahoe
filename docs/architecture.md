@@ -38,13 +38,13 @@
   - `XeMTLDriver` 实行 `WindowServer` 与普通客户端分级显存池、Tile4 `(id, w, h, row)` 四元组回收门禁、以及共享只读 Mesa FOZ / metallib 缓存；
   - 启动链采用零拷贝 EFI 帧缓冲保留、无闪屏 `fastset` 与原子 `PLANE_SURF` 交接。
 - **媒体与音频演进目标**：
-  - **VideoToolbox 4 路硬解**：已就位 `xegfx-kms-mtl-pg-and-mediagt.patch`、`mesa-anv-video-decode.patch` 与 `build_videotoolbox_flmh.py`，通过 `xegfx-media-gt` 一次性 NVRAM 熔断逐步放量验证；
+  - **VideoToolbox 4 路硬解（✅ 实机验证）**：`xegfx-media-gt=3` 常驻开启 Media GT1（6 引擎 + HuC 认证），实测 `H.264 / HEVC 8&10-bit / AV1 / VP9` 全部 `UsingHW=YES` 且零拷贝 `IOSurface` 输出；
   - **内置 PDM 麦克风（目标）**：保留 `SimpleHDA` 负责 ALC256 扬声器，采用「独立 `IOMatchCategory` 伴生 kext + `root` 守护进程跑 `sof-mtl` IPC4 + CoreAudio `AudioServerPlugIn` + 全双工扬声器桥接」模式（参考上游 `ArlDmic`），录完即断电 DSP，零阻塞 S0ix；
   - **硬件编码（远期）**：参考 `/Library/GPUBundles` 用户态代理 + 免 HuC `VDEnc/HCP` 思路，保持 `/System` 零改动并与 `NMTrust` 兼容。
 
 ### L3：原生协议对齐层（🔄 分阶段单变量演进）
 - **显示与输入（✅ 稳定）**：`EDO142` OLED 原生 DPCD 背光、3:2 HiDPI、`INTC1083` 原生 GPIO 触控板（`VoodooI2C 2.9.2` + `VoodooI2CHID`）。
-- **无线与生态接力（阶段二）**：现网基线为 `AirportItlwm-Tahoe.kext`（AX201 `8086:7E40` MA-B API83，`160 MHz`）+ `IntelBTPatcher 2.5.4` + `BlueToolFixup 2.7.2`。下一阶段在独立测试盘单变量验证 `ForbiddenItlwm >= 0.7.0-beta.3 + BTLEAdvFixup >= 0.9.12`，同步检验原生 `awdl0` AirDrop/接力与 CNVi `SLP_S0` 放行。
+- **无线与生态接力（阶段二 · 受上游固件边界约束）**：现网基线为自研 `AirportItlwm-Tahoe.kext`（AX201 `8086:7E40` MA-B0 API83，`160 MHz`）+ `IntelBTPatcher 2.5.4` + `BlueToolFixup 2.7.2`。已核查上游 `ForbiddenItlwm 0.7.0-beta.3` 源码（`check_compat.sh` 明确将 `7E40 / iwlwifi-ma-*` 标为 `unsupported`、未内置 `ma` 固件），无法直接替换预编译包；后续若攻 AirDrop 需将 `tahoe-ax201.patch` 的 MA-B0 API83/MLD 链路适配移植到 AWDL 分支。
 - **S0ix 深度待机（阶段三）**：现网基线维持 `pmset sleep 0 disablesleep 1`。演进路径为：
   1. 用原生 8-bit `NoLock` `SSDT-BAT0` 替代 `ECEnabler.kext`，并屏蔽华为 `HWEC` 高频噪音事件；
   2. 引入 KMS DarkWake 门禁（防重复 `WillSleep` 与 PCI D3 态 MMIO/ioctl 误触）；

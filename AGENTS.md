@@ -32,7 +32,7 @@
 ## 硬件事实与当前基线
 
 - **CPU / ACPI**：`4P+8E` 16T；自定义 MADT（`APIC-FLMH-BSP0.aml`）屏蔽无缓存 LP-E 核（APIC `64, 66`），BSP=`32`。
-- **图形栈（活跃 i915 KMS）**：`XeGfx 0.0.44`（ESP-only，含 GGTT reloc、默认 `16` 页自适应退避多页 shmem、`vm_lowmem` shrinker 与 Media GT1 熔断）+ `XeGfxDisplay 0.5` + `XeGfxAGDC 0.1` + `XeGfxAccel 0.1` + `XeMTLDriver.bundle`（分级显存池 + Tile4 四元组门禁）+ `Mesa ANV 0033` + `libdrm 0032`；`EDO142` OLED 使用 `DisplayProductID-142` 3:2 HiDPI（逻辑宽度需满足 `W % 32 == 0` 以对齐 256B Tile4 pitch）。四层白果架构与唯一真源清单见 [docs/architecture.md](./docs/architecture.md) 与 [docs/manifest.json](./docs/manifest.json)，KMS 补丁顺序见 [docs/kms/README.md](./docs/kms/README.md)。
+- **图形栈（活跃 i915 KMS）**：`XeGfx 0.0.44`（ESP-only，含 GGTT reloc、默认 `16` 页自适应退避多页 shmem、`vm_lowmem` shrinker 与常驻 Media GT1 `xegfx-media-gt=3` 4 路 VideoToolbox 零拷贝硬解）+ `XeGfxDisplay 0.5` + `XeGfxAGDC 0.1` + `XeGfxAccel 0.1` + `XeMTLDriver.bundle`（分级显存池 + Tile4 四元组门禁）+ `Mesa ANV 0033` + `libdrm 0032`；`EDO142` OLED 使用 `DisplayProductID-142` 3:2 HiDPI（逻辑宽度需满足 `W % 32 == 0` 以对齐 256B Tile4 pitch）。四层白果架构与唯一真源清单见 [docs/architecture.md](./docs/architecture.md) 与 [docs/manifest.json](./docs/manifest.json)，KMS 补丁顺序见 [docs/kms/README.md](./docs/kms/README.md)。
 - **外设**：`INTC1083` 原生 GPIO 触控板（pin `0x0049`，`VoodooI2C 2.9.2` + `VoodooI2CHID`）；AX201 Wi-Fi 6（`8086:7E40` MA-B API83，`itlwm_he=1` 160MHz）+ `IntelBTPatcher >= 2.5.3`；`SimpleHDA 1.0.3`（ALC256 `layout-id=95`）。本机无物理 SD 读卡器，指纹无 macOS 驱动。
 - **睡眠**：硬件仅支持 S0ix（无 S3），KMS 显示恢复打通前日常维持 `pmset sleep 0 disablesleep 1`。
 
