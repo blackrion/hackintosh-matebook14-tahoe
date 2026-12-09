@@ -57,7 +57,8 @@ def manifest_patches(group: str) -> tuple[Path, ...]:
 def apply_patch_series(target_dir: Path, patches: tuple[Path, ...] | list[Path], *, use_git: bool = False) -> None:
     """Apply an ordered patch series cleanly via `git apply` or `patch --batch -N -p1`."""
     for patch_path in patches:
-        assert patch_path.is_file(), f"Missing patch: {patch_path}"
+        if not (patch_path.is_file()):
+            raise RuntimeError(f"Missing patch: {patch_path}")
         if use_git:
             run(["git", "-C", str(target_dir), "apply", "--check", str(patch_path)])
             run(["git", "-C", str(target_dir), "apply", str(patch_path)])
@@ -274,18 +275,23 @@ def verify_macho_dylib(
     forbidden_substrings: tuple[str, ...] = ("/opt/homebrew", "/usr/local"),
 ) -> tuple[bytes, set[str]]:
     archs = subprocess.check_output(["lipo", "-archs", str(dylib)], text=True).strip()
-    assert archs == "x86_64", f"Expected x86_64 {dylib.name}, got {archs!r}"
+    if not (archs == "x86_64"):
+        raise RuntimeError(f"Expected x86_64 {dylib.name}, got {archs!r}")
     otool_l = subprocess.check_output(["otool", "-L", str(dylib)], text=True).strip()
     otool_deps = "\n".join(otool_l.splitlines()[1:])
     for dep in (install_id, *required_deps):
-        assert dep in otool_deps, f"Missing {dep} in otool -L:\n{otool_l}"
+        if not (dep in otool_deps):
+            raise RuntimeError(f"Missing {dep} in otool -L:\n{otool_l}")
     for bad in forbidden_substrings:
-        assert bad not in otool_deps, f"Unexpected non-system dependency {bad!r} in otool -L:\n{otool_l}"
+        if not (bad not in otool_deps):
+            raise RuntimeError(f"Unexpected non-system dependency {bad!r} in otool -L:\n{otool_l}")
     nm_out = subprocess.check_output(["xcrun", "nm", "-gU", str(dylib)], text=True)
     exports = {ln.split()[2] for ln in nm_out.splitlines() if len(ln.split()) >= 3}
     missing_exp = sorted(req_exports - exports)
-    assert not missing_exp, f"Missing required exports in {dylib.name}: {missing_exp}"
+    if not (not missing_exp):
+        raise RuntimeError(f"Missing required exports in {dylib.name}: {missing_exp}")
     raw = dylib.read_bytes()
     missing_str = [s.decode("utf-8") for s in req_strings if s not in raw]
-    assert not missing_str, f"Missing required strings in {dylib.name}: {missing_str}"
+    if not (not missing_str):
+        raise RuntimeError(f"Missing required strings in {dylib.name}: {missing_str}")
     return raw, exports

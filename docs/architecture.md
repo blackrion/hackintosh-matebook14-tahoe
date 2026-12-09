@@ -59,15 +59,15 @@
 
 ### L4：清单驱动真源、公共运行时与活跃/历史隔离（✅ 强制执行）
 1. **可执行清单驱动构建**：
-   - [docs/manifest.json](./manifest.json)（`schema_version: 2`）集中锁定全部 15 项上游仓库 URL/SHA、26 份活跃补丁顺序、OpenCore 活跃/回滚表项，以及 `active` / `legacy_rollback` 组件生命周期分类；
+   - [docs/manifest.json](./manifest.json)（`schema_version: 2`）集中锁定全部 15 项上游仓库 URL/SHA、37 份活跃补丁顺序、OpenCore 活跃/回滚表项，以及 `active` / `legacy_rollback` 组件生命周期分类；
    - [ci_wifi_repo/_ci_lib.py](../ci_wifi_repo/_ci_lib.py) 提供 `load_manifest()`、`manifest_upstream()`、`manifest_rev()`、`manifest_patches()` 与 `apply_patch_series()`；所有活跃构建脚本直接消费清单，**不再在脚本里硬编码重复的 SHA 或补丁列表**；
    - GitHub Actions 各组件 `build-*.yml` 均监听 `docs/manifest.json`，上游升版只需单点修改清单。
 2. **共享 Shell 运行时库**：
-   - [macos/_lib.sh](../macos/_lib.sh) 统一收敛 `OC_ESP` 三重安全守门（卷名 `OC_ESP` / FAT32 / `>= 450 MB`）、`has_boot_arg`、`kms_stack_active`、`require_legacy_prekms_guard`、`sha256_of`、`atomic_write_file`、`atomic_install_file` 与 `read_sysctl_int`，消除 `macos-dev.sh`、`nmtrust-*.sh`、`setup-all.sh`、`activate-gpu-desktop.sh`、`rollback-auxkc.sh` 之间的重复实现（同时保留独立部署脚本的兜底能力）。
+   - [macos/_lib.sh](../macos/_lib.sh) 统一收敛 `OC_ESP` 三重安全守门（卷名 `OC_ESP` / FAT32 / `>= 450 MB`）、`has_boot_arg`、`kms_stack_active`、`flmh_guard_legacy_prekms`、`sha256_of`、`atomic_write_file`、`atomic_install_file` 与 `read_sysctl_int`，消除 `macos-dev.sh`、`nmtrust-*.sh`、`setup-all.sh`、`activate-gpu-desktop.sh`、`rollback-auxkc.sh` 之间的重复实现（同时保留独立部署脚本的兜底能力）。
 3. **活跃 KMS 与历史 Track-1 清晰隔离**：
    - `components.active_builders` / `components.active_ops` 明确列出当前活跃 KMS + 原生 AMFI 栈；
-   - `components.legacy_rollback_builders` / `components.legacy_rollback_ops` 明确隔离历史 pre-KMS Track-1（`XeGfx 0.0.48` / `XeGfxAccel 0.9.7` / `NVMTLDriver`），并由 `require_legacy_prekms_guard` 防止误覆盖活跃 KMS。
+   - `components.legacy_rollback_builders` / `components.legacy_rollback_ops` 明确隔离历史 pre-KMS Track-1（`XeGfx 0.0.48` / `XeGfxAccel 0.9.7` / `NVMTLDriver`），并由 `flmh_guard_legacy_prekms` 防止误覆盖活跃 KMS。
 4. **本地与 CI 100% 门禁对齐**：
    - `macos/check_invariants.py repo .` 自动验证 `manifest.json`（含 `docs/kms/`、`ci_wifi_repo/patches/`、`macos/modules/touchpad/` 三处零孤儿补丁、全部上游 SHA 一致性、组件文件存在性及 OpenCore `config.plist` 一致性）；
-   - `make test` 与 `.github/workflows/lint-and-test.yml` 保持 14/14 测试套件完全一致；
+   - `make test` 是 `.github/workflows/lint-and-test.yml` 的本地超集（本地多跑 workspace 门禁，nvmtl 跑全量而 CI 跑 `--ci` 子集）；
    - `bash macos/macos-dev.sh doctor` 提供单命令四层离线+实机体检（自动发现实时内核参数与清单漂移）。

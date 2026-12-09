@@ -1,0 +1,18 @@
+Subject: [PATCH] XeGfxIntelFB: every start arms its own boot guard clear
+
+Port of WTLIntelGfx 816a235 (I-141): the 120 s clear ran once per boot, so a second XeGfxIntelFB start in the same
+boot stayed counted in NVRAM xeintelfb-starts and, with one more leftover, the fallback framebuffer turned itself off
+for good while the panel ran on IONDRVFramebuffer with nothing on screen saying so.  Only matters on the
+XeGfxIntelFB fallback path (no -xedisp=1).
+---
+--- a/kexts/XeGfxIntelFB/intelfb.cpp
++++ b/kexts/XeGfxIntelFB/intelfb.cpp
+@@ -49,7 +49,7 @@
+ }
+ static void xifbGuardClear()
+ {
+-    static bool done; if (done) return; done = true;
++    // every start arms its own clear: a once-per-boot clear left a second start of the same boot counted (upstream I-141)
+     IORegistryEntry *o = IORegistryEntry::fromPath("/options", gIODTPlane); if (!o) return;
+     // removeProperty did not reach NVRAM (N-283); a zero count does, the same way the count itself is written
+     unsigned char z = 0;

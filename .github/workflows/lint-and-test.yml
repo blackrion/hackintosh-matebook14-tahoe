@@ -23,6 +23,8 @@ jobs:
           bash macos/test_macos_dev_deploy.sh
           bash macos/test_setup_all.sh
           bash macos/test_perf_kpi.sh
+          bash macos/test_smooth.sh
+          bash macos/test_xemtl_swap.sh
           bash macos/test_m4a2_bootguard.sh
           bash macos/test_stage_s0ix_usb.sh
           bash macos/test_clamshell_sleepd.sh

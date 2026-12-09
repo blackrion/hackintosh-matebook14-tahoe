@@ -221,7 +221,8 @@
       "docs/kms/xegfx-s0ix-pm-suspend-resume.patch",
       "docs/kms/xegfx-malloc-critnest-nowait.patch",
       "docs/kms/xegfxdisplay-s0ix-pm-and-oled-blank.patch",
-      "docs/kms/xegfxdisplay-wait-accel-before-fb-start.patch"
+      "docs/kms/xegfxdisplay-wait-accel-before-fb-start.patch",
+      "docs/kms/xegfxintelfb-guard-clear-per-start.patch"
     ],
     "kms_drm": [
       "ci_wifi_repo/patches/xegfx-drm-shmem-multipage.patch",
@@ -232,7 +233,8 @@
       "docs/kms/fromnowon-14-flmh.patch",
       "docs/kms/xemtl-mem-and-cpu-opt.patch",
       "docs/kms/xemtl-safe-objc-forward.patch",
-      "docs/kms/xemtl-video-encode-register.patch"
+      "docs/kms/xemtl-video-encode-register.patch",
+      "docs/kms/xemtl-self-sample-snapshot.patch"
     ],
     "kms_bootguard": [
       "docs/kms/m4a2-bootguard-fast.patch"

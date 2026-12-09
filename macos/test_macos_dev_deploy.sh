@@ -153,7 +153,7 @@ for e in cfg["Kernel"]["Add"]:
     if bp == "VoodooI2C.kext/Contents/PlugIns/VoodooGPIO.kext":
         info["IOKitPersonalities"] = {"VoodooGPIOMeteorLakeP": {"IONameMatch": ["INTC105E", "INTC1083"]}}
     (b / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
-    if ep: (b / ep).parent.mkdir(parents=True, exist_ok=True); (b / ep).write_bytes(b"\x00")
+    if ep: (b / ep).parent.mkdir(parents=True, exist_ok=True); (b / ep).write_bytes(b"\x00s0ixl12noclkpm\x00" if bp == "S0ixStandby.kext" else b"\x00")
 PY
   REPO_ROOT="$scratch/dirty-repo"; mkdir -p "$REPO_ROOT"
   git -C "$REPO_ROOT" init -q; git -C "$REPO_ROOT" config user.email test@example.invalid; git -C "$REPO_ROOT" config user.name Test

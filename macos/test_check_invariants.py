@@ -57,7 +57,8 @@ def _build_full_kext_tree(cfg: dict, kext_dir: pathlib.Path) -> None:
         if ep:
             epath = bdir / ep
             epath.parent.mkdir(parents=True, exist_ok=True)
-            epath.write_bytes(b"\x00")
+            # the FLMH-patched S0ixStandby is told apart from stock 0.8.2 by this marker (check_plist)
+            epath.write_bytes(b"\x00s0ixl12noclkpm\x00" if bp == "S0ixStandby.kext" else b"\x00")
 
 
 def main() -> int:
@@ -198,6 +199,22 @@ def main() -> int:
             if k["BundlePath"] == "UEFIGraphicsFB.kext":
                 k["Enabled"] = True
         _expect_fail(ci.check_plist(_write_plist(tmp / "s0ix-with-fb.plist", c_bad_s0ix), acpi_dir=acpi_dir, kext_dir=kdir)[0], "fWsWait=1", "s0ix_pm=1 with UEFIGraphicsFB enabled")
+
+        # 8c. -s0ixd3 / -s0ixl12noclkpm need the FLMH-patched S0ixStandby enabled (stock 0.8.2 D3s SimpleHDA)
+        c_d3 = copy.deepcopy(base_cfg)
+        ba = c_d3["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]
+        if "-s0ixd3" not in ba["boot-args"].split():
+            ba["boot-args"] += " -s0ixd3"
+        stock_kdir = tmp / "Kexts-stock-s0ix"
+        _build_full_kext_tree(c_d3, stock_kdir)
+        (stock_kdir / "S0ixStandby.kext/Contents/MacOS/S0ixStandby").write_bytes(b"\x00stock\x00")
+        _expect_fail(ci.check_plist(_write_plist(tmp / "d3-stock.plist", c_d3), acpi_dir=acpi_dir, kext_dir=stock_kdir)[0],
+                     "stock S0ixStandby", "-s0ixd3 with stock S0ixStandby")
+        for k in c_d3["Kernel"]["Add"]:
+            if k["BundlePath"] == "S0ixStandby.kext":
+                k["Enabled"] = False
+        _expect_fail(ci.check_plist(_write_plist(tmp / "d3-nokext.plist", c_d3))[0],
+                     "need an enabled S0ixStandby.kext", "-s0ixd3 without S0ixStandby")
 
         c = copy.deepcopy(base_cfg)
         c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] = c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"].replace("xegfx.nvram_trace=0", "")

@@ -48,7 +48,8 @@ Options:
   --xegfx-s0ix-pm     Add boot-arg xegfx.s0ix_pm=1 & disable UEFIGraphicsFB.kext on USB EFI (arms XeGfx i915 S0ix PM + clears fWsWait)
   --s0ix-deep-pm      Add safe sleep-time S0ixStandby PM & PCI dump flags (-s0ixhdapm -s0ixwifipm -s0ixl12 -s0ixclkpm -s0ixpcidump; never -s0ixd3)
   --s0ix-flmh-pc10    Use FLMH-patched S0ixStandby (SimpleHDA D3 guard + MTL LTR + -s0ixl12noclkpm) and add -s0ixd3 -s0ixl12noclkpm
-  --keep-smbios       Keep SMBIOS fields from --base-efi instead of zeroing (only when copying from golden/live)
+  --keep-smbios       Accepted for compatibility; SMBIOS is always copied verbatim from --base-efi (golden carries the
+                      real serials -- the staged USB EFI is private, never commit or share it)
   -h, --help          Show this help
 EOF
 }
@@ -75,6 +76,10 @@ case "$STAGE" in
   *) echo "ERROR: --stage must be 1, 2, or 3 (got '$STAGE')" >&2; exit 2 ;;
 esac
 [ -n "$OUT_DIR" ] || { echo "ERROR: --out <dir> is required" >&2; usage >&2; exit 2; }
+# -s0ixd3 is only safe with the FLMH-patched S0ixStandby, and the binary is verified only from stage 2 on
+if [ "$S0IX_FLMH_PC10" -eq 1 ] && [ "$STAGE" -lt 2 ]; then
+  echo "ERROR: --s0ix-flmh-pc10 needs --stage 2 or 3 (stage 1 ships no S0ixStandby to verify)" >&2; exit 2
+fi
 
 # Hard safety guard: never write to OC_ESP, system directories, or internal EFI partitions
 /usr/bin/python3 - "$OUT_DIR" <<'PYEOF'
@@ -246,7 +251,6 @@ import base64, hashlib, json, os, pathlib, plistlib, tempfile, sys
 
 out_dir = pathlib.Path(sys.argv[1])
 stage = int(sys.argv[2])
-keep_smbios = sys.argv[3] == "1"
 base_efi = sys.argv[4]
 sync_nmtrust = sys.argv[5] == "1"
 sync_usbmap = sys.argv[6] == "1"
@@ -396,11 +400,6 @@ if s0ix_flmh_pc10:
         if flg not in toks:
             toks.append(flg)
 ba_dict["boot-args"] = " ".join(toks)
-
-if not keep_smbios:
-    gen = cfg.setdefault("PlatformInfo", {}).setdefault("Generic", {})
-    if gen.get("SystemSerialNumber") == "000000000000":
-        pass  # already zeroed template
 
 fd, tmp = tempfile.mkstemp(prefix=".cfg.", dir=str(cfg_path.parent))
 try:

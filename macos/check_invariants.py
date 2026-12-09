@@ -366,6 +366,21 @@ def check_plist(
     if "AMFIPass.kext" not in enabled_set and "NMTrust.kext" not in enabled_set:
         errors.append("Required AMFI trust kext missing or disabled: enable AMFIPass.kext or NMTrust.kext")
 
+    # -s0ixd3 / -s0ixl12noclkpm are only safe with the FLMH-patched S0ixStandby (display + SimpleHDA D3 guard); the
+    # stock 0.8.2 build has the same CFBundleVersion, so the binary marker is the only way to tell them apart.
+    s0ix_flmh_args = [a for a in ("-s0ixd3", "-s0ixl12noclkpm") if a in toks]
+    if s0ix_flmh_args:
+        s0ix_entry = next((e for e in enabled_entries if e.get("BundlePath") == "S0ixStandby.kext"), None)
+        if s0ix_entry is None:
+            errors.append(f"boot-args {' '.join(s0ix_flmh_args)} need an enabled S0ixStandby.kext (FLMH-patched)")
+        elif kext_dir is not None:
+            exe = kext_dir / "S0ixStandby.kext" / str(s0ix_entry.get("ExecutablePath") or "Contents/MacOS/S0ixStandby")
+            if exe.is_file() and b"s0ixl12noclkpm" not in exe.read_bytes():
+                errors.append(
+                    f"boot-args {' '.join(s0ix_flmh_args)} with a stock S0ixStandby ({exe}): it puts SimpleHDA "
+                    "(00:1f.3) into D3hot; install the FLMH-patched build (docs/s0ix/s0ix-mtl-flmh.patch)"
+                )
+
     if len(enabled_entries) > max_kexts:
         errors.append(f"Kext budget exceeded: {len(enabled_entries)} > MAX_ENABLED_KEXTS={max_kexts}")
 

@@ -21,6 +21,7 @@ usage() {
   cat <<'EOF'
 Usage:
   bash macos/macos-dev.sh status | doctor | manifest | logs [minutes] | stream | build-wifi
+  bash macos/macos-dev.sh smooth [report|bench [s]|display [points-w] [--session]]   desktop frame-pacing KPI
   bash macos/macos-dev.sh nmtrust <status|sync|arm-step1|on|off> [args...]
   bash macos/macos-dev.sh stage-s0ix-usb --stage <1|2|3> --out <usb_or_dir> [options]
   bash macos/macos-dev.sh fetch-ci <run_id> [--commit <sha>] [--artifact <name>]
@@ -374,7 +375,11 @@ PYEOF
   if [ "$allow_dirty" -eq 0 ] && command -v git >/dev/null 2>&1 && git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     local dirty ahead
     dirty="$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null || true)"
-    ahead="$(git -C "$REPO_ROOT" log '@{u}..HEAD' --oneline 2>/dev/null || true)"
+    if ! git -C "$REPO_ROOT" rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1; then
+      echo "FAIL: branch has no upstream, so unpushed commits cannot be checked. Run 'git push -u origin <branch>' (or pass --allow-dirty)." >&2
+      return 1
+    fi
+    ahead="$(git -C "$REPO_ROOT" log '@{u}..HEAD' --oneline)"
     if [ -n "$dirty" ] || [ -n "$ahead" ]; then
       echo "FAIL: Repo has uncommitted or unpushed changes. Run 'git commit && git push origin main' BEFORE reboot (or pass --allow-dirty)." >&2
       if [ -n "$dirty" ]; then echo "$dirty" | head -10 >&2; fi
@@ -716,6 +721,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     manifest)     cmd_manifest ;;
     nmtrust)      shift; cmd_nmtrust "$@" ;;
     stage-s0ix-usb) shift; cmd_stage_s0ix_usb "$@" ;;
+    smooth)       shift; exec bash "$SCRIPT_DIR/smooth.sh" "$@" ;;
     logs)         cmd_logs "${2:-3}" ;;
     stream)       cmd_stream ;;
     mount-esp)    cmd_mount_esp ;;

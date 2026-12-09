@@ -8,6 +8,16 @@ _FLMH_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_lib.sh"
 if [ -f "$_FLMH_LIB" ]; then
   # shellcheck source=_lib.sh
   source "$_FLMH_LIB"
+else
+  # Rescue entry point (AGENTS.md): it must still run from a directory without _lib.sh, so keep the one guard it needs.
+  flmh_guard_legacy_prekms() {
+    [ "${3:-0}" = "1" ] && return 0
+    if printf ' %s ' "$(sysctl -n kern.bootargs 2>/dev/null)" | grep -q ' -xedisp=1 ' \
+       || kmutil showloaded --list-only 2>/dev/null | grep -Eq 'org\.watchthelight\.XeGfxDisplay \('; then
+      echo "REFUSED ($1): Active KMS display stack detected. $1 $2. Re-run with --force-legacy-prekms if intended." >&2
+      return 1
+    fi
+  }
 fi
 
 usage() { echo "Usage: sudo bash $0 [--backup <dir>] [--keep-bootarg] [--force-legacy-prekms]" >&2; }
@@ -114,7 +124,10 @@ else:
     print("OC_ESP config.plist already clean (no -xeintelfboff)")
 PY
     fi
-    if [ -d "$MNT/TahoeXeGfx" ] && [ -f "$0" ] && [ "$SCRIPT_DIR/$(basename "$0")" != "$MNT/TahoeXeGfx/rollback-auxkc.sh" ]; then cp -f "$0" "$MNT/TahoeXeGfx/rollback-auxkc.sh" 2>/dev/null || true; fi
+    if [ -d "$MNT/TahoeXeGfx" ] && [ -f "$0" ] && [ "$SCRIPT_DIR/$(basename "$0")" != "$MNT/TahoeXeGfx/rollback-auxkc.sh" ]; then
+      cp -f "$0" "$MNT/TahoeXeGfx/rollback-auxkc.sh" 2>/dev/null || true
+      [ -f "$_FLMH_LIB" ] && cp -f "$_FLMH_LIB" "$MNT/TahoeXeGfx/_lib.sh" 2>/dev/null || true
+    fi
     sync
     if [ "$WAS_MOUNTED" -eq 0 ]; then diskutil unmount "$MNT" >/dev/null 2>&1 || true; fi
   fi

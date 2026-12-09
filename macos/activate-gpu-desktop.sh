@@ -20,10 +20,11 @@ results() { sysctl -b debug.xegfx_results 2>/dev/null | od -An -v -t d4 | tr -s 
 sw() { sysctl -w "$1" || die "sysctl $1 failed"; }
 ws_pid() { local p; p="$(pgrep -x WindowServer 2>/dev/null || true)"; printf '%s\n' "${p%%$'\n'*}"; }
 
-if [ -f "$SCRIPT_DIR/_lib.sh" ]; then
-  # shellcheck source=_lib.sh
-  source "$SCRIPT_DIR/_lib.sh"
-fi
+# Every guard below (has_boot_arg, kms_stack_active, atomic_*, flmh_guard_legacy_prekms) lives in _lib.sh: without it
+# each call is "command not found" and the launchd copy would fail on every boot, so refuse to run instead.
+[ -f "$SCRIPT_DIR/_lib.sh" ] || die "missing $SCRIPT_DIR/_lib.sh (install it next to this script)"
+# shellcheck source=_lib.sh
+source "$SCRIPT_DIR/_lib.sh"
 
 FORCE_LEGACY_PREKMS="${FORCE_LEGACY_PREKMS:-0}"
 require_legacy_prekms_guard() {
@@ -154,6 +155,9 @@ cmd_daemon() {
       if [ "$SELF" != "$DESK/activate-gpu-desktop.sh" ]; then
         atomic_install_file "$SELF" "$DESK/activate-gpu-desktop.sh" 755 || die "Failed to install $DESK/activate-gpu-desktop.sh"
       else chmod 755 "$DESK/activate-gpu-desktop.sh"; fi
+      if [ "$SCRIPT_DIR/_lib.sh" != "$DESK/_lib.sh" ]; then
+        atomic_install_file "$SCRIPT_DIR/_lib.sh" "$DESK/_lib.sh" 644 || die "Failed to install $DESK/_lib.sh"
+      fi
       if [ -f "$SCRIPT_DIR/nvmtl-allow.txt" ] && [ "$SCRIPT_DIR/nvmtl-allow.txt" != "$DESK/nvmtl-allow.txt" ]; then
         atomic_install_file "$SCRIPT_DIR/nvmtl-allow.txt" "$DESK/nvmtl-allow.txt" 644 || die "Failed to install $DESK/nvmtl-allow.txt"
       fi

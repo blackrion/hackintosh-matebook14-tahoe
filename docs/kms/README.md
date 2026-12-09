@@ -19,6 +19,7 @@
    9. `docs/kms/xegfx-malloc-critnest-nowait.patch` — 修复 `XeGfx` FreeBSD shim 临界区阻塞分配内核崩溃：`sched_pin()`（如 `linux_idr.c::idr_preload(GFP_KERNEL)`）通过 `critical_enter()` 持有每线程 XNU `lck_spin`（`td_critnest > 0` / `preemption_level >= 1`），`xg_mem.c::malloc()` 原仅对 `M_NOWAIT` 走无锁预留池 `xg_nw`；补充 `td_critnest != 0` 判定，避免 `IOMallocZero` 触发 `thread_invoke: preemption_level 1` panic
    10. `docs/kms/xegfxdisplay-s0ix-pm-and-oled-blank.patch` — 由 `xegfx.s0ix_pm=1` 门控的 `XeGfxDisplay` 电源管理补齐与 OLED 熄屏修复：`startS3()` 注册 `registerPowerDriver(2 states)` 与 `addFramebufferNotification(sleepTap)`，实现 `setPowerState(0/1)`、`setAttribute(kIOPowerAttribute)` 与 `familyDidWake()`（对齐 `NVRMFB` 唤醒链路），同时在 PM 熄屏路径允许 DPCD 背光下探至 `0%`（用户滑块/快捷键仍保留 `5%` 防黑屏下限），消除休眠前 `WindowServer` 30s + `IOGraphicsFamily` 90s 超时与合盖亮屏问题
    11. `docs/kms/xegfxdisplay-wait-accel-before-fb-start.patch` — 修复 `WindowServer` 首次启动 `CA::OGL::Context::push_surface` 崩溃竞态：`XeGfxFramebuffer::start()` 在调用 `IOFramebuffer::start()` 前有界等待 `XeGfxAccel`（`NMXAccel`）完成 `registerService()`（上限 `4000 ms`，默认启用、支持 `xegfx.wait_accel=0` 回退，跳过 `-nvoff`/`nullmoth-remove`），确保 `GPUWrangler` 首次扫描 `GFX0` 时即可见加速器（`isAcc=YES`），消除 `70–210 ms` 发布顺序竞态导致的 `CompositorSW` 软渲染回退与首次启动闪退
+   12. `docs/kms/xegfxintelfb-guard-clear-per-start.patch` — 移植上游 WTLIntelGfx `816a235`（I-141）：`XeGfxIntelFB` 每次 start 各自安排 120 s 开机守护清零，修复同一次开机第二次 start 残留计数导致回退帧缓冲被永久静默禁用（仅影响去掉 `-xedisp=1` 的回退路径）
 4. **配套 `drm-kmod` 补丁（`manifest.json` `patches.kms_drm`）**：
    1. `ci_wifi_repo/patches/xegfx-drm-shmem-multipage.patch` — `i915_gem_shmem` 批量连续页接入与 4K 计数
    2. `docs/kms/xegfx-32-drm-plane-surf-override.patch` — `PLANE_SURF` 原子交接 4 行覆写
@@ -35,6 +36,7 @@
    3. `docs/kms/xemtl-mem-and-cpu-opt.patch` — 纹理子分配器紧缩分块、`VkFence` 复用池与有界延迟回收（`#19`）、2Q IOSurface 缓存与停放图像复用（`#17`）、共享只读 metallib / Mesa FOZ 着色器缓存与 `mtype1` 显存类型追踪
    4. `docs/kms/xemtl-safe-objc-forward.patch` — 移植 NullMoth 3.4 `#708` 安全类索引修复：移除 `NVMTLForward.m` 全进程 `objc_copyClassList(&n)` 枚举，改为基于 dyld 图形框架镜像的 `objc_copyClassNamesForImage` + `objc_lookUpClass` 白名单索引与空/元类安全边界，消除「信息（Messages）」等大量 ObjC 类 App 的启动崩溃风险
    5. `docs/kms/xemtl-video-encode-register.patch` — 在 `XeMTLDevice.m` 初始化与 `VTEncoderXPCService` 构造函数中注册 `/Library/GPUBundles/xemtl/libintelxevenc.dylib`（`IntelXeVEnc_Register()`，HEVC / H.264 / AV1 VideoToolbox 硬件编码，受 `XeGfxResident` Media GT 就绪与 `XEMTL_NO_VIDEOENC` 开关保护）
+   6. `docs/kms/xemtl-self-sample-snapshot.patch` — 移植上游 WTLIntelGfx `3d35d48` / `6290196` / `02ca433`（jxy333967 修复，`8086:7D55` 实测）：在本 pass 内采样自身渲染目标时改读 pass 开始前的快照，`textureBarrier` / `memoryBarrierWithScope(RenderTargets)` 时刷新快照，消除重影、窗口圆角被裁、半透明区域画成全透明；`/Library/GPUBundles/.xemtl-no-selfsnap` 或 `/private/tmp/xemtl-no-selfsnap` 运行时关闭（每秒重读，免重启 WindowServer）
 
 ## 3. 用户态 Vulkan / DRM / VideoToolbox
 
