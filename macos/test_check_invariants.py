@@ -179,19 +179,24 @@ def main() -> int:
         (bad_v2c_kdir / "VoodooI2C.kext/Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": "2.9.1"}))
         _expect_fail(ci.check_plist(p_ok, kext_dir=bad_v2c_kdir)[0], "< 2.9.2", "old VoodooI2C")
 
-        # 8. Core kext disabled & missing xegfx.nvram_trace=0 & kext budget exceeded
+        # 8. Core kext disabled (without xegfx.s0ix_pm=1) & missing xegfx.nvram_trace=0 & kext budget exceeded
         c = copy.deepcopy(base_cfg)
+        c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] = " ".join(
+            t for t in c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"].split() if t != "xegfx.s0ix_pm=1"
+        )
         for k in c["Kernel"]["Add"]:
             if k["BundlePath"] == "UEFIGraphicsFB.kext":
                 k["Enabled"] = False
-        _expect_fail(ci.check_plist(_write_plist(tmp / "no-fb.plist", c))[0], "UEFIGraphicsFB.kext", "disabled UEFIGraphicsFB")
+        _expect_fail(ci.check_plist(_write_plist(tmp / "no-fb.plist", c), acpi_dir=acpi_dir, kext_dir=kdir)[0], "UEFIGraphicsFB.kext", "disabled UEFIGraphicsFB")
 
-        # 8b. Under xegfx.s0ix_pm=1 (USB S0ix KMS EFI), UEFIGraphicsFB.kext MUST be disabled (fWsWait fix)
+        # 8b. Under xegfx.s0ix_pm=1 (S0ix KMS EFI), UEFIGraphicsFB.kext MUST be disabled (fWsWait fix)
         c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] += " xegfx.s0ix_pm=1"
         errs_s0ix_ok, _ = ci.check_plist(_write_plist(tmp / "s0ix-no-fb.plist", c), acpi_dir=acpi_dir, kext_dir=kdir)
         assert not errs_s0ix_ok, f"s0ix_pm=1 with UEFIGraphicsFB disabled failed: {errs_s0ix_ok}"
-        c_bad_s0ix = copy.deepcopy(base_cfg)
-        c_bad_s0ix["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] += " xegfx.s0ix_pm=1"
+        c_bad_s0ix = copy.deepcopy(c)
+        for k in c_bad_s0ix["Kernel"]["Add"]:
+            if k["BundlePath"] == "UEFIGraphicsFB.kext":
+                k["Enabled"] = True
         _expect_fail(ci.check_plist(_write_plist(tmp / "s0ix-with-fb.plist", c_bad_s0ix), acpi_dir=acpi_dir, kext_dir=kdir)[0], "fWsWait=1", "s0ix_pm=1 with UEFIGraphicsFB enabled")
 
         c = copy.deepcopy(base_cfg)

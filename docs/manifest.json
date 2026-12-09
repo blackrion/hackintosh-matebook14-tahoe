@@ -33,7 +33,7 @@
       "display_kms": "active",
       "touchpad_gpio_irq": "active",
       "wifi_continuity": "baseline-airportitlwm-cnvi-pm-verified",
-      "s0ix_standby": "usb-3stage-0.8.2-flmh-lidwake-verified-pc10-staged"
+      "s0ix_standby": "active-0.8.2-flmh-lidwake-nvme-l12-d3-promoted-to-oc-esp"
     },
     "L4_source_of_truth_gates": {
       "status": "active",
@@ -343,11 +343,16 @@
       "SSDT-PNLF.aml",
       "SSDT-BAT0.aml",
       "SSDT-FTSC-OFF.aml",
-      "SSDT-TPDX.aml"
+      "SSDT-TPDX.aml",
+      "SSDT-DEEPIDLE.aml",
+      "SSDT-LIDWAKE.aml",
+      "SSDT-LID-PRW0.aml",
+      "SSDT-PWRB-PRW0.aml"
     ],
     "kexts_active": [
       "Lilu.kext",
       "NMTrust.kext",
+      "S0ixStandby.kext",
       "SimpleHDA.kext",
       "VirtualSMC.kext",
       "SMCBatteryManager.kext",
@@ -357,7 +362,6 @@
       "RestrictEvents.kext",
       "NVMeFix.kext",
       "MCEReporterDisabler.kext",
-      "UEFIGraphicsFB.kext",
       "VoodooPS2Controller.kext",
       "VoodooPS2Controller.kext/Contents/PlugIns/VoodooInput.kext",
       "VoodooPS2Controller.kext/Contents/PlugIns/VoodooPS2Keyboard.kext",
@@ -374,6 +378,7 @@
     ],
     "kexts_rollback": [
       "ECEnabler.kext",
+      "UEFIGraphicsFB.kext",
       "AMFIPass.kext",
       "VoodooHDA_BL.kext"
     ]

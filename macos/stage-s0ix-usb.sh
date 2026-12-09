@@ -332,7 +332,7 @@ def ensure_s0ix_kext() -> None:
             insert_at = idx + 1
     kadd.insert(insert_at, entry)
 
-# 2. Stage-specific ACPI, kext, and boot-args additions (also prune legacy pre-KMS dead boot-args from older golden bases)
+# 2. Stage-specific ACPI, kext, and boot-args declarations (idempotent even when --base-efi already has Stage 3 promoted)
 DEAD_BOOT_ARG_KEYS = {"xegfxagdc_fbcapex", "xegfxaccel_gpufb", "xegfx_gt_min", "vi2c-idle-ms"}
 if sync_nmtrust:
     DEAD_BOOT_ARG_KEYS |= {"amfi_get_out_of_my_way", "amfi", "ipc_control_port_options"}
@@ -340,15 +340,32 @@ ba_dict = cfg.setdefault("NVRAM", {}).setdefault("Add", {}).setdefault(NVRAM_GUI
 toks = [t for t in str(ba_dict.get("boot-args", "")).split() if t and t.split("=", 1)[0] not in DEAD_BOOT_ARG_KEYS]
 if sync_usbmap and "ibtidle=0" not in toks:
     toks.append("ibtidle=0")
+
+def disable_acpi(path_name: str) -> None:
+    for e in cfg.setdefault("ACPI", {}).setdefault("Add", []):
+        if e.get("Path") == path_name:
+            e["Enabled"] = False
+
 if stage >= 2:
     ensure_acpi("SSDT-DEEPIDLE.aml", "FLMH S0ix Deep Idle PEPD (USB stage 2)")
     ensure_s0ix_kext()
     if "-s0ixpwrbtnwake" not in toks:
         toks.append("-s0ixpwrbtnwake")
+else:
+    disable_acpi("SSDT-DEEPIDLE.aml")
+    for entry in kadd:
+        if entry.get("BundlePath") == "S0ixStandby.kext":
+            entry["Enabled"] = False
+    toks = [t for t in toks if t != "-s0ixpwrbtnwake"]
+
 if stage >= 3:
     ensure_acpi("SSDT-LIDWAKE.aml", "FLMH HWEC.LID _PRW GPE 0x6E Darwin-only (USB stage 3)")
     ensure_acpi("SSDT-LID-PRW0.aml", "FLMH HWEC.LID PRW0 GPE 0x6E (USB stage 3)")
     ensure_acpi("SSDT-PWRB-PRW0.aml", "FLMH HWEC.PWRB PRW0 GPE 0x6E (USB stage 3)")
+else:
+    for p in ("SSDT-LIDWAKE.aml", "SSDT-LID-PRW0.aml", "SSDT-PWRB-PRW0.aml"):
+        disable_acpi(p)
+
 if xegfx_s0ix_pm:
     # Disable orphaned UEFIGraphicsFB.kext (IONDRVFramebuffer holds fWsWait=1 forever, blocking
     # native Clamshell Sleep and causing 30s CoreRCPlugin + 90s IOGraphicsFamily sleep timeouts).
@@ -357,14 +374,23 @@ if xegfx_s0ix_pm:
             entry["Enabled"] = False
     toks = [t for t in toks if t.split("=", 1)[0] != "xegfx.s0ix_pm"]
     toks.append("xegfx.s0ix_pm=1")
+else:
+    for entry in kadd:
+        if entry.get("BundlePath") == "UEFIGraphicsFB.kext":
+            entry["Enabled"] = True
+    toks = [t for t in toks if t.split("=", 1)[0] != "xegfx.s0ix_pm"]
+
 if s0ix_deep_pm:
     # Stock S0ixStandby -s0ixd3 skips display (class 0x03) but puts SimpleHDA (00:1f.3, class 0x040100) into D3hot
     # because SimpleHDA has no direct IOPCIDevice client. Only enable -s0ixd3 when --s0ix-flmh-pc10 verified our patched kext.
     if not s0ix_flmh_pc10:
-        toks = [t for t in toks if t != "-s0ixd3"]
+        toks = [t for t in toks if t not in ("-s0ixd3", "-s0ixl12noclkpm")]
     for flg in ("-s0ixhdapm", "-s0ixwifipm", "-s0ixl12", "-s0ixclkpm", "-s0ixpcidump"):
         if flg not in toks:
             toks.append(flg)
+else:
+    toks = [t for t in toks if t not in ("-s0ixhdapm", "-s0ixwifipm", "-s0ixl12", "-s0ixclkpm", "-s0ixpcidump", "-s0ixd3", "-s0ixl12noclkpm")]
+
 if s0ix_flmh_pc10:
     for flg in ("-s0ixd3", "-s0ixl12", "-s0ixl12noclkpm"):
         if flg not in toks:
