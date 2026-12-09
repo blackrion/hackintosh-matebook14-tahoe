@@ -219,7 +219,8 @@
       "docs/kms/xegfx-32-boot-fb-preserve.patch",
       "docs/kms/xegfx-s0ix-dup-willsleep-guard.patch",
       "docs/kms/xegfx-s0ix-pm-suspend-resume.patch",
-      "docs/kms/xegfx-malloc-critnest-nowait.patch"
+      "docs/kms/xegfx-malloc-critnest-nowait.patch",
+      "docs/kms/xegfxdisplay-s0ix-pm-and-oled-blank.patch"
     ],
     "kms_drm": [
       "ci_wifi_repo/patches/xegfx-drm-shmem-multipage.patch",
