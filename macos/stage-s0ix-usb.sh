@@ -29,6 +29,7 @@ OCVAL_BIN="${FLMH_OCVAL_BIN:-$WORKSPACE_ROOT/tools/bin/ocvalidate}"
 KEEP_SMBIOS=0
 XEGFX_KEXT=""
 XEGFX_S0IX_PM=0
+S0IX_DEEP_PM=0
 
 usage() {
   cat <<'EOF'
@@ -42,6 +43,7 @@ Options:
   --s0ix-src <dir>    Override s0ix-experimental directory
   --xegfx-kext <dir>  Overlay an experimental XeGfx.kext bundle onto the staged USB EFI
   --xegfx-s0ix-pm     Add boot-arg xegfx.s0ix_pm=1 on USB EFI only (arms XeGfx i915 S0ix suspend/resume)
+  --s0ix-deep-pm      Add S0ixStandby SoC PM & PCI diagnostic flags (-s0ixd3 -s0ixhdapm -s0ixwifipm -s0ixl12 -s0ixclkpm -s0ixpcidump)
   --keep-smbios       Keep SMBIOS fields from --base-efi instead of zeroing (only when copying from golden/live)
   -h, --help          Show this help
 EOF
@@ -55,6 +57,7 @@ while [ $# -gt 0 ]; do
     --s0ix-src)      [ $# -ge 2 ] || { echo "ERROR: --s0ix-src requires a directory" >&2; exit 2; }; S0IX_SRC="$2"; shift 2 ;;
     --xegfx-kext)    [ $# -ge 2 ] || { echo "ERROR: --xegfx-kext requires a XeGfx.kext directory" >&2; exit 2; }; XEGFX_KEXT="$2"; shift 2 ;;
     --xegfx-s0ix-pm) XEGFX_S0IX_PM=1; shift ;;
+    --s0ix-deep-pm)  S0IX_DEEP_PM=1; shift ;;
     --keep-smbios)   KEEP_SMBIOS=1; shift ;;
     -h|--help)       usage; exit 0 ;;
     *)               echo "ERROR: Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -218,7 +221,7 @@ if [ -n "$XEGFX_KEXT" ]; then
 fi
 
 # Mutate staged config.plist atomically and emit S0IX-STAGE-MANIFEST.json
-/usr/bin/python3 - "$OUT_DIR" "$STAGE" "$KEEP_SMBIOS" "$BASE_EFI" "$SYNC_NMTRUST" "$SYNC_USBMAP" "$XEGFX_S0IX_PM" <<'PYEOF'
+/usr/bin/python3 - "$OUT_DIR" "$STAGE" "$KEEP_SMBIOS" "$BASE_EFI" "$SYNC_NMTRUST" "$SYNC_USBMAP" "$XEGFX_S0IX_PM" "$S0IX_DEEP_PM" <<'PYEOF'
 import base64, hashlib, json, os, pathlib, plistlib, tempfile, sys
 
 out_dir = pathlib.Path(sys.argv[1])
@@ -228,6 +231,7 @@ base_efi = sys.argv[4]
 sync_nmtrust = sys.argv[5] == "1"
 sync_usbmap = sys.argv[6] == "1"
 xegfx_s0ix_pm = sys.argv[7] == "1"
+s0ix_deep_pm = sys.argv[8] == "1"
 cfg_path = out_dir / "EFI/OC/config.plist"
 cfg = plistlib.loads(cfg_path.read_bytes())
 
@@ -326,6 +330,10 @@ if stage >= 3:
 if xegfx_s0ix_pm:
     toks = [t for t in toks if t.split("=", 1)[0] != "xegfx.s0ix_pm"]
     toks.append("xegfx.s0ix_pm=1")
+if s0ix_deep_pm:
+    for flg in ("-s0ixd3", "-s0ixhdapm", "-s0ixwifipm", "-s0ixl12", "-s0ixclkpm", "-s0ixpcidump"):
+        if flg not in toks:
+            toks.append(flg)
 ba_dict["boot-args"] = " ".join(toks)
 
 if not keep_smbios:

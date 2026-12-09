@@ -111,10 +111,11 @@
  xg_mmio_regs_base(void)
 --- a/gpu/xkpi/src/i915/xg_i915_exec.c
 +++ b/gpu/xkpi/src/i915/xg_i915_exec.c
-@@ -399,3 +399,144 @@
+@@ -398,4 +398,152 @@
+ 	for (i = 0; i < snap->n; i++)
  		dma_fence_put(snap->f[i]);
  	kfree(snap);
- }
++}
 +
 +/*
 + * L3 S0ix PM bridge: drive Linux i915_pm_ops (prepare -> suspend -> suspend_late on sleep;
@@ -123,6 +124,7 @@
 + */
 +extern const struct dev_pm_ops i915_pm_ops;
 +extern void xg_kms_cursor_reapply(void);
++static int gXgPmSavedMinMhz;
 +
 +static unsigned int
 +xg_pm_elapsed_us(ktime_t t0)
@@ -154,6 +156,8 @@
 +	}
 +	if (i915 == NULL || pdev == NULL)
 +		return (-ENODEV);
++
++	gXgPmSavedMinMhz = (int)intel_rps_get_min_frequency(&to_gt(i915)->rps);
 +
 +	t0 = ktime_get();
 +	rc = i915_pm_ops.prepare ? i915_pm_ops.prepare(&pdev->dev) : 0;
@@ -196,7 +200,7 @@
 +
 +	pci_dev_put(pdev);
 +	return (0);
-+}
+ }
 +
 +int
 +xg_i915_pm_resume(struct xg_pm_trace *tr)
@@ -239,6 +243,10 @@
 +		(i915_pm_ops.complete)(&pdev->dev);
 +	if (tr != NULL)
 +		tr->us_complete = xg_pm_elapsed_us(t0);
++
++	/* SLPC re-init on resume can leave min softlimit pinned at RP0 (2200 MHz); restore pre-sleep min */
++	if (gXgPmSavedMinMhz > 0)
++		(void)intel_rps_set_min_frequency(&to_gt(i915)->rps, (u32)gXgPmSavedMinMhz);
 +
 +	/* Rebind persistent KAPI/cursor GGTT slots wiped by i915_ggtt_resume_vm(), then reapply HW cursor (Fromnowon 0005) */
 +	t0 = ktime_get();

@@ -48,8 +48,8 @@ fi
 bash "$STAGE_SH" --stage 1 --base-efi "$REPO_ROOT/efi_reference" --s0ix-src "$S0IX_SRC" --out "$TMP/stage1" >/dev/null
 # 3. Stage 2: deepidle (SSDT-DEEPIDLE + S0ixStandby after NMTrust/Lilu + -s0ixpwrbtnwake + S0ixTools)
 bash "$STAGE_SH" --stage 2 --base-efi "$REPO_ROOT/efi_reference" --s0ix-src "$S0IX_SRC" --out "$TMP/stage2" >/dev/null
-# 4. Stage 3: wake-prw0 (Stage 2 + SSDT-LID-PRW0 + SSDT-PWRB-PRW0 + opt-in --xegfx-s0ix-pm)
-bash "$STAGE_SH" --stage 3 --xegfx-s0ix-pm --base-efi "$REPO_ROOT/efi_reference" --s0ix-src "$S0IX_SRC" --out "$TMP/stage3" >/dev/null
+# 4. Stage 3: wake-prw0 (Stage 2 + SSDT-LID-PRW0 + SSDT-PWRB-PRW0 + opt-in --xegfx-s0ix-pm --s0ix-deep-pm)
+bash "$STAGE_SH" --stage 3 --xegfx-s0ix-pm --s0ix-deep-pm --base-efi "$REPO_ROOT/efi_reference" --s0ix-src "$S0IX_SRC" --out "$TMP/stage3" >/dev/null
 
 /usr/bin/python3 - "$TMP" <<'PYEOF'
 import base64, json, pathlib, plistlib, sys
@@ -77,7 +77,7 @@ assert k2_on.index("S0ixStandby.kext") > k2_on.index("NMTrust.kext")
 a2_on = [a["Path"] for a in c2["ACPI"]["Add"] if a.get("Enabled")]
 assert "SSDT-DEEPIDLE.aml" in a2_on and "SSDT-LID-PRW0.aml" not in a2_on
 ba2 = c2["NVRAM"]["Add"][GUID]["boot-args"].split()
-assert "-s0ixpwrbtnwake" in ba2 and "xegfx.s0ix_pm=1" not in ba2
+assert "-s0ixpwrbtnwake" in ba2 and "xegfx.s0ix_pm=1" not in ba2 and "-s0ixd3" not in ba2
 assert (tmp / "stage2/S0ixTools/s0ix-status.sh").is_file()
 assert (tmp / "stage2/EFI/OC/Kexts/S0ixStandby.kext/Contents/MacOS/S0ixStandby").is_file()
 s0ix_pl = plistlib.loads((tmp / "stage2/EFI/OC/Kexts/S0ixStandby.kext/Contents/Info.plist").read_bytes())
@@ -90,7 +90,7 @@ c3 = load_cfg(tmp / "stage3")
 a3_on = [a["Path"] for a in c3["ACPI"]["Add"] if a.get("Enabled")]
 assert "SSDT-DEEPIDLE.aml" in a3_on and "SSDT-LID-PRW0.aml" in a3_on and "SSDT-PWRB-PRW0.aml" in a3_on
 ba3 = c3["NVRAM"]["Add"][GUID]["boot-args"].split()
-assert "xegfx.s0ix_pm=1" in ba3
+assert "xegfx.s0ix_pm=1" in ba3 and "-s0ixd3" in ba3 and "-s0ixhdapm" in ba3 and "-s0ixpcidump" in ba3
 m3 = json.loads((tmp / "stage3/S0IX-STAGE-MANIFEST.json").read_text(encoding="utf-8"))
 assert m3["stage"] == 3 and m3["stage_name"] == "wake-prw0"
 assert all(len(m3["sha256"][k]) == 64 for k in ("SSDT-BAT0.aml", "SSDT-DEEPIDLE.aml", "SSDT-LID-PRW0.aml", "SSDT-PWRB-PRW0.aml", "S0ixStandby"))
