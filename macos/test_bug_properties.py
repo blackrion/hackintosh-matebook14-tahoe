@@ -273,8 +273,10 @@ def prop_dsdt_patcher() -> None:
     assert "(Local3 * 0x64) >= (Local5 * 0x61)" in bat_code, "Missing AC 97% full-charge DarkWake clamp in SSDT-BAT0.dsl"
     bat_aml = (REPO / "efi_reference/OC/ACPI/SSDT-BAT0.aml").read_bytes()
     assert bat_aml[:4] == b"SSDT" and int.from_bytes(bat_aml[4:8], "little") == len(bat_aml) and (sum(bat_aml) & 0xFF) == 0
+    lid_wake = (REPO / "acpi/custom/s0ix/SSDT-LIDWAKE.dsl").read_text(encoding="utf-8")
     lid_prw0 = (REPO / "acpi/custom/s0ix/SSDT-LID-PRW0.dsl").read_text(encoding="utf-8")
     pwrb_prw0 = (REPO / "acpi/custom/s0ix/SSDT-PWRB-PRW0.dsl").read_text(encoding="utf-8")
+    assert "Scope (\\_SB.PC00.LPCB.HWEC.LID)" in lid_wake and "Method (_PRW" in lid_wake and '_OSI ("Darwin")' in lid_wake and "0x6E" in lid_wake
     assert "Scope (\\_SB.PC00.LPCB.HWEC.LID)" in lid_prw0 and "0x6E" in lid_prw0
     assert "Scope (\\_SB.PC00.LPCB.HWEC.PWRB)" in pwrb_prw0 and "0x6E" in pwrb_prw0
 

@@ -186,6 +186,14 @@ def main() -> int:
                 k["Enabled"] = False
         _expect_fail(ci.check_plist(_write_plist(tmp / "no-fb.plist", c))[0], "UEFIGraphicsFB.kext", "disabled UEFIGraphicsFB")
 
+        # 8b. Under xegfx.s0ix_pm=1 (USB S0ix KMS EFI), UEFIGraphicsFB.kext MUST be disabled (fWsWait fix)
+        c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] += " xegfx.s0ix_pm=1"
+        errs_s0ix_ok, _ = ci.check_plist(_write_plist(tmp / "s0ix-no-fb.plist", c), acpi_dir=acpi_dir, kext_dir=kdir)
+        assert not errs_s0ix_ok, f"s0ix_pm=1 with UEFIGraphicsFB disabled failed: {errs_s0ix_ok}"
+        c_bad_s0ix = copy.deepcopy(base_cfg)
+        c_bad_s0ix["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] += " xegfx.s0ix_pm=1"
+        _expect_fail(ci.check_plist(_write_plist(tmp / "s0ix-with-fb.plist", c_bad_s0ix), acpi_dir=acpi_dir, kext_dir=kdir)[0], "fWsWait=1", "s0ix_pm=1 with UEFIGraphicsFB enabled")
+
         c = copy.deepcopy(base_cfg)
         c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] = c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"].replace("xegfx.nvram_trace=0", "")
         _expect_fail(ci.check_plist(_write_plist(tmp / "no-nvram.plist", c))[0], "xegfx.nvram_trace=0", "missing nvram_trace=0")

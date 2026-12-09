@@ -28,6 +28,7 @@ if [ ! -d "$S0IX_SRC/unpacked-0.6.29/S0ixStandby.kext" ]; then
   mkdir -p "$S0IX_SRC/flmh-exact" "$S0IX_SRC/unpacked-0.6.29/S0ixStandby.kext/Contents/MacOS" "$S0IX_SRC/tools"
   # Copy valid ACPI AML header (checksum=0) from SSDT-BAT0.aml as fixture stand-ins
   cp "$REPO_ROOT/efi_reference/OC/ACPI/SSDT-BAT0.aml" "$S0IX_SRC/flmh-exact/SSDT-DEEPIDLE.aml"
+  cp "$REPO_ROOT/efi_reference/OC/ACPI/SSDT-BAT0.aml" "$S0IX_SRC/flmh-exact/SSDT-LIDWAKE.aml"
   cp "$REPO_ROOT/efi_reference/OC/ACPI/SSDT-BAT0.aml" "$S0IX_SRC/flmh-exact/SSDT-LID-PRW0.aml"
   cp "$REPO_ROOT/efi_reference/OC/ACPI/SSDT-BAT0.aml" "$S0IX_SRC/flmh-exact/SSDT-PWRB-PRW0.aml"
   cat > "$S0IX_SRC/unpacked-0.6.29/S0ixStandby.kext/Contents/Info.plist" <<'EOF'
@@ -88,12 +89,14 @@ assert len(mtl_pf["IP names"]) == 64 and mtl_pf["IP names"][3] == "XHCI" and mtl
 # Stage 3 checks
 c3 = load_cfg(tmp / "stage3")
 a3_on = [a["Path"] for a in c3["ACPI"]["Add"] if a.get("Enabled")]
-assert "SSDT-DEEPIDLE.aml" in a3_on and "SSDT-LID-PRW0.aml" in a3_on and "SSDT-PWRB-PRW0.aml" in a3_on
+assert "SSDT-DEEPIDLE.aml" in a3_on and "SSDT-LIDWAKE.aml" in a3_on and "SSDT-LID-PRW0.aml" in a3_on and "SSDT-PWRB-PRW0.aml" in a3_on
+k3_on = [k["BundlePath"] for k in c3["Kernel"]["Add"] if k.get("Enabled")]
+assert "UEFIGraphicsFB.kext" not in k3_on, "Stage 3 with --xegfx-s0ix-pm must disable UEFIGraphicsFB.kext"
 ba3 = c3["NVRAM"]["Add"][GUID]["boot-args"].split()
 assert "xegfx.s0ix_pm=1" in ba3 and "-s0ixd3" not in ba3 and "-s0ixhdapm" in ba3 and "-s0ixwifipm" in ba3 and "-s0ixpcidump" in ba3
 m3 = json.loads((tmp / "stage3/S0IX-STAGE-MANIFEST.json").read_text(encoding="utf-8"))
 assert m3["stage"] == 3 and m3["stage_name"] == "wake-prw0"
-assert all(len(m3["sha256"][k]) == 64 for k in ("SSDT-BAT0.aml", "SSDT-DEEPIDLE.aml", "SSDT-LID-PRW0.aml", "SSDT-PWRB-PRW0.aml", "S0ixStandby"))
+assert all(len(m3["sha256"][k]) == 64 for k in ("SSDT-BAT0.aml", "SSDT-DEEPIDLE.aml", "SSDT-LIDWAKE.aml", "SSDT-LID-PRW0.aml", "SSDT-PWRB-PRW0.aml", "S0ixStandby"))
 PYEOF
 
 echo "PASS: stage-s0ix-usb.sh safety guards + Stage 1/2/3 + cpu-aa + xegfx.s0ix_pm validation (9 scenarios)"

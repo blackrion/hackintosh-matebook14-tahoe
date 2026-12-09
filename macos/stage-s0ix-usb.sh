@@ -8,7 +8,7 @@
 # Stages:
 #   1 (ec-nolock) : Base EFI + 8-bit NoLock SSDT-BAT0.aml + ECEnabler disabled + Ice Lake CPUID
 #   2 (deepidle)  : Stage 1 + flmh-exact/SSDT-DEEPIDLE.aml + S0ixStandby v0.6.29 + -s0ixpwrbtnwake + S0ixTools/
-#   3 (wake-prw0) : Stage 2 + flmh-exact/SSDT-LID-PRW0.aml + flmh-exact/SSDT-PWRB-PRW0.aml
+#   3 (wake-prw0) : Stage 2 + flmh-exact/SSDT-LIDWAKE.aml + SSDT-LID-PRW0.aml + SSDT-PWRB-PRW0.aml
 set -euo pipefail
 export LC_ALL=C
 
@@ -37,12 +37,12 @@ Usage:
   bash macos/stage-s0ix-usb.sh --stage <1|2|3> --out <usb_or_dir> [options]
 
 Options:
-  --stage <1|2|3>     1=ec-nolock, 2=deepidle (S0ixStandby v0.6.29), 3=wake-prw0 (LID+PWRB PRW0)
+  --stage <1|2|3>     1=ec-nolock, 2=deepidle (S0ixStandby v0.6.29), 3=wake-prw0 (LIDWAKE _PRW + LID/PWRB PRW0)
   --out <dir>         Target removable USB mount or local staging directory (never OC_ESP or system ESP)
   --base-efi <dir>    Source EFI directory (default: newest firmware/golden/baseline-*/EFI, else efi_reference)
   --s0ix-src <dir>    Override s0ix-experimental directory
   --xegfx-kext <dir>  Overlay an experimental XeGfx.kext bundle onto the staged USB EFI
-  --xegfx-s0ix-pm     Add boot-arg xegfx.s0ix_pm=1 on USB EFI only (arms XeGfx i915 S0ix suspend/resume)
+  --xegfx-s0ix-pm     Add boot-arg xegfx.s0ix_pm=1 & disable UEFIGraphicsFB.kext on USB EFI (arms XeGfx i915 S0ix PM + clears fWsWait)
   --s0ix-deep-pm      Add safe sleep-time S0ixStandby PM & PCI dump flags (-s0ixhdapm -s0ixwifipm -s0ixl12 -s0ixclkpm -s0ixpcidump; never -s0ixd3)
   --keep-smbios       Keep SMBIOS fields from --base-efi instead of zeroing (only when copying from golden/live)
   -h, --help          Show this help
@@ -132,6 +132,7 @@ if [ "$STAGE" -ge 2 ]; then
   [ -d "$S0IX_KEXT" ] || { echo "ERROR: Missing $S0IX_KEXT (run S0ixStandby v0.6.29 staging first)" >&2; exit 1; }
 fi
 if [ "$STAGE" -ge 3 ]; then
+  [ -f "$FLMH_EXACT/SSDT-LIDWAKE.aml" ] || { echo "ERROR: Missing $FLMH_EXACT/SSDT-LIDWAKE.aml" >&2; exit 1; }
   [ -f "$FLMH_EXACT/SSDT-LID-PRW0.aml" ] || { echo "ERROR: Missing $FLMH_EXACT/SSDT-LID-PRW0.aml" >&2; exit 1; }
   [ -f "$FLMH_EXACT/SSDT-PWRB-PRW0.aml" ] || { echo "ERROR: Missing $FLMH_EXACT/SSDT-PWRB-PRW0.aml" >&2; exit 1; }
 fi
@@ -206,8 +207,9 @@ PYEOF
   fi
 fi
 
-# Stage 3: overlay flmh-exact/SSDT-LID-PRW0.aml & SSDT-PWRB-PRW0.aml
+# Stage 3: overlay flmh-exact/SSDT-LIDWAKE.aml, SSDT-LID-PRW0.aml & SSDT-PWRB-PRW0.aml
 if [ "$STAGE" -ge 3 ]; then
+  cp -f "$FLMH_EXACT/SSDT-LIDWAKE.aml" "$OUT_DIR/EFI/OC/ACPI/SSDT-LIDWAKE.aml"
   cp -f "$FLMH_EXACT/SSDT-LID-PRW0.aml" "$OUT_DIR/EFI/OC/ACPI/SSDT-LID-PRW0.aml"
   cp -f "$FLMH_EXACT/SSDT-PWRB-PRW0.aml" "$OUT_DIR/EFI/OC/ACPI/SSDT-PWRB-PRW0.aml"
 fi
@@ -325,9 +327,15 @@ if stage >= 2:
     if "-s0ixpwrbtnwake" not in toks:
         toks.append("-s0ixpwrbtnwake")
 if stage >= 3:
+    ensure_acpi("SSDT-LIDWAKE.aml", "FLMH HWEC.LID _PRW GPE 0x6E Darwin-only (USB stage 3)")
     ensure_acpi("SSDT-LID-PRW0.aml", "FLMH HWEC.LID PRW0 GPE 0x6E (USB stage 3)")
     ensure_acpi("SSDT-PWRB-PRW0.aml", "FLMH HWEC.PWRB PRW0 GPE 0x6E (USB stage 3)")
 if xegfx_s0ix_pm:
+    # Disable orphaned UEFIGraphicsFB.kext (IONDRVFramebuffer holds fWsWait=1 forever, blocking
+    # native Clamshell Sleep and causing 30s CoreRCPlugin + 90s IOGraphicsFamily sleep timeouts).
+    for entry in kadd:
+        if entry.get("BundlePath") == "UEFIGraphicsFB.kext":
+            entry["Enabled"] = False
     toks = [t for t in toks if t.split("=", 1)[0] != "xegfx.s0ix_pm"]
     toks.append("xegfx.s0ix_pm=1")
 if s0ix_deep_pm:
@@ -367,6 +375,7 @@ manifest = {
     "sha256": {
         "SSDT-BAT0.aml": sha(out_dir / "EFI/OC/ACPI/SSDT-BAT0.aml"),
         "SSDT-DEEPIDLE.aml": sha(out_dir / "EFI/OC/ACPI/SSDT-DEEPIDLE.aml"),
+        "SSDT-LIDWAKE.aml": sha(out_dir / "EFI/OC/ACPI/SSDT-LIDWAKE.aml"),
         "SSDT-LID-PRW0.aml": sha(out_dir / "EFI/OC/ACPI/SSDT-LID-PRW0.aml"),
         "SSDT-PWRB-PRW0.aml": sha(out_dir / "EFI/OC/ACPI/SSDT-PWRB-PRW0.aml"),
         "S0ixStandby": sha(out_dir / "EFI/OC/Kexts/S0ixStandby.kext/Contents/MacOS/S0ixStandby"),

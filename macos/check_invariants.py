@@ -338,13 +338,30 @@ def check_plist(
     if cfg.get("NVRAM", {}).get("WriteFlash") is not False:
         errors.append(f"NVRAM->WriteFlash must be False (got {cfg.get('NVRAM', {}).get('WriteFlash')!r})")
 
+    boot_args = str(cfg.get("NVRAM", {}).get("Add", {}).get(NVRAM_BOOT_GUID, {}).get("boot-args", ""))
+    toks = boot_args.split()
+    kv_effective: dict[str, str] = {}
+    for tok in toks:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            kv_effective[k] = v
+    s0ix_pm_active = kv_effective.get("xegfx.s0ix_pm") == "1"
+
     enabled_entries = [e for e in cfg.get("Kernel", {}).get("Add", []) if e.get("Enabled") is True]
     enabled_list = [str(e.get("BundlePath", "")) for e in enabled_entries]
     enabled_set = set(enabled_list)
 
     for req in REQUIRED_CORE_KEXTS:
+        if req == "UEFIGraphicsFB.kext" and s0ix_pm_active:
+            continue
         if req not in enabled_set:
             errors.append(f"Required core kext missing or disabled in Kernel->Add: {req}")
+
+    if s0ix_pm_active and "UEFIGraphicsFB.kext" in enabled_set:
+        errors.append(
+            "UEFIGraphicsFB.kext must be disabled when xegfx.s0ix_pm=1 is active "
+            "(orphaned IONDRVFramebuffer holds fWsWait=1 and blocks native Clamshell Sleep + 30s/90s sleep acks)"
+        )
 
     if "AMFIPass.kext" not in enabled_set and "NMTrust.kext" not in enabled_set:
         errors.append("Required AMFI trust kext missing or disabled: enable AMFIPass.kext or NMTrust.kext")
@@ -370,13 +387,6 @@ def check_plist(
         if (not allow_quarantined) and (not allow_legacy_golden) and bp in LIVE_BANNED_KEXTS:
             errors.append(f"Banned kext enabled ({bp}): {LIVE_BANNED_KEXTS[bp]}")
 
-    boot_args = str(cfg.get("NVRAM", {}).get("Add", {}).get(NVRAM_BOOT_GUID, {}).get("boot-args", ""))
-    toks = boot_args.split()
-    kv_effective: dict[str, str] = {}
-    for tok in toks:
-        if "=" in tok:
-            k, v = tok.split("=", 1)
-            kv_effective[k] = v
     req_boot_args = (
         REQUIRED_BOOT_ARGS_PRESENT
         if allow_legacy_golden

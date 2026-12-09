@@ -50,12 +50,12 @@
 ### L3：原生协议对齐层（🔄 分阶段单变量演进）
 - **显示与输入（✅ 稳定）**：`EDO142` OLED 原生 DPCD 背光、3:2 HiDPI、`INTC1083` 原生 GPIO 触控板（`VoodooI2C 2.9.2` + `VoodooI2CHID`）。
 - **无线与生态接力（CNVi S0ix 电源路径已源码确认 / AWDL 受上游固件边界约束）**：现网基线为自研 `AirportItlwm-Tahoe.kext`（AX201 `8086:7E40` MA-B0 API83，`160 MHz`）+ `IntelBTPatcher 2.5.4` + `BlueToolFixup 2.7.2`。已审计上游锁定源码（`VedCloud @ 62de794b` `AirportItlwm::setPowerStateOff() -> disableAdapter() -> iwx_stop`），确认睡前完整停止 CNVi 固件、不阻塞 `SLP_S0`；上游 `ForbiddenItlwm 0.7.0-beta.3` 已将 `8086:7E40 / iwlwifi-ma-*` 标为 `unsupported`，后续若攻 AirDrop 需将 `tahoe-ax201.patch` 的 MA-B0 API83/MLD 链路适配移植至 AWDL 分支。
-- **S0ix 深度待机（U 盘三阶段工具链与前置条件已齐备，待上游 i915 display suspend/resume）**：现网基线维持 `pmset sleep 0 disablesleep 1`。已核实与落地项：
+- **S0ix 深度待机（✅ U 盘 Stage 3 原生合盖休眠 + 1.25s 纯开盖秒醒已闭环；🔄 下一阶段冲 `PC10 / SLP_S0 > 0%`）**：日常内置 `OC_ESP` 仍维持 `pmset sleep 0 disablesleep 1`，实验闭环均在隔离 U 盘完成：
   1. ✅ 实机与 `efi_reference` 已启用 Ice Lake CPUID `0x000706E5`（`model=126 stepping=5`），`AirportItlwm-Tahoe` 睡前正常停网卡，本机无独显 / 无 I219-V / 无物理 SD 读卡器，`I2C0` 已合入 LPSS D3 PM 补丁；
   2. ✅ `SSDT-BAT0` 已重构为原生 8-bit `NoLock` 拆字节读写（原厂 `DSDT.aml` 偏移 `0x80..0xAB`），`efi_reference` 禁用 `ECEnabler.kext`（保留回滚位）；
-  3. ✅ 已按 FLMH 真实路径（`\_SB.PC00.LPCB.HWEC.{LID,PWRB}`、`GPE 0x6E`）生成 `acpi/custom/s0ix/` 实验表，升级 `S0ixStandby v0.6.29`（含 `wake-ssdt-gen.sh`），并提供防误写三阶段 U 盘生成工具 `macos/stage-s0ix-usb.sh`（自动 `ocvalidate` + `check_invariants` 校验）；
-  4. ✅ 已移植 `XeGfxAccel` 重复 `WillSleep` 防黑屏门禁补丁（[docs/kms/xegfx-s0ix-dup-willsleep-guard.patch](./kms/xegfx-s0ix-dup-willsleep-guard.patch)）；
-  5. 🔄 剩余阻塞项：公开 `WTLNvidiaGfx @ 5a19a73f` + `ArrowWhatever @ 555fbb2f` 尚未合入 `XeGfx` 内核态 i915 display/GT suspend-resume（`xg_i915_pm.c` / `gSleepGateClosed` 仍在未公开分支）；待上游发布或补齐 i915 PM suspend/resume 后即可用 `stage-s0ix-usb.sh` 完成纯电池过夜闭环。
+  3. ✅ 已按 FLMH 真实路径（`\_SB.PC00.LPCB.HWEC.{LID,PWRB}`、`GPE 0x6E`）生成 `acpi/custom/s0ix/` 实验表（含 Darwin 独占 `_PRW` 的 `SSDT-LIDWAKE.dsl`），升级 `S0ixStandby v0.6.29`（注入 Meteor Lake `cpu-aa` PMC 门控表），并通过 `macos/stage-s0ix-usb.sh` Stage 3 + `--xegfx-s0ix-pm` 自动禁用孤儿 `UEFIGraphicsFB.kext`；
+  4. ✅ 已落地全栈 S0ix 补丁：`XeGfx` 内核态 i915 D0↔D3hot suspend/resume（[docs/kms/xegfx-s0ix-pm-suspend-resume.patch](./kms/xegfx-s0ix-pm-suspend-resume.patch)）、`XeGfxDisplay` 电源驱动 + 0% OLED 息屏与 `NMXAccel` 竞态修复（[docs/kms/xegfxdisplay-s0ix-pm-and-oled-blank.patch](./kms/xegfxdisplay-s0ix-pm-and-oled-blank.patch)、[docs/kms/xegfxdisplay-wait-accel-before-fb-start.patch](./kms/xegfxdisplay-wait-accel-before-fb-start.patch)）及 `XeGfxAccel` 重复 `WillSleep` 防黑屏补丁（[docs/kms/xegfx-s0ix-dup-willsleep-guard.patch](./kms/xegfx-s0ix-dup-willsleep-guard.patch)）；实测原生 `Clamshell Sleep` + `GPE 0x6e` 纯开盖唤醒 `1.251s`、`susp 1 res 1 / wedged 0x0`、`WindowServer` 连续 4 次冷启动 0 崩溃；
+  5. 🔄 下一阶段：待机核心 `CC7=99%`、核显/Wi-Fi/HDA 均已入 `D3`，但整机 `PC10 / SLP_S0` 仍为 `0%`（PMC 阻塞项：`DSP0/DSP1/HDA4-6/CNVI/NPK_VNN` 及 NVMe `CLKREQ#/L1.2`），待长睡稳定性与低功耗阻塞项逐一清理后再评估升级内置盘 `OC_ESP`。
 
 ### L4：清单驱动真源、公共运行时与活跃/历史隔离（✅ 强制执行）
 1. **可执行清单驱动构建**：
