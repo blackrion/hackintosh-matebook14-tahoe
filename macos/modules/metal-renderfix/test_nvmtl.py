@@ -2279,6 +2279,12 @@ def test_kms_xemtl_opt() -> str:
     assert 'nvmtl_shared_ro_sibling(rp, @"aircache")' in txt, "Missing shared RO fallback in nvmtl_libkey_for_file"
     assert "if (access(ds, W_OK) != 0) return NO;" in txt, "Missing access(W_OK) fast-skip in nvmtl_cache_probe_dir"
 
+    # Shared RO Mesa FOZ shader cache + XDG probe noise reduction (nvmtl_vk.c):
+    assert "MESA_DISK_CACHE_READ_ONLY_FOZ_DBS" in txt, "Missing shared RO Mesa FOZ wiring in nvmtl_vk.c"
+    assert '"/Library/GPUBundles/xemtl/mesa-ro/shared.foz"' in txt, "Missing shared RO FOZ existence check in nvmtl_vk.c"
+    assert "XEMTL_NO_MESA_RO_FOZ" in txt, "Missing XEMTL_NO_MESA_RO_FOZ opt-out in nvmtl_vk.c"
+    assert 'access("/tmp", W_OK) == 0 && mkdir(mdir, 0700) == 0' in txt, "Missing /tmp access(W_OK) pre-check before XDG_RUNTIME_DIR probe"
+
     # Issue #19 structural invariants on the active KMS XeMTL patch:
     assert "X(vkGetFenceStatus)" in txt, "Issue #19: missing vkGetFenceStatus device proc"
     assert "nvmtl_fence_reap_deferred" in txt and "nvmtl_fence_defer_retire" in txt, "Issue #19: missing bounded deferred fence retirement"
