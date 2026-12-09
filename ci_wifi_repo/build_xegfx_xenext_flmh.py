@@ -1893,11 +1893,11 @@ def patch_shmem_multipage_and_lowmem(wtl_dir: Path, drm_dir: Path):
     new_np = (
         "volatile u_long xg_vm_npages;\t/* pages the shim holds, for vm_free_count */\n"
         "\n"
-        "/* Multi-page contiguous shmem allocation with adaptive backoff (2M -> 512K -> 64K -> 16K -> 4K) */\n"
+        "/* Multi-page contiguous shmem allocation with adaptive backoff (default 16=64K; opt-in 128/512) */\n"
         "int xg_vm_shmem_batch_on = 1;\n"
-        "int xg_vm_shmem_contig = 512;\n"
-        "int xg_vm_shmem_contig_eff = 512;\n"
-        "static int xg_vm_shmem_contig_last_cfg = 512;\n"
+        "int xg_vm_shmem_contig = 16;\n"
+        "int xg_vm_shmem_contig_eff = 16;\n"
+        "static int xg_vm_shmem_contig_last_cfg = 16;\n"
         "static uint64_t xg_vm_sb_contig_backoff_ts;\n"
         "#define\tXG_VM_SB_SLOW_NS\t50000000ull\t/* 50 ms slow contiguous scan triggers backoff */\n"
         "#define\tXG_VM_SB_COOL_NS\t60000000000ull\t/* 60 s cooldown before stepping back up */\n"
@@ -2275,7 +2275,7 @@ def patch_shmem_multipage_and_lowmem(wtl_dir: Path, drm_dir: Path):
         'extern "C" volatile unsigned long long xg_vm_sb_tier_runs[5], xg_vm_sb_tier_pages[5];\n'
         "\n"
         "SYSCTL_INT(_debug, OID_AUTO, xegfx_shmem_contig, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_vm_shmem_contig, 0,\n"
-        '    "Max contiguous pages per shmem run (512=2M, 128=512K, 16=64K, 4=16K, 0=4K)");\n'
+        '    "Max contiguous pages per shmem run (default 16=64K; 512=2M, 128=512K, 4=16K, 0=4K)");\n'
         "SYSCTL_INT(_debug, OID_AUTO, xegfx_lowmem_mb, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_vm_lowmem_mb, 0,\n"
         '    "Watermark in MiB of xg_vm_npages to trigger vm_lowmem shrinkers (default 2048; 0=off)");\n'
         "\n"

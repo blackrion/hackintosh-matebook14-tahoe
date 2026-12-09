@@ -2,7 +2,7 @@
 
 华为 MateBook 14 2024（`FLMH-XX-PCB`，Core Ultra 5 125H / Arc Xe-LPG `8086:7D55` / `2880×1920@120Hz` OLED / AX201 `8086:7E40`）× macOS 26.7.3 Tahoe 与 Windows 11 双系统配置与源码仓库。
 
-协作目标、边界与硬件事实见 [AGENTS.md](./AGENTS.md)。实测记录保存在 `git log` 与本机 `~/Library/Logs/flmh-kpi/`。
+协作目标、边界与硬件事实见 [AGENTS.md](./AGENTS.md)，四层对齐白果架构与唯一真源清单见 [docs/architecture.md](./docs/architecture.md) 和 [docs/manifest.json](./docs/manifest.json)。实测记录保存在 `git log` 与本机 `~/Library/Logs/flmh-kpi/`。
 
 > **克隆提示**：`efi_reference/OC/config.plist` 中的 SMBIOS 三码已零化（`MLB`、`SystemSerialNumber`、`SystemUUID`、`ROM`），首次引导前请用 [GenSMBIOS](https://github.com/corpnewt/GenSMBIOS)（`MacBookPro16,1`）自行生成。
 
@@ -18,7 +18,7 @@ python3 macos/check_invariants.py repo .                # 离线仓库门禁（�
 ## 目录说明
 
 - `efi_reference/` — 公开 OpenCore 基线（`-xedisp=1`、原生 `NMTrust` AMFI、`SimpleHDA 1.0.3` `layout-id=95`、KMS `XeGfx 0.0.44`）与 10 份 ACPI 表（kext 均由 CI 或本地构建复现）。
-- `docs/kms/` — 活跃 i915 KMS / XeMTL 补丁、上游基线 SHA 与应用顺序清单（见 [docs/kms/README.md](./docs/kms/README.md)；`xemac-0044-mtype1.patch` 仅作参考）及运行时配置。
+- `docs/` — 四层对齐白果架构（[docs/architecture.md](./docs/architecture.md)）、机器校验的唯一真源清单（[docs/manifest.json](./docs/manifest.json)）以及活跃 i915 KMS / XeMTL 补丁与运行时配置（见 [docs/kms/README.md](./docs/kms/README.md)）。
 - `ci_wifi_repo/` — 按组件独立触发 CI 的构建配方（Wi-Fi、触控板 `VoodooI2C`、`libdrm`、`Mesa ANV`、`VideoToolbox`）及归档的旧版 Track-1 手动配方。
 - `macos/` — 本机运维与回归测试脚本（主入口 `macos-dev.sh`、`perf-kpi.sh`、`check_invariants.py`、`nmtrust-*.sh`）及模块补丁。
 - `acpi/` — OEM ACPI dump（`out/dump/`）与自研 Darwin 专用 SSDT 源码（`custom/`）。

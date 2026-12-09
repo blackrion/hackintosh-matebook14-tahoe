@@ -1142,9 +1142,19 @@ def test_xegfx_media_gt1() -> str:
         assert sym in xegfx_mod.EXPECTED_NEW_DEFINED_NON_XG, f"Missing XeGfx shmem/lowmem sysctl symbol: {sym}"
     for needle in ("xg_vm_shmem_batch", "xg_vm_shmem_note_4k", "shmem_sg_alloc_table"):
         assert needle in drm_shmem_patch, f"Missing xegfx-drm-shmem-multipage needle: {needle}"
-    for needle in ("xg_vm_shmem_batch", "xg_vm_lowmem_mb", "xg_kext_kick_lowmem", "EVENTHANDLER_INVOKE(vm_lowmem, 0)"):
+    for needle in (
+        "xg_vm_shmem_batch",
+        "xg_vm_lowmem_mb",
+        "xg_kext_kick_lowmem",
+        "EVENTHANDLER_INVOKE(vm_lowmem, 0)",
+        "int xg_vm_shmem_contig = 16;",
+        "int xg_vm_shmem_contig_eff = 16;",
+    ):
         assert needle in kms_shmem_patch, f"Missing xegfx-kms-shmem-multipage-and-lowmem needle: {needle}"
-    return "PASS: XeGfx Media GT1 + shmem multipage/lowmem patches (xegfx-media-gt fuse, HuC/GSC FW, 2..32pp contig WC prealloc, ADS/SLPC/CTB clflush, non-fatal GT1 isolation)"
+    assert "int xg_vm_shmem_contig = 512;" not in kms_shmem_patch, "KMS shmem default must stay capped at 16 (64 KiB) to avoid XNU fragmentation stalls"
+    xegfx_builder_src = (HERE / "build_xegfx_xenext_flmh.py").read_text(encoding="utf-8")
+    assert "int xg_vm_shmem_contig = 16;" in xegfx_builder_src and "int xg_vm_shmem_contig = 512;" not in xegfx_builder_src
+    return "PASS: XeGfx Media GT1 + shmem multipage/lowmem patches (xegfx-media-gt fuse, HuC/GSC FW, 16pp default backoff, ADS/SLPC/CTB clflush, non-fatal GT1 isolation)"
 
 
 def test_mesa_video_decode_and_vt_builder() -> str:

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import pathlib
 import plistlib
 import shutil
@@ -425,7 +426,64 @@ def main() -> int:
                 e["Enabled"] = True
         assert not ci.check_plist(_write_plist(tmp / "amfi-legacy-ok.plist", c), acpi_dir=acpi_dir, kext_dir=kdir)[0]
 
-    print("PASS: check_invariants.py positive + negative regression tests (18 groups)")
+        # 19. Architecture manifest invariants: real repo passes; orphan patch, missing patch, SHA drift, kext drift rejected
+        man_errs, _ = ci.check_manifest(REPO)
+        assert not man_errs, f"Real repo failed check_manifest: {man_errs}"
+
+        m_repo = tmp / "manifest_repo"
+        (m_repo / "docs/kms").mkdir(parents=True)
+        (m_repo / "efi_reference/OC").mkdir(parents=True)
+        (m_repo / "ci_wifi_repo/patches").mkdir(parents=True)
+        shutil.copy(REPO / "docs/architecture.md", m_repo / "docs/architecture.md")
+        shutil.copy(REPO / "efi_reference/OC/config.plist", m_repo / "efi_reference/OC/config.plist")
+        shutil.copy(REPO / "ci_wifi_repo/build_libdrm_flmh.py", m_repo / "ci_wifi_repo/build_libdrm_flmh.py")
+        shutil.copy(REPO / "ci_wifi_repo/patches/xegfx-kms-shmem-multipage-and-lowmem.patch", m_repo / "ci_wifi_repo/patches/xegfx-kms-shmem-multipage-and-lowmem.patch")
+        m_base = json.loads((REPO / "docs/manifest.json").read_text(encoding="utf-8"))
+        # Restrict fixture to a minimal valid subset pointing at files copied into m_repo
+        m_min = {
+            "schema_version": 1,
+            "platform": m_base["platform"],
+            "layers": m_base["layers"],
+            "upstreams": {
+                "libdrm": {
+                    "repo": "mesa/drm",
+                    "rev": m_base["upstreams"]["libdrm"]["rev"],
+                    "builder_pins": [{"file": "ci_wifi_repo/build_libdrm_flmh.py", "var": "DRM_REV"}],
+                }
+            },
+            "patches": {
+                "kms_core": ["ci_wifi_repo/patches/xegfx-kms-shmem-multipage-and-lowmem.patch"],
+            },
+            "opencore": m_base["opencore"],
+        }
+        (m_repo / "docs/manifest.json").write_text(json.dumps(m_min, indent=2) + "\n", encoding="utf-8")
+        assert not ci.check_manifest(m_repo)[0], f"Minimal manifest fixture failed: {ci.check_manifest(m_repo)[0]}"
+
+        # Orphan patch under docs/kms/ rejected
+        orphan = m_repo / "docs/kms/orphan-unused.patch"
+        orphan.write_text("--- a/x\n+++ b/x\n", encoding="utf-8")
+        _expect_fail(ci.check_manifest(m_repo)[0], "orphan patch", "manifest orphan patch")
+        orphan.unlink()
+
+        # Missing patch rejected
+        m_bad = copy.deepcopy(m_min)
+        m_bad["patches"]["kms_core"].append("docs/kms/does-not-exist.patch")
+        (m_repo / "docs/manifest.json").write_text(json.dumps(m_bad, indent=2) + "\n", encoding="utf-8")
+        _expect_fail(ci.check_manifest(m_repo)[0], "missing patch", "manifest missing patch")
+
+        # Builder SHA drift rejected
+        m_bad = copy.deepcopy(m_min)
+        m_bad["upstreams"]["libdrm"]["rev"] = "0" * 40
+        (m_repo / "docs/manifest.json").write_text(json.dumps(m_bad, indent=2) + "\n", encoding="utf-8")
+        _expect_fail(ci.check_manifest(m_repo)[0], "SHA drift", "manifest SHA drift")
+
+        # OpenCore kext drift rejected
+        m_bad = copy.deepcopy(m_min)
+        m_bad["opencore"]["kexts_active"] = m_bad["opencore"]["kexts_active"][:-1]
+        (m_repo / "docs/manifest.json").write_text(json.dumps(m_bad, indent=2) + "\n", encoding="utf-8")
+        _expect_fail(ci.check_manifest(m_repo)[0], "kexts_active drifts", "manifest kext drift")
+
+    print("PASS: check_invariants.py positive + negative regression tests (19 groups)")
     return 0
 
 

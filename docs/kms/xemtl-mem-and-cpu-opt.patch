@@ -23,7 +23,7 @@
 #     /Library/GPUBundles/xemtl/aircache for idx2-*.plist and lk1-*.bin plus access(W_OK) pre-check
 #     in nvmtl_cache_probe_dir() so sandboxed apps & System Settings ExtensionKit panes hit XeMTLLazyAirs
 #     + shared spvcache without loading 180 MiB libLLVM.dylib or recompiling 86+ SwiftUI/CoreUI shaders.
-#   - Integrated docs/kms/xemac-0044-mtype1.patch: track actual Vulkan memoryTypeIndex (+1) in
+#   - Integrated XeMac 0044 mtype1 fix: track actual Vulkan memoryTypeIndex (+1) in
 #     nvk_buffer.mtype1 across all 6 buffer creation/migration paths (res3 sparse, BAR1, standard,
 #     item-7 VRAM import, res3 migrate, heap/pool-placed) for Mesa ANV buffer-backed textures.
 #   - Explicit XEMTL_NO_CENSUS=1 (and XEMTL_CENSUS_FILE=/dev/null) early-exit in nvmtl_cw_note() and

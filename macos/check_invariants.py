@@ -9,6 +9,7 @@ local checks, live OC_ESP verify-esp, and GitHub Actions CI.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import pathlib
 import plistlib
@@ -877,6 +878,104 @@ def check_public_privacy(plist_path: pathlib.Path) -> tuple[list[str], str]:
     return errors, "SMBIOS zeroed"
 
 
+def check_manifest(repo_root: pathlib.Path) -> tuple[list[str], str]:
+    """Verify docs/manifest.json stays 1:1 synchronized with docs/kms patches, config.plist, and CI builders."""
+    errors: list[str] = []
+    manifest_path = repo_root / "docs/manifest.json"
+    arch_doc = repo_root / "docs/architecture.md"
+    if not manifest_path.is_file():
+        return [f"Missing architecture manifest: {manifest_path}"], ""
+    if not arch_doc.is_file():
+        errors.append(f"Missing architecture blueprint: {arch_doc}")
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"Invalid JSON in {manifest_path}: {exc}"], ""
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        return [f"{manifest_path}: expected object with schema_version=1"], ""
+    for req_key in ("platform", "layers", "upstreams", "patches", "opencore"):
+        if not isinstance(data.get(req_key), dict):
+            errors.append(f"manifest: missing or invalid section '{req_key}'")
+    if errors:
+        return errors, ""
+
+    # 1. Layer red-line assertions
+    l1 = data["layers"].get("L1_sealed_os_base", {})
+    if l1.get("ssv_sealed") is not True:
+        errors.append("manifest: L1_sealed_os_base.ssv_sealed must be true")
+    l2 = data["layers"].get("L2_thin_kernel_userspace", {})
+    contig_def = l2.get("shmem_contig_default_pages")
+    if isinstance(contig_def, int):
+        shmem_patch = repo_root / "ci_wifi_repo/patches/xegfx-kms-shmem-multipage-and-lowmem.patch"
+        if shmem_patch.is_file():
+            needle = f"int xg_vm_shmem_contig = {contig_def};"
+            if needle not in shmem_patch.read_text(encoding="utf-8", errors="replace"):
+                errors.append(f"manifest: shmem_contig_default_pages={contig_def} mismatches {shmem_patch.name}")
+
+    # 2. Patch chains exist, no duplicates, and zero orphan patches under docs/kms/
+    declared_patches: set[str] = set()
+    for group, items in data["patches"].items():
+        if not isinstance(items, list) or not items:
+            errors.append(f"manifest: patches.{group} must be a non-empty list")
+            continue
+        for rel in items:
+            if not isinstance(rel, str) or not rel.endswith(".patch"):
+                errors.append(f"manifest: patches.{group} contains non-patch entry {rel!r}")
+                continue
+            if rel in declared_patches:
+                errors.append(f"manifest: duplicate patch entry '{rel}'")
+            declared_patches.add(rel)
+            if not (repo_root / rel).is_file():
+                errors.append(f"manifest: missing patch file '{rel}' (listed in patches.{group})")
+    kms_dir = repo_root / "docs/kms"
+    if kms_dir.is_dir():
+        for p in sorted(kms_dir.glob("*.patch")):
+            rel = p.relative_to(repo_root).as_posix()
+            if rel not in declared_patches:
+                errors.append(f"manifest: orphan patch in docs/kms/ not declared in manifest.json: {rel}")
+
+    # 3. Upstream SHA parity with builder scripts
+    pins_checked = 0
+    for uname, info in data["upstreams"].items():
+        if not isinstance(info, dict) or not isinstance(info.get("rev"), str):
+            errors.append(f"manifest: upstreams.{uname} missing rev")
+            continue
+        rev = info["rev"]
+        for pin in info.get("builder_pins", []):
+            bf = repo_root / str(pin.get("file", ""))
+            var = str(pin.get("var", ""))
+            if not bf.is_file():
+                errors.append(f"manifest: missing builder file '{pin.get('file')}' for upstreams.{uname}")
+                continue
+            btxt = bf.read_text(encoding="utf-8", errors="replace")
+            m = re.search(rf"^\s*{re.escape(var)}\s*=\s*[\"']([^\"']+)[\"']", btxt, re.M)
+            if not m:
+                errors.append(f"manifest: variable {var} not found in {pin.get('file')} (upstreams.{uname})")
+            elif m.group(1) != rev:
+                errors.append(
+                    f"manifest: SHA drift for upstreams.{uname} in {pin.get('file')}:{var} "
+                    f"(manifest={rev[:12]}, builder={m.group(1)[:12]})"
+                )
+            pins_checked += 1
+
+    # 4. OpenCore active/rollback kexts & ACPI parity with efi_reference/OC/config.plist
+    cfg_path = repo_root / "efi_reference/OC/config.plist"
+    if cfg_path.is_file():
+        cfg = plistlib.loads(cfg_path.read_bytes())
+        oc = data["opencore"]
+        cfg_acpi = [str(a.get("Path", "")) for a in cfg.get("ACPI", {}).get("Add", []) if a.get("Enabled") is True]
+        cfg_kexts_on = [str(k.get("BundlePath", "")) for k in cfg.get("Kernel", {}).get("Add", []) if k.get("Enabled") is True]
+        cfg_kexts_off = [str(k.get("BundlePath", "")) for k in cfg.get("Kernel", {}).get("Add", []) if k.get("Enabled") is False]
+        if cfg_acpi != oc.get("acpi_active"):
+            errors.append(f"manifest: opencore.acpi_active drifts from efi_reference/OC/config.plist")
+        if cfg_kexts_on != oc.get("kexts_active"):
+            errors.append(f"manifest: opencore.kexts_active drifts from efi_reference/OC/config.plist")
+        if cfg_kexts_off != oc.get("kexts_rollback"):
+            errors.append(f"manifest: opencore.kexts_rollback drifts from efi_reference/OC/config.plist")
+
+    return errors, f"{len(declared_patches)} patches + {pins_checked} SHA pins + OpenCore parity OK"
+
+
 def check_repo(repo_root: pathlib.Path, max_kexts: int = 27) -> tuple[list[str], str]:
     errors: list[str] = []
     # Launch git metadata queries upfront so they overlap plist/ACPI/allowlist/doc checks
@@ -911,6 +1010,10 @@ def check_repo(repo_root: pathlib.Path, max_kexts: int = 27) -> tuple[list[str],
 
     doc_errs, _ = check_agents_doc(repo_root / "AGENTS.md")
     errors.extend(doc_errs)
+
+    if (repo_root / "docs").is_dir():
+        man_errs, _ = check_manifest(repo_root)
+        errors.extend(man_errs)
 
     _check_wifi_patch(repo_root / "ci_wifi_repo/patches/tahoe-ax201.patch", errors)
 
@@ -999,7 +1102,7 @@ def check_repo(repo_root: pathlib.Path, max_kexts: int = 27) -> tuple[list[str],
                 if DANGER_SPINDUMP_RE.search(code):
                     errors.append(f"{rel}:{ln}: spindump forbidden (triggers CPU0 NMI panic on FLMH)")
 
-    return errors, f"efi_reference + nvmtl-allow + wifi-patch + {lf_n} LF files OK"
+    return errors, f"efi_reference + manifest + nvmtl-allow + wifi-patch + {lf_n} LF files OK"
 
 
 def _emit(errors: list[str], summary: str, label: str) -> int:
@@ -1040,6 +1143,9 @@ def main(argv: list[str] | None = None) -> int:
     p_repo.add_argument("repo_root", type=pathlib.Path, nargs="?", default=pathlib.Path(__file__).resolve().parent.parent)
     p_repo.add_argument("--max-kexts", type=int, default=int(os.environ.get("MAX_ENABLED_KEXTS", "27")))
 
+    p_man = sub.add_parser("manifest")
+    p_man.add_argument("repo_root", type=pathlib.Path, nargs="?", default=pathlib.Path(__file__).resolve().parent.parent)
+
     p_vend = sub.add_parser("vendor")
     p_vend.add_argument("vendor_dir", type=pathlib.Path)
 
@@ -1054,6 +1160,8 @@ def main(argv: list[str] | None = None) -> int:
         return _emit(*check_nmtrust_drift(args.bundles_dir, args.list_plist, args.auxkc), "nmtrust-drift")
     if args.cmd == "repo":
         return _emit(*check_repo(args.repo_root.resolve(), args.max_kexts), "repo")
+    if args.cmd == "manifest":
+        return _emit(*check_manifest(args.repo_root.resolve()), "manifest")
     if args.cmd == "vendor":
         return _emit(*check_vendor(args.vendor_dir.resolve()), "vendor")
     return 2

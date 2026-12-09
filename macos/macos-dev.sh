@@ -92,6 +92,33 @@ format_kms_late_cumulative() {
 cmd_status() {
   echo "=== System ==="; sw_vers
   echo "boot-args: $(nvram boot-args 2>/dev/null || echo '(unreadable)')"
+  local loaded_kexts l1_amfi l1_audio l2_kms l2_media l3_awdl l3_sleep
+  loaded_kexts="$(kmutil showloaded --list-only 2>/dev/null || true)"
+  if printf '%s\n' "$loaded_kexts" | grep -q 'NMTrust'; then
+    l1_amfi="native AMFI (NMTrust)"
+  elif printf '%s\n' "$loaded_kexts" | grep -q 'AMFIPass'; then
+    l1_amfi="AMFIPass rollback"
+  else
+    l1_amfi="unknown"
+  fi
+  if printf '%s\n' "$loaded_kexts" | grep -q 'SimpleHDA'; then
+    l1_audio="SimpleHDA (SSV intact)"
+  elif printf '%s\n' "$loaded_kexts" | grep -q 'VoodooHDA'; then
+    l1_audio="VoodooHDA rollback"
+  else
+    l1_audio="unknown"
+  fi
+  l2_kms="$(kms_stack_active && echo "active i915 KMS (XeGfxDisplay)" || echo "pre-KMS / fallback")"
+  l2_media="$(ioreg -r -c XeGfxResident -d 1 2>/dev/null | awk -F= '/media-gt-on/{gsub(/[^0-9]/,"",$2); print ($2=="1"?"Media GT1 ON":"Media GT1 fused/off"); exit}')"
+  l3_awdl="$(ifconfig awdl0 >/dev/null 2>&1 && echo "awdl0 present" || echo "no awdl0 (AirportItlwm baseline)")"
+  l3_sleep="$(pmset -g 2>/dev/null | awk '/SleepDisabled/{print ($2=="1"?"disablesleep=1 (daily safe)":"sleep enabled"); exit}')"
+  echo ""; echo "=== 4-Layer White-Mac Alignment ==="
+  printf "  %-34s = %s | %s\n" "L1 Sealed Base (SSV/AMFI/Audio)" "$l1_amfi" "$l1_audio"
+  printf "  %-34s = %s | %s\n" "L2 Thin Kernel + Userspace" "$l2_kms" "${l2_media:-Media GT1 n/a}"
+  printf "  %-34s = %s | %s\n" "L3 Protocol Alignment (Net/S0ix)" "$l3_awdl" "${l3_sleep:-unknown}"
+  if [ -f "$REPO_ROOT/docs/manifest.json" ]; then
+    printf "  %-34s = %s\n" "L4 Source-of-Truth Manifest" "docs/manifest.json (present)"
+  fi
   local kms_pipe k val first_line rest line
   local -a sysctl_keys
   kms_pipe="$(sysctl -n debug.xegfxaccel_pipe_perform 2>/dev/null || true)"
