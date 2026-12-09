@@ -23,6 +23,8 @@ WS_WAIT_ITERS="${FLMH_NMTRUST_WS_WAIT_ITERS:-30}"
 WS_POLL_SECS="${FLMH_NMTRUST_WS_POLL_SECS:-3}"
 ALLOWED_GRACE_ITERS="${FLMH_NMTRUST_ALLOWED_GRACE_ITERS:-20}"
 WS_CRASH_LIMIT="${FLMH_NMTRUST_WS_CRASH_LIMIT:-3}"
+CTL_RETRIES="${FLMH_NMTRUST_CTL_RETRIES:-5}"
+CTL_RETRY_SECS="${FLMH_NMTRUST_CTL_RETRY_SECS:-3}"
 
 usage() {
   cat <<'EOF' >&2
@@ -185,8 +187,21 @@ if [ ! -f "$CTL_SCRIPT" ]; then
   exit 0
 fi
 
-if ! /bin/bash "$CTL_SCRIPT" "${CTL_ARGS[@]}"; then
-  log_msg "ERROR: nmtrust-ctl.sh off failed; refusing to reboot to avoid loop"
+ctl_ok=0
+attempt=1
+while [ "$attempt" -le "$CTL_RETRIES" ]; do
+  if /bin/bash "$CTL_SCRIPT" "${CTL_ARGS[@]}"; then
+    ctl_ok=1
+    break
+  fi
+  log_msg "WARN: nmtrust-ctl.sh off attempt $attempt/$CTL_RETRIES failed (waiting for OC_ESP / diskarbitrationd)"
+  attempt=$((attempt + 1))
+  if [ "$attempt" -le "$CTL_RETRIES" ] && [ "$CTL_RETRY_SECS" != "0" ]; then
+    sleep "$CTL_RETRY_SECS"
+  fi
+done
+if [ "$ctl_ok" -ne 1 ]; then
+  log_msg "ERROR: nmtrust-ctl.sh off failed after $CTL_RETRIES attempts; refusing to reboot to avoid loop"
   exit 0
 fi
 

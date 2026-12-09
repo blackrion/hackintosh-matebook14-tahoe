@@ -114,6 +114,17 @@ def test_sync_and_drift(tmp: pathlib.Path) -> None:
     r_miss = _run(["bash", str(SYNC_SH), "--dry-run", "--bundles-dir", str(gb)])
     assert r_miss.returncode != 0 and "Required active driver binary missing" in (r_miss.stdout + r_miss.stderr), r_miss.stdout + r_miss.stderr
 
+    # Static safety assertions for live kmutil AuxKC build & transactional rollback
+    sync_src = SYNC_SH.read_text(encoding="utf-8")
+    for req_tok in (
+        "--allow-missing-kdk",
+        "--kernel",
+        "/Library/Apple/System/Library/Extensions",
+        "com.apple.driver.AppleMobileDevice",
+        "prev-NMTrustList.kext",
+    ):
+        assert req_tok in sync_src, f"nmtrust-sync.sh missing required live AuxKC guard: {req_tok}"
+
     # If host has live /Library/GPUBundles/XeMTLDriver.bundle, exercise dry-run against real stack
     live_drv = pathlib.Path("/Library/GPUBundles/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver")
     if live_drv.is_file():
@@ -218,7 +229,18 @@ def test_recover_watchdog(tmp: pathlib.Path) -> None:
         if t not in ("amfi_get_out_of_my_way=0x1", "amfi=0x80", "ipc_control_port_options=0")
     )
 
-    def run_rec(name: str, *, armed: bool, sysctls: dict, crashes: int = 0, cuser: str = "root", fuse_same: bool = False, bad_ctl: bool = False):
+    def run_rec(
+        name: str,
+        *,
+        armed: bool,
+        sysctls: dict,
+        crashes: int = 0,
+        cuser: str = "root",
+        fuse_same: bool = False,
+        bad_ctl: bool = False,
+        flaky_fails: int = 0,
+        ctl_retries: int = 1,
+    ):
         case_dir = tmp / f"rec-{name}"
         state_dir = case_dir / "state"
         state_dir.mkdir(parents=True, exist_ok=True)
@@ -233,6 +255,19 @@ def test_recover_watchdog(tmp: pathlib.Path) -> None:
             ctl_path = case_dir / "fail-ctl.sh"
             ctl_path.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
             ctl_path.chmod(0o755)
+        elif flaky_fails > 0:
+            ctl_path = case_dir / "flaky-ctl.sh"
+            cnt_file = case_dir / "ctl-attempts"
+            ctl_path.write_text(
+                f"#!/bin/bash\n"
+                f"n=$(cat '{cnt_file}' 2>/dev/null || echo 0)\n"
+                f"n=$((n + 1))\n"
+                f"echo $n > '{cnt_file}'\n"
+                f"if [ $n -le {flaky_fails} ]; then exit 1; fi\n"
+                f"exec /bin/bash '{CTL_SH}' \"$@\"\n",
+                encoding="utf-8",
+            )
+            ctl_path.chmod(0o755)
         sc = {"kern.safeboot": 0, "kern.bootsessionuuid": "BOOT-UUID-TEST"}
         sc.update(sysctls)
         env = {
@@ -244,6 +279,8 @@ def test_recover_watchdog(tmp: pathlib.Path) -> None:
             "FLMH_NMTRUST_WS_WAIT_ITERS": "3",
             "FLMH_NMTRUST_WS_POLL_SECS": "0",
             "FLMH_NMTRUST_ALLOWED_GRACE_ITERS": "2",
+            "FLMH_NMTRUST_CTL_RETRIES": str(ctl_retries),
+            "FLMH_NMTRUST_CTL_RETRY_SECS": "0",
             "FLMH_NMTRUST_LOG": str(case_dir / "recover.log"),
         }
         r = _run(
@@ -285,9 +322,13 @@ def test_recover_watchdog(tmp: pathlib.Path) -> None:
     out = run_rec("wscrash", armed=True, sysctls={"debug.nmtrust_routed": 2, "debug.nmtrust_hashes": 24, "debug.nmtrust_allowed": 1}, crashes=3, cuser="root")
     assert "TRIGGER: windowserver_crash_loop" in out and "would execute /sbin/shutdown -r now" in out, out
 
-    # 9. Loop guard: failing ctl off refuses to reboot
-    out = run_rec("ctlfail", armed=True, sysctls={"debug.nmtrust_routed": 0}, bad_ctl=True)
-    assert "refusing to reboot" in out and "would execute /sbin/shutdown" not in out, out
+    # 9. Loop guard: failing ctl off across all retries refuses to reboot
+    out = run_rec("ctlfail", armed=True, sysctls={"debug.nmtrust_routed": 0}, bad_ctl=True, ctl_retries=3)
+    assert "failed after 3 attempts" in out and "refusing to reboot" in out and "would execute /sbin/shutdown" not in out, out
+
+    # 10. Early-boot mount race: ctl fails twice then succeeds on 3rd attempt
+    out = run_rec("ctlretry", armed=True, sysctls={"debug.nmtrust_routed": 0}, flaky_fails=2, ctl_retries=3)
+    assert "attempt 1/3 failed" in out and "attempt 2/3 failed" in out and "would execute /sbin/shutdown -r now" in out, out
 
 
 def main() -> int:

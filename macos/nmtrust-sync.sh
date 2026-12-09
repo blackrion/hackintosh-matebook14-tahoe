@@ -33,6 +33,8 @@ EXT_DIR="/Library/Extensions"
 AUXKC="/Library/KernelCollections/AuxiliaryKernelExtensions.kc"
 BOOT_KC="/System/Library/KernelCollections/BootKernelExtensions.kc"
 SYS_KC="/System/Library/KernelCollections/SystemKernelExtensions.kc"
+KERNEL="/System/Library/Kernels/kernel"
+APPLE_EXT_DIR="/Library/Apple/System/Library/Extensions"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -54,7 +56,22 @@ if [ "$DRY_RUN" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
 fi
 
 TMP_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/flmh-nmtrust-sync.XXXXXX")"
-cleanup() { rm -rf "$TMP_STAGE"; }
+LIVE_TX=0
+HAD_PREV=0
+NEWKC=""
+cleanup() {
+  if [ "$LIVE_TX" -eq 1 ]; then
+    echo "ROLLBACK: restoring previous NMTrustList.kext state after failed AuxKC sync" >&2
+    rm -f "$NEWKC"
+    rm -rf "$EXT_DIR/NMTrustList.kext.sync-new" "$EXT_DIR/NMTrustList.kext"
+    if [ "$HAD_PREV" -eq 1 ] && [ -d "$TMP_STAGE/prev-NMTrustList.kext" ]; then
+      /usr/bin/ditto --norsrc --noextattr "$TMP_STAGE/prev-NMTrustList.kext" "$EXT_DIR/NMTrustList.kext" 2>/dev/null || true
+      chown -R root:wheel "$EXT_DIR/NMTrustList.kext" 2>/dev/null || true
+      chmod -R 755 "$EXT_DIR/NMTrustList.kext" 2>/dev/null || true
+    fi
+  fi
+  rm -rf "$TMP_STAGE"
+}
 trap cleanup EXIT
 
 STAGED_KEXT="$TMP_STAGE/NMTrustList.kext"
@@ -198,6 +215,14 @@ fi
 
 OLD_INS="$(/usr/bin/kmutil inspect -a x86_64 -A "$AUXKC" 2>/dev/null || true)"
 
+# Transactional staging: back up any prior NMTrustList.kext so cleanup() restores it on failure
+if [ -d "$EXT_DIR/NMTrustList.kext" ]; then
+  /usr/bin/ditto --norsrc --noextattr "$EXT_DIR/NMTrustList.kext" "$TMP_STAGE/prev-NMTrustList.kext"
+  HAD_PREV=1
+fi
+NEWKC="$AUXKC.nmtrust-sync-new"
+LIVE_TX=1
+
 rm -rf "$EXT_DIR/NMTrustList.kext.sync-new"
 /usr/bin/ditto --norsrc --noextattr "$STAGED_KEXT" "$EXT_DIR/NMTrustList.kext.sync-new"
 chown -R root:wheel "$EXT_DIR/NMTrustList.kext.sync-new"
@@ -205,27 +230,23 @@ chmod -R 755 "$EXT_DIR/NMTrustList.kext.sync-new"
 rm -rf "$EXT_DIR/NMTrustList.kext"
 mv -f "$EXT_DIR/NMTrustList.kext.sync-new" "$EXT_DIR/NMTrustList.kext"
 
-# Build new AuxKC explicitly including all valid kexts in /Library/Extensions (preserving 4 WTL + HighPoint + NMTrustList)
-KEXT_ARGS=()
-for k in "$EXT_DIR"/*.kext; do
-  [ -d "$k" ] || continue
-  base="$(basename "$k")"
-  [ "$base" != "XeGfx.kext" ] || continue
-  KEXT_ARGS+=(-p "$k")
-done
+# Match setup-all.sh / upstream NullMoth kmutil flags (--allow-missing-kdk, --kernel, Apple Extensions repo)
+KARG=(--allow-missing-kdk)
+[ -f "$KERNEL" ] && KARG+=(--kernel "$KERNEL")
+REPOS=(--repository "$EXT_DIR")
+[ -d "$APPLE_EXT_DIR" ] && REPOS+=(--repository "$APPLE_EXT_DIR")
 
-NEWKC="$AUXKC.nmtrust-sync-new"
 rm -f "$NEWKC"
 /usr/bin/kmutil create -n aux \
   --volume-root / \
+  "${KARG[@]}" \
   -B "$BOOT_KC" \
   -S "$SYS_KC" \
-  --repository "$EXT_DIR" \
-  "${KEXT_ARGS[@]}" \
+  "${REPOS[@]}" \
   -A "$NEWKC" \
   -z
 
-[ -s "$NEWKC" ] || { rm -f "$NEWKC"; echo "ABORT: kmutil create produced empty AuxKC." >&2; exit 1; }
+[ -s "$NEWKC" ] || { echo "ABORT: kmutil create produced empty AuxKC." >&2; exit 1; }
 
 NEW_INS="$(/usr/bin/kmutil inspect -a x86_64 -A "$NEWKC")"
 /usr/bin/python3 - "$OLD_INS" "$NEW_INS" <<'PYEOF'
@@ -260,16 +281,19 @@ if missing:
 if "org.watchthelight.XeGfx" in new_ids:
     raise SystemExit("ABORT: org.watchthelight.XeGfx must NEVER be linked into AuxKC")
 
-lost_third_party = sorted(
+lost_preserved = sorted(
     k for k in (old_ids - new_ids)
-    if k.startswith("com.highpoint-tech.") or k.startswith("org.watchthelight.")
+    if k.startswith("com.highpoint-tech.")
+    or k.startswith("org.watchthelight.")
+    or k == "com.apple.driver.AppleMobileDevice"
 )
-if lost_third_party:
-    raise SystemExit(f"ABORT: New AuxKC dropped previously present kexts: {lost_third_party}")
+if lost_preserved:
+    raise SystemExit(f"ABORT: New AuxKC dropped previously present kexts: {lost_preserved}")
 
 print(f"Verified new AuxKC: {len(new_ids)} bundles (NMTrustList + 4 XeGfx kexts intact)")
 PYEOF
 
 mv -f "$NEWKC" "$AUXKC"
+LIVE_TX=0
 /usr/sbin/kcditto && sync
 echo "PASS: NMTrustList.kext installed and AuxKC rebuilt (reboot manually when ready)."
