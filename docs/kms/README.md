@@ -10,8 +10,9 @@
 3. **FLMH 本地补丁（在源码根目录按序执行 `patch -p1`）**：
    1. `docs/kms/flmh-mtl-core.patch` — Meteor Lake `8086:7D55` / `EDO142` OLED / GGTT 引导帧缓冲搬移（`xg_fbreloc.h`）
    2. `docs/kms/fromnowon-core-flmh.patch` — 适配 FLMH 的 Fromnowon 核心/显示/加速补丁
+   3. `docs/kms/xegfx-31-boot-handoff-event.patch` — 事件驱动的 `XeGfxDisplay` L0Ready 发布与 `XeGfxAccel` boot-armed 早期依赖检查（`#31`）
 4. **Bootguard 脚本补丁**（应用于 `m4a2-bootguard.sh`）：
-   - `docs/kms/m4a2-bootguard-fast.patch`
+   - `docs/kms/m4a2-bootguard-fast.patch` — 快速阶段轮询、有界首帧等待、主动 handoff / 崩溃分账、已登录会话免杀与 settle 期自动清理 `xemtl-ws-nowait`（`#31` / `#33`）
 
 ## 2. 用户态 Metal 插件（`XeMTLDriver.bundle`）
 

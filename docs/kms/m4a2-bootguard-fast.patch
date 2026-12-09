@@ -1,22 +1,35 @@
 --- a/m4a2-bootguard.sh
 +++ b/m4a2-bootguard.sh
-@@ -110,6 +110,7 @@
+@@ -59,7 +59,7 @@
+ PATH="/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
+ NVRAM=/usr/sbin/nvram
+ IOREG=/usr/sbin/ioreg
+-SYSCTL=/usr/sbin/sysctl
++SYSCTL="${M4A2_SYSCTL:-/usr/sbin/sysctl}"
+ PMSET=/usr/bin/pmset
+ DATE=/bin/date
+ SHUTDOWN=/sbin/shutdown
+@@ -110,6 +110,9 @@
      DEADLINE_OPEN=${M4A2_DEADLINE_OPEN:-5}
      DEADLINE_WS=${M4A2_DEADLINE_WS:-6}
      POLL=${M4A2_POLL:-1}
 +    STAGE_POLL=${M4A2_STAGE_POLL:-1}
++    HANDOFF_POLL=${M4A2_HANDOFF_POLL:-0.1}
++    HANDOFF_GRACE_TICKS=${M4A2_HANDOFF_GRACE_TICKS:-6}
      # The settle window must span more than WS_MAX_CRASH poll ticks, otherwise
      # the fail-ws-crash injection can never reach the crash limit before the
      # window closes (WS_MAX_CRASH defaults to 3, POLL to 1 -> 4s window).
-@@ -121,6 +122,7 @@
+@@ -121,6 +124,9 @@
      DEADLINE_OPEN=${M4A2_DEADLINE_OPEN:-120}
      DEADLINE_WS=${M4A2_DEADLINE_WS:-180}
      POLL=${M4A2_POLL:-2}
 +    STAGE_POLL=${M4A2_STAGE_POLL:-0.25}
++    HANDOFF_POLL=${M4A2_HANDOFF_POLL:-0.25}
++    HANDOFF_GRACE_TICKS=${M4A2_HANDOFF_GRACE_TICKS:-14}
      WS_SETTLE=${M4A2_WS_SETTLE:-90}
  fi
  WS_MAX_CRASH=${M4A2_WS_MAX_CRASH:-3}
-@@ -163,21 +165,34 @@
+@@ -163,21 +169,34 @@
  log "boot=${BOOT_UUID} dry_run=${DRY_RUN} sim=${SIM} logdir=${LOG}"
  log "deadlines core=${DEADLINE_CORE}s nub=${DEADLINE_NUB}s fb=${DEADLINE_FB}s open=${DEADLINE_OPEN}s ws=${DEADLINE_WS}s; claim_t_max=${CLAIM_T_MAX}; ws_settle=${WS_SETTLE}s max_crashes=${WS_MAX_CRASH}"
  
@@ -57,11 +70,40 @@
  
  # ---------------------------------------------------------------------------
  # 2. NVRAM gate helpers (4-byte LE, nvram(8))
-@@ -620,6 +635,23 @@
+@@ -427,7 +446,13 @@
+     return 1
+ }
+ 
+-ws_pid() { pgrep -x WindowServer 2>/dev/null | head -1; }
++ws_pid() {
++    if [ -n "${M4A2_WS_PID_CMD:-}" ]; then
++        "$M4A2_WS_PID_CMD" 2>/dev/null | head -1
++        return
++    fi
++    pgrep -x WindowServer 2>/dev/null | head -1
++}
+ 
+ probe_ws_up() {
+     if [ "$SIM" = 1 ]; then sim_stage_reached 5; return $?; fi
+@@ -618,8 +643,38 @@
+         capture_diag "$_faildir/diag" 45
+     fi
      finish "$_action"
++}
++
++console_user() {
++    if [ -n "${M4A2_CONSOLE_USER:-}" ]; then
++        printf '%s\n' "$M4A2_CONSOLE_USER"
++    else
++        /usr/bin/stat -f '%Su' /dev/console 2>/dev/null || echo unknown
++    fi
  }
  
 +WS_NOWAIT_FILE="${M4A2_WS_NOWAIT_FILE:-/private/tmp/xemtl-ws-nowait}"
++WS_NOWAIT_CLEANED_S=""
++WS_INITIAL_PID=""
++WS_HANDOFF_RESTARTS=0
++WS_HANDOFF_PIPE_PERFORM=0
 +maybe_clean_ws_nowait() { # [context] [force]
 +    _ctx=${1:-ws-handoff}
 +    _force=${2:-0}
@@ -69,7 +111,8 @@
 +    _cp=$($SYSCTL -n debug.xegfxaccel_pipe_perform 2>/dev/null || echo 0)
 +    _cs=$($SYSCTL -n debug.xegfxaccel_surface_gpu_on 2>/dev/null || echo 0)
 +    if [ "$_force" = "1" ] || { [ "${_cp:-0}" -gt 0 ] 2>/dev/null && [ "${_cs:-0}" = "1" ]; }; then
-+        if [ "$DRY_RUN" = 1 ]; then
++        WS_NOWAIT_CLEANED_S=$(elapsed)
++        if [ "$DRY_RUN" = 1 ] && [ "${M4A2_SIM_HANDOFF:-0}" != "1" ]; then
 +            log "[DRY] ${_ctx}: rm -f $WS_NOWAIT_FILE (pipe_perform=${_cp:-0}, surface_gpu_on=${_cs:-0})"
 +        else
 +            /bin/rm -f "$WS_NOWAIT_FILE" 2>/dev/null || true
@@ -81,7 +124,7 @@
  # ---------------------------------------------------------------------------
  # 7. success path (docs/18 acceptance, docs/20 §4)
  # ---------------------------------------------------------------------------
-@@ -630,6 +662,7 @@
+@@ -630,6 +685,7 @@
              "${M4A2_HEALTH_CHECK:-/usr/local/xegfx/m3db-health.py}" >"$LOG/claim-health.json" 2>&1 ||
              fail_run health-check-failed "claim health probe failed or exceeded its 30s deadline"
      fi
@@ -89,7 +132,47 @@
      # First-trial policy: success preserves this boot's live display, but the
      # next boot falls back unless the operator deliberately arms another trial.
      if [ "${M4A2_DISARM_ON_SUCCESS:-0}" = 1 ]; then
-@@ -859,68 +892,87 @@
+@@ -641,7 +697,11 @@
+     fi
+     E=$(elapsed)
+     _okfile="$LOGBASE/m4a2-ok-$STAMP.log"
+-    _console=$(stat -f '%Su' /dev/console 2>/dev/null || echo unknown)
++    _console=$(console_user)
++    _init_alive=0
++    if [ -n "${WS_INITIAL_PID:-}" ] && [ "${WS_INITIAL_PID}" = "${WS_FINAL_PID:-}" ] && [ "${WS_HANDOFF_RESTARTS:-0}" = "0" ] && [ "${WS_RESTARTS:-0}" = "0" ]; then
++        _init_alive=1
++    fi
+     {
+         echo "result=ok"
+         echo "stamp=$STAMP"
+@@ -652,8 +712,14 @@
+         echo "stage_fb_s=${T_FB:-0}"
+         echo "stage_open_s=${T_OPEN:-0}"
+         echo "stage_ws_s=${T_WS:-0}"
++        echo "ws_initial_pid=${WS_INITIAL_PID:-?}"
+         echo "ws_pid=${WS_FINAL_PID:-?}"
+-        echo "ws_restarts=$WS_RESTARTS"
++        echo "ws_initial_alive=${_init_alive}"
++        echo "ws_handoff_restarts=${WS_HANDOFF_RESTARTS:-0}"
++        echo "ws_crash_restarts=${WS_RESTARTS:-0}"
++        echo "ws_restarts=${WS_RESTARTS:-0}"
++        echo "ws_handoff_pipe_perform=${WS_HANDOFF_PIPE_PERFORM:-0}"
++        echo "ws_nowait_cleaned_s=${WS_NOWAIT_CLEANED_S:-none}"
+         echo "ws_settle_s=$WS_SETTLE"
+         echo "claim_state=${CLAIM_STATE:-?}"
+         echo "claim_t=${CLAIM_T:-?}"
+@@ -662,8 +728,8 @@
+         echo "gates phase=${GATE_PHASE} trial=${GATE_TRIAL} starts=${GATE_STARTS} fail=${GATE_FAIL} bootarm=${GATE_BOOTARM}"
+         echo "timing_source=$(ioreg_bounded -l -w0 -r -c XeGfxDisplayNub 2>/dev/null | sed -n 's/.*"XeGfxTimingSource" = //p' | head -1 | tr -d '\"')"
+     } >"$_okfile" 2>/dev/null
+-    boot_stage_log "OK stages core=${T_CORE:-0}s nub=${T_NUB:-0}s fb=${T_FB:-0}s open=${T_OPEN:-0}s ws=${T_WS:-0}s ws_restarts=${WS_RESTARTS} claim_state=${CLAIM_STATE:-?} ok_file=$(basename "$_okfile")"
+-    log "SUCCESS: claim takeover is up; WindowServer stable for ${WS_SETTLE}s (${WS_RESTARTS} restart(s))"
++    boot_stage_log "OK stages core=${T_CORE:-0}s nub=${T_NUB:-0}s fb=${T_FB:-0}s open=${T_OPEN:-0}s ws=${T_WS:-0}s handoff_restarts=${WS_HANDOFF_RESTARTS:-0} ws_crash_restarts=${WS_RESTARTS:-0} ws_restarts=${WS_RESTARTS:-0} initial_ws_alive=${_init_alive} claim_state=${CLAIM_STATE:-?} ok_file=$(basename "$_okfile")"
++    log "SUCCESS: claim takeover is up; WindowServer stable for ${WS_SETTLE}s (handoff_restarts=${WS_HANDOFF_RESTARTS:-0}, crash_restarts=${WS_RESTARTS:-0}, initial_ws_alive=${_init_alive})"
+     log "ok artifact: $_okfile"
+     finish ok
+ }
+@@ -859,68 +925,87 @@
          fail_run "stuck-${CLAIM_STATE:-unknown}" "claim t=${CLAIM_T}s exceeded ${CLAIM_T_MAX}s"
      fi
  
@@ -238,86 +321,124 @@
  done
  
  # ---------------------------------------------------------------------------
-@@ -933,7 +985,7 @@
+@@ -928,12 +1013,15 @@
+ # ---------------------------------------------------------------------------
+ SETTLE_START=$(elapsed)
+ WS_RESTARTS=0
++WS_HANDOFF_RESTARTS=0
+ WS_FINAL_PID=$(ws_pid)
++WS_INITIAL_PID="$WS_FINAL_PID"
+ _ws_last=$WS_FINAL_PID
  
- if [ "$SIM" != 1 ]; then
+-if [ "$SIM" != 1 ]; then
++if [ "$SIM" != 1 ] || [ "${M4A2_SIM_HANDOFF:-0}" = "1" ]; then
      _ab=0 _aiop=0 _apiped=0 _afb=0 _ready=0 _i=0
 -    while [ "$_i" -lt 35 ]; do
-+    while [ "$_i" -lt 140 ]; do
++    _max_ready_ticks=${M4A2_READY_MAX_TICKS:-140}
++    while [ "$_i" -lt "$_max_ready_ticks" ]; do
          _ab=$($SYSCTL -n debug.xegfxaccel_boot 2>/dev/null || echo 0)
          _aiop=$($SYSCTL -n debug.xegfxaccel_iop 2>/dev/null || echo 0)
          _apiped=$($SYSCTL -n debug.xegfxaccel_heads_piped 2>/dev/null || echo 0)
-@@ -942,28 +994,58 @@
+@@ -942,28 +1030,79 @@
              _ready=1
              break
          fi
 -        sleep 1
-+        sleep 0.25
++        sleep "$HANDOFF_POLL"
          _i=$(( _i + 1 ))
      done
 -    log "ws-handoff check (${_i}s): boot=${_ab:-0} iop=${_aiop:-0} heads_piped=${_apiped:-0} fb=${_afb:-0} ready=${_ready}"
 +    log "ws-handoff check (${_i} ticks): boot=${_ab:-0} iop=${_aiop:-0} heads_piped=${_apiped:-0} fb=${_afb:-0} ready=${_ready}"
      if [ "$_ready" = 1 ]; then
 -        sleep 2
-         _aperf=$($SYSCTL -n debug.xegfxaccel_pipe_perform 2>/dev/null || echo 0)
-+        if [ "${_aperf:-0}" = "0" ]; then
-+            sleep 0.2
+-        _aperf=$($SYSCTL -n debug.xegfxaccel_pipe_perform 2>/dev/null || echo 0)
+-        log "ws-handoff probe: pipe_perform=${_aperf:-0} ws_pid=${WS_FINAL_PID:-?}"
+-        if [ "${_aperf:-0}" = "0" ]; then
++        _aperf0=$($SYSCTL -n debug.xegfxaccel_pipe_perform 2>/dev/null || echo 0)
++        _aperf=${_aperf0:-0}
++        _gt=0
++        while [ "${_aperf:-0}" -le 0 ] 2>/dev/null && [ "$_gt" -lt "$HANDOFF_GRACE_TICKS" ]; do
++            sleep "$HANDOFF_POLL"
++            _gt=$(( _gt + 1 ))
 +            _aperf=$($SYSCTL -n debug.xegfxaccel_pipe_perform 2>/dev/null || echo 0)
-+        fi
-         log "ws-handoff probe: pipe_perform=${_aperf:-0} ws_pid=${WS_FINAL_PID:-?}"
-         if [ "${_aperf:-0}" = "0" ]; then
++            _cur_ws=$(ws_pid)
++            [ -n "${_cur_ws:-}" ] && WS_FINAL_PID="$_cur_ws" && _ws_last="$_cur_ws"
++        done
++        WS_HANDOFF_PIPE_PERFORM=${_aperf:-0}
++        log "ws-handoff probe: pipe_perform=${_aperf:-0} (baseline=${_aperf0:-0}, grace_ticks=${_gt}/${HANDOFF_GRACE_TICKS}) ws_pid=${WS_FINAL_PID:-?}"
++        if [ "${_aperf:-0}" -gt 0 ] 2>/dev/null; then
++            log "ws-handoff: first WindowServer presenting (pid=${WS_FINAL_PID:-?}, pipe_perform=${_aperf:-0}, grace_ticks=${_gt}); no rescue kill needed"
++            boot_stage_log_fast "ws-handoff: first WindowServer ok pid=${WS_FINAL_PID:-?} pipe_perform=${_aperf:-0}"
++        else
              _old_pid=${WS_FINAL_PID:-}
-             if [ "$DRY_RUN" = 1 ]; then
+-            if [ "$DRY_RUN" = 1 ]; then
 -                log "[DRY] touch /private/tmp/xemtl-ws-nowait && /bin/launchctl kickstart -k -p system/com.apple.WindowServer (old_pid=${_old_pid:-?})"
-+                log "[DRY] touch /private/tmp/xemtl-ws-nowait && clear loginwindow.didRunThisBoot (if console=root) && kill -9 ${_old_pid:-?} (+ loginwindow/SecurityAgent) / kickstart WindowServer"
++            _console_now=$(console_user)
++            if [ "$_console_now" != "root" ] && [ "$_console_now" != "_windowserver" ] && [ "$_console_now" != "unknown" ]; then
++                log "ws-handoff: skipped SIGKILL because user session (${_console_now}) is active (ws_pid=${_old_pid:-?}, pipe_perform=${_aperf:-0})"
++                boot_stage_log "ws-handoff: skipped rescue kill for active user session (${_console_now})"
++            elif [ "$DRY_RUN" = 1 ] && [ "${M4A2_SIM_HANDOFF:-0}" != "1" ]; then
++                log "[DRY] touch $WS_NOWAIT_FILE && clear loginwindow.didRunThisBoot (if console=root/_windowserver) && kill -9 ${_old_pid:-?} (+ loginwindow/SecurityAgent) / kickstart WindowServer"
              else
-                 : > /private/tmp/xemtl-ws-nowait 2>/dev/null || true
-                 /usr/sbin/chown root:wheel /private/tmp/xemtl-ws-nowait 2>/dev/null || true
-                 /bin/chmod 644 /private/tmp/xemtl-ws-nowait 2>/dev/null || true
+-                : > /private/tmp/xemtl-ws-nowait 2>/dev/null || true
+-                /usr/sbin/chown root:wheel /private/tmp/xemtl-ws-nowait 2>/dev/null || true
+-                /bin/chmod 644 /private/tmp/xemtl-ws-nowait 2>/dev/null || true
 -                _ks_out=$(/bin/launchctl kickstart -k -p system/com.apple.WindowServer 2>&1 || true)
 -                log "ws-handoff: kickstart -k -p system/com.apple.WindowServer (old=${_old_pid:-?}) -> ${_ks_out:-ok}"
++                : > "$WS_NOWAIT_FILE" 2>/dev/null || true
++                if [ "$(id -u)" -eq 0 ]; then
++                    /usr/sbin/chown root:wheel "$WS_NOWAIT_FILE" 2>/dev/null || true
++                    /bin/chmod 644 "$WS_NOWAIT_FILE" 2>/dev/null || true
++                fi
 +                # Preserve macOS autoLoginUser across ws-handoff when no user has logged in yet:
 +                # initial loginwindow creates /var/run/com.apple.loginwindow.didRunThisBoot on start,
 +                # so without clearing it before respawn the replacement loginwindow sets FirstRunKey=0
 +                # (gFirstRunAfterBoot=0) and stalls at the manual password prompt.
-+                _console_now=$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || echo unknown)
-+                if [ "$_console_now" = "root" ] || [ "$_console_now" = "_windowserver" ]; then
++                if [ "$SIM" != 1 ] && { [ "$_console_now" = "root" ] || [ "$_console_now" = "_windowserver" ]; }; then
 +                    if [ -e /var/run/com.apple.loginwindow.didRunThisBoot ]; then
 +                        /bin/rm -f /var/run/com.apple.loginwindow.didRunThisBoot 2>/dev/null || true
 +                        log "ws-handoff: cleared /var/run/com.apple.loginwindow.didRunThisBoot (console=${_console_now}) to preserve autoLoginUser"
 +                    fi
 +                fi
-+                # Fast-path: stuck initial WindowServer ignores SIGTERM for ~24s under kickstart -k.
-+                # SIGKILL initial loginwindow + SecurityAgent in the same syscall batch as WindowServer:
-+                # with autoLoginUser enabled, leaving loginwindow alive while WindowServer dies causes
-+                # CGSSetLoginName() error 1010 -> sessionManagementStartFinalLogout -> duplicate launchd
-+                # loginwindow jobs looping XPC_EXIT_REASON_FAST_LOGOUT every 10s, which forces WindowServer
-+                # to exit(0) ("loginwindow connection closed; closing server.") and trip ws-crash-loop.
-+                _old_lw_pids=$(/usr/bin/pgrep -x loginwindow 2>/dev/null | /usr/bin/tr '\n' ' ' | /usr/bin/sed 's/[[:space:]]*$//')
-+                _old_sa_pids=$(/usr/bin/pgrep -x SecurityAgent 2>/dev/null | /usr/bin/tr '\n' ' ' | /usr/bin/sed 's/[[:space:]]*$//')
-+                _kill_list=''
-+                [ -n "${_old_lw_pids:-}" ] && _kill_list="$_kill_list $_old_lw_pids"
-+                [ -n "${_old_sa_pids:-}" ] && _kill_list="$_kill_list $_old_sa_pids"
-+                if [ -n "${_old_pid:-}" ] && kill -0 "$_old_pid" 2>/dev/null; then
-+                    _kill_list="$_kill_list $_old_pid"
-+                fi
-+                if [ -n "${_kill_list:-}" ]; then
-+                    /bin/kill -KILL $_kill_list 2>/dev/null || true
-+                    log "ws-handoff: SIGKILL stuck WindowServer=${_old_pid:-none} loginwindow=[${_old_lw_pids:-none}] SecurityAgent=[${_old_sa_pids:-none}]"
++                if [ "${M4A2_SIM_HANDOFF:-0}" = "1" ]; then
++                    if [ -n "${M4A2_SIM_KILL_HOOK:-}" ]; then
++                        "$M4A2_SIM_KILL_HOOK" "${_old_pid:-none}" 2>/dev/null || true
++                    fi
++                    log "ws-handoff: SIGKILL stuck WindowServer=${_old_pid:-none} loginwindow=[sim] SecurityAgent=[none]"
++                else
++                    # Fast-path: stuck initial WindowServer ignores SIGTERM for ~24s under kickstart -k.
++                    # SIGKILL initial loginwindow + SecurityAgent in the same syscall batch as WindowServer:
++                    # with autoLoginUser enabled, leaving loginwindow alive while WindowServer dies causes
++                    # CGSSetLoginName() error 1010 -> sessionManagementStartFinalLogout -> duplicate launchd
++                    # loginwindow jobs looping XPC_EXIT_REASON_FAST_LOGOUT every 10s, which forces WindowServer
++                    # to exit(0) ("loginwindow connection closed; closing server.") and trip ws-crash-loop.
++                    _old_lw_pids=$(/usr/bin/pgrep -x loginwindow 2>/dev/null | /usr/bin/tr '\n' ' ' | /usr/bin/sed 's/[[:space:]]*$//')
++                    _old_sa_pids=$(/usr/bin/pgrep -x SecurityAgent 2>/dev/null | /usr/bin/tr '\n' ' ' | /usr/bin/sed 's/[[:space:]]*$//')
++                    _kill_list=''
++                    [ -n "${_old_lw_pids:-}" ] && _kill_list="$_kill_list $_old_lw_pids"
++                    [ -n "${_old_sa_pids:-}" ] && _kill_list="$_kill_list $_old_sa_pids"
++                    if [ -n "${_old_pid:-}" ] && kill -0 "$_old_pid" 2>/dev/null; then
++                        _kill_list="$_kill_list $_old_pid"
++                    fi
++                    if [ -n "${_kill_list:-}" ]; then
++                        /bin/kill -KILL $_kill_list 2>/dev/null || true
++                        log "ws-handoff: SIGKILL stuck WindowServer=${_old_pid:-none} loginwindow=[${_old_lw_pids:-none}] SecurityAgent=[${_old_sa_pids:-none}]"
++                    fi
 +                fi
                  _new_pid=''
                  _w=0
 -                while [ "$_w" -lt 30 ]; do
 -                    sleep 1
 +                while [ "$_w" -lt 15 ]; do
-+                    sleep 0.2
++                    sleep "$HANDOFF_POLL"
                      _cand=$(ws_pid)
                      if [ -n "$_cand" ] && [ "$_cand" != "${_old_pid:-}" ]; then
                          _new_pid=$_cand
-@@ -972,9 +1054,23 @@
+@@ -971,13 +1110,29 @@
+                     fi
                      _w=$(( _w + 1 ))
                  done
-                 if [ -z "$_new_pid" ]; then
++                if [ -z "$_new_pid" ] && [ "${M4A2_SIM_HANDOFF:-0}" != "1" ]; then
 +                    _ks_out=$(/bin/launchctl kickstart -k -p system/com.apple.WindowServer 2>&1 || true)
 +                    log "ws-handoff: fallback kickstart -k -p system/com.apple.WindowServer (old=${_old_pid:-?}) -> ${_ks_out:-ok}"
 +                    _w=0
@@ -331,11 +452,31 @@
 +                        _w=$(( _w + 1 ))
 +                    done
 +                fi
-+                if [ -z "$_new_pid" ]; then
+                 if [ -z "$_new_pid" ]; then
                      _new_pid=$(ws_pid)
                  fi
 -                sleep 2
-+                sleep 0.5
++                sleep "$HANDOFF_POLL"
                  _aperf2=$($SYSCTL -n debug.xegfxaccel_pipe_perform 2>/dev/null || echo 0)
-                 log "ws-handoff: restarted WindowServer ${_old_pid:-?} -> ${_new_pid:-?} (pipe_perform=${_aperf2:-0})"
-                 boot_stage_log "ws-handoff: restarted WindowServer ${_old_pid:-?} -> ${_new_pid:-?} (pipe_perform=${_aperf2:-0})"
+-                log "ws-handoff: restarted WindowServer ${_old_pid:-?} -> ${_new_pid:-?} (pipe_perform=${_aperf2:-0})"
+-                boot_stage_log "ws-handoff: restarted WindowServer ${_old_pid:-?} -> ${_new_pid:-?} (pipe_perform=${_aperf2:-0})"
++                WS_HANDOFF_RESTARTS=$(( WS_HANDOFF_RESTARTS + 1 ))
++                WS_HANDOFF_PIPE_PERFORM=${_aperf2:-0}
++                log "ws-handoff: restarted WindowServer ${_old_pid:-?} -> ${_new_pid:-?} (pipe_perform=${_aperf2:-0}, handoff_restarts=${WS_HANDOFF_RESTARTS})"
++                boot_stage_log "ws-handoff: restarted WindowServer ${_old_pid:-?} -> ${_new_pid:-?} (pipe_perform=${_aperf2:-0}, handoff_restarts=${WS_HANDOFF_RESTARTS})"
+                 WS_FINAL_PID="$_new_pid"
+                 _ws_last="$_new_pid"
+                 WS_RESTARTS=0
+@@ -987,10 +1142,11 @@
+     fi
+ fi
+ 
+-log "WindowServer up (pid ${WS_FINAL_PID:-?}); settling for ${WS_SETTLE}s, tolerating $(( WS_MAX_CRASH - 1 )) restart(s)"
++log "WindowServer up (pid ${WS_FINAL_PID:-?}); settling for ${WS_SETTLE}s, tolerating $(( WS_MAX_CRASH - 1 )) crash restart(s) (handoff_restarts=${WS_HANDOFF_RESTARTS})"
+ 
+ while [ "$(( $(elapsed) - SETTLE_START ))" -lt "$WS_SETTLE" ]; do
+     sleep "$POLL"
++    maybe_clean_ws_nowait settle 0
+     claim_snapshot
+     if [ -f "$LOG/probe-timeout" ]; then
+         fail_run registry-probe-timeout "IORegistry query stalled during WS stability check"
