@@ -186,6 +186,16 @@ if no_root != "1":
     rc = ci._emit(*ci.check_auxkc(), "auxkc")
     if rc != 0:
         raise SystemExit(rc)
+    import plistlib
+    cfg_obj = plistlib.loads(pathlib.Path(cfg).read_bytes())
+    nmtrust_on = any(
+        e.get("BundlePath") == "NMTrust.kext" and e.get("Enabled") is True
+        for e in cfg_obj.get("Kernel", {}).get("Add", [])
+    )
+    if nmtrust_on:
+        rc = ci._emit(*ci.check_nmtrust_drift(bundles_dir=pathlib.Path(gpu_dir_s)), "nmtrust-drift")
+        if rc != 0:
+            raise SystemExit(rc)
     repo_allow = pathlib.Path(script_dir) / "nvmtl-allow.txt"
     gpu_dir = pathlib.Path(gpu_dir_s)
     xemtl_allow = gpu_dir / "xemtl-allow.txt"

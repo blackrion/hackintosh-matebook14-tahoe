@@ -31,10 +31,25 @@ REQUIRED_CORE_KEXTS = (
     "VoodooPS2Controller.kext",
     "VoodooPS2Controller.kext/Contents/PlugIns/VoodooInput.kext",
     "VoodooPS2Controller.kext/Contents/PlugIns/VoodooPS2Keyboard.kext",
-    "AMFIPass.kext",
     "AirportItlwm-Tahoe.kext",
     "XeGfx.kext",
 )
+
+AMFI_DISABLE_BOOT_ARG_KEYS = frozenset({
+    "amfi",
+    "amfi_get_out_of_my_way",
+    "amfi_allow_any_signature",
+    "cs_enforcement_disable",
+    "amfi_disable_library_validation",
+})
+
+NMTRUST_SCAN_SUBDIRS = (
+    "XeMTLDriver.bundle",
+    "xemtl",
+    "NVMTLDriver.bundle",
+    "nvmtl",
+)
+NMTRUST_SKIP_DIRS = frozenset({"aircache", "spvcache", "mesa-ro"})
 
 BANNED_KEXTS = {
     "BTLEAdvFixup.kext": "Tahoe double-hook panic & AirportItlwm conflict",
@@ -330,6 +345,9 @@ def check_plist(
         if req not in enabled_set:
             errors.append(f"Required core kext missing or disabled in Kernel->Add: {req}")
 
+    if "AMFIPass.kext" not in enabled_set and "NMTrust.kext" not in enabled_set:
+        errors.append("Required AMFI trust kext missing or disabled: enable AMFIPass.kext or NMTrust.kext")
+
     if len(enabled_entries) > max_kexts:
         errors.append(f"Kext budget exceeded: {len(enabled_entries)} > MAX_ENABLED_KEXTS={max_kexts}")
 
@@ -390,6 +408,27 @@ def check_plist(
                 ver_str, ver = _parse_ver(btp_plist)
                 if ver < (2, 5, 3):
                     errors.append(f"IntelBTPatcher.kext version {ver_str!r} < 2.5.3 unsupported on Tahoe")
+
+    if (not allow_quarantined) and ("NMTrust.kext" in enabled_set):
+        if "Lilu.kext" in enabled_set:
+            i_lilu = enabled_list.index("Lilu.kext")
+            i_nm = enabled_list.index("NMTrust.kext")
+            if i_nm != i_lilu + 1:
+                errors.append(
+                    f"NMTrust.kext must load immediately after Lilu.kext in Kernel->Add (Lilu={i_lilu}, NMTrust={i_nm})"
+                )
+        nm_entry = next(e for e in enabled_entries if str(e.get("BundlePath", "")) == "NMTrust.kext")
+        if str(nm_entry.get("MinKernel", "")) != "25.0.0":
+            errors.append(
+                f"NMTrust.kext must set MinKernel='25.0.0' (Tahoe-only, got {nm_entry.get('MinKernel')!r})"
+            )
+        if "AMFIPass.kext" not in enabled_set:
+            for tok in toks:
+                tkey = tok.split("=", 1)[0]
+                if tkey in AMFI_DISABLE_BOOT_ARG_KEYS:
+                    errors.append(
+                        f"Step-2 NMTrust config (AMFIPass.kext disabled) must not retain AMFI-disable boot-arg '{tok}'"
+                    )
 
     if (not allow_quarantined) and ("SimpleHDA.kext" in enabled_set):
         if "VoodooHDA_BL.kext" in enabled_set:
@@ -558,6 +597,133 @@ def check_auxkc(
     if wtl_found != AUXKC_EXPECTED_WTL:
         errors.append(f"AuxKC XeGfx set mismatch: got {sorted(wtl_found)}, expected {sorted(AUXKC_EXPECTED_WTL)}")
     return errors, f"AuxKC WTL={len(wtl_found)}/{len(AUXKC_EXPECTED_WTL)}"
+
+
+def _scan_gpubundles_cdhashes(bundles_dir: pathlib.Path) -> tuple[dict[str, list[str]], list[str]]:
+    """Return ({cdhash_hex: [rel_paths]}, [unsigned_rel_paths]) for Mach-O dylibs/bundles."""
+    hashes: dict[str, list[str]] = {}
+    unsigned: list[str] = []
+    for sub in NMTRUST_SCAN_SUBDIRS:
+        root = bundles_dir / sub
+        if not root.exists():
+            continue
+        for dp, dns, fns in os.walk(root):
+            dns[:] = sorted(d for d in dns if d not in NMTRUST_SKIP_DIRS)
+            for fn in sorted(fns):
+                p = pathlib.Path(dp) / fn
+                if p.is_symlink() or not p.is_file():
+                    continue
+                ft = subprocess.run(["/usr/bin/file", "-b", str(p)], capture_output=True, text=True, check=False).stdout
+                if not ("Mach-O" in ft and ("shared library" in ft or "bundle" in ft)):
+                    continue
+                rel = p.relative_to(bundles_dir).as_posix()
+                cdh = ""
+                for cmd in (
+                    ["/usr/bin/codesign", "-dvvv", "--arch", "x86_64", str(p)],
+                    ["/usr/bin/codesign", "-dvvv", str(p)],
+                ):
+                    pr = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                    if pr.returncode != 0:
+                        continue
+                    m = re.search(r"^CDHash=([0-9a-f]{40})\b", pr.stderr + "\n" + pr.stdout, re.M)
+                    if m:
+                        cdh = m.group(1).lower()
+                        break
+                if cdh:
+                    hashes.setdefault(cdh, []).append(rel)
+                else:
+                    unsigned.append(rel)
+    return hashes, unsigned
+
+
+def check_nmtrust_drift(
+    bundles_dir: pathlib.Path = pathlib.Path("/Library/GPUBundles"),
+    list_plist: pathlib.Path = pathlib.Path("/Library/Extensions/NMTrustList.kext/Contents/Info.plist"),
+    auxkc_path: pathlib.Path = pathlib.Path("/Library/KernelCollections/AuxiliaryKernelExtensions.kc"),
+    kmutil_out: str | None = None,
+    live_hashes: dict[str, list[str]] | None = None,
+) -> tuple[list[str], str]:
+    """Verify NMTrustList.kext + AuxKC cover every Mach-O in /Library/GPUBundles with no stale CDHash drift."""
+    errors: list[str] = []
+    if not list_plist.is_file():
+        return [f"Missing NMTrustList.kext Info.plist: {list_plist} (run sudo bash macos/nmtrust-sync.sh)"], ""
+    try:
+        info = plistlib.loads(list_plist.read_bytes())
+    except Exception as exc:
+        return [f"Invalid NMTrustList Info.plist {list_plist}: {exc}"], ""
+
+    if info.get("CFBundleIdentifier") != "com.nullmoth.NMTrustList":
+        errors.append(f"NMTrustList CFBundleIdentifier mismatch: {info.get('CFBundleIdentifier')!r}")
+    pers = (info.get("IOKitPersonalities") or {}).get("NMTrustList")
+    if not isinstance(pers, dict):
+        return [*errors, "NMTrustList Info.plist missing IOKitPersonalities.NMTrustList"], ""
+    if pers.get("CFBundleIdentifier") != "com.apple.kpi.iokit":
+        errors.append(f"NMTrustList personality CFBundleIdentifier must be 'com.apple.kpi.iokit' (got {pers.get('CFBundleIdentifier')!r})")
+    if pers.get("IOClass") != "IOService" or pers.get("NMTrustList") is not True:
+        errors.append("NMTrustList personality must declare IOClass='IOService' and NMTrustList=True")
+
+    raw_hashes = pers.get("NMTrustCDHashes")
+    if not isinstance(raw_hashes, list) or not raw_hashes:
+        errors.append("NMTrustList NMTrustCDHashes array is missing or empty")
+        listed_set: set[str] = set()
+    else:
+        listed_set = set()
+        for idx, item in enumerate(raw_hashes):
+            if not isinstance(item, (bytes, bytearray)) or len(item) != 20:
+                errors.append(f"NMTrustList NMTrustCDHashes[{idx}] is not 20 bytes")
+            else:
+                listed_set.add(bytes(item).hex())
+        if len(raw_hashes) > 256:
+            errors.append(f"NMTrustList exceeds NMTrust 256-entry limit ({len(raw_hashes)})")
+
+    if live_hashes is None:
+        if not bundles_dir.is_dir():
+            errors.append(f"Missing GPUBundles directory: {bundles_dir}")
+            live_map: dict[str, list[str]] = {}
+            unsigned: list[str] = []
+        else:
+            live_map, unsigned = _scan_gpubundles_cdhashes(bundles_dir)
+        for u in unsigned:
+            errors.append(f"Unsigned Mach-O in GPUBundles cannot be whitelisted by NMTrust: {u}")
+    else:
+        live_map = live_hashes
+
+    if not live_map:
+        errors.append(f"No signed Mach-O binaries found under {bundles_dir}")
+    else:
+        missing = sorted(h for h in live_map if h not in listed_set)
+        if missing:
+            samples = [f"{live_map[h][0]} ({h[:12]})" for h in missing[:5]]
+            errors.append(
+                f"NMTrust CDHash drift: {len(missing)} live GPUBundles hash(es) missing from NMTrustList.kext "
+                f"(run sudo bash macos/nmtrust-sync.sh): {', '.join(samples)}"
+            )
+
+    out = kmutil_out
+    if out is None:
+        if not auxkc_path.is_file():
+            errors.append(f"Missing AuxKC file: {auxkc_path}")
+        else:
+            if auxkc_path.stat().st_mtime < list_plist.stat().st_mtime:
+                errors.append(
+                    f"AuxKC ({auxkc_path}) is older than {list_plist}; run sudo bash macos/nmtrust-sync.sh"
+                )
+            proc = subprocess.run(
+                ["kmutil", "inspect", "-a", "x86_64", "-A", str(auxkc_path)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                errors.append(f"kmutil inspect failed (rc={proc.returncode}): {proc.stderr.strip()}")
+            else:
+                out = proc.stdout
+    if out is not None:
+        kc_ids = {ln.strip().split()[0] for ln in out.splitlines() if ln.strip()}
+        if "com.nullmoth.NMTrustList" not in kc_ids:
+            errors.append("AuxKC missing com.nullmoth.NMTrustList (run sudo bash macos/nmtrust-sync.sh)")
+
+    return errors, f"NMTrustList={len(listed_set)} hashes, live={len(live_map)} covered"
 
 
 def _strip_comment(line: str, suffix: str) -> str:
@@ -865,6 +1031,11 @@ def main(argv: list[str] | None = None) -> int:
     p_aux.add_argument("--ext-dir", type=pathlib.Path, default=pathlib.Path("/Library/Extensions"))
     p_aux.add_argument("--auxkc", type=pathlib.Path, default=pathlib.Path("/Library/KernelCollections/AuxiliaryKernelExtensions.kc"))
 
+    p_nmt = sub.add_parser("nmtrust-drift")
+    p_nmt.add_argument("--bundles-dir", type=pathlib.Path, default=pathlib.Path("/Library/GPUBundles"))
+    p_nmt.add_argument("--list-plist", type=pathlib.Path, default=pathlib.Path("/Library/Extensions/NMTrustList.kext/Contents/Info.plist"))
+    p_nmt.add_argument("--auxkc", type=pathlib.Path, default=pathlib.Path("/Library/KernelCollections/AuxiliaryKernelExtensions.kc"))
+
     p_repo = sub.add_parser("repo")
     p_repo.add_argument("repo_root", type=pathlib.Path, nargs="?", default=pathlib.Path(__file__).resolve().parent.parent)
     p_repo.add_argument("--max-kexts", type=int, default=int(os.environ.get("MAX_ENABLED_KEXTS", "26")))
@@ -879,6 +1050,8 @@ def main(argv: list[str] | None = None) -> int:
         return _emit(*check_nvmtl_allow(args.allow_path, args.live), "nvmtl-allow")
     if args.cmd == "auxkc":
         return _emit(*check_auxkc(args.ext_dir, args.auxkc), "auxkc")
+    if args.cmd == "nmtrust-drift":
+        return _emit(*check_nmtrust_drift(args.bundles_dir, args.list_plist, args.auxkc), "nmtrust-drift")
     if args.cmd == "repo":
         return _emit(*check_repo(args.repo_root.resolve(), args.max_kexts), "repo")
     if args.cmd == "vendor":

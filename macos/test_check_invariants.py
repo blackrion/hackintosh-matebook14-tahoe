@@ -370,7 +370,52 @@ def main() -> int:
         c["Kernel"]["Quirks"]["DisableLinkeditJettison"] = False
         _expect_fail(ci.check_plist(_write_plist(tmp / "shda-quirk.plist", c))[0], "DisableLinkeditJettison", "SimpleHDA without DisableLinkeditJettison")
 
-    print("PASS: check_invariants.py positive + negative regression tests (17 groups)")
+        # 18. NMTrust invariants: order right after Lilu, MinKernel=25.0.0, Step-1/Step-2 AMFI rules, drift gate
+        # Misplaced NMTrust (moved to end) rejected
+        c = copy.deepcopy(base_cfg)
+        kadd = c["Kernel"]["Add"]
+        i_nm = next(i for i, x in enumerate(kadd) if x["BundlePath"] == "NMTrust.kext")
+        kadd.append(kadd.pop(i_nm))
+        _expect_fail(ci.check_plist(_write_plist(tmp / "nm-order.plist", c))[0], "immediately after Lilu.kext", "NMTrust order")
+
+        # Wrong MinKernel rejected
+        c = copy.deepcopy(base_cfg)
+        for e in c["Kernel"]["Add"]:
+            if e["BundlePath"] == "NMTrust.kext":
+                e["MinKernel"] = "24.0.0"
+        _expect_fail(ci.check_plist(_write_plist(tmp / "nm-mink.plist", c))[0], "MinKernel='25.0.0'", "NMTrust MinKernel")
+
+        # Disabling both AMFIPass and NMTrust rejected
+        c = copy.deepcopy(base_cfg)
+        for e in c["Kernel"]["Add"]:
+            if e["BundlePath"] in ("AMFIPass.kext", "NMTrust.kext"):
+                e["Enabled"] = False
+        _expect_fail(ci.check_plist(_write_plist(tmp / "no-amfi-trust.plist", c))[0], "AMFI trust kext", "neither AMFIPass nor NMTrust")
+
+        # Step-2 config (NMTrust on, AMFIPass off, AMFI boot-args removed) passes
+        c = copy.deepcopy(base_cfg)
+        for e in c["Kernel"]["Add"]:
+            if e["BundlePath"] == "AMFIPass.kext":
+                e["Enabled"] = False
+        ba_step2 = " ".join(
+            t for t in c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"].split()
+            if t not in ("amfi_get_out_of_my_way=0x1", "amfi=0x80", "ipc_control_port_options=0")
+        )
+        c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] = ba_step2
+        assert not ci.check_plist(_write_plist(tmp / "nm-step2-ok.plist", c), acpi_dir=acpi_dir, kext_dir=kdir)[0]
+
+        # Step-2 config retaining amfi=0x80 rejected
+        c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] = ba_step2 + " amfi=0x80"
+        _expect_fail(ci.check_plist(_write_plist(tmp / "nm-step2-bad.plist", c))[0], "must not retain AMFI-disable boot-arg", "Step-2 lingering amfi")
+
+        # Legacy AMFIPass-only config (NMTrust disabled) still passes
+        c = copy.deepcopy(base_cfg)
+        for e in c["Kernel"]["Add"]:
+            if e["BundlePath"] == "NMTrust.kext":
+                e["Enabled"] = False
+        assert not ci.check_plist(_write_plist(tmp / "amfi-legacy-ok.plist", c), acpi_dir=acpi_dir, kext_dir=kdir)[0]
+
+    print("PASS: check_invariants.py positive + negative regression tests (18 groups)")
     return 0
 
 

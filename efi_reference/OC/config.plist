@@ -239,6 +239,24 @@
 				<key>Arch</key>
 				<string>x86_64</string>
 				<key>BundlePath</key>
+				<string>NMTrust.kext</string>
+				<key>Comment</key>
+				<string>NullMoth NMTrust 1.0.0 (macOS 26 Tahoe GPUBundles CDHash allowlist; Step-1 proof boot)</string>
+				<key>Enabled</key>
+				<true/>
+				<key>ExecutablePath</key>
+				<string>Contents/MacOS/NMTrust</string>
+				<key>MaxKernel</key>
+				<string>25.99.99</string>
+				<key>MinKernel</key>
+				<string>25.0.0</string>
+				<key>PlistPath</key>
+				<string>Contents/Info.plist</string>
+			</dict>
+			<dict>
+				<key>Arch</key>
+				<string>x86_64</string>
+				<key>BundlePath</key>
 				<string>SimpleHDA.kext</string>
 				<key>Comment</key>
 				<string>SimpleHDA 1.0.3 (native AppleHDA + embedded AppleALC, MTL 8086:7E28 spoof 0x7F50 + ALC256 layout 95)</string>

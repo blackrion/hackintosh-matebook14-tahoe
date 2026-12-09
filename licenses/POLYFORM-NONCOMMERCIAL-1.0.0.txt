@@ -1,0 +1,18 @@
+NMTrust.kext Third-Party License Notice
+========================================
+
+NMTrust.kext (built reproducibly from github.com/nullmoth/nvidia-macos-driver
+at pinned commit 8e5351e1367fa00663312415f3a371cf7aebfa05, tag v3.3) is
+licensed under the PolyForm Noncommercial License 1.0.0:
+
+  https://polyformproject.org/licenses/noncommercial/1.0.0
+
+Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.com)
+
+Permitted uses under PolyForm Noncommercial License 1.0.0 include personal,
+hobby, educational, research, and other noncommercial purposes. Commercial
+use is not permitted under this license.
+
+Build dependencies used when compiling NMTrust.kext:
+- Acidanthera Lilu SDK (BSD-3-Clause): https://github.com/acidanthera/Lilu
+- Acidanthera MacKernelSDK (BSD-3-Clause): https://github.com/acidanthera/MacKernelSDK

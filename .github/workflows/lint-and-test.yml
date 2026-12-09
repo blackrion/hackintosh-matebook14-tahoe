@@ -15,6 +15,7 @@ jobs:
         run: |
           python3 macos/check_invariants.py repo .
           python3 macos/test_check_invariants.py
+          python3 macos/test_nmtrust.py
           python3 macos/test_bug_properties.py
           python3 ci_wifi_repo/test_builders.py
           python3 macos/modules/metal-renderfix/test_nvmtl.py --ci
