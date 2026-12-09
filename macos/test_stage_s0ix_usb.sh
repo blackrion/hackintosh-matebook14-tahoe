@@ -23,25 +23,25 @@ reject bash "$STAGE_SH" --stage 2 --out /Library/Extensions
 reject bash "$STAGE_SH" --stage 9 --out "$TMP/bad"
 
 # Build a synthetic s0ix-experimental fixture if running in standalone CI without outer workspace
-if [ ! -d "$S0IX_SRC/unpacked-0.6.29/S0ixStandby.kext" ]; then
+if [ ! -d "$S0IX_SRC/unpacked-0.8.2/S0ixStandby.kext" ]; then
   S0IX_SRC="$TMP/s0ix-fixture"
-  mkdir -p "$S0IX_SRC/flmh-exact" "$S0IX_SRC/unpacked-0.6.29/S0ixStandby.kext/Contents/MacOS" "$S0IX_SRC/tools"
+  mkdir -p "$S0IX_SRC/flmh-exact" "$S0IX_SRC/unpacked-0.8.2/S0ixStandby.kext/Contents/MacOS" "$S0IX_SRC/tools"
   # Copy valid ACPI AML header (checksum=0) from SSDT-BAT0.aml as fixture stand-ins
   cp "$REPO_ROOT/efi_reference/OC/ACPI/SSDT-BAT0.aml" "$S0IX_SRC/flmh-exact/SSDT-DEEPIDLE.aml"
   cp "$REPO_ROOT/efi_reference/OC/ACPI/SSDT-BAT0.aml" "$S0IX_SRC/flmh-exact/SSDT-LIDWAKE.aml"
   cp "$REPO_ROOT/efi_reference/OC/ACPI/SSDT-BAT0.aml" "$S0IX_SRC/flmh-exact/SSDT-LID-PRW0.aml"
   cp "$REPO_ROOT/efi_reference/OC/ACPI/SSDT-BAT0.aml" "$S0IX_SRC/flmh-exact/SSDT-PWRB-PRW0.aml"
-  cat > "$S0IX_SRC/unpacked-0.6.29/S0ixStandby.kext/Contents/Info.plist" <<'EOF'
+  cat > "$S0IX_SRC/unpacked-0.8.2/S0ixStandby.kext/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>CFBundleIdentifier</key><string>com.labrouss.S0ixStandby</string>
   <key>CFBundleExecutable</key><string>S0ixStandby</string>
-  <key>CFBundleShortVersionString</key><string>0.6.29</string>
+  <key>CFBundleShortVersionString</key><string>0.8.2</string>
 </dict></plist>
 EOF
   printf 'int s0ix_stub(void) { return 0; }\n' > "$TMP/stub.c"
-  xcrun clang -arch x86_64 -dynamiclib "$TMP/stub.c" -o "$S0IX_SRC/unpacked-0.6.29/S0ixStandby.kext/Contents/MacOS/S0ixStandby"
+  xcrun clang -arch x86_64 -dynamiclib "$TMP/stub.c" -o "$S0IX_SRC/unpacked-0.8.2/S0ixStandby.kext/Contents/MacOS/S0ixStandby"
   printf '#!/bin/bash\necho ok\n' > "$S0IX_SRC/tools/s0ix-status.sh"
 fi
 

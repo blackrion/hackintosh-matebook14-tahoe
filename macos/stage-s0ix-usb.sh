@@ -7,7 +7,7 @@
 #
 # Stages:
 #   1 (ec-nolock) : Base EFI + 8-bit NoLock SSDT-BAT0.aml + ECEnabler disabled + Ice Lake CPUID
-#   2 (deepidle)  : Stage 1 + flmh-exact/SSDT-DEEPIDLE.aml + S0ixStandby v0.6.29 + -s0ixpwrbtnwake + S0ixTools/
+#   2 (deepidle)  : Stage 1 + flmh-exact/SSDT-DEEPIDLE.aml + S0ixStandby v0.8.2 + -s0ixpwrbtnwake + S0ixTools/
 #   3 (wake-prw0) : Stage 2 + flmh-exact/SSDT-LIDWAKE.aml + SSDT-LID-PRW0.aml + SSDT-PWRB-PRW0.aml
 set -euo pipefail
 export LC_ALL=C
@@ -37,7 +37,7 @@ Usage:
   bash macos/stage-s0ix-usb.sh --stage <1|2|3> --out <usb_or_dir> [options]
 
 Options:
-  --stage <1|2|3>     1=ec-nolock, 2=deepidle (S0ixStandby v0.6.29), 3=wake-prw0 (LIDWAKE _PRW + LID/PWRB PRW0)
+  --stage <1|2|3>     1=ec-nolock, 2=deepidle (S0ixStandby v0.8.2), 3=wake-prw0 (LIDWAKE _PRW + LID/PWRB PRW0)
   --out <dir>         Target removable USB mount or local staging directory (never OC_ESP or system ESP)
   --base-efi <dir>    Source EFI directory (default: newest firmware/golden/baseline-*/EFI, else efi_reference)
   --s0ix-src <dir>    Override s0ix-experimental directory
@@ -123,13 +123,13 @@ fi
 if [ -d "$BASE_EFI/OC/Kexts/Lilu.kext" ]; then HAS_FULL_KEXTS=1; fi
 
 FLMH_EXACT="$S0IX_SRC/flmh-exact"
-S0IX_KEXT="$S0IX_SRC/unpacked-0.6.29/S0ixStandby.kext"
+S0IX_KEXT="$S0IX_SRC/unpacked-0.8.2/S0ixStandby.kext"
 NMTRUST_SRC="${FLMH_NMTRUST_SRC:-$WORKSPACE_ROOT/firmware/staged-kexts/nmtrust/NMTrust.kext}"
 USBMAP_SRC="$REPO_ROOT/efi_reference/OC/Kexts/USBMap.kext"
 [ -f "$REPO_ROOT/efi_reference/OC/ACPI/SSDT-BAT0.aml" ] || { echo "ERROR: Missing repo SSDT-BAT0.aml" >&2; exit 1; }
 if [ "$STAGE" -ge 2 ]; then
   [ -f "$FLMH_EXACT/SSDT-DEEPIDLE.aml" ] || { echo "ERROR: Missing $FLMH_EXACT/SSDT-DEEPIDLE.aml" >&2; exit 1; }
-  [ -d "$S0IX_KEXT" ] || { echo "ERROR: Missing $S0IX_KEXT (run S0ixStandby v0.6.29 staging first)" >&2; exit 1; }
+  [ -d "$S0IX_KEXT" ] || { echo "ERROR: Missing $S0IX_KEXT (run S0ixStandby v0.8.2 staging first)" >&2; exit 1; }
 fi
 if [ "$STAGE" -ge 3 ]; then
   [ -f "$FLMH_EXACT/SSDT-LIDWAKE.aml" ] || { echo "ERROR: Missing $FLMH_EXACT/SSDT-LIDWAKE.aml" >&2; exit 1; }
@@ -166,7 +166,7 @@ if [ "$HAS_FULL_KEXTS" -eq 1 ] && [ -d "$USBMAP_SRC" ] && [ ! -d "$OUT_DIR/EFI/O
   SYNC_USBMAP=1
 fi
 
-# Stage 2+: overlay flmh-exact/SSDT-DEEPIDLE.aml, S0ixStandby.kext v0.6.29, and S0ixTools/
+# Stage 2+: overlay flmh-exact/SSDT-DEEPIDLE.aml, S0ixStandby.kext v0.8.2, and S0ixTools/
 if [ "$STAGE" -ge 2 ]; then
   cp -f "$FLMH_EXACT/SSDT-DEEPIDLE.aml" "$OUT_DIR/EFI/OC/ACPI/SSDT-DEEPIDLE.aml"
   mkdir -p "$OUT_DIR/EFI/OC/Kexts"
@@ -300,7 +300,7 @@ def ensure_s0ix_kext() -> None:
     entry = {
         "Arch": "x86_64",
         "BundlePath": "S0ixStandby.kext",
-        "Comment": "S0ixStandby v0.6.29 (USB experimental S0ix)",
+        "Comment": "S0ixStandby v0.8.2 (USB experimental S0ix)",
         "Enabled": True,
         "ExecutablePath": "Contents/MacOS/S0ixStandby",
         "MaxKernel": "",

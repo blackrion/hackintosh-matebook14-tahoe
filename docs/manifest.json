@@ -230,7 +230,8 @@
     "kms_plugin": [
       "docs/kms/flmh-mtl-plugin.patch",
       "docs/kms/fromnowon-14-flmh.patch",
-      "docs/kms/xemtl-mem-and-cpu-opt.patch"
+      "docs/kms/xemtl-mem-and-cpu-opt.patch",
+      "docs/kms/xemtl-safe-objc-forward.patch"
     ],
     "kms_bootguard": [
       "docs/kms/m4a2-bootguard-fast.patch"

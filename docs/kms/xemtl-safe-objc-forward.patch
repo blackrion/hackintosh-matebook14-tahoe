@@ -1,0 +1,255 @@
+# FLMH patch: NullMoth #708 safe ObjC forwarding index in NVMTLForward.m
+# Replaces full-process objc_copyClassList(&n) scan with dyld graphics-image
+# scoped objc_copyClassNamesForImage + objc_lookUpClass + safe class/isa guards.
+--- a/plugin/NVMTLForward.m
++++ b/plugin/NVMTLForward.m
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <unistd.h>
++#include <mach-o/dyld.h>
+ 
+ #import <objc/runtime.h>
+ #import <objc/message.h>
+@@ -21,7 +22,8 @@
+ 
+ static nvfwd_msfs_fn nvfwd_original_for(Class c)
+ {
+-    for (Class k = c; k; k = class_getSuperclass(k))
++    int depth = 0;
++    for (Class k = c; k && depth < 64; k = class_getSuperclass(k), depth++)
+         for (int i = 0; i < gNOrig; i++)
+             if (gOrig[i].cls == k) return gOrig[i].orig;
+     return NULL;
+@@ -53,13 +55,14 @@
+ 
+ static const char *nvfwd_counterpart_encoding(Class c, SEL sel)
+ {
++    if (!c || !sel) return NULL;
+     const char *cn = class_getName(c);
+     if (!cn) return NULL;
+     for (int i = 0; kNVCounterpart[i][0]; i++) {
+         if (strcmp(cn, kNVCounterpart[i][0])) continue;
+         const char *an = kNVCounterpart[i][1];
+-        Class ac = objc_getClass(an);
+-        if (ac) {
++        Class ac = objc_lookUpClass(an);
++        if (ac && !class_isMetaClass(ac)) {
+             Method m = class_getInstanceMethod(ac, sel);
+             if (m) return method_getTypeEncoding(m);
+         }
+@@ -79,10 +82,13 @@
+ 
+ static void nvfwd_index_class(Class c)
+ {
++    if (!c || class_isMetaClass(c) || !gEncCache) return;
+     unsigned mc = 0;
+     Method *ms = class_copyMethodList(c, &mc);
++    if (!ms) return;
+     for (unsigned j = 0; j < mc; j++) {
+-        const char *sn = sel_getName(method_getName(ms[j]));
++        SEL s = method_getName(ms[j]);
++        const char *sn = s ? sel_getName(s) : NULL;
+         const char *te = method_getTypeEncoding(ms[j]);
+         if (!sn || !te) continue;
+         CFStringRef k = CFStringCreateWithCString(NULL, sn, kCFStringEncodingUTF8);
+@@ -97,54 +103,111 @@
+     free(ms);
+ }
+ 
++static int nvfwd_is_graphics_image(const char *path)
++{
++    if (!path) return 0;
++    return strstr(path, "/Metal.framework/") != NULL ||
++           strstr(path, "/QuartzCore.framework/") != NULL ||
++           strstr(path, "/IOAccelerator.framework/") != NULL ||
++           strstr(path, "/MetalPerformanceShaders") != NULL ||
++           strstr(path, "/CoreImage.framework/") != NULL ||
++           strstr(path, "/MetalKit.framework/") != NULL;
++}
++
++static int nvfwd_is_graphics_class_name(const char *cn)
++{
++    if (!cn) return 0;
++    return !strncmp(cn, "MTL", 3) || !strncmp(cn, "_MTL", 4) ||
++           !strncmp(cn, "AGX", 3) || !strncmp(cn, "AMD", 3) ||
++           !strncmp(cn, "IOAccel", 7) || !strncmp(cn, "CA", 2) ||
++           !strncmp(cn, "Apple", 5);
++}
++
++static const char *const kNVKnownBaseClasses[] = {
++    "_MTLDevice", "_MTLCommandQueue", "_MTLCommandBuffer", "_MTLBuffer", "_MTLTexture",
++    "_MTLLibrary", "_MTLFunction", "_MTLFunctionInternal",
++    "_MTLRenderPipelineState", "_MTLComputePipelineState",
++    "_MTLDepthStencilState", "_MTLSamplerState", "_MTLHeap", "_MTLFence",
++    "_MTLIndirectCommandBuffer", "_MTLParallelRenderCommandEncoder",
++    "_MTLAccelerationStructureCommandEncoder",
++    "MTLIOAccelDevice", "MTLIOAccelCommandQueue", "MTLIOAccelCommandBuffer",
++    "MTLIOAccelBuffer", "MTLIOAccelTexture", "MTLIOAccelHeap", "MTLIOAccelFence",
++    "MTLIOAccelRenderCommandEncoder", "MTLIOAccelBlitCommandEncoder",
++    "MTLIOAccelComputeCommandEncoder", "MTLIOAccelAccelerationStructure",
++    "MTLRenderPipelineDescriptor", "MTLComputePipelineDescriptor",
++    "MTLTextureDescriptor", "MTLSamplerDescriptor",
++    NULL
++};
++
+ static void nvfwd_build_index(void)
+ {
+-    if (gIndexBuilt) return;
++    if (gIndexBuilt || !gEncCache) return;
+     gIndexBuilt = 1;
+-    int nclass = 0, nproto = 0;
++    int nclass = 0, nproto = 0, nimg = 0;
+ 
+-    unsigned n = 0;
+-    Class *all = objc_copyClassList(&n);
+-    for (unsigned i = 0; i < n; i++) {
+-        const char *cn = class_getName(all[i]);
+-        if (!cn) continue;
+-        if (strncmp(cn, "MTL", 3) && strncmp(cn, "AGX", 3) && strncmp(cn, "AMD", 3) &&
+-            strncmp(cn, "IOAccel", 7) && strncmp(cn, "CA", 2) && strncmp(cn, "Apple", 5)) continue;
+-        nvfwd_index_class(all[i]);
+-        nclass++;
++    /* Index known Apple Metal / IOAccel base classes safely without enumerating
++     * every ObjC class in the host process (NullMoth #708: avoids Messages /
++     * heavy-ObjC app launch crashes from objc_copyClassList). */
++    for (int i = 0; kNVKnownBaseClasses[i]; i++) {
++        Class cls = objc_lookUpClass(kNVKnownBaseClasses[i]);
++        if (cls && !class_isMetaClass(cls)) {
++            nvfwd_index_class(cls);
++            nclass++;
++        }
+     }
+-    free(all);
++
++    uint32_t img_count = _dyld_image_count();
++    for (uint32_t img_i = 0; img_i < img_count; img_i++) {
++        const char *img_path = _dyld_get_image_name(img_i);
++        if (!nvfwd_is_graphics_image(img_path)) continue;
++        nimg++;
++        unsigned n = 0;
++        const char **names = objc_copyClassNamesForImage(img_path, &n);
++        if (!names) continue;
++        for (unsigned i = 0; i < n; i++) {
++            const char *cn = names[i];
++            if (!nvfwd_is_graphics_class_name(cn)) continue;
++            Class cls = objc_lookUpClass(cn);
++            if (!cls || class_isMetaClass(cls)) continue;
++            nvfwd_index_class(cls);
++            nclass++;
++        }
++        free(names);
++    }
+ 
+     unsigned np = 0;
+     Protocol *__unsafe_unretained *ps = objc_copyProtocolList(&np);
+-    for (unsigned i = 0; i < np; i++) {
+-        const char *pn = protocol_getName(ps[i]);
+-        if (!pn || strncmp(pn, "MTL", 3)) continue;
+-        nproto++;
+-        for (int req = 0; req < 2; req++) {
+-            unsigned dc = 0;
+-            struct objc_method_description *ds =
+-                protocol_copyMethodDescriptionList(ps[i], req == 0, YES, &dc);
+-            for (unsigned j = 0; j < dc; j++) {
+-                const char *sn = ds[j].name ? sel_getName(ds[j].name) : NULL;
+-                const char *te = ds[j].types;
+-                if (!sn || !te) continue;
+-                CFStringRef k = CFStringCreateWithCString(NULL, sn, kCFStringEncodingUTF8);
+-                if (k) {
+-                    if (!CFDictionaryContainsKey(gEncCache, k)) {
+-                        CFStringRef v = CFStringCreateWithCString(NULL, te, kCFStringEncodingUTF8);
+-                        if (v) { CFDictionarySetValue(gEncCache, k, v); CFRelease(v); }
++    if (ps) {
++        for (unsigned i = 0; i < np; i++) {
++            const char *pn = ps[i] ? protocol_getName(ps[i]) : NULL;
++            if (!pn || strncmp(pn, "MTL", 3)) continue;
++            nproto++;
++            for (int req = 0; req < 2; req++) {
++                unsigned dc = 0;
++                struct objc_method_description *ds =
++                    protocol_copyMethodDescriptionList(ps[i], req == 0, YES, &dc);
++                if (!ds) continue;
++                for (unsigned j = 0; j < dc; j++) {
++                    const char *sn = ds[j].name ? sel_getName(ds[j].name) : NULL;
++                    const char *te = ds[j].types;
++                    if (!sn || !te) continue;
++                    CFStringRef k = CFStringCreateWithCString(NULL, sn, kCFStringEncodingUTF8);
++                    if (k) {
++                        if (!CFDictionaryContainsKey(gEncCache, k)) {
++                            CFStringRef v = CFStringCreateWithCString(NULL, te, kCFStringEncodingUTF8);
++                            if (v) { CFDictionarySetValue(gEncCache, k, v); CFRelease(v); }
++                        }
++                        CFRelease(k);
+                     }
+-                    CFRelease(k);
+                 }
++                free(ds);
+             }
+-            free(ds);
+         }
++        free(ps);
+     }
+-    free(ps);
+ 
+-    nvlog("NVMTLForward: encoding index built from %d classes + %d protocols, %ld selectors",
+-          nclass, nproto, (long)CFDictionaryGetCount(gEncCache));
++    nvlog("NVMTLForward: encoding index built from %d classes (%d gfx images) + %d protocols, %ld selectors",
++          nclass, nimg, nproto, (long)CFDictionaryGetCount(gEncCache));
+ }
+ 
+ static NSMethodSignature *nvfwd_synthesize(SEL sel)
+@@ -164,13 +227,16 @@
+ 
+ static NSMethodSignature *nvfwd_msfs(id self, SEL _cmd, SEL sel)
+ {
+-    nvfwd_msfs_fn orig = nvfwd_original_for(object_getClass(self));
++    Class selfCls = self ? object_getClass(self) : Nil;
++    if (!selfCls || !sel) return nil;
++
++    nvfwd_msfs_fn orig = nvfwd_original_for(selfCls);
+     if (orig) {
+         NSMethodSignature *s = orig(self, _cmd, sel);
+         if (s) return s;
+     }
+ 
+-    const char *cte = nvfwd_counterpart_encoding(object_getClass(self), sel);
++    const char *cte = nvfwd_counterpart_encoding(selfCls, sel);
+     if (cte) return [NSMethodSignature signatureWithObjCTypes:cte];
+ 
+     const char *sn = sel_getName(sel);
+@@ -194,8 +260,10 @@
+ static void nvfwd_forward(id self, SEL _cmd, NSInvocation *inv)
+ {
+     SEL sel = [inv selector];
+-    const char *cn = class_getName(object_getClass(self));
+-    const char *sn = sel_getName(sel);
++    Class selfCls = self ? object_getClass(self) : Nil;
++    const char *cn = selfCls ? class_getName(selfCls) : NULL;
++    if (!cn) cn = "(null)";
++    const char *sn = sel ? sel_getName(sel) : "(null)";
+ 
+     char key[320];
+     snprintf(key, sizeof key, "%s %s", cn, sn);
+@@ -216,8 +284,8 @@
+         static const char *const kApple_[] = { "_MTLFunctionInternal", "_MTLFunction", "_MTLLibrary",
+                                                "_MTLDevice", "_MTLCommandQueue", "_MTLCommandBuffer", NULL };
+         for (int ci_ = 0; kApple_[ci_]; ci_++) {
+-            Class ac_ = objc_getClass(kApple_[ci_]);
+-            Method am_ = ac_ ? class_getInstanceMethod(ac_, [inv selector]) : NULL;
++            Class ac_ = objc_lookUpClass(kApple_[ci_]);
++            Method am_ = (ac_ && !class_isMetaClass(ac_)) ? class_getInstanceMethod(ac_, [inv selector]) : NULL;
+             const char *te_ = am_ ? method_getTypeEncoding(am_) : NULL;
+             if (te_) { rt_ = te_; break; }
+         }
+@@ -253,8 +321,8 @@
+                                                    &kCFTypeDictionaryValueCallBacks);
+     int installed = 0;
+     for (int i = 0; kNVFwdClasses[i]; i++) {
+-        Class c = objc_getClass(kNVFwdClasses[i]);
+-        if (!c) { nvlog("NVMTLForward: class %s not found — NOT protected", kNVFwdClasses[i]); continue; }
++        Class c = objc_lookUpClass(kNVFwdClasses[i]);
++        if (!c || class_isMetaClass(c)) { nvlog("NVMTLForward: class %s not found — NOT protected", kNVFwdClasses[i]); continue; }
+ 
+         if (gNOrig < (int)(sizeof gOrig / sizeof gOrig[0])) {
+             nvfwd_msfs_fn prev = (nvfwd_msfs_fn)class_getMethodImplementation(
