@@ -1,26 +1,41 @@
-# AGENTS.md — HUAWEI MateBook 14 2024 (FLMH-XX-PCB) x macOS 26 Tahoe
+# AGENTS.md — 华为 MateBook 14 2024（FLMH-XX-PCB）× macOS 26 Tahoe
 
-Single source of truth for agents and maintainers. Hackintosh on Core Ultra 5 125H / Arc Xe-LPG `8086:7D55` / AX201, macOS Tahoe + Windows 11 dual-boot. Primary objective: **real-Mac experience parity** — current stability is a fallback baseline, not the optimal end state; actively switch to better drivers, stacks, or subsystems whenever they meaningfully close the gap to native Mac behavior (sleep/wake, display/HiDPI, Continuity/AirDrop, power/smoothness, native security), protected by upstream alignment and one-command rollback.
+## 目标与完成标准
 
-**Machine-enforced rules live in `macos/check_invariants.py` and CI** (kext blocklist/budget/order, ACPI checksums + MADT ordering, ASCII comments, banned boot-args, banned scaler/NVMTL patch content, LF endings, hardcoded paths, `WriteFlash=False`, Wi-Fi Gen3 TX ring, `disk0s1`/`spindump` script scan, `nvmtl-allow.txt` policy — synced to live `xemtl-allow.txt` for active `XeMTLDriver.bundle` + `nvrm610.conf`, AuxKC 4-kext set with `XeGfxIntelFB.kext` retained as rollback-only, `SimpleHDA` `layout-id=95` vs disabled `VoodooHDA_BL.kext`, this file's integrity). Run `python3 macos/check_invariants.py repo .` before and after any change; `sudo bash macos/macos-dev.sh verify-esp` before rebooting.
+目标机型为华为 MateBook 14 2024（Core Ultra 5 125H / Arc Xe-LPG `8086:7D55` / `2880×1920@120Hz` OLED `EDO142` / AX201 `8086:7E40`），macOS 26 Tahoe 与 Windows 11 单盘双系统。
 
-## Non-negotiable judgment calls (cannot be machine-checked)
+长期目标是**逼近真 Mac 体验**（视频硬解、S0ix 睡眠与显示恢复、外接显示、AirDrop/接力、内置麦、低功耗与高帧率）。当前稳定运行态只是随时可退回的基线，而不是上限。
 
-1. **Real-Mac parity over status-quo stability**: do not reject a better stack or subsystem switch merely because the current setup already works stably. Whenever a verified upstream/community path meaningfully narrows the gap to a real Mac (e.g., native S0ix sleep/resume, multi-pipe KMS/HiDPI, native AirDrop/Continuity, lower idle power, restored code-signing), prefer switching to it — gated by single-variable validation, A/B evidence, and instant rollback rather than inertia.
-2. **Upstream-first**: never hand-roll kernel/MMIO drivers, framebuffer mode tables, or binary patches. Align with `watchthelight-labs/WTLIntelGfx` / `ArrowWhatever` + `Fromnowon` (i915 KMS + Metal), `OpenIntelWireless/itlwm` (Wi-Fi), `samwu07` (MTL peripherals — filtering Sequoia-era breakage), or switch to stronger upstream stacks when hardware support matures. Active display/HiDPI runs on upstream **i915 KMS** (`XeGfx 0.0.44` + `XeGfxDisplay 0.5` + `XeGfxAGDC 0.1` + `XeGfxAccel 0.1` + `XeMTLDriver.bundle` + `DisplayProductID-142` `1152x768`..`1728x1152` @ 120Hz) — hand-rolled kernel scalers remain off-limits.
-3. **Single-variable reboot budget**: at most ONE subsystem per reboot; `git commit && git push` before any `OC_ESP` write; never auto-reboot.
-4. **Measure-first**: tuning or stack-migration changes need `sudo bash macos/perf-kpi.sh 15 before-X`/`after-X` (or functional parity) A/B evidence, isolated, one at a time.
-5. **Recovery**: `disk0s1` (Windows ESP) is untouchable; to recover from KMS/AuxKC display breakage, remove `-xedisp=1` (KMS rollback to pre-KMS `XeGfxIntelFB`) or add `-xeintelfboff` (disables `XeGfxIntelFB` to UEFI fallback), then run `sudo bash /Volumes/OC_ESP/TahoeXeGfx/rollback-auxkc.sh` if AuxKC rollback is needed. Native AMFI runs via `NMTrust.kext` (ESP, after `Lilu.kext`) + AuxKC `NMTrustList.kext` (24 `/Library/GPUBundles` CDHashes; re-run `sudo bash macos/nmtrust-sync.sh` after any GPU bundle rebuild; instant rollback via `sudo bash macos/nmtrust-ctl.sh off` or one-shot `com.flmh.nmtrust-recover` daemon; `AMFIPass.kext` retained disabled on disk).
+判断一项改动是否完成，看两件事：
+1. 对应的功能或实机问题有可复现的证据（回归测试通过，或实机探针数据证实效果，具体测试手段按任务自选）；
+2. 收尾时跑通相关门禁：`python3 macos/check_invariants.py repo .`（改代码/配置后）、`make test`（跨模块改动后）、`sudo bash macos/macos-dev.sh verify-esp`（写入 `OC_ESP` 前）。
 
-## Hardware facts that determine the possible
+## 工作方式
 
-- CPU `4P+8E` 16T; LP-E cores (APIC 64,66) disabled in custom MADT, BSP=32. `CpuTopologyRebuild` hangs on this topology — do not retry it.
-- OLED `2880x1920@120Hz` (`EDO142`, DisplayID 2.0, Intel DPCD AUX `0x340` native brightness, no PWM, no DSC, single-pipe A). Graphics stack migrated to upstream **i915 KMS (`ArrowWhatever` + `Fromnowon`)**: `XeGfx 0.0.44` (ESP-only, PR#16 GGTT reloc `0x80000000`, `aux-did2`, embedded `mtl_guc_70.bin` + `mtl_dmc.bin`, `i915_enable_dpcd_backlight=3`, multipage shmem `2M->512K->64K->16K->4K` + `vm_lowmem` shrinker + `xg_vm_prefault_kernel` per `WTLIntelGfx #26`) + `XeGfxDisplay 0.5` (AuxKC, `A1` hardware plane scaler + single-rate HiDPI fix + `C1` HW cursor; `XeGfxIntelFB.kext` retained in AuxKC as rollback-only) + `XeGfxAccel 0.1` + `XeGfxAGDC 0.1` + active userspace `XeMTLDriver.bundle` + `nvrm610.conf` + `xemtl-allow.txt` (synced with `nvmtl-allow.txt`) + **Mesa ANV `0033`** (explicit residency + SSBO/pointer push) + **`libdrm 0032`**, running zero-copy Tile4 + CCS_E/page-off + hardware colour LUT + `DisplayProductID-142` 3:2 HiDPI overrides (`1152x768`..`1728x1152` @ 120Hz; logical width MUST be `W % 32 == 0` so 2x backing pitch is 256B-aligned with macOS IOSurface + i915 Tile4) + `m4a2-bootguard` WindowServer handoff; native `INTC1083` GPIO touchpad IRQ (pin `0x0049`); AX201 Wi-Fi 6 (`802.11ax` 160MHz 2401 Mbps / MCS 11 via `itlwm_he=1`); no DRM/FairPlay ever (no T2). Reproducible FLMH diffs live in `docs/kms/`.
-- S0ix sleep only (no S3): keep `pmset sleep 0 disablesleep 1` until Phase 4 S0ix GPU PM (`xg_i915_pm.c` / sleep-blank) is ready.
-- Audio: `SimpleHDA 1.0.3` (native AppleHDA + embedded AppleALC + Apple-signed HAL plugin) on `PciRoot(0x0)/Pci(0x1F,0x3)` (`8086:7E28` spoofed to `0x7F50`, ALC256 `layout-id=95` — avoids Pin `0x19` unsolicited storm under `AFGLowPowerState=3` while preserving native speaker/headphone auto-switch and idle power gating); `VoodooHDA_BL.kext` kept disabled on disk as instant rollback. DMIC unsupported.
-- No SD card reader exists on this chassis (verified in OEM DSDT). Fingerprint unavailable on macOS.
-- USB-C/HDMI external video requires upstream multi-pipe KMS expansion beyond single-panel eDP-1 (do not hand-roll).
+- **自行决定实现路径**：只要不触发下方边界，具体方案、工具选择（优先用 shell / Python / clang / `ioreg` / `sysctl` 等通用工具）、代码风格（匹配周边文件）、探针编写与隔离实验都可以直接推进。
+- **区分日常基线与隔离实验**：未完善的能力（VideoToolbox 硬解、S0ix 唤醒、AWDL/AirDrop、USB-C DP、SOF 麦克风等）都可以放手验证；高风险实验通过一次性 NVRAM 熔断、独立测试目录或临时配置与日常 EFI 隔离。
+- **Upstream-first（上游优先）**：优先对齐 `watchthelight-labs/WTLIntelGfx`、`ArrowWhatever` + `Fromnowon`、`OpenIntelWireless/itlwm`、`samwu07` 等上游方案，避免重造难以维护的底层轮子（如手写内核显示缩放器）；针对 FLMH 特有硬件缺口，写小而清晰、带测试的可逆本地补丁即可。
+- **按风险控制变更粒度**：脚本、文档、CI 和独立模块改动可以一次批量完成；涉及内核、显示栈或引导链且需要重启（reboot）的高风险切换，优先保持单变量（single-variable），方便出问题时定位回滚。
+- **反馈环境与门禁问题**：如果遇到过时的校验规则、静默失败的脚本、缺失依赖或文档与实机不符，直接指出并连同证据一并校准，不必迁就失效的约束。
 
-## Layout
+## 保留的边界（适用场景与原因）
 
-`efi_reference/` golden config.plist + ACPI (kexts reproducible via CI); `ci_wifi_repo/` kext build recipes; `macos/` on-device scripts (entry: `macos-dev.sh`) + modules; `acpi/` OEM dumps + SSDT sources. Measured KPI baselines live in git history (`git log`) and `~/Library/Logs/flmh-kpi/` on-device, not in this file.
+- **不触碰 `disk0s1`**（涉及磁盘/EFI 操作时）：那是 Windows 11 的原厂引导分区，所有 OpenCore 读写仅限 `OC_ESP`。
+- **不自动执行重启**（需要重启生效时）：由机主自行决定时机，避免打断当前桌面或丢失未保存内容。
+- **重编 `/Library/GPUBundles` 后运行 `sudo bash macos/nmtrust-sync.sh`**（启用原生 AMFI `NMTrust` 时）：未同步新二进制的 CDHash 会导致开机图形插件被 AMFI 拦截。
+- **保留现有回滚路径**（调整显示、AuxKC、AMFI 或音频栈时）：
+  - KMS 显示：去掉 `-xedisp=1` 退回 `XeGfxIntelFB`，加 `-xeintelfboff` 退回 UEFI；AuxKC 用 `sudo bash /Volumes/OC_ESP/TahoeXeGfx/rollback-auxkc.sh`。
+  - 原生 AMFI：`sudo bash macos/nmtrust-ctl.sh off` 退回，磁盘保留禁用态 `AMFIPass.kext` 与恢复看门狗 `com.flmh.nmtrust-recover`。
+  - 音频：磁盘保留禁用态 `VoodooHDA_BL.kext` 作为 `SimpleHDA` 回退。
+- **公开仓库零隐私与已知炸机雷区**（由 [macos/check_invariants.py](./macos/check_invariants.py) 自动守门）：模板 `config.plist` 零化 SMBIOS、不提交密钥/硬件 MAC/个人绝对路径、保持 `WriteFlash=False`（不写主板 SPI Flash）；以下历史雷区在无上游根治前不启用：`CpuTopologyRebuild`（BSP=32 卡死）、`spindump`（触发 CPU0 NMI panic）、`IntelSpeedShiftEPP`（GuC IRQ 下触发 `mp_rv_action` panic）。
+
+## 硬件事实与当前基线
+
+- **CPU / ACPI**：`4P+8E` 16T；自定义 MADT（`APIC-FLMH-BSP0.aml`）屏蔽无缓存 LP-E 核（APIC `64, 66`），BSP=`32`。
+- **图形栈（活跃 i915 KMS）**：`XeGfx 0.0.44`（ESP-only，含 GGTT reloc、多页 shmem、`vm_lowmem` shrinker 与 Media GT1 熔断）+ `XeGfxDisplay 0.5` + `XeGfxAGDC 0.1` + `XeGfxAccel 0.1` + `XeMTLDriver.bundle` + `Mesa ANV 0033` + `libdrm 0032`；`EDO142` OLED 使用 `DisplayProductID-142` 3:2 HiDPI（逻辑宽度需满足 `W % 32 == 0` 以对齐 256B Tile4 pitch）。补丁顺序见 [docs/kms/README.md](./docs/kms/README.md)。
+- **外设**：`INTC1083` 原生 GPIO 触控板（pin `0x0049`，`VoodooI2C 2.9.2` + `VoodooI2CHID`）；AX201 Wi-Fi 6（`8086:7E40` MA-B API83，`itlwm_he=1` 160MHz）+ `IntelBTPatcher >= 2.5.3`；`SimpleHDA 1.0.3`（ALC256 `layout-id=95`）。本机无物理 SD 读卡器，指纹无 macOS 驱动。
+- **睡眠**：硬件仅支持 S0ix（无 S3），KMS 显示恢复打通前日常维持 `pmset sleep 0 disablesleep 1`。
+
+## 目录地图
+
+`efi_reference/` 公开 OpenCore 基线与 ACPI · `docs/kms/` KMS 补丁与清单 · `ci_wifi_repo/` 按组件拆分的构建配方 · `macos/` 运维脚本与测试（入口 `macos-dev.sh`） · `acpi/` OEM dump 与自定义 SSDT。

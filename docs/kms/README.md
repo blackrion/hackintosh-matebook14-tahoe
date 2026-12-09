@@ -1,40 +1,40 @@
-# FLMH-XX-PCB Active i915 KMS Patch Manifest
+# FLMH-XX-PCB 活跃 i915 KMS 补丁清单
 
-Single source of truth for the upstream base SHAs and patch application order for the active i915 KMS graphics stack on HUAWEI MateBook 14 2024 (`8086:7D55` Meteor Lake Xe-LPG + `EDO142` 2880x1920@120Hz OLED, macOS 26 Tahoe).
+本文件是华为 MateBook 14 2024（`8086:7D55` Meteor Lake Xe-LPG + `EDO142` 2880×1920@120Hz OLED，macOS 26 Tahoe）活跃 i915 KMS 图形栈的上游基线 SHA 与补丁应用顺序**单一真源**。
 
-## 1. Kernel / Display / Accel (`XeGfx 0.0.44` + `XeGfxDisplay 0.5` + `XeGfxAGDC 0.1` + `XeGfxAccel 0.1`)
+## 1. 内核 / 显示 / 加速层（`XeGfx 0.0.44` + `XeGfxDisplay 0.5` + `XeGfxAGDC 0.1` + `XeGfxAccel 0.1`）
 
-1. **Base tree**: `watchthelight-labs/WTLNvidiaGfx` @ `5a19a73f36249efb99c44c3f9cb34603ef0c0eb8` (`XeGfx 0.0.44`)
-2. **Upstream overlay**: `Mountainatic/ArrowWhatever` @ `555fbb2f3c29a1a1b2c5a298ee2107222d28baf4` — 29 core/display/tools patches in numeric order:
-   `0001..0004`, `0008..0012`, `0013` (`-E`), `0014..0025`, `0027..0030`, `0034..0036`
-3. **FLMH patches (apply in order at tree root with `patch -p1`)**:
-   1. `docs/kms/flmh-mtl-core.patch` — Meteor Lake `8086:7D55` / `EDO142` OLED / GGTT framebuffer relocation (`xg_fbreloc.h`)
-   2. `docs/kms/fromnowon-core-flmh.patch` — FLMH-adapted Fromnowon core/display/accel patches
-4. **Bootguard overlay** (applied to `m4a2-bootguard.sh`):
+1. **上游基线仓库**：`watchthelight-labs/WTLNvidiaGfx` @ `5a19a73f36249efb99c44c3f9cb34603ef0c0eb8`（`XeGfx 0.0.44`）
+2. **上游补丁叠加**：`Mountainatic/ArrowWhatever` @ `555fbb2f3c29a1a1b2c5a298ee2107222d28baf4` — 按编号顺序应用 29 个核心/显示/工具补丁：
+   `0001..0004`、`0008..0012`、`0013`（带 `-E`）、`0014..0025`、`0027..0030`、`0034..0036`
+3. **FLMH 本地补丁（在源码根目录按序执行 `patch -p1`）**：
+   1. `docs/kms/flmh-mtl-core.patch` — Meteor Lake `8086:7D55` / `EDO142` OLED / GGTT 引导帧缓冲搬移（`xg_fbreloc.h`）
+   2. `docs/kms/fromnowon-core-flmh.patch` — 适配 FLMH 的 Fromnowon 核心/显示/加速补丁
+4. **Bootguard 脚本补丁**（应用于 `m4a2-bootguard.sh`）：
    - `docs/kms/m4a2-bootguard-fast.patch`
 
-## 2. Userspace Metal Plugin (`XeMTLDriver.bundle`)
+## 2. 用户态 Metal 插件（`XeMTLDriver.bundle`）
 
-1. **Base tree**: `watchthelight-labs/WTLNvidiaGfx` @ `497d521e925bd760c8cde5bbc17d9bf96d2ee2b4`
-2. **Upstream overlay**: `Mountainatic/ArrowWhatever` @ `555fbb2f3c29a1a1b2c5a298ee2107222d28baf4` — 6 plugin patches in numeric order:
-   `0005` (`-E`), `0006`, `0007`, `0026`, `0031`, `0037`
-3. **FLMH patches (apply in order at tree root with `patch -p1`)**:
-   1. `docs/kms/flmh-mtl-plugin.patch` — accept Meteor Lake `8086:7D55` / `8086:7D51` PCI IDs
-   2. `docs/kms/fromnowon-14-flmh.patch` — FLMH-adapted Fromnowon XeMTL patches (incl. async cache I/O and bounded foreground-priority `.fcwarm.v1`)
-   3. `docs/kms/xemtl-mem-and-cpu-opt.patch` — suballocator chunking, fence pool & bounded deferred retirement (#19), 2Q IOSurface host cache + parked image reuse (#17), shared RO metallib & Mesa FOZ caches, and integrated buffer `mtype1` tracking
+1. **上游基线仓库**：`watchthelight-labs/WTLNvidiaGfx` @ `497d521e925bd760c8cde5bbc17d9bf96d2ee2b4`
+2. **上游补丁叠加**：`Mountainatic/ArrowWhatever` @ `555fbb2f3c29a1a1b2c5a298ee2107222d28baf4` — 按编号顺序应用 6 个插件补丁：
+   `0005`（带 `-E`）、`0006`、`0007`、`0026`、`0031`、`0037`
+3. **FLMH 本地补丁（在源码根目录按序执行 `patch -p1`）**：
+   1. `docs/kms/flmh-mtl-plugin.patch` — 放行 Meteor Lake `8086:7D55` / `8086:7D51` PCI ID
+   2. `docs/kms/fromnowon-14-flmh.patch` — 适配 FLMH 的 Fromnowon XeMTL 补丁（含异步缓存 I/O、前台优先的有界 `.fcwarm.v1` 预热与 IntelXe VideoToolbox 解码器注册）
+   3. `docs/kms/xemtl-mem-and-cpu-opt.patch` — 纹理子分配器分块、VkFence 复用池与有界延迟回收（#19）、2Q IOSurface 缓存与停放图像复用（#17）、共享只读 metallib / Mesa FOZ 着色器缓存，以及已合入的 buffer `mtype1` 追踪
 
-> **Reference-only (do NOT apply as a separate step)**: `docs/kms/xemac-0044-mtype1.patch` is kept for provenance only; its 7 added `mtype1` lines are already integrated in `docs/kms/xemtl-mem-and-cpu-opt.patch`.
+> **仅作溯源参考（请勿重复应用）**：`docs/kms/xemac-0044-mtype1.patch` 的 7 行 `mtype1` 代码改动已完整合入 `docs/kms/xemtl-mem-and-cpu-opt.patch`，无需再单独打一遍。
 
-## 3. Userspace Vulkan / DRM (`libdrm` + `Mesa ANV`)
+## 3. 用户态 Vulkan / DRM（`libdrm` + `Mesa ANV`）
 
-Built via standalone component CI workflows (`.github/workflows/build-libdrm.yml`, `.github/workflows/build-mesa-anv.yml`):
-- `libdrm` (`2.4.134` @ `b97cbde15c5c3abfe44d78e8f57139e50f612fec`) — `ci_wifi_repo/build_libdrm_flmh.py`
-- `Mesa ANV` (`26.3.0-devel` @ `bffd91947efc1932da99aca69fc540d6d4201b0c`) — `ci_wifi_repo/build_mesa_anv_flmh.py`
+由独立按组件触发的 CI workflow（`.github/workflows/build-libdrm.yml`、`.github/workflows/build-mesa-anv.yml`）自动构建：
+- `libdrm`（`2.4.134` @ `b97cbde15c5c3abfe44d78e8f57139e50f612fec`）— `ci_wifi_repo/build_libdrm_flmh.py`
+- `Mesa ANV`（`26.3.0-devel` @ `bffd91947efc1932da99aca69fc540d6d4201b0c`）— `ci_wifi_repo/build_mesa_anv_flmh.py`
 
-## 4. Runtime Configuration & Regression Tests
+## 4. 运行时配置与回归测试
 
-- Runtime assets: `nvrm610.conf`, `DisplayProductID-142.plist`, `com.flmh.disablesleep.plist`, `metal_0033_test.m`
-- Active KMS regression tests run in CI (`lint-and-test.yml`) and locally via:
+- 运行时与校验文件：`nvrm610.conf`、`DisplayProductID-142.plist`、`com.flmh.disablesleep.plist`、`metal_0033_test.m`
+- 活跃 KMS 回归测试（CI `lint-and-test.yml` 与本地共用）：
   ```bash
   python3 macos/modules/metal-renderfix/test_nvmtl.py --ci
   ```

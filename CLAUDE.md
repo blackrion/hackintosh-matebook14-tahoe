@@ -1,3 +1,3 @@
 # CLAUDE.md
 
-Read and follow [AGENTS.md](./AGENTS.md) before making any changes.
+动手修改前请先阅读并遵循 [AGENTS.md](./AGENTS.md)。
