@@ -7,7 +7,7 @@ XEMTL_NO_VIDEOENC opt-out.
 ---
 --- a/plugin/XeMTLDevice.m
 +++ b/plugin/XeMTLDevice.m
-@@ -574,11 +574,58 @@
+@@ -574,11 +574,60 @@
      });
  }
  
@@ -44,6 +44,8 @@ XEMTL_NO_VIDEOENC opt-out.
 +            nvlog("intelxe-venc: missing IntelXeVEnc_Register in %s", kLib);
 +            return;
 +        }
++        /* Default to verified 0-error HEVC (8/10-bit + B-frames); callers may opt into h264/av1 via INTELXEVENC_CODECS. */
++        setenv("INTELXEVENC_CODECS", "hevc", 0);
 +        int ok = reg_all();
 +        nvlog("intelxe-venc: registered %d encoder(s) in %s (%s)", ok, me, kLib);
 +    });
