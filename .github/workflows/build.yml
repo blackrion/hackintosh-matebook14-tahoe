@@ -1,85 +1,47 @@
-name: Build FLMH Tahoe Kexts (AX201 + XeGfxIntelFB + VoodooI2C + libdrm)
+name: Build Legacy Pre-KMS Track-1 Artifacts (Manual Only)
 
+# Archived Track-1 pre-KMS builders (XeGfxIntelFB rollback, XeGfx 0.0.48 xe-next, XeGfxAccel 0.9.7).
+# Active components are routed independently via build-wifi.yml, build-touchpad.yml,
+# build-libdrm.yml, build-mesa-anv.yml, and build-videotoolbox.yml.
 on:
-  push:
-    paths:
-      - "ci_wifi_repo/_ci_lib.py"
-      - "ci_wifi_repo/build_libdrm_flmh.py"
-      - "ci_wifi_repo/build_voodooi2c_flmh.py"
-      - "ci_wifi_repo/build_xegfxintelfb_flmh.py"
-      - "ci_wifi_repo/patch_and_build_tahoe_ax201.py"
-      - "ci_wifi_repo/baseline_undef_symbols.json"
-      - "ci_wifi_repo/firmware/**"
-      - "ci_wifi_repo/patches/tahoe-ax201*.patch"
-      - "macos/modules/touchpad/**"
-      - ".github/workflows/build.yml"
   workflow_dispatch:
+    inputs:
+      component:
+        description: "Legacy Track-1 component to build"
+        required: false
+        default: "xegfxintelfb"
+        type: choice
+        options:
+          - xegfxintelfb
+          - xegfx-xenext
+          - xegfxaccel
+          - all
 
 defaults:
   run:
     working-directory: ci_wifi_repo
 
 jobs:
-  build-tahoe-ax201:
-    runs-on: macos-15
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build AirportItlwm-Tahoe + XeGfxIntelFB
-        run: |
-          sw_vers && xcrun clang++ --version && python3 --version
-          python3 patch_and_build_tahoe_ax201.py
-          python3 build_xegfxintelfb_flmh.py
-      - uses: actions/upload-artifact@v4
-        with:
-          name: AirportItlwm-Tahoe-FLMH-AX201
-          path: |
-            ci_wifi_repo/dist/AirportItlwm-Tahoe-FLMH-AX201.zip
-            ci_wifi_repo/dist/BUILD-REPORT.json
-            ci_wifi_repo/dist/XeGfxIntelFB-0.10.9-flmh.zip
-            ci_wifi_repo/dist/XEGFXINTELFB-REPORT.json
-          if-no-files-found: error
-
-  build-tahoe-voodooi2c:
+  build-tahoe-xegfxintelfb:
+    if: github.event.inputs.component == 'xegfxintelfb' || github.event.inputs.component == 'all' || github.event.inputs.component == ''
     runs-on: macos-15
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Build Tahoe-safe VoodooI2C 2.9.2-flmh + VoodooI2CHID
+      - name: Build legacy rollback XeGfxIntelFB 0.10.9-flmh
         run: |
-          sw_vers && xcodebuild -version && python3 --version
-          python3 build_voodooi2c_flmh.py
+          sw_vers && xcrun clang++ --version && python3 --version
+          python3 build_xegfxintelfb_flmh.py
       - uses: actions/upload-artifact@v4
         with:
-          name: VoodooI2C-FLMH-Tahoe
+          name: XeGfxIntelFB-FLMH-Tahoe
           path: |
-            ci_wifi_repo/dist/VoodooI2C-FLMH-Tahoe.zip
-            ci_wifi_repo/dist/VOODOOI2C-REPORT.json
-            ci_wifi_repo/dist/VOODOOGPIO-MTL-REPORT.json
+            ci_wifi_repo/dist/XeGfxIntelFB-0.10.9-flmh.zip
+            ci_wifi_repo/dist/XEGFXINTELFB-REPORT.json
           if-no-files-found: error
 
-  build-tahoe-libdrm:
-    runs-on: macos-15
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install meson and ninja for libdrm
-        run: brew install meson ninja
-      - name: Build libdrm.2.dylib (XGDR)
-        run: |
-          sw_vers && xcrun clang++ --version && meson --version && python3 --version
-          python3 build_libdrm_flmh.py
-      - uses: actions/upload-artifact@v4
-        with:
-          name: libdrm-FLMH-XGDR
-          path: |
-            ci_wifi_repo/dist/libdrm-flmh-xgdr.zip
-            ci_wifi_repo/dist/LIBDRM-REPORT.json
-          if-no-files-found: error
-
-  # Archived Track-1 pre-KMS job (XeGfx 0.0.48 xe-next): manual workflow_dispatch only.
   build-tahoe-xegfx-xenext:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event.inputs.component == 'xegfx-xenext' || github.event.inputs.component == 'all'
     runs-on: macos-15
     timeout-minutes: 25
     steps:
@@ -96,9 +58,8 @@ jobs:
             ci_wifi_repo/dist/XEGFX-XENEXT-REPORT.json
           if-no-files-found: error
 
-  # Archived Track-1 pre-KMS job (XeGfxAccel 0.9.7 XGDR): manual workflow_dispatch only.
   build-tahoe-xegfxaccel:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event.inputs.component == 'xegfxaccel' || github.event.inputs.component == 'all'
     runs-on: macos-15
     timeout-minutes: 20
     steps:

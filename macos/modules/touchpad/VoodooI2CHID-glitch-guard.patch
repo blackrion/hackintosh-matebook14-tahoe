@@ -145,7 +145,7 @@ index 9a4edbb..367ae53 100644
 +    interrupt_simulator->setTimeoutMS((nsecs > 1500000000) ? idle_ms : INTERRUPT_SIMULATOR_TIMEOUT_BUSY);
  }
  
-@@ -661,3 +760,43 @@ void VoodooI2CHIDDevice::stopInterrupt() {
+@@ -661,3 +760,48 @@ void VoodooI2CHIDDevice::stopInterrupt() {
      }
      is_interrupt_started = false;
  }
@@ -165,15 +165,20 @@ index 9a4edbb..367ae53 100644
 +}
 +
 +void VoodooI2CHIDDevice::glitchAccept(const UInt8* r, const VoodooI2CPtpLayout& lay) {
++    bool active[16] = {false};
 +    bool any = false;
 +    for (int f = 0; f < 5; f++) {
 +        const UInt8* q = r + 1 + f * lay.stride;
 +        if (!((q[0] >> 1) & 1)) continue;
 +        int id = q[0] >> 4;
 +        any = true;
++        active[id] = true;
 +        gl_seen[id] = true; gl_x[id] = q[1] | (q[2] << 8); gl_y[id] = q[3] | (q[4] << 8);
 +    }
-+    if (!any) memset(gl_seen, 0, sizeof(gl_seen));   // nobody touching: the next touch starts fresh
++    UInt8 cnt = r[lay.count_off];
++    if (cnt <= 5 && (cnt > 0 || !any)) {
++        for (int id = 0; id < 16; id++) if (!active[id]) gl_seen[id] = false;
++    }
 +}
 +
 +// <local> true when every finger down in a is down in b, same contact id, within 40 units

@@ -1,0 +1,34 @@
+name: Build FLMH Wi-Fi (AirportItlwm-Tahoe AX201)
+
+on:
+  push:
+    paths:
+      - "ci_wifi_repo/_ci_lib.py"
+      - "ci_wifi_repo/patch_and_build_tahoe_ax201.py"
+      - "ci_wifi_repo/baseline_undef_symbols.json"
+      - "ci_wifi_repo/firmware/**"
+      - "ci_wifi_repo/patches/tahoe-ax201*.patch"
+      - ".github/workflows/build-wifi.yml"
+  workflow_dispatch:
+
+defaults:
+  run:
+    working-directory: ci_wifi_repo
+
+jobs:
+  build-tahoe-ax201:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build AirportItlwm-Tahoe
+        run: |
+          sw_vers && xcrun clang++ --version && python3 --version
+          python3 patch_and_build_tahoe_ax201.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AirportItlwm-Tahoe-FLMH-AX201
+          path: |
+            ci_wifi_repo/dist/AirportItlwm-Tahoe-FLMH-AX201.zip
+            ci_wifi_repo/dist/BUILD-REPORT.json
+          if-no-files-found: error

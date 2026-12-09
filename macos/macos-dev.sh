@@ -18,15 +18,76 @@ Usage:
   bash macos/macos-dev.sh status | logs [minutes] | stream | build-wifi
   bash macos/macos-dev.sh fetch-ci <run_id> [--commit <sha>] [--artifact <name>]
   sudo bash macos/macos-dev.sh mount-esp | verify-esp [--allow-dirty]
-  sudo bash macos/macos-dev.sh deploy-wifi|deploy-xegfx [options]
+  sudo bash macos/macos-dev.sh deploy-wifi [options]
+  sudo bash macos/macos-dev.sh legacy-deploy-xegfx [--force-legacy-prekms] [options]
+    (Track-1 pre-KMS XeGfx 0.0.48 rescue only; refuses active KMS unless forced)
     --expected-run <id> | --expected-commit <sha> | --expected-revision <rev>
     --expected-uuid <uuid> | --expected-sha256 <hex> | --expected-running-uuid <id>
-    --expected-disk-sha256 <hex> | --allow-drift
+    --expected-disk-sha256 <hex> | --allow-drift | --force-legacy-prekms
 EOF
 }
 
 need_val() { [ "$2" -ge 2 ] || { echo "ERROR: $1 requires a value" >&2; exit 2; }; }
 sha256_of() { openssl dgst -sha256 -r "$1" | awk '{print $1}'; }
+
+has_boot_arg() {
+  local want="$1" args tok noglob=0
+  args="$(sysctl -n kern.bootargs 2>/dev/null || true)"; [ -n "$args" ] || return 1
+  case "$-" in *f*) noglob=1 ;; *) set -f ;; esac
+  for tok in $args; do
+    if [ "$tok" = "$want" ]; then [ "$noglob" -eq 1 ] || set +f; return 0; fi
+  done
+  [ "$noglob" -eq 1 ] || set +f
+  return 1
+}
+
+kms_stack_active() {
+  has_boot_arg -xedisp=1 && return 0
+  kmutil showloaded --list-only 2>/dev/null | grep -Eq 'org\.watchthelight\.XeGfxDisplay \(' && return 0
+  return 1
+}
+
+esp_plist_has_kms() {
+  local cfg="$1"
+  [ -f "$cfg" ] || return 1
+  /usr/bin/python3 - "$cfg" <<'PY' 2>/dev/null
+import pathlib, plistlib, sys
+cfg = plistlib.loads(pathlib.Path(sys.argv[1]).read_bytes())
+ba = str(cfg.get("NVRAM", {}).get("Add", {}).get("7C436110-AB2A-4BBB-A880-FE41995C9F82", {}).get("boot-args", ""))
+raise SystemExit(0 if "-xedisp=1" in ba.split() else 1)
+PY
+}
+
+require_legacy_prekms_guard() {
+  local caller="${1:-legacy-deploy-xegfx}" force="${2:-${FORCE_LEGACY_PREKMS:-0}}"
+  [ "$force" = "1" ] && return 0
+  if kms_stack_active; then
+    echo "REFUSED ($caller): Active KMS display stack detected (-xedisp=1 in kern.bootargs or XeGfxDisplay loaded)." >&2
+    echo "  $caller deploys legacy Track-1 pre-KMS XeGfx 0.0.48 and would overwrite active KMS XeGfx 0.0.44 on OC_ESP." >&2
+    echo "  Re-run with --force-legacy-prekms only if you intentionally rolled back to Track-1 pre-KMS." >&2
+    return 1
+  fi
+  return 0
+}
+
+format_kms_late_cumulative() {
+  local late="$1" pipe="$2"
+  case "$late" in
+    ''|*[!0-9]*) printf '%s' "n/a"; return 0 ;;
+  esac
+  case "$pipe" in
+    ''|*[!0-9]*) printf '%s/n/a n/a' "$late"; return 0 ;;
+  esac
+  if [ "$pipe" -eq 0 ]; then
+    if [ "$late" -eq 0 ]; then
+      printf '0/0 n/a (no presents)'
+    else
+      printf '%s/0 n/a (counter mismatch)' "$late"
+    fi
+  else
+    awk -v l="$late" -v p="$pipe" 'BEGIN{printf "%s/%s (%.1f%%)", l, p, (l*100.0)/p}'
+  fi
+}
 
 cmd_status() {
   echo "=== System ==="; sw_vers
@@ -68,19 +129,23 @@ cmd_status() {
   printf "  %-34s = %s\n" "Kernel Wired RAM (vm_stat)" "${wired_gib:-n/a}"
   [ -n "$ws_stat" ] && printf "  %-34s = %s\n" "WindowServer" "$ws_stat"
   if [ -n "$kms_pipe" ]; then
-    kms_late="$(sysctl -n debug.xegfxaccel_iop_xe_late 2>/dev/null || echo '0')"
+    kms_late="$(sysctl -n debug.xegfxaccel_iop_xe_late 2>/dev/null || echo 'n/a')"
     kms_boosts="$(sysctl -n debug.xegfxaccel_iop_xe_boosts 2>/dev/null || echo 'n/a')"
     kms_mark="$(sysctl -n debug.xegfxaccel_iop_xe_mark_last_us 2>/dev/null || echo 'n/a')"
     kms_ccs="$(sysctl -n debug.xegfxaccel_iop_xe_ccs_frames 2>/dev/null || echo 'n/a')"
     kms_t4="$(sysctl -n debug.xegfxaccel_iop_xe_tile4_frames 2>/dev/null || echo 'n/a')"
     kms_to="$(sysctl -n debug.xegfxaccel_surface_gpu_timeouts 2>/dev/null || echo 'n/a')"
-    late_pct="$(awk -v l="$kms_late" -v p="$kms_pipe" 'BEGIN{if(p+0>0) printf "%.1f%%", (l*100.0)/p; else print "0.0%"}')"
-    printf "  %-34s = %s\n" "debug.xegfxaccel_pipe_perform" "$kms_pipe"
-    printf "  %-34s = %s (%s of flips)\n" "debug.xegfxaccel_iop_xe_late" "$kms_late" "$late_pct"
-    printf "  %-34s = %s\n" "debug.xegfxaccel_iop_xe_boosts" "$kms_boosts"
-    printf "  %-34s = %s us\n" "debug.xegfxaccel_iop_xe_mark_last_us" "$kms_mark"
-    printf "  %-34s = %s (tile4=%s)\n" "debug.xegfxaccel_iop_xe_ccs_frames" "$kms_ccs" "$kms_t4"
-    printf "  %-34s = %s\n" "debug.xegfxaccel_surface_gpu_timeouts" "$kms_to"
+    late_pct="$(format_kms_late_cumulative "$kms_late" "$kms_pipe")"
+    printf "  %-34s = %s (cumulative presents)\n" "debug.xegfxaccel_pipe_perform" "$kms_pipe"
+    printf "  %-34s = %s [cumulative driver mark-wait > thresh, not scanout]\n" "debug.xegfxaccel_iop_xe_late" "$late_pct"
+    printf "  %-34s = %s (cumulative GT boosts)\n" "debug.xegfxaccel_iop_xe_boosts" "$kms_boosts"
+    if [ "$kms_mark" = "n/a" ]; then
+      printf "  %-34s = n/a (last driver composite-mark wait, not scanout)\n" "debug.xegfxaccel_iop_xe_mark_last_us"
+    else
+      printf "  %-34s = %s us (last driver composite-mark wait, not scanout)\n" "debug.xegfxaccel_iop_xe_mark_last_us" "$kms_mark"
+    fi
+    printf "  %-34s = %s (tile4=%s, cumulative)\n" "debug.xegfxaccel_iop_xe_ccs_frames" "$kms_ccs" "$kms_t4"
+    printf "  %-34s = %s (cumulative)\n" "debug.xegfxaccel_surface_gpu_timeouts" "$kms_to"
   fi
   echo ""; echo "=== AuxKC XeGfx Kexts & Metal Allowlist ==="
   kmutil inspect -a x86_64 -A /Library/KernelCollections/AuxiliaryKernelExtensions.kc 2>/dev/null \
@@ -303,7 +368,7 @@ PYEOF
 deploy_kext() {
   local kind="$1"; shift
   local expected_run="" expected_commit="" expected_rev="" expected_uuid="" expected_sha=""
-  local expected_running_uuid="" expected_disk_sha="" allow_drift=0
+  local expected_running_uuid="" expected_disk_sha="" allow_drift=0 force_legacy_prekms="${FORCE_LEGACY_PREKMS:-0}"
   while [ $# -gt 0 ]; do
     case "$1" in
       --expected-run)          need_val "$1" $#; expected_run="$2"; shift 2 ;;
@@ -314,6 +379,7 @@ deploy_kext() {
       --expected-running-uuid) need_val "$1" $#; expected_running_uuid="$2"; shift 2 ;;
       --expected-disk-sha256)  need_val "$1" $#; expected_disk_sha="$2"; shift 2 ;;
       --allow-drift)           allow_drift=1; shift ;;
+      --force-legacy-prekms)   force_legacy_prekms=1; shift ;;
       -h|--help)               usage; exit 0 ;;
       *)                       echo "ERROR: Unknown deploy-$kind option: $1" >&2; usage; exit 2 ;;
     esac
@@ -330,6 +396,7 @@ deploy_kext() {
       bundle_id="com.zxystd.AirportItlwm"; golden_report="$REPO_ROOT/efi_reference/BUILD-REPORT-v0.1.5.json"
       report_json="$DIST_DIR/BUILD-REPORT.json"; prov_json="$DIST_DIR/FETCH-PROVENANCE.json" ;;
     xegfx)
+      require_legacy_prekms_guard "legacy-deploy-xegfx" "$force_legacy_prekms" || exit 1
       [ "${FLMH_TEST_NO_ROOT:-0}" = "1" ] || [ ! -e /Library/Extensions/XeGfx.kext ] || { echo "ABORT: /Library/Extensions/XeGfx.kext exists!" >&2; exit 1; }
       kext_name="XeGfx.kext"; zip_name="XeGfx-0.0.48-xenext.zip"
       baseline="$CI_DIR/baseline_xegfx_symbols.json"; bin_rel="Contents/MacOS/XeGfx"
@@ -345,6 +412,11 @@ deploy_kext() {
   [ -d "$src_kext" ] && [ -f "$baseline" ] || { echo "ERROR: Missing $src_kext or $baseline" >&2; exit 1; }
 
   cmd_mount_esp || exit 1
+  if [ "$kind" = "xegfx" ] && [ "$force_legacy_prekms" != "1" ] && esp_plist_has_kms "$ESP_MNT/EFI/OC/config.plist"; then
+    echo "REFUSED (legacy-deploy-xegfx): Target ESP config.plist ($ESP_MNT/EFI/OC/config.plist) enables KMS (-xedisp=1)." >&2
+    echo "  Refusing to overwrite KMS XeGfx.kext with legacy Track-1 0.0.48. Pass --force-legacy-prekms only for intentional Track-1 rescue." >&2
+    exit 1
+  fi
   local dst_kext="$ESP_MNT/EFI/OC/Kexts/$kext_name"
   echo "=== Verifying codesign, ABI gate, and 4-way identity matrix for $kext_name ==="
   codesign --verify --strict "$src_kext" || exit 1
@@ -549,8 +621,12 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     verify-esp)   shift; cmd_verify_esp "$@" ;;
     build-wifi)   cmd_build_wifi ;;
     fetch-ci)     shift; cmd_fetch_ci "$@" ;;
-    deploy-wifi)  shift; deploy_kext wifi "$@" ;;
-    deploy-xegfx) shift; deploy_kext xegfx "$@" ;;
+    deploy-wifi)          shift; deploy_kext wifi "$@" ;;
+    legacy-deploy-xegfx)  shift; deploy_kext xegfx "$@" ;;
+    deploy-xegfx)
+      echo "ERROR: 'deploy-xegfx' targeted legacy Track-1 pre-KMS XeGfx 0.0.48 and is retired from default commands." >&2
+      echo "  Active KMS uses XeGfx 0.0.44; use 'legacy-deploy-xegfx --force-legacy-prekms' only for Track-1 pre-KMS rescue." >&2
+      exit 2 ;;
     -h|--help)    usage; exit 0 ;;
     *)            usage; exit 2 ;;
   esac

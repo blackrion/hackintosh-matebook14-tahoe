@@ -84,7 +84,57 @@ int main() {{
         UInt8 glitch[32] = {{0}}; encodeMeta(glitch, l30, 116, 2, 0); encodeSlot(glitch, l30, 0, 0, true, 1205, 905); encodeSlot(glitch, l30, 1, 1, true, 1800 & 0xFF, 1000);
         assert(pt.glitchSuspicious(glitch, l30) && !pt.glitchSimilar(glitch, f2, l30));
         UInt8 lift[32] = {{0}}; encodeMeta(lift, l30, 120, 0, 0); assert(pt.processHidFrame(lift, 32, &fresh, &dup, &tips, &mis) && fresh && !dup && tips == 0);
+        pt.glitchAccept(lift, l30);
         encodeMeta(lift, l30, 126, 0, 0); assert(pt.processHidFrame(lift, 32, &fresh, &dup, &tips, &mis) && !fresh);
+    }}
+    {{
+        // Issue #22: expire lifted contact ID before reuse while preserving active ID 0 across empty slots
+        PadTracker pt;
+        UInt8 both[32] = {{0}}; encodeMeta(both, l30, 400, 2, 0);
+        encodeSlot(both, l30, 0, 0, true, 1200, 900);
+        encodeSlot(both, l30, 1, 1, true, 1000, 1000);
+        assert(!pt.glitchSuspicious(both, l30));
+        pt.glitchAccept(both, l30);
+
+        // Lift ID 1 while ID 0 stays down (PTP lift-off frame: cnt=2, slot 1 tip=0; slots 2..4 empty)
+        UInt8 lift1[32] = {{0}}; encodeMeta(lift1, l30, 406, 2, 0);
+        encodeSlot(lift1, l30, 0, 0, true, 1205, 902);
+        encodeSlot(lift1, l30, 1, 1, false, 1000, 1000);
+        assert(!pt.glitchSuspicious(lift1, l30));
+        pt.glitchAccept(lift1, l30);
+        assert(pt.gl_seen[0] && !pt.gl_seen[1]);
+
+        // Empty slot 0 with still-active ID 0 in slot 1 must not erase ID 0
+        UInt8 slot1_id0[32] = {{0}}; encodeMeta(slot1_id0, l30, 412, 1, 0);
+        encodeSlot(slot1_id0, l30, 1, 0, true, 1210, 904);
+        assert(!pt.glitchSuspicious(slot1_id0, l30));
+        pt.glitchAccept(slot1_id0, l30);
+        assert(pt.gl_seen[0] && !pt.gl_seen[1]);
+
+        // Corrupt jump on continuously active ID 0 must still be rejected
+        UInt8 bad_id0[32] = {{0}}; encodeMeta(bad_id0, l30, 418, 1, 0);
+        encodeSlot(bad_id0, l30, 0, 0, true, 1210 & 0xFF, 904);
+        assert(pt.glitchSuspicious(bad_id0, l30));
+
+        // Reuse ID 1 at x=1600 while ID 0 stays down: must NOT be flagged suspicious
+        UInt8 reuse1[32] = {{0}}; encodeMeta(reuse1, l30, 424, 2, 0);
+        encodeSlot(reuse1, l30, 0, 0, true, 1215, 905);
+        encodeSlot(reuse1, l30, 1, 1, true, 1600, 1000);
+        assert(!pt.glitchSuspicious(reuse1, l30));
+        pt.glitchAccept(reuse1, l30);
+        assert(pt.gl_seen[0] && pt.gl_seen[1]);
+
+        // Once reused ID 1 is continuously active, a corrupt jump on ID 1 IS rejected
+        UInt8 bad_id1[32] = {{0}}; encodeMeta(bad_id1, l30, 430, 2, 0);
+        encodeSlot(bad_id1, l30, 0, 0, true, 1218, 906);
+        encodeSlot(bad_id1, l30, 1, 1, true, 1600 & 0xFF, 1000);
+        assert(pt.glitchSuspicious(bad_id1, l30));
+
+        // Partial multi-report (>5 contacts or cnt==0 continuation) must not drop tracked ID 0
+        UInt8 cont[32] = {{0}}; encodeMeta(cont, l30, 436, 0, 0);
+        encodeSlot(cont, l30, 0, 2, true, 2000, 1100);
+        pt.glitchAccept(cont, l30);
+        assert(pt.gl_seen[0] && pt.gl_seen[1] && pt.gl_seen[2]);
     }}
     {{
         PadTracker pt; UInt8 f[42] = {{0}}; encodeMeta(f, l40, 200, 1, 0); encodeSlot(f, l40, 2, 3, true, 2100, 1100);

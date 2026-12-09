@@ -2791,7 +2791,296 @@ int main(void) {
     flags = ["-O2", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined"]
     r17 = cached_compile_and_run("kms_17_layout", src_17, "c", flags, extra_hash="v1")
     r19 = cached_compile_and_run("kms_19_fence", src_19, "c", flags, extra_hash="v1")
-    return f"{r17}\n{r19}"
+
+    # Issue #21 structural + behavioral ObjC ARC ASan/UBSan regression against actual fromnowon-14-flmh.patch code:
+    fn14 = (REPO / "docs/kms/fromnowon-14-flmh.patch").read_text(encoding="utf-8")
+    assert "NVMTL_FCWARM_JOIN_SEC 60" not in fn14, "Issue #21: 60s blocking join still present in fromnowon-14-flmh.patch"
+    assert "NVMTL_FCWARM_MAX_INFLIGHT" in fn14 and "NVMTL_FCWARM_MAX_PER_KICK" in fn14, "Issue #21: missing bounded scheduling caps"
+    assert "dispatch_group_enter(task->group);" in fn14, "Issue #21: missing enter-before-publish"
+    assert "nvmtl_fcwarm_take_or_join" in fn14, "Issue #21: missing foreground claim/join helper"
+    fc_lines = []
+    in_fc = False
+    for ln in fn14.splitlines():
+        if ln.startswith("+") and not ln.startswith("+++"):
+            s = ln[1:]
+            if "// <fcwarm21>" in s:
+                in_fc = True
+                continue
+            if "// </fcwarm21>" in s:
+                in_fc = False
+                break
+            if in_fc:
+                fc_lines.append(s)
+    assert fc_lines, "Issue #21: failed to extract <fcwarm21> block from fromnowon-14-flmh.patch"
+    fc_code = "\n".join(fc_lines)
+    # Verify memo-hit returns BEFORE any nvmtl_fcwarm_kick() call in nvmtl_translate_with_fc_cached
+    m_cached = re.search(
+        r"NSData \*nvmtl_translate_with_fc_cached\(.*?return result;",
+        "\n".join(ln[1:] if ln.startswith(("+", " ")) else "" for ln in fn14.splitlines()),
+        re.S,
+    )
+    assert m_cached, "Issue #21: failed to locate nvmtl_translate_with_fc_cached in fromnowon-14-flmh.patch"
+    cached_body = m_cached.group(0)
+    idx_memo = cached_body.index("[nvmtl_memo() objectForKey:memoKey]")
+    idx_ret_memo = cached_body.index("return hit;", idx_memo)
+    idx_kick = cached_body.index("nvmtl_fcwarm_kick(")
+    assert idx_memo < idx_ret_memo < idx_kick, "Issue #21: memo hit must return before any nvmtl_fcwarm_kick()"
+
+    src_21 = f"""
+#import <Foundation/Foundation.h>
+#import <CommonCrypto/CommonDigest.h>
+#import <os/lock.h>
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+@interface XeMTLAirDigest : NSObject {{
+@public
+    CC_SHA256_CTX _ctx;
+}}
+@end
+@implementation XeMTLAirDigest
+@end
+
+static NSString *gTestDir = nil;
+static NSString *gSharedRoDir = nil;
+static _Atomic unsigned long gFcStored = 0;
+static _Atomic unsigned long gFcHit = 0;
+static _Atomic unsigned long gFcMiss = 0;
+static _Atomic int gKickCalls = 0;
+static _Atomic int gBgXlate = 0;
+static _Atomic int gFgXlate = 0;
+static _Atomic int gHoldBg = 0;
+static _Atomic int gSlowRunningMs = 0;
+static dispatch_semaphore_t gBgEntered = nil;
+static dispatch_semaphore_t gBgRelease = nil;
+static NSCache<NSString *, NSData *> *gMemo = nil;
+
+static void nvlog(const char *fmt, ...) {{ (void)fmt; }}
+static NSString *nvmtl_spvcache_dir(void) {{ return gTestDir; }}
+static NSCache *nvmtl_memo(void) {{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{{ gMemo = [[NSCache alloc] init]; }});
+    return gMemo;
+}}
+static BOOL nvmtl_is_spirv(NSData *d) {{
+    if (d.length < 20 || (d.length % 4) != 0) return NO;
+    uint32_t m = 0; memcpy(&m, d.bytes, 4); return m == 0x07230203u;
+}}
+static void nvmtl_cache_io(dispatch_block_t blk) {{ if (blk) blk(); }}
+static void nvmtl_cache_touch(NSString *p) {{ (void)p; }}
+static BOOL nvmtl_spvcache_exists(NSString *path) {{
+    if (!path) return NO;
+    if ([[NSFileManager defaultManager] fileExistsAtPath:path]) return YES;
+    NSString *ro = [gSharedRoDir stringByAppendingPathComponent:path.lastPathComponent];
+    return [[NSFileManager defaultManager] fileExistsAtPath:ro];
+}}
+static NSData *nvmtl_spvcache_read(NSString *path, BOOL *fromShared) {{
+    if (fromShared) *fromShared = NO;
+    NSData *d = path ? [NSData dataWithContentsOfFile:path] : nil;
+    if (d) return d;
+    if (path && gSharedRoDir) {{
+        NSString *ro = [gSharedRoDir stringByAppendingPathComponent:path.lastPathComponent];
+        d = [NSData dataWithContentsOfFile:ro];
+        if (d && fromShared) *fromShared = YES;
+    }}
+    return d;
+}}
+static NSString *nvmtl_spvcache_path_air(XeMTLAirDigest *ad, NSData *key, NSString *tag) {{
+    CC_SHA256_CTX c = ad->_ctx;
+    CC_SHA256_Update(&c, key.bytes, (CC_LONG)key.length);
+    unsigned char h[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(h, &c);
+    char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
+    return [gTestDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.%@.spv", hex, tag]];
+}}
+static NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage,
+                                       const uint32_t *idx, const uint32_t *sizes,
+                                       const uint8_t *const *payloads, size_t n, NSString **err) {{
+    (void)ll; (void)stage; (void)idx; (void)sizes; (void)payloads; (void)err;
+    assert(n > 0);
+    BOOL isBg = ![NSThread isMainThread];
+    if (isBg) {{
+        if (atomic_load(&gHoldBg)) {{
+            dispatch_semaphore_signal(gBgEntered);
+            dispatch_semaphore_wait(gBgRelease, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+        }} else if (atomic_load(&gSlowRunningMs) > 0) {{
+            dispatch_semaphore_signal(gBgEntered);
+            usleep((useconds_t)atomic_load(&gSlowRunningMs) * 1000u);
+        }}
+        atomic_fetch_add(&gBgXlate, 1);
+    }} else {{
+        atomic_fetch_add(&gFgXlate, 1);
+    }}
+    uint32_t words[6] = {{ 0x07230203u, 0x00010500u, 0u, (uint32_t)n, (uint32_t)(isBg ? 1u : 2u), 0xCAFEBABEu }};
+    return [NSData dataWithBytes:words length:sizeof words];
+}}
+
+{fc_code}
+
+static NSData *make_key(uint8_t salt) {{
+    NSDictionary *obj = @{{ @"stage": @"fragment", @"constants": @{{ @"1": @[@(salt), @(1), @(2), @(3)] }} }};
+    return [NSJSONSerialization dataWithJSONObject:obj options:0 error:NULL];
+}}
+
+/* Exact interactive call flow from nvmtl_translate_with_fc_cached */
+static NSData *interactive_lookup(NSString *ll, XeMTLAirDigest *ad, NSData *json, BOOL *sharedHit) {{
+    NSString *path = nvmtl_spvcache_path_air(ad, json, @"fc1");
+    NSData *hit = [nvmtl_memo() objectForKey:path];
+    if (hit) {{ gFcHit++; nvmtl_cache_touch(path); return hit; }}
+    BOOL fromRo = NO;
+    hit = nvmtl_spvcache_read(path, &fromRo);
+    if (!hit) {{
+        hit = nvmtl_fcwarm_take_or_join(path);
+        if (!hit) hit = nvmtl_spvcache_read(path, &fromRo);
+    }}
+    if (nvmtl_is_spirv(hit)) {{
+        if (sharedHit) *sharedHit = fromRo;
+        gFcHit++;
+        [nvmtl_memo() setObject:hit forKey:path cost:hit.length];
+        atomic_fetch_add(&gKickCalls, 1);
+        nvmtl_fcwarm_kick(ll, ad, path);
+        return hit;
+    }}
+    gFcMiss++;
+    uint32_t idx = 1, sz = 4; const uint8_t p[4] = {{1, 2, 3, 4}}; const uint8_t *pay = p;
+    NSString *err = nil;
+    NSData *res = nvmtl_translate_with_fc(ll, @"fragment", &idx, &sz, &pay, 1, &err);
+    assert(res && nvmtl_is_spirv(res));
+    [nvmtl_memo() setObject:res forKey:path cost:res.length];
+    atomic_fetch_add(&gKickCalls, 1);
+    nvmtl_fcwarm_kick(ll, ad, path);
+    return res;
+}}
+
+int main(void) {{
+    @autoreleasepool {{
+        unsetenv("XEMTL_FCWARM_OFF"); unsetenv("NVMTL_FCWARM_OFF");
+        char tmpl1[] = "/tmp/xemtl-21-rw.XXXXXX", tmpl2[] = "/tmp/xemtl-21-ro.XXXXXX";
+        gTestDir = @(mkdtemp(tmpl1));
+        gSharedRoDir = @(mkdtemp(tmpl2));
+
+        XeMTLAirDigest *ad = [XeMTLAirDigest new];
+        CC_SHA256_Init(&ad->_ctx);
+        const char *air = "air-issue21-main";
+        CC_SHA256_Update(&ad->_ctx, air, (CC_LONG)strlen(air));
+
+        /* 1. Memo hit MUST return before any speculative kick (0 kick calls). */
+        NSData *kMemo = make_key(1);
+        NSString *pMemo = nvmtl_spvcache_path_air(ad, kMemo, @"fc1");
+        uint32_t spv0[5] = {{ 0x07230203u, 1u, 2u, 3u, 4u }};
+        NSData *d0 = [NSData dataWithBytes:spv0 length:sizeof spv0];
+        [nvmtl_memo() setObject:d0 forKey:pMemo cost:d0.length];
+        assert([[interactive_lookup(@(air), ad, kMemo, NULL) description] isEqualToString:[d0 description]]);
+        assert(atomic_load(&gKickCalls) == 0);
+        assert(atomic_load(&gFgXlate) == 0);
+
+        /* 2. Shared RO cache hit still works cleanly and populates memo. */
+        NSData *kRo = make_key(2);
+        NSString *pRo = nvmtl_spvcache_path_air(ad, kRo, @"fc1");
+        assert(nvmtl_fcwarm_write_atomic(d0, [gSharedRoDir stringByAppendingPathComponent:pRo.lastPathComponent]));
+        BOOL fromRo = NO;
+        assert(nvmtl_is_spirv(interactive_lookup(@(air), ad, kRo, &fromRo)) && fromRo == YES);
+        assert(atomic_load(&gFgXlate) == 0);
+
+        /* 3. Saturated workers: 2 speculative workers blocked, 3rd variant QUEUED.
+         * Foreground request for a queued variant MUST claim immediately (< 50 ms) without waiting behind workers,
+         * and background worker MUST skip the claimed variant once slots free up! */
+        XeMTLAirDigest *adSat = [XeMTLAirDigest new];
+        CC_SHA256_Init(&adSat->_ctx);
+        const char *airSat = "air-issue21-saturated";
+        CC_SHA256_Update(&adSat->_ctx, airSat, (CC_LONG)strlen(airSat));
+        NSMutableArray<NSData *> *satKeys = [NSMutableArray array];
+        NSMutableArray<NSString *> *satPaths = [NSMutableArray array];
+        for (uint8_t i = 0; i < 12; i++) {{
+            NSData *k = make_key((uint8_t)(20 + i));
+            nvmtl_fcwarm_record(adSat, k);
+            [satKeys addObject:k];
+            [satPaths addObject:nvmtl_spvcache_path_air(adSat, k, @"fc1")];
+        }}
+        gBgEntered = dispatch_semaphore_create(0);
+        gBgRelease = dispatch_semaphore_create(0);
+        atomic_store(&gHoldBg, 1);
+        atomic_store(&gBgXlate, 0);
+        nvmtl_fcwarm_kick(@(airSat), adSat, nil);
+        /* Wait until both background worker slots are saturated */
+        assert(dispatch_semaphore_wait(gBgEntered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+        assert(dispatch_semaphore_wait(gBgEntered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+        /* Bounded in-flight cap enforced (12 recorded -> capped at NVMTL_FCWARM_MAX_INFLIGHT == 8) */
+        os_unfair_lock_lock(&gFcWarmLock);
+        NSUInteger inflightCount = gFcWarmInFlight.count;
+        NSString *queuedPath = nil;
+        NSData *queuedKey = nil;
+        for (NSUInteger i = 0; i < satPaths.count; i++) {{
+            XeMTLFcWarmTask *t = gFcWarmInFlight[satPaths[i]];
+            if (t && t->state == NVMTL_FCWARM_QUEUED) {{ queuedPath = satPaths[i]; queuedKey = satKeys[i]; break; }}
+        }}
+        os_unfair_lock_unlock(&gFcWarmLock);
+        assert(inflightCount <= NVMTL_FCWARM_MAX_INFLIGHT && inflightCount >= 3);
+        assert(queuedPath != nil && queuedKey != nil);
+
+        /* Foreground request for queuedPath MUST NOT block behind the 2 held speculative workers */
+        uint64_t tStart = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        NSData *fgRes = interactive_lookup(@(airSat), adSat, queuedKey, NULL);
+        uint64_t elapsedMs = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - tStart) / 1000000ull;
+        assert(nvmtl_is_spirv(fgRes));
+        assert(elapsedMs < 50);
+        assert(atomic_load(&gFgXlate) == 1);
+
+        /* Release all blocked background workers and drain */
+        atomic_store(&gHoldBg, 0);
+        for (int i = 0; i < 16; i++) dispatch_semaphore_signal(gBgRelease);
+        for (int w = 0; w < 200; w++) {{
+            os_unfair_lock_lock(&gFcWarmLock);
+            NSUInteger rem = gFcWarmInFlight.count;
+            os_unfair_lock_unlock(&gFcWarmLock);
+            if (rem == 0) break;
+            usleep(5000);
+        }}
+        /* Background ran the remaining (inflightCount - 1) variants; claimed one was NOT re-translated */
+        assert(atomic_load(&gBgXlate) == (int)(inflightCount - 1));
+
+        /* 4. Running speculative task taking 120 ms MUST NOT cause a UI-scale wait (capped at NVMTL_FCWARM_JOIN_MS=15ms) */
+        XeMTLAirDigest *adSlow = [XeMTLAirDigest new];
+        CC_SHA256_Init(&adSlow->_ctx);
+        const char *airSlow = "air-issue21-slow-running";
+        CC_SHA256_Update(&adSlow->_ctx, airSlow, (CC_LONG)strlen(airSlow));
+        NSData *kSlow = make_key(99);
+        nvmtl_fcwarm_record(adSlow, kSlow);
+        gBgEntered = dispatch_semaphore_create(0);
+        atomic_store(&gSlowRunningMs, 120);
+        nvmtl_fcwarm_kick(@(airSlow), adSlow, nil);
+        assert(dispatch_semaphore_wait(gBgEntered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+        uint64_t tSlow = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        NSData *fgSlow = interactive_lookup(@(airSlow), adSlow, kSlow, NULL);
+        uint64_t slowMs = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - tSlow) / 1000000ull;
+        assert(nvmtl_is_spirv(fgSlow));
+        assert(slowMs < 80); /* bounded by NVMTL_FCWARM_JOIN_MS (15ms), nowhere near 120ms or 60s */
+        usleep(150000);
+        atomic_store(&gSlowRunningMs, 0);
+
+        [[NSFileManager defaultManager] removeItemAtPath:gTestDir error:NULL];
+        [[NSFileManager defaultManager] removeItemAtPath:gSharedRoDir error:NULL];
+        puts("PASS: KMS Issue #21 XeMTL memo-before-kick + bounded enter-before-publish + saturated-worker foreground priority");
+    }}
+    return 0;
+}}
+"""
+    objc_flags = [
+        "-fobjc-arc", "-framework", "Foundation",
+        "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+        "-fsanitize=address,undefined",
+    ]
+    r21 = cached_compile_and_run("kms_21_fcwarm", src_21, "m", objc_flags, extra_hash="v1")
+    return f"{r17}\n{r19}\n{r21}"
 
 
 def main(argv: list[str]) -> int:

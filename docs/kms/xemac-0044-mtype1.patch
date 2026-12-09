@@ -1,3 +1,7 @@
+# STATUS: REFERENCE-ONLY -- DO NOT APPLY AS A SEPARATE STEP.
+# All 7 added mtype1 lines below are already integrated into docs/kms/xemtl-mem-and-cpu-opt.patch.
+# See docs/kms/README.md for the canonical KMS base SHAs and patch application order.
+#
 # Upstream reference patch for ArrowWhatever 0037 + Fromnowon XeMTLDriver tree
 # Origin: hepengfei00/XeMac archive/graphics/patches/0044-xemtl-track-buffer-memory-types.patch
 # Purpose: Record actual Vulkan memoryTypeIndex (+1) in nvk_buffer.mtype1 across all

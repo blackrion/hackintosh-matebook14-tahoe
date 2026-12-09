@@ -1,0 +1,33 @@
+name: Build FLMH libdrm (XGDR libdrm.2.dylib)
+
+on:
+  push:
+    paths:
+      - "ci_wifi_repo/_ci_lib.py"
+      - "ci_wifi_repo/build_libdrm_flmh.py"
+      - ".github/workflows/build-libdrm.yml"
+  workflow_dispatch:
+
+defaults:
+  run:
+    working-directory: ci_wifi_repo
+
+jobs:
+  build-tahoe-libdrm:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install meson and ninja for libdrm
+        run: brew install meson ninja
+      - name: Build libdrm.2.dylib (XGDR)
+        run: |
+          sw_vers && xcrun clang++ --version && meson --version && python3 --version
+          python3 build_libdrm_flmh.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libdrm-FLMH-XGDR
+          path: |
+            ci_wifi_repo/dist/libdrm-flmh-xgdr.zip
+            ci_wifi_repo/dist/LIBDRM-REPORT.json
+          if-no-files-found: error
