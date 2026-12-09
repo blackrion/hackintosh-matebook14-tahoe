@@ -64,7 +64,7 @@
 			</dict>
 			<dict>
 				<key>Comment</key>
-				<string>Darwin-only BAT0/AC0 hotpatch bypassing HWEC.ECRD(RefOf) for ECEnabler</string>
+				<string>Darwin-only 8-bit NoLock BAT0/AC0/LID hotpatch (no ECEnabler needed)</string>
 				<key>Enabled</key>
 				<true/>
 				<key>Path</key>
@@ -277,9 +277,9 @@
 				<key>BundlePath</key>
 				<string>ECEnabler.kext</string>
 				<key>Comment</key>
-				<string>ECEnabler 1.0.6 (Battery multi-byte EC read for HWEC)</string>
+				<string>ECEnabler 1.0.6 (disabled; superseded by native 8-bit NoLock SSDT-BAT0)</string>
 				<key>Enabled</key>
-				<true/>
+				<false/>
 				<key>ExecutablePath</key>
 				<string>Contents/MacOS/ECEnabler</string>
 				<key>MaxKernel</key>

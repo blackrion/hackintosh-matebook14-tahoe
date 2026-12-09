@@ -263,6 +263,18 @@ def prop_dsdt_patcher() -> None:
         pass
     bat_code = ci.C_COMMENT_RE.sub("", (REPO / "acpi/custom/SSDT-BAT0.dsl").read_text(encoding="utf-8"))
     assert "ECMT" not in bat_code and "Acquire" not in bat_code
+    assert "OperationRegion (ECRB, EmbeddedControl, 0x80, 0x30)" in bat_code
+    assert "Field (ECRB, ByteAcc, NoLock, Preserve)" in bat_code
+    for off in ("Offset (0x01)", "Offset (0x12)", "Offset (0x22)", "Offset (0x2A)"):
+        assert off in bat_code, f"Missing verified FLMH ECW1 offset {off} in SSDT-BAT0.dsl"
+    for legacy16 in ("B0VL", "B0RC", "B0FC", "B0ST", "B0CC", "B0DC", "B0DV", "B0CT"):
+        assert legacy16 not in bat_code, f"16-bit EC field {legacy16} must not appear in 8-bit NoLock SSDT-BAT0.dsl"
+    bat_aml = (REPO / "efi_reference/OC/ACPI/SSDT-BAT0.aml").read_bytes()
+    assert bat_aml[:4] == b"SSDT" and int.from_bytes(bat_aml[4:8], "little") == len(bat_aml) and (sum(bat_aml) & 0xFF) == 0
+    lid_prw0 = (REPO / "acpi/custom/s0ix/SSDT-LID-PRW0.dsl").read_text(encoding="utf-8")
+    pwrb_prw0 = (REPO / "acpi/custom/s0ix/SSDT-PWRB-PRW0.dsl").read_text(encoding="utf-8")
+    assert "Scope (\\_SB.PC00.LPCB.HWEC.LID)" in lid_prw0 and "0x6E" in lid_prw0
+    assert "Scope (\\_SB.PC00.LPCB.HWEC.PWRB)" in pwrb_prw0 and "0x6E" in pwrb_prw0
 
 
 # ---------------------------------------------------------------------------

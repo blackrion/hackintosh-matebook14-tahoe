@@ -1,40 +1,32 @@
-// SSDT-BAT0.dsl -- Darwin-only ACPI hotpatch for HUAWEI MateBook 14 2024 (FLMH-XX-PCB)
+// SSDT-BAT0.dsl -- Native 8-bit NoLock Darwin-only battery/AC/LID hotpatch
+// for HUAWEI MateBook 14 2024 (FLMH-XX-PCB) -- zero ECEnabler.kext dependency.
 //
-// Why this is needed alongside ECEnabler.kext:
-//   OEM DSDT wraps all battery/AC EC reads inside HWEC.ECRD(RefOf(FieldUnit)) -> DerefOf(Arg0).
-//   1. macOS AppleACPIPlatform's ACPICA rejects DerefOf(RefOf(FieldUnit)), throwing exceptions on
-//      BAT0._STA / _BIX / _BST and AC0._PSR (leaving BAT0._STA = 0x0B and BatteryInstalled = No).
-//   2. HWEC.ECRD also forces ECAV = 1 before AppleACPIEC attaches (_REG(3,1)) and can abort before
-//      releasing ECMT. Reading ECW1 fields directly relies on Field(..., Lock, Preserve) and
-//      AppleACPIEC's own serialization without risking a leaked ECMT mutex.
+// Why this replaces both OEM HWEC.ECRD and ECEnabler.kext:
+//   1. OEM DSDT wraps EC reads in HWEC.ECRD(RefOf(FieldUnit)) -> DerefOf(Arg0), which
+//      macOS AppleACPIPlatform's ACPICA rejects (leaving BAT0._STA=0x0B / no battery).
+//   2. OEM ECW1 declares 16-bit fields (B0VL..B0CT) with Global Lock (`Lock`), which
+//      previously required ECEnabler.kext to split multi-byte EC reads in kernel space.
+//   3. Reading a Darwin-local 8-bit `NoLock` EmbeddedControl region (`ECRB` at 0x80,
+//      len 0x30) verified against OEM DSDT.aml lets native AppleACPIEC serialize every
+//      byte access without ECEnabler.kext, without Global Lock, and without ECMT mutexes.
 //
-// This SSDT runs ONLY under _OSI("Darwin") (Windows 11 transparently falls through to XSTA/XBIX/XBST/XPSR),
-// and relies on ECEnabler 1.0.6 for multi-byte (16-bit) EC reads.
+// Exact byte offsets verified from acpi/out/dump/DSDT.aml (HWEC.ECW1):
+//   0x80 (off 0x00): LDET[0], LDST[1]
+//   0x81 (off 0x01): EPWS (8)
+//   0x82 (off 0x02): EB0S (8)
+//   0x92 (off 0x12): B0VL (16)   0x94 (off 0x14): B0RC (16)
+//   0x96 (off 0x16): B0FC (16)   0x98 (off 0x18): B0ST (16)
+//   0x9A (off 0x1A): B0CC (16)   0xA2 (off 0x22): B0DC (16)
+//   0xA4 (off 0x24): B0DV (16)   0xAA (off 0x2A): B0CT (16)
 //
-// Required renames inside DSDT-FLMH-SCOPE.aml (applied directly to DSDT because OpenCore processes
-// ACPI -> Patch before ACPI -> Add):
-//   BAT0._STA -> XSTA
-//   BAT0._BIX -> XBIX
-//   BAT0._BST -> XBST
-//   AC0._PSR  -> XPSR
-//   HWEC.LIDV -> XLID
+// This SSDT runs ONLY under _OSI("Darwin") (Windows 11 transparently falls through to
+// XSTA/XBIX/XBST/XPSR/XLID renamed in DSDT-FLMH-SCOPE.aml via patch_dsdt_bat0.py).
 
-DefinitionBlock ("", "SSDT", 2, "FLMH", "BAT0FIX", 0x00001001)
+DefinitionBlock ("", "SSDT", 2, "FLMH", "BAT0FIX", 0x00002000)
 {
     External (_SB_.PC00.LPCB.HWEC, DeviceObj)
     External (_SB_.PC00.LPCB.HWEC.ECAV, IntObj)
-    External (_SB_.PC00.LPCB.HWEC.LDST, FieldUnitObj)
     External (_SB_.PC00.LPCB.HWEC.XLID, MethodObj)
-    External (_SB_.PC00.LPCB.HWEC.EPWS, FieldUnitObj)
-    External (_SB_.PC00.LPCB.HWEC.EB0S, FieldUnitObj)
-    External (_SB_.PC00.LPCB.HWEC.B0DV, FieldUnitObj)
-    External (_SB_.PC00.LPCB.HWEC.B0DC, FieldUnitObj)
-    External (_SB_.PC00.LPCB.HWEC.B0FC, FieldUnitObj)
-    External (_SB_.PC00.LPCB.HWEC.B0CT, FieldUnitObj)
-    External (_SB_.PC00.LPCB.HWEC.B0ST, FieldUnitObj)
-    External (_SB_.PC00.LPCB.HWEC.B0CC, FieldUnitObj)
-    External (_SB_.PC00.LPCB.HWEC.B0RC, FieldUnitObj)
-    External (_SB_.PC00.LPCB.HWEC.B0VL, FieldUnitObj)
     External (_SB_.PC00.LPCB.HWEC.BAT0, DeviceObj)
     External (_SB_.PC00.LPCB.HWEC.BAT0.DVOT, IntObj)
     External (_SB_.PC00.LPCB.HWEC.BAT0.XSTA, MethodObj)
@@ -42,6 +34,62 @@ DefinitionBlock ("", "SSDT", 2, "FLMH", "BAT0FIX", 0x00001001)
     External (_SB_.PC00.LPCB.HWEC.BAT0.XBST, MethodObj)
     External (_SB_.AC0_, DeviceObj)
     External (_SB_.AC0_.XPSR, MethodObj)
+
+    Scope (\_SB.PC00.LPCB.HWEC)
+    {
+        OperationRegion (ECRB, EmbeddedControl, 0x80, 0x30)
+        Field (ECRB, ByteAcc, NoLock, Preserve)
+        {
+            LDE8,   1,
+            LDS8,   1,
+            Offset (0x01),
+            EPW8,   8,
+            EB08,   8,
+            Offset (0x12),
+            VL00,   8,
+            VL01,   8,
+            RC00,   8,
+            RC01,   8,
+            FC00,   8,
+            FC01,   8,
+            ST00,   8,
+            ST01,   8,
+            CC00,   8,
+            CC01,   8,
+            Offset (0x22),
+            DC00,   8,
+            DC01,   8,
+            DV00,   8,
+            DV01,   8,
+            Offset (0x2A),
+            CT00,   8,
+            CT01,   8
+        }
+
+        Method (LIDV, 0, Serialized)
+        {
+            If (!_OSI ("Darwin"))
+            {
+                If (CondRefOf (XLID))
+                {
+                    Return (XLID ())
+                }
+                Return (One)
+            }
+
+            If (ECAV)
+            {
+                If ((LDS8 == Zero))
+                {
+                    Return (Zero)
+                }
+                Return (One)
+            }
+
+            // Default lid open before AppleACPIEC attaches
+            Return (One)
+        }
+    }
 
     Scope (\_SB.AC0)
     {
@@ -58,7 +106,7 @@ DefinitionBlock ("", "SSDT", 2, "FLMH", "BAT0FIX", 0x00001001)
 
             If (\_SB.PC00.LPCB.HWEC.ECAV)
             {
-                Return ((\_SB.PC00.LPCB.HWEC.EPWS & One))
+                Return ((\_SB.PC00.LPCB.HWEC.EPW8 & One))
             }
 
             Return (One)
@@ -67,6 +115,11 @@ DefinitionBlock ("", "SSDT", 2, "FLMH", "BAT0FIX", 0x00001001)
 
     Scope (\_SB.PC00.LPCB.HWEC.BAT0)
     {
+        Method (B1B2, 2, NotSerialized)
+        {
+            Return ((Arg0 | (Arg1 << 0x08)))
+        }
+
         Method (_STA, 0, NotSerialized)
         {
             If (!_OSI ("Darwin"))
@@ -80,7 +133,7 @@ DefinitionBlock ("", "SSDT", 2, "FLMH", "BAT0FIX", 0x00001001)
 
             If (\_SB.PC00.LPCB.HWEC.ECAV)
             {
-                If ((\_SB.PC00.LPCB.HWEC.EPWS & 0x02))
+                If ((\_SB.PC00.LPCB.HWEC.EPW8 & 0x02))
                 {
                     Return (0x1F)
                 }
@@ -136,10 +189,10 @@ DefinitionBlock ("", "SSDT", 2, "FLMH", "BAT0FIX", 0x00001001)
 
             If (\_SB.PC00.LPCB.HWEC.ECAV)
             {
-                Local1 = \_SB.PC00.LPCB.HWEC.B0DV
-                Local2 = \_SB.PC00.LPCB.HWEC.B0DC
-                Local3 = \_SB.PC00.LPCB.HWEC.B0FC
-                Local4 = \_SB.PC00.LPCB.HWEC.B0CT
+                Local1 = B1B2 (\_SB.PC00.LPCB.HWEC.DV00, \_SB.PC00.LPCB.HWEC.DV01)
+                Local2 = B1B2 (\_SB.PC00.LPCB.HWEC.DC00, \_SB.PC00.LPCB.HWEC.DC01)
+                Local3 = B1B2 (\_SB.PC00.LPCB.HWEC.FC00, \_SB.PC00.LPCB.HWEC.FC01)
+                Local4 = B1B2 (\_SB.PC00.LPCB.HWEC.CT00, \_SB.PC00.LPCB.HWEC.CT01)
 
                 If ((Local1 && (Local2 && Local3)))
                 {
@@ -180,13 +233,13 @@ DefinitionBlock ("", "SSDT", 2, "FLMH", "BAT0FIX", 0x00001001)
 
             If (\_SB.PC00.LPCB.HWEC.ECAV)
             {
-                Local1 = \_SB.PC00.LPCB.HWEC.B0ST
-                Local2 = \_SB.PC00.LPCB.HWEC.B0CC
-                Local3 = \_SB.PC00.LPCB.HWEC.B0RC
-                Local4 = \_SB.PC00.LPCB.HWEC.B0VL
-                Local5 = \_SB.PC00.LPCB.HWEC.EB0S
-                Local6 = \_SB.PC00.LPCB.HWEC.EPWS
-                Local7 = \_SB.PC00.LPCB.HWEC.B0DV
+                Local1 = B1B2 (\_SB.PC00.LPCB.HWEC.ST00, \_SB.PC00.LPCB.HWEC.ST01)
+                Local2 = B1B2 (\_SB.PC00.LPCB.HWEC.CC00, \_SB.PC00.LPCB.HWEC.CC01)
+                Local3 = B1B2 (\_SB.PC00.LPCB.HWEC.RC00, \_SB.PC00.LPCB.HWEC.RC01)
+                Local4 = B1B2 (\_SB.PC00.LPCB.HWEC.VL00, \_SB.PC00.LPCB.HWEC.VL01)
+                Local5 = \_SB.PC00.LPCB.HWEC.EB08
+                Local6 = \_SB.PC00.LPCB.HWEC.EPW8
+                Local7 = B1B2 (\_SB.PC00.LPCB.HWEC.DV00, \_SB.PC00.LPCB.HWEC.DV01)
 
                 If ((Local7 == Zero))
                 {
@@ -234,33 +287,6 @@ DefinitionBlock ("", "SSDT", 2, "FLMH", "BAT0FIX", 0x00001001)
             }
 
             Return (PKG1)
-        }
-    }
-
-    Scope (\_SB.PC00.LPCB.HWEC)
-    {
-        Method (LIDV, 0, Serialized)
-        {
-            If (!_OSI ("Darwin"))
-            {
-                If (CondRefOf (XLID))
-                {
-                    Return (XLID ())
-                }
-                Return (One)
-            }
-
-            If (ECAV)
-            {
-                If ((LDST == Zero))
-                {
-                    Return (Zero)
-                }
-                Return (One)
-            }
-
-            // Default lid open before AppleACPIEC attaches
-            Return (One)
         }
     }
 }

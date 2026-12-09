@@ -29,7 +29,7 @@
       "display_kms": "active",
       "touchpad_gpio_irq": "active",
       "wifi_continuity": "baseline-airportitlwm",
-      "s0ix_standby": "disabled-pending-darkwake-and-ec-nolock"
+      "s0ix_standby": "ec-nolock-ready-pending-usb-s0ix-test"
     },
     "L4_source_of_truth_gates": {
       "status": "active",
@@ -151,7 +151,6 @@
       "Lilu.kext",
       "NMTrust.kext",
       "SimpleHDA.kext",
-      "ECEnabler.kext",
       "VirtualSMC.kext",
       "SMCBatteryManager.kext",
       "CPUFriend.kext",
@@ -176,6 +175,7 @@
       "XeGfx.kext"
     ],
     "kexts_rollback": [
+      "ECEnabler.kext",
       "AMFIPass.kext",
       "VoodooHDA_BL.kext"
     ]

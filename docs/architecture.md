@@ -45,10 +45,10 @@
 ### L3：原生协议对齐层（🔄 分阶段单变量演进）
 - **显示与输入（✅ 稳定）**：`EDO142` OLED 原生 DPCD 背光、3:2 HiDPI、`INTC1083` 原生 GPIO 触控板（`VoodooI2C 2.9.2` + `VoodooI2CHID`）。
 - **无线与生态接力（阶段二 · 受上游固件边界约束）**：现网基线为自研 `AirportItlwm-Tahoe.kext`（AX201 `8086:7E40` MA-B0 API83，`160 MHz`）+ `IntelBTPatcher 2.5.4` + `BlueToolFixup 2.7.2`。已核查上游 `ForbiddenItlwm 0.7.0-beta.3` 源码（`check_compat.sh` 明确将 `7E40 / iwlwifi-ma-*` 标为 `unsupported`、未内置 `ma` 固件），无法直接替换预编译包；后续若攻 AirDrop 需将 `tahoe-ax201.patch` 的 MA-B0 API83/MLD 链路适配移植到 AWDL 分支。
-- **S0ix 深度待机（阶段三）**：现网基线维持 `pmset sleep 0 disablesleep 1`。演进路径为：
-  1. 用原生 8-bit `NoLock` `SSDT-BAT0` 替代 `ECEnabler.kext`，并屏蔽华为 `HWEC` 高频噪音事件；
-  2. 引入 KMS DarkWake 门禁（防重复 `WillSleep` 与 PCI D3 态 MMIO/ioctl 误触）；
-  3. 配合 `S0ixStandby` 补齐 `LID`/`PBTN` `PRW0` 唤醒表后再做单变量过夜实测。
+- **S0ix 深度待机（阶段三 · EC 与唤醒表已就位）**：现网基线维持 `pmset sleep 0 disablesleep 1`。演进路径：
+  1. ✅ 已将 `SSDT-BAT0` 重构为原生 8-bit `NoLock` 拆字节读写（基于原厂 `DSDT.aml` 精确偏移 `0x80..0xAB`），`efi_reference` 禁用 `ECEnabler.kext`（保留回滚）；本机实测无 `HWEC` `AE_NO_MEMORY` 风暴，无需侵入式重命名 `_QA*`/`BPNT`；
+  2. ✅ 已按 FLMH 真实路径（`\_SB.PC00.LPCB.HWEC.{LID,PWRB}`、`GPE 0x6E`）在 `acpi/custom/s0ix/` 生成独立 U 盘测试表（`SSDT-DEEPIDLE` / `SSDT-LID-PRW0` / `SSDT-PWRB-PRW0`）；
+  3. 🔄 待单变量 U 盘验证：引入 KMS DarkWake 门禁（防重复 `WillSleep` 与 PCI D3 态 MMIO/ioctl 误触）并配合 Ice Lake CPUID + `S0ixStandby >= 0.6.29` 做纯电池短睡/过夜实测。
 
 ### L4：源码真源与自动化门禁（✅ 强制执行）
 - **单一真源**：[docs/manifest.json](./manifest.json) 锁定全部上游仓库 SHA、补丁顺序、活跃/回滚 kext 与 ACPI 列表；
