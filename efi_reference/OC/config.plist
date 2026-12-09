@@ -581,6 +581,24 @@
 				<key>Arch</key>
 				<string>x86_64</string>
 				<key>BundlePath</key>
+				<string>USBMap.kext</string>
+				<key>Comment</key>
+				<string>FLMH-XX-PCB XHCI USBMap (HS09 camera + HS10 Intel AX201 BT = Internal 255)</string>
+				<key>Enabled</key>
+				<true/>
+				<key>ExecutablePath</key>
+				<string></string>
+				<key>MaxKernel</key>
+				<string></string>
+				<key>MinKernel</key>
+				<string></string>
+				<key>PlistPath</key>
+				<string>Contents/Info.plist</string>
+			</dict>
+			<dict>
+				<key>Arch</key>
+				<string>x86_64</string>
+				<key>BundlePath</key>
 				<string>IntelBluetoothFirmware.kext</string>
 				<key>Comment</key>
 				<string>lshbluesky IntelBluetoothFirmware 2.5.4 for CNVi 8087:0026 (USB idle suspend)</string>
@@ -940,7 +958,7 @@
 				AAAAAAAAAAAAAAAAAAA=
 				</data>
 				<key>boot-args</key>
-				<string>keepsyms=1 revpatch=sbvmm,cpuname revcpu=1 xegfx.nvram_trace=0 xegfx.irqoff_check=0 itlwm_mtl_internal_aux=1 itlwm_he=1 -xedisp=1</string>
+				<string>keepsyms=1 revpatch=sbvmm,cpuname revcpu=1 xegfx.nvram_trace=0 xegfx.irqoff_check=0 itlwm_mtl_internal_aux=1 itlwm_he=1 -xedisp=1 ibtidle=0</string>
 				<key>csr-active-config</key>
 				<data>
 				QwoAAA==
