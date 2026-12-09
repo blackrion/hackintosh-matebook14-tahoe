@@ -134,6 +134,10 @@ if [ "$STAGE" -ge 3 ]; then
 fi
 if [ -n "$XEGFX_KEXT" ]; then
   [ -f "$XEGFX_KEXT/Contents/MacOS/XeGfx" ] || { echo "ERROR: Invalid --xegfx-kext (missing Contents/MacOS/XeGfx): $XEGFX_KEXT" >&2; exit 1; }
+  if ! grep -aq 'mtl_guc_70.bin' "$XEGFX_KEXT/Contents/MacOS/XeGfx"; then
+    echo "ERROR: --xegfx-kext is missing embedded mtl_guc_70.bin firmware blob (would wedge GPU at boot): $XEGFX_KEXT" >&2
+    exit 1
+  fi
 fi
 
 mkdir -p "$OUT_DIR"
