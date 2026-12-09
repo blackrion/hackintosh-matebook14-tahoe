@@ -312,6 +312,8 @@
       "macos/nmtrust-ctl.sh",
       "macos/nmtrust-recover.sh",
       "macos/stage-s0ix-usb.sh",
+      "macos/clamshell-sleepd.c",
+      "macos/clamshell-ctl.sh",
       "macos/perf-kpi.sh",
       "macos/desktop-ready-probe.sh"
     ],

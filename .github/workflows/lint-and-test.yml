@@ -25,6 +25,7 @@ jobs:
           bash macos/test_perf_kpi.sh
           bash macos/test_m4a2_bootguard.sh
           bash macos/test_stage_s0ix_usb.sh
+          bash macos/test_clamshell_sleepd.sh
           bash macos/modules/touchpad/test_ptp_30b_layout.sh
           python3 macos/modules/touchpad/voodoogpio-mtl/test_voodoogpio_mtl.py --ssdt efi_reference/OC/ACPI/SSDT-TPDX.aml
           python3 macos/modules/power/test_cpufriend_flmh.py
