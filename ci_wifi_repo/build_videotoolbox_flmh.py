@@ -51,8 +51,10 @@ FFMPEG_SHA256 = "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002
 
 VT_PATCHES = manifest_patches("videotoolbox")
 VT_PATCH = VT_PATCHES[0]
+VT_ENC_PATCH = VT_PATCHES[1]
 INSTALL_DIR = "@loader_path"
 LIBDEC_ID = f"{INSTALL_DIR}/libintelxeav1dec.dylib"
+LIBENC_ID = f"{INSTALL_DIR}/libintelxevenc.dylib"
 LIBAVCODEC_ID = f"{INSTALL_DIR}/libavcodec.63.dylib"
 LIBAVUTIL_ID = f"{INSTALL_DIR}/libavutil.61.dylib"
 ANV_PATH = f"{INSTALL_DIR}/libvulkan_intel.dylib"
@@ -67,6 +69,19 @@ REQUIRED_DEC_STRINGS = [
     ANV_PATH.encode("utf-8"),
     b"vkGetPhysicalDeviceVideoCapabilitiesKHR",
     b"DPB_AND_OUTPUT_COINCIDE",
+]
+REQUIRED_ENC_EXPORTS = {
+    "_IntelXeHEVC_CreateInstance",
+    "_IntelXeH264_CreateInstance",
+    "_IntelXeAV1_CreateInstance",
+    "_IntelXeVEnc_Register",
+    "_IntelXeVEnc_LastStats",
+}
+REQUIRED_ENC_STRINGS = [
+    ANV_PATH.encode("utf-8"),
+    b"io.github.yusufklncc.intelxe.videoencoder.hevc",
+    b"io.github.yusufklncc.intelxe.videoencoder.h264",
+    b"io.github.yusufklncc.intelxe.videoencoder.av1",
 ]
 
 
@@ -95,6 +110,7 @@ def retarget_dylib_install_names(stage_dir: Path) -> None:
         "libavutil.61.dylib": LIBAVUTIL_ID,
         "libavcodec.63.dylib": LIBAVCODEC_ID,
         "libintelxeav1dec.dylib": LIBDEC_ID,
+        "libintelxevenc.dylib": LIBENC_ID,
     }
     for name, target_id in targets.items():
         dylib = stage_dir / name
@@ -111,7 +127,7 @@ def retarget_dylib_install_names(stage_dir: Path) -> None:
 def main() -> None:
     WORK.mkdir(parents=True, exist_ok=True)
     DIST.mkdir(parents=True, exist_ok=True)
-    assert VT_PATCH.is_file(), f"Missing patch {VT_PATCH}"
+    assert all(p.is_file() for p in VT_PATCHES), f"Missing patch in {VT_PATCHES}"
 
     sdk = find_sdk()
     jobs = max(2, os.cpu_count() or 4)
@@ -171,24 +187,33 @@ def main() -> None:
         "OUT": str(stage_dir),
     }
     run(["sh", str(vt_dir / "build.sh")], env=vt_env)
+    run(["sh", str(vt_dir / "encoder" / "build.sh")], env=vt_env)
 
     # Retarget staged dylibs from upstream /Library/GPUBundles/nvmtl to @loader_path/ and re-sign
     # so the same bundle works in /Library/GPUBundles/xemtl (KMS) and /Library/GPUBundles/nvmtl.
     retarget_dylib_install_names(stage_dir)
 
-    # Verify all 4 staged artifacts: regular files, x86_64 Mach-O, clean @loader_path install names, valid ad-hoc signature.
+    # Verify all 7 staged artifacts: regular files, x86_64 Mach-O, clean @loader_path install names, valid ad-hoc signature.
     libdec = stage_dir / "libintelxeav1dec.dylib"
+    libenc = stage_dir / "libintelxevenc.dylib"
     libavcodec = stage_dir / "libavcodec.63.dylib"
     libavutil = stage_dir / "libavutil.61.dylib"
     vtdec_bin = stage_dir / "vtdec"
+    vtenctest_bin = stage_dir / "vtenctest"
+    vtencq_bin = stage_dir / "vtencq"
 
-    for p in (libdec, libavcodec, libavutil, vtdec_bin):
+    for p in (libdec, libenc, libavcodec, libavutil, vtdec_bin, vtenctest_bin, vtencq_bin):
         assert p.is_file() and not p.is_symlink(), f"Missing or symlinked staged binary: {p}"
         run(["codesign", "--verify", "--strict", str(p)])
 
     forbidden = ("/opt/homebrew", "/usr/local", "/Library/GPUBundles/nvmtl", str(WORK))
     raw_dec, exp_dec = verify_macho_dylib(
         libdec, LIBDEC_ID, REQUIRED_DEC_EXPORTS, REQUIRED_DEC_STRINGS,
+        required_deps=(LIBAVCODEC_ID, LIBAVUTIL_ID),
+        forbidden_substrings=forbidden,
+    )
+    raw_enc, exp_enc = verify_macho_dylib(
+        libenc, LIBENC_ID, REQUIRED_ENC_EXPORTS, REQUIRED_ENC_STRINGS,
         required_deps=(LIBAVCODEC_ID, LIBAVUTIL_ID),
         forbidden_substrings=forbidden,
     )
@@ -201,8 +226,9 @@ def main() -> None:
         libavutil, LIBAVUTIL_ID, {"_av_frame_alloc", "_av_hwdevice_ctx_create"}, [],
         forbidden_substrings=forbidden,
     )
-    vtdec_arch = subprocess.check_output(["lipo", "-archs", str(vtdec_bin)], text=True).strip()
-    assert vtdec_arch == "x86_64", f"Expected x86_64 vtdec, got {vtdec_arch!r}"
+    for tool_bin in (vtdec_bin, vtenctest_bin, vtencq_bin):
+        arch = subprocess.check_output(["lipo", "-archs", str(tool_bin)], text=True).strip()
+        assert arch == "x86_64", f"Expected x86_64 {tool_bin.name}, got {arch!r}"
 
     zip_sha = zip_and_sha256(stage_dir, DIST / "IntelXe-VideoToolbox-FLMH.zip")
     write_report(
@@ -212,7 +238,7 @@ def main() -> None:
             "mesa_headers_sha": mesa_sha,
             "ffmpeg_version": FFMPEG_VER,
             "ffmpeg_tarball_sha256": ff_sha,
-            "patch": VT_PATCH.name,
+            "patches": [p.name for p in VT_PATCHES],
             "sdk_used": str(sdk),
             "toolchain": toolchain_info(sdk),
             "anv_path": ANV_PATH,
@@ -222,6 +248,11 @@ def main() -> None:
                     "size": len(raw_dec),
                     "sha256": hashlib.sha256(raw_dec).hexdigest(),
                     "exported_symbol_count": len(exp_dec),
+                },
+                "libintelxevenc.dylib": {
+                    "size": len(raw_enc),
+                    "sha256": hashlib.sha256(raw_enc).hexdigest(),
+                    "exported_symbol_count": len(exp_enc),
                 },
                 "libavcodec.63.dylib": {
                     "size": len(raw_avc),
@@ -235,10 +266,18 @@ def main() -> None:
                     "size": vtdec_bin.stat().st_size,
                     "sha256": sha256_file(vtdec_bin),
                 },
+                "vtenctest": {
+                    "size": vtenctest_bin.stat().st_size,
+                    "sha256": sha256_file(vtenctest_bin),
+                },
+                "vtencq": {
+                    "size": vtencq_bin.stat().st_size,
+                    "sha256": sha256_file(vtencq_bin),
+                },
             },
             "zip_sha256": zip_sha,
-            "required_exports_verified": sorted(REQUIRED_DEC_EXPORTS),
-            "required_strings_verified": [s.decode("utf-8") for s in REQUIRED_DEC_STRINGS],
+            "required_exports_verified": sorted(REQUIRED_DEC_EXPORTS | REQUIRED_ENC_EXPORTS),
+            "required_strings_verified": [s.decode("utf-8") for s in (REQUIRED_DEC_STRINGS + REQUIRED_ENC_STRINGS)],
         },
         banner="=== VIDEOTOOLBOX-REPORT.json ===",
     )

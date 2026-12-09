@@ -34,6 +34,7 @@
    2. `docs/kms/fromnowon-14-flmh.patch` — 分级显存池、Tile4 `(id, w, h, row)` 四元组回收门禁、异步缓存 I/O、前台优先有界 `.fcwarm.v1` 预热与 IntelXe VideoToolbox 解码器注册
    3. `docs/kms/xemtl-mem-and-cpu-opt.patch` — 纹理子分配器紧缩分块、`VkFence` 复用池与有界延迟回收（`#19`）、2Q IOSurface 缓存与停放图像复用（`#17`）、共享只读 metallib / Mesa FOZ 着色器缓存与 `mtype1` 显存类型追踪
    4. `docs/kms/xemtl-safe-objc-forward.patch` — 移植 NullMoth 3.4 `#708` 安全类索引修复：移除 `NVMTLForward.m` 全进程 `objc_copyClassList(&n)` 枚举，改为基于 dyld 图形框架镜像的 `objc_copyClassNamesForImage` + `objc_lookUpClass` 白名单索引与空/元类安全边界，消除「信息（Messages）」等大量 ObjC 类 App 的启动崩溃风险
+   5. `docs/kms/xemtl-video-encode-register.patch` — 在 `XeMTLDevice.m` 初始化与 `VTEncoderXPCService` 构造函数中注册 `/Library/GPUBundles/xemtl/libintelxevenc.dylib`（`IntelXeVEnc_Register()`，HEVC / H.264 / AV1 VideoToolbox 硬件编码，受 `XeGfxResident` Media GT 就绪与 `XEMTL_NO_VIDEOENC` 开关保护）
 
 ## 3. 用户态 Vulkan / DRM / VideoToolbox
 

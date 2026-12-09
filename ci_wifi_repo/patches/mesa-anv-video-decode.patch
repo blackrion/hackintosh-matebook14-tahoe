@@ -1,7 +1,7 @@
-Subject: [PATCH 0031] Mesa ANV: auto-enable Vulkan Video decode on macOS when VIDEO engines exist and sanitize DPB slot indices
+Subject: [PATCH 0031] Mesa ANV: auto-enable Vulkan Video decode and encode on macOS when VIDEO engines exist and sanitize DPB slot indices
 
-Enables ANV_DEBUG_VIDEO_DECODE by default on macOS (__APPLE__) only when the
-kernel exposes INTEL_ENGINE_CLASS_VIDEO engines (opt-out via ANV_NO_VIDEO=1),
+Enables ANV_DEBUG_VIDEO_DECODE | ANV_DEBUG_VIDEO_ENCODE by default on macOS (__APPLE__)
+only when the kernel exposes INTEL_ENGINE_CLASS_VIDEO engines (opt-out via ANV_NO_VIDEO=1),
 and applies DPB slot key table expansion & sanitization in genX_cmd_video.c
 (upstream MIT 0106 fix) to prevent stack corruption or client hangs on streams
 whose DPB slot indices reach maxDpbSlots.
@@ -14,17 +14,19 @@ whose DPB slot indices reach maxDpbSlots.
     anv_debug = parse_debug_string(os_get_option("ANV_DEBUG"), debug_control);
 +#ifdef __APPLE__
 +   if (!debug_get_bool_option("ANV_NO_VIDEO", false))
-+      anv_debug |= ANV_DEBUG_VIDEO_DECODE;
++      anv_debug |= ANV_DEBUG_VIDEO_DECODE | ANV_DEBUG_VIDEO_ENCODE;
 +#endif
  }
  
  VkResult anv_EnumerateInstanceVersion(
 --- a/src/intel/vulkan/anv_physical_device.c
 +++ b/src/intel/vulkan/anv_physical_device.c
-@@ -364,7 +364,13 @@
+@@ -361,9 +361,15 @@
+    const bool rt_enabled = ANV_SUPPORT_RT && device->info.has_ray_tracing;
+    const bool hw_video_encode_supported = device->info.verx10 <= 125;
  
-    const bool video_encode_enabled = hw_video_encode_supported &&
-                                      ANV_DEBUG(VIDEO_ENCODE);
+-   const bool video_encode_enabled = hw_video_encode_supported &&
+-                                     ANV_DEBUG(VIDEO_ENCODE);
 -   const bool video_decode_enabled = ANV_DEBUG(VIDEO_DECODE);
 +#ifdef __APPLE__
 +   const bool has_vcs = device->engine_info &&
@@ -32,6 +34,8 @@ whose DPB slot indices reach maxDpbSlots.
 +#else
 +   const bool has_vcs = true;
 +#endif
++   const bool video_encode_enabled = hw_video_encode_supported && has_vcs &&
++                                     ANV_DEBUG(VIDEO_ENCODE);
 +   const bool video_decode_enabled = has_vcs && ANV_DEBUG(VIDEO_DECODE);
  
     if (VIDEO_CODEC_H265DEC && video_decode_enabled && !device->has_huc)

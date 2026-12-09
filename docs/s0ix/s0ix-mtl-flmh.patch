@@ -1,0 +1,90 @@
+diff --git a/S0ixStandby/S0ixPci.cpp b/S0ixStandby/S0ixPci.cpp
+index 8f35d49..cbdd428 100644
+--- a/S0ixStandby/S0ixPci.cpp
++++ b/S0ixStandby/S0ixPci.cpp
+@@ -206,6 +206,14 @@ static const LtrName kLtrAdl[] = {
+ 	{"UFSX2", 0x1BF8}, {"EMMC", 0x1BF4}, {"WIGIG", 0x1BFC}, {"THC0", 0x1C04}, {"THC1", 0x1C08},
+ 	{"SOUTHPORT_G", 0x1B74},
+ };
++static const LtrName kLtrMtl[] = {
++	{"SOUTHPORT_A", 0x1B60}, {"SOUTHPORT_B", 0x1B64}, {"SATA", 0x1B68}, {"GIGABIT_ETHERNET", 0x1B6C},
++	{"XHCI", 0x1B70}, {"SOUTHPORT_F", 0x1C00}, {"ME", 0x1B78}, {"SATA1", 0x1B7C}, {"SOUTHPORT_C", 0x1B80},
++	{"HD_AUDIO", 0x1B84}, {"CNV", 0x1BF0}, {"LPSS", 0x1B8C}, {"SOUTHPORT_D", 0x1B94},
++	{"SOUTHPORT_E", 0x1B98}, {"SATA2", 0x1B90}, {"ESPI", 0x1B9C}, {"SCC", 0x1BA0}, {"ISH", 0x1BA4},
++	{"UFSX2", 0x1BF8}, {"EMMC", 0x1BF4}, {"WIGIG", 0x1BFC}, {"THC0", 0x1C04}, {"THC1", 0x1C08},
++	{"SOUTHPORT_G", 0x1B74}, {"ESE", 0x1BAC}, {"IOE_PMC", 0x1C0C},
++};
+ static const uint32_t kLtrIgnoreOff = 0x1B0C, kLtrCurPlt = 0x1B50, kLtrAggr = 0x1B54;
+ static const uint32_t kLtrFirst = 0x1B00, kLtrWords = (0x1C10 - 0x1B00) / 4;
+ 
+@@ -213,6 +221,7 @@ static const LtrName *ltrMap(uint32_t model, uint32_t &count)
+ {
+ 	if (model == 0x8C || model == 0x8D) { count = sizeof(kLtrTgl) / sizeof(kLtrTgl[0]); return kLtrTgl; }
+ 	if (model == 0x9A || model == 0xBA) { count = sizeof(kLtrAdl) / sizeof(kLtrAdl[0]); return kLtrAdl; }
++	if (model == 0xAA) { count = sizeof(kLtrMtl) / sizeof(kLtrMtl[0]); return kLtrMtl; }
+ 	count = 0;
+ 	return nullptr;
+ }
+@@ -646,7 +655,7 @@ void S0ixStandby::l12Setup()
+ 		PciRec &e = pci[d];
+ 		const char *why = nullptr;
+ 		uint32_t pc = 0, dc = 0;
+-		bool clkpm = false;
++		bool clkpm = false, noclkpm = false;
+ 		if (!p.l1ssCap || !e.l1ssCap || !e.pmCap || !e.pcieCap) why = "no L1 PM Substates";
+ 		else {
+ 			pc = p.dev->configRead32(p.l1ssCap + 4);
+@@ -657,7 +666,9 @@ void S0ixStandby::l12Setup()
+ 				// Clock PM must match on all functions of a device (Linux sets it
+ 				// on every function): only single-function endpoints here.
+ 				const bool multi = (e.dev->configRead8(0x0E) & 0x80) != 0;
++				const bool ltrOn = (e.devCtl2 & (1u << 10)) != 0;
+ 				if (l12ClkPM && capClk && !multi) clkpm = true;
++				else if (l12NoClkPM && !multi && ltrOn) noclkpm = true;
+ 				else why = !capClk ? "CLKREQ# not enabled on the endpoint"
+ 				         : multi ? "CLKREQ# not enabled on the endpoint (multi-function: -s0ixclkpm doesn't apply)"
+ 				         : "CLKREQ# not enabled on the endpoint (it advertises Clock PM: -s0ixclkpm)";
+@@ -683,7 +694,8 @@ void S0ixStandby::l12Setup()
+ 		l.ctl1Dev = th | 0x01;
+ 		snCat(buf, sizeof(buf), n, snprintf(buf + n, sizeof(buf) - n,
+ 		      "%s%02x:%02x.%x -> %02x:00.0 %04x:%04x: armed%s (ctl1 port 0x%08x, device 0x%08x, ctl2 0x%02x, threshold %llu ns)",
+-		      n ? "; " : "", p.bus, p.slot, p.fn, sec, e.vid, e.did, clkpm ? " with CLKREQ# (-s0ixclkpm)" : "",
++		      n ? "; " : "", p.bus, p.slot, p.fn, sec, e.vid, e.did,
++		      clkpm ? " with CLKREQ# (-s0ixclkpm)" : noclkpm ? " without LnkCap.ClockPM (-s0ixl12noclkpm)" : "",
+ 		      l.ctl1Port, l.ctl1Dev, l.ctl2, ns));
+ 	}
+ 	setProperty("PCI-PM L1.2 (sleep)", n ? buf : "no eligible root-port link");
+diff --git a/S0ixStandby/S0ixStandby.cpp b/S0ixStandby/S0ixStandby.cpp
+index fdb4f21..da74ba0 100644
+--- a/S0ixStandby/S0ixStandby.cpp
++++ b/S0ixStandby/S0ixStandby.cpp
+@@ -373,6 +373,7 @@ bool S0ixStandby::start(IOService *provider)
+ 	pciDump = bootArg("-s0ixpcidump");
+ 	l12Enabled = bootArg("-s0ixl12");
+ 	l12ClkPM = l12Enabled && bootArg("-s0ixclkpm");
++	l12NoClkPM = l12Enabled && bootArg("-s0ixl12noclkpm");
+ 	{ uint32_t m = 0; if (PE_parse_boot_argn("s0ixltrignore", &m, sizeof(m))) ltrIgnoreMask = m; }
+ 	{ uint32_t d = 0; if (PE_parse_boot_argn("s0ixishdelay", &d, sizeof(d)) && d <= 3600) ishDelayS = d; }
+ 	if (!solPM) setProperty("SOL PCI PM", "off (-s0ixnosold3)");
+@@ -1053,7 +1054,7 @@ void S0ixStandby::scanUnbound()
+ 		uint8_t base = (cls >> 16) & 0xFF;
+ 		if (dev->getClient())                         // has a driver (or a nub)
+ 			continue;
+-		if (base == 0x06 || base == 0x03 || base == 0x05)   // bridges, display, memory: never
++		if (base == 0x06 || base == 0x03 || base == 0x05 || base == 0x04)   // bridges, display, memory, multimedia/audio (SimpleHDA): never
+ 			continue;
+ 		if (ishPM && dev->getBusNumber() == 0 && dev->getDeviceNumber() == 0x12 && dev->getFunctionNumber() == 0 &&
+ 		    (dev->configRead32(kIOPCIConfigVendorID) & 0xFFFFu) == 0x8086u)
+diff --git a/S0ixStandby/S0ixStandby.hpp b/S0ixStandby/S0ixStandby.hpp
+index c152ca4..43e5d02 100644
+--- a/S0ixStandby/S0ixStandby.hpp
++++ b/S0ixStandby/S0ixStandby.hpp
+@@ -371,7 +371,7 @@ private:
+ 	};
+ 	L12Link l12[kMaxL12] {};
+ 	uint32_t l12Count {0}, l12Applied {0}, l12AlreadyOn {0}, l12NotD3 {0}, l12ClkSet {0};
+-	bool l12Enabled {false}, l12Ran {false}, l12ClkPM {false};
++	bool l12Enabled {false}, l12Ran {false}, l12ClkPM {false}, l12NoClkPM {false};
+ 	void l12Setup();
+ 	void l12Apply();
+ 	void l12Restore();

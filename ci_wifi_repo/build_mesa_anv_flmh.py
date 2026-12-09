@@ -45,7 +45,7 @@ MESA_REPO, MESA_REV = manifest_upstream("mesa")
 SPIRV_LLVM_REPO, SPIRV_LLVM_TAG = manifest_upstream("spirv_llvm_translator")
 MESA_PATCHES = manifest_patches("mesa_anv")
 AW0033_PATCH, FN0025_PATCH, PERF_PATCH, HOSTPTR_PATCH, VIDEO_PATCH, BO_POOL_CAP_PATCH = MESA_PATCHES
-VIDEO_CODECS = ("h264dec", "h265dec", "av1dec", "vp9dec")
+VIDEO_CODECS = ("h264dec", "h265dec", "av1dec", "vp9dec", "h264enc", "h265enc", "av1enc")
 
 INSTALL_ID = "@loader_path/libvulkan_intel.dylib"
 LIBDRM_INSTALL_ID = "@loader_path/libdrm.2.dylib"
@@ -64,6 +64,8 @@ REQUIRED_STRINGS = [
     b"a blank object takes its place",
     b"cannot be wired, import refused",
     b"ANV_NO_VIDEO",
+    b"VK_KHR_video_encode_h265",
+    b"VK_KHR_video_encode_h264",
     b"a DPB slot index at or above",
     b"ANV_BO_POOL_BUCKET_MAX",
 ]

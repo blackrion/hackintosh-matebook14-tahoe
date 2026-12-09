@@ -99,4 +99,26 @@ assert m3["stage"] == 3 and m3["stage_name"] == "wake-prw0"
 assert all(len(m3["sha256"][k]) == 64 for k in ("SSDT-BAT0.aml", "SSDT-DEEPIDLE.aml", "SSDT-LIDWAKE.aml", "SSDT-LID-PRW0.aml", "SSDT-PWRB-PRW0.aml", "S0ixStandby"))
 PYEOF
 
-echo "PASS: stage-s0ix-usb.sh safety guards + Stage 1/2/3 + cpu-aa + xegfx.s0ix_pm validation (9 scenarios)"
+# 5. FLMH PC10 binary guard: reject stock kext lacking -s0ixl12noclkpm; accept patched kext and add -s0ixd3 -s0ixl12noclkpm
+reject bash "$STAGE_SH" --stage 3 --xegfx-s0ix-pm --s0ix-deep-pm --s0ix-flmh-pc10 \
+  --s0ix-kext "$S0IX_SRC/unpacked-0.8.2/S0ixStandby.kext" \
+  --base-efi "$REPO_ROOT/efi_reference" --s0ix-src "$S0IX_SRC" --out "$TMP/stage3-stock-reject"
+
+mkdir -p "$TMP/s0ix-flmh/S0ixStandby.kext/Contents/MacOS"
+cp "$S0IX_SRC/unpacked-0.8.2/S0ixStandby.kext/Contents/Info.plist" "$TMP/s0ix-flmh/S0ixStandby.kext/Contents/Info.plist"
+printf 'const char *s0ix_flmh_marker(void) { return "-s0ixl12noclkpm"; }\n' > "$TMP/stub_flmh.c"
+xcrun clang -arch x86_64 -dynamiclib "$TMP/stub_flmh.c" -o "$TMP/s0ix-flmh/S0ixStandby.kext/Contents/MacOS/S0ixStandby"
+bash "$STAGE_SH" --stage 3 --xegfx-s0ix-pm --s0ix-deep-pm --s0ix-flmh-pc10 \
+  --s0ix-kext "$TMP/s0ix-flmh/S0ixStandby.kext" \
+  --base-efi "$REPO_ROOT/efi_reference" --s0ix-src "$S0IX_SRC" --out "$TMP/stage3-flmh" >/dev/null
+
+/usr/bin/python3 - "$TMP" <<'PYEOF'
+import pathlib, plistlib, sys
+tmp = pathlib.Path(sys.argv[1])
+GUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
+c = plistlib.loads((tmp / "stage3-flmh/EFI/OC/config.plist").read_bytes())
+ba = c["NVRAM"]["Add"][GUID]["boot-args"].split()
+assert "-s0ixd3" in ba and "-s0ixl12noclkpm" in ba and "-s0ixl12" in ba and "-s0ixhdapm" in ba
+PYEOF
+
+echo "PASS: stage-s0ix-usb.sh safety guards + Stage 1/2/3 + cpu-aa + xegfx.s0ix_pm + flmh-pc10 validation (11 scenarios)"

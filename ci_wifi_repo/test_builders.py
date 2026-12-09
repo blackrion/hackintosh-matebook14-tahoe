@@ -1158,12 +1158,13 @@ def test_xegfx_media_gt1() -> str:
 
 
 def test_mesa_video_decode_and_vt_builder() -> str:
-    assert mesa_mod.VIDEO_CODECS == ("h264dec", "h265dec", "av1dec", "vp9dec")
+    assert mesa_mod.VIDEO_CODECS == ("h264dec", "h265dec", "av1dec", "vp9dec", "h264enc", "h265enc", "av1enc")
     assert mesa_mod.VIDEO_PATCH.is_file()
     assert b"ANV_NO_VIDEO" in mesa_mod.REQUIRED_STRINGS
+    assert b"VK_KHR_video_encode_h265" in mesa_mod.REQUIRED_STRINGS
     assert b"a DPB slot index at or above" in mesa_mod.REQUIRED_STRINGS
     mp = mesa_mod.VIDEO_PATCH.read_text(encoding="utf-8")
-    for needle in ("ANV_DEBUG_VIDEO_DECODE", "INTEL_ENGINE_CLASS_VIDEO", "anv_video_decode_sanitize", "ANV_VIDEO_DECODE_SLOT_KEYS"):
+    for needle in ("ANV_DEBUG_VIDEO_DECODE", "ANV_DEBUG_VIDEO_ENCODE", "INTEL_ENGINE_CLASS_VIDEO", "anv_video_decode_sanitize", "ANV_VIDEO_DECODE_SLOT_KEYS"):
         assert needle in mp, f"mesa video patch missing {needle}"
 
     assert len(vt_mod.IGPU_REV) == 40 and len(vt_mod.MESA_REV) == 40
@@ -1171,6 +1172,7 @@ def test_mesa_video_decode_and_vt_builder() -> str:
     assert vt_mod.INSTALL_DIR == "@loader_path"
     assert vt_mod.ANV_PATH == "@loader_path/libvulkan_intel.dylib"
     assert vt_mod.LIBDEC_ID == "@loader_path/libintelxeav1dec.dylib"
+    assert vt_mod.LIBENC_ID == "@loader_path/libintelxevenc.dylib"
     assert vt_mod.LIBAVCODEC_ID == "@loader_path/libavcodec.63.dylib"
     assert vt_mod.LIBAVUTIL_ID == "@loader_path/libavutil.61.dylib"
     assert callable(vt_mod.retarget_dylib_install_names)
@@ -1180,10 +1182,20 @@ def test_mesa_video_decode_and_vt_builder() -> str:
         "_IntelXeHEVCDec_CreateInstance",
         "_IntelXeVP9Dec_CreateInstance",
     }
+    assert vt_mod.REQUIRED_ENC_EXPORTS == {
+        "_IntelXeHEVC_CreateInstance",
+        "_IntelXeH264_CreateInstance",
+        "_IntelXeAV1_CreateInstance",
+        "_IntelXeVEnc_Register",
+        "_IntelXeVEnc_LastStats",
+    }
     vp = vt_mod.VT_PATCH.read_text(encoding="utf-8")
     for needle in ("smem[64]", "req[64]", "bind[64]", "v->av1prof.filmGrainSupport = VK_FALSE", "AV_CODEC_EXPORT_DATA_FILM_GRAIN"):
         assert needle in vp, f"videotoolbox patch missing {needle}"
-    return "PASS: Mesa ANV 4-codec video decode & VideoToolbox Gen12 builder invariants"
+    vep = vt_mod.VT_ENC_PATCH.read_text(encoding="utf-8")
+    for needle in ("#ifndef INTELXE_ANV_DEFAULT", "-DINTELXE_ANV_DEFAULT"):
+        assert needle in vep, f"videotoolbox encoder patch missing {needle}"
+    return "PASS: Mesa ANV 4-dec/3-enc video & VideoToolbox Gen12 builder invariants"
 
 
 def test_wifi_quiet_lqm() -> str:

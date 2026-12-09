@@ -1,0 +1,35 @@
+# FLMH S0ixStandby v0.8.2 Local Source Patch (`s0ix-mtl-flmh.patch`)
+
+Source-of-truth patch on top of [`labrouss/S0ixStandby` `v0.8.2`](https://github.com/labrouss/S0ixStandby/releases/tag/v0.8.2) for HUAWEI MateBook 14 2024 (`FLMH-XX-PCB`, Core Ultra 5 125H / Meteor Lake `0xAA`).
+
+## Why These 3 Changes Are Needed
+
+1. **Protect `SimpleHDA` (`00:1f.3`, `8086:7e28`, class `0x040100`) under `-s0ixd3`**:
+   - Stock `S0ixStandby::scanUnbound()` already skips bridges (`0x06`), display (`0x03`, protecting `XeGfx` on `00:02.0`), and memory controllers (`0x05`), but does not skip multimedia/audio (`0x04`).
+   - On FLMH, `SimpleHDA` drives `HDEF@1F,3` without a direct `IOPCIDevice::getClient()`, so stock `-s0ixd3` would place `00:1f.3` into `D3hot` at `t+60s` while awake, muting audio.
+   - Skipping `base == 0x04` lets `-s0ixd3` safely put truly unbound Meteor Lake chipset endpoints (`00:04.0` DPTF, `00:0a.0` PMT, `00:0b.0` NPU, `00:16.0` MEI) into `D3hot` while leaving `00:1f.3` managed by `SimpleHDA` awake and by `-s0ixhdapm` (`CGCTL`/`PGCTL`) during Deep Idle.
+2. **Unlock NVMe `PCI-PM L1.2` (`-s0ixl12noclkpm`, opt-in with `-s0ixl12`)**:
+   - The factory WD PC SN740 NVMe (`00:06.0 -> 01:00.0`, `15b7:5017`) advertises `PCI-PM L1.2` + `L1SS` on both ends (`L1SS cap 0x00293c3f` / `0x00092017`) with `LTR on`, but reports `LnkCap` bit 18 (`ClockPM`) = `0`.
+   - Stock `-s0ixl12 -s0ixclkpm` rejects endpoints with `LnkCap.ClockPM == 0`.
+   - `-s0ixl12noclkpm` admits single-function endpoints that advertise both `PCI-PM L1.2` + `L1SS` and have `LTR` enabled, programming `L1SS Control 1/2` in Linux `aspm.c` order during Deep Idle without writing `LnkCtl` bit 8 (`Enable Clock PM`).
+3. **Meteor Lake SoC-M (`0xAA`) PMC LTR Diagnostics (`kLtrMtl`)**:
+   - Adds the 26-entry `mtl_socm_ltr_show_map` from Linux `drivers/platform/x86/intel/pmc/mtl.c` (`SOUTHPORT_G` `0x1B74`, `ESE` `0x1BAC`, `IOE_PMC` `0x1C0C`) to `ltrMap(0xAA)` so `-s0ixpcidump` reports `PMC LTR at halt` on Meteor Lake.
+
+## Reproducible Build
+
+```bash
+git clone --depth 1 --branch v0.8.2 https://github.com/labrouss/S0ixStandby.git /tmp/S0ixStandby
+git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git /tmp/S0ixStandby/MacKernelSDK
+git -C /tmp/S0ixStandby apply --whitespace=nowarn /path/to/docs/s0ix/s0ix-mtl-flmh.patch
+make -C /tmp/S0ixStandby
+```
+
+## USB Staging & Rollback
+
+Stage onto an external USB test EFI only (never internal `OC_ESP`):
+
+```bash
+bash macos/stage-s0ix-usb.sh --stage 3 --xegfx-s0ix-pm --s0ix-deep-pm --s0ix-flmh-pc10 --out /Volumes/TAHOE_OC
+```
+
+To roll back, unplug the USB stick and reboot from internal `OC_ESP`, or re-run `stage-s0ix-usb.sh` without `--s0ix-flmh-pc10`.

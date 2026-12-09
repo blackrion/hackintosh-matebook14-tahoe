@@ -27,13 +27,13 @@
       "shmem_contig_default_pages": 16,
       "video_decode": "active-verified-4codec",
       "dmic_ace15": "planned-companion-hal",
-      "video_encode": "planned-userspace-proxy"
+      "video_encode": "ready-vulkan-vt-3codec-pending-mesa-ci"
     },
     "L3_protocol_alignment": {
       "display_kms": "active",
       "touchpad_gpio_irq": "active",
       "wifi_continuity": "baseline-airportitlwm-cnvi-pm-verified",
-      "s0ix_standby": "usb-3stage-0.6.29-ready-pending-i915-pm-resume"
+      "s0ix_standby": "usb-3stage-0.8.2-flmh-lidwake-verified-pc10-staged"
     },
     "L4_source_of_truth_gates": {
       "status": "active",
@@ -231,7 +231,8 @@
       "docs/kms/flmh-mtl-plugin.patch",
       "docs/kms/fromnowon-14-flmh.patch",
       "docs/kms/xemtl-mem-and-cpu-opt.patch",
-      "docs/kms/xemtl-safe-objc-forward.patch"
+      "docs/kms/xemtl-safe-objc-forward.patch",
+      "docs/kms/xemtl-video-encode-register.patch"
     ],
     "kms_bootguard": [
       "docs/kms/m4a2-bootguard-fast.patch"
@@ -245,7 +246,11 @@
       "ci_wifi_repo/patches/mesa-anv-bo-pool-cap.patch"
     ],
     "videotoolbox": [
-      "ci_wifi_repo/patches/videotoolbox-gen12-av1-and-64-bindings.patch"
+      "ci_wifi_repo/patches/videotoolbox-gen12-av1-and-64-bindings.patch",
+      "ci_wifi_repo/patches/videotoolbox-encoder-anv-relocatable.patch"
+    ],
+    "s0ix_experimental": [
+      "docs/s0ix/s0ix-mtl-flmh.patch"
     ],
     "wifi_ax201": [
       "ci_wifi_repo/patches/tahoe-ax201.patch",
