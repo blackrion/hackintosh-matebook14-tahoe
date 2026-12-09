@@ -90,7 +90,7 @@ c3 = load_cfg(tmp / "stage3")
 a3_on = [a["Path"] for a in c3["ACPI"]["Add"] if a.get("Enabled")]
 assert "SSDT-DEEPIDLE.aml" in a3_on and "SSDT-LID-PRW0.aml" in a3_on and "SSDT-PWRB-PRW0.aml" in a3_on
 ba3 = c3["NVRAM"]["Add"][GUID]["boot-args"].split()
-assert "xegfx.s0ix_pm=1" in ba3 and "-s0ixd3" in ba3 and "-s0ixhdapm" in ba3 and "-s0ixpcidump" in ba3
+assert "xegfx.s0ix_pm=1" in ba3 and "-s0ixd3" not in ba3 and "-s0ixhdapm" in ba3 and "-s0ixwifipm" in ba3 and "-s0ixpcidump" in ba3
 m3 = json.loads((tmp / "stage3/S0IX-STAGE-MANIFEST.json").read_text(encoding="utf-8"))
 assert m3["stage"] == 3 and m3["stage_name"] == "wake-prw0"
 assert all(len(m3["sha256"][k]) == 64 for k in ("SSDT-BAT0.aml", "SSDT-DEEPIDLE.aml", "SSDT-LID-PRW0.aml", "SSDT-PWRB-PRW0.aml", "S0ixStandby"))

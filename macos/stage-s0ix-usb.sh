@@ -43,7 +43,7 @@ Options:
   --s0ix-src <dir>    Override s0ix-experimental directory
   --xegfx-kext <dir>  Overlay an experimental XeGfx.kext bundle onto the staged USB EFI
   --xegfx-s0ix-pm     Add boot-arg xegfx.s0ix_pm=1 on USB EFI only (arms XeGfx i915 S0ix suspend/resume)
-  --s0ix-deep-pm      Add S0ixStandby SoC PM & PCI diagnostic flags (-s0ixd3 -s0ixhdapm -s0ixwifipm -s0ixl12 -s0ixclkpm -s0ixpcidump)
+  --s0ix-deep-pm      Add safe sleep-time S0ixStandby PM & PCI dump flags (-s0ixhdapm -s0ixwifipm -s0ixl12 -s0ixclkpm -s0ixpcidump; never -s0ixd3)
   --keep-smbios       Keep SMBIOS fields from --base-efi instead of zeroing (only when copying from golden/live)
   -h, --help          Show this help
 EOF
@@ -331,7 +331,9 @@ if xegfx_s0ix_pm:
     toks = [t for t in toks if t.split("=", 1)[0] != "xegfx.s0ix_pm"]
     toks.append("xegfx.s0ix_pm=1")
 if s0ix_deep_pm:
-    for flg in ("-s0ixd3", "-s0ixhdapm", "-s0ixwifipm", "-s0ixl12", "-s0ixclkpm", "-s0ixpcidump"):
+    # NEVER add -s0ixd3 with XeGfx: XeGfx matches IOResources (not GFX0@2), so -s0ixd3 puts the live iGPU into D3hot at t+30s!
+    toks = [t for t in toks if t != "-s0ixd3"]
+    for flg in ("-s0ixhdapm", "-s0ixwifipm", "-s0ixl12", "-s0ixclkpm", "-s0ixpcidump"):
         if flg not in toks:
             toks.append(flg)
 ba_dict["boot-args"] = " ".join(toks)
