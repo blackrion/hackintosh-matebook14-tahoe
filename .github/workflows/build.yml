@@ -32,7 +32,7 @@ jobs:
         run: |
           sw_vers && xcrun clang++ --version && python3 --version
           python3 build_xegfxintelfb_flmh.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: XeGfxIntelFB-FLMH-Tahoe
           path: |
@@ -50,7 +50,7 @@ jobs:
         run: |
           sw_vers && xcrun clang --version && python3 --version
           python3 build_xegfx_xenext_flmh.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: XeGfx-FLMH-Tahoe
           path: |
@@ -68,7 +68,7 @@ jobs:
         run: |
           sw_vers && xcrun clang++ --version && python3 --version
           python3 build_xegfxaccel_flmh.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: XeGfxAccel-FLMH-XGDR
           path: |
