@@ -23,6 +23,29 @@ ISSUE_LABEL = "upstream-watch"
 # Projects this repo follows but does not pin (yet): (repo, ref we are on, why it matters).
 WATCH_ONLY = [
     ("retropineaple/ForbiddenItlwm", None, "AirDrop/接力（AWDL）上游；本机 AX201 7E40 需移植 MA-B0 适配"),
+    # Wi-Fi / 蓝牙 / Continuity（#28）
+    ("Ersiter/Eric-AirportItlwm", None, "BE200/BE201 MLD+AWDL+llw0 路径参考；评估迁移到 AX201 8086:7E40（#28）"),
+    ("Ersiter/Eric-BlueToolFixup", None, "Intel 蓝牙与 Continuity 配套修复；评估对 AX201 蓝牙链路的适配面（#28）"),
+    ("kevineduardo/ax210-airdrop-awdl-hackintosh", None, "AX210 AirDrop/AWDL 实机路径参考；对照本机 AX201 7E40 缺口（#28）"),
+    ("DexterSLamb/itlwm", None, "itlwm 下游变体；对照 OpenIntelWireless 上游与本机 AX201 7E40 支持（#28）"),
+    # 图形栈 / 显示 / Sidecar（#29、#38）
+    ("longurara/ArcMTL", None, "Display IP v14/Arc Metal 驱动路径参考；用于 USB-C DP 第一断点定位（#29）"),
+    ("KSLengYu/SidecarFix-Xe", None, "有线 Sidecar 60 fps 编码链路与签名/沙盒处理参考（#29）"),
+    ("KSLengYu/WTLIntelGfx", None, "WTLIntelGfx 下游变体；对照图形栈修复与补丁漂移（#29/#38）"),
+    ("lems-hardware/lhl-srcu-patch", None, "SRCU/低层同步补丁参考；排查合成卡顿或卡顿根因（#38）"),
+    ("nullmoth/1401", None, "Xe/MTL 图形实验参考；对照自采样快照合成减速根因（#38）"),
+    # 华为同系 S0ix / 唤醒 / 指纹（#27）
+    ("guojunwh/Huawei-MateBook-16s-2023-Hackintosh", None, "华为同系 S0ix/唤醒经验；评估 DeepIdleInputWake 与 EC wake 借鉴面（#27）"),
+    ("labrouss/RidgeKey", None, "指纹驱动参考；先核对本机指纹模组 VID:PID 再评估适配（#27）"),
+    # SOF DMIC 内置麦（#30）
+    ("labrouss/TGLDmic", None, "TGL DMIC 伴生 kext + CoreAudio HAL 参考；评估按需上电路径（#30）"),
+    ("xiananliu/TGLDmic-HAL-Fix", None, "TGLDmic HAL 修复变体；对照 CoreAudio 插件稳定性（#30）"),
+    ("pokipoi/LatSOF-Audio", None, "SOF 音频变体；参考 hdaInit=0 与 64-bit BDL，避免影响 SimpleHDA（#30）"),
+    ("adjirade/IntelSST-DMIC", None, "Intel SST DMIC 路径参考；对照 MTL sof-mtl IPC4 原型（#30）"),
+    ("Jeffrey-tech14/TGLDmicJK", None, "TGL DMIC 另一变体；补充对比实现差异（#30）"),
+    # L1 安全与签名机制参考
+    ("b00t0x/WhateverXe-Graphics", None, "L1 安全/签名机制参考；对照 Xe 图形栈签名与信任链处理"),
+    ("chris1111/HDAUniversal-Bootloader-Injector", None, "注入/签名机制参考；评估引导链与驱动加载信任边界"),
 ]
 
 
