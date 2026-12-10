@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Parallel test orchestrator for FLMH-XX-PCB workspace.
 
-Runs all 11 shell suites via subprocesses concurrently with all 8 Python suites
+Runs all 11 shell suites via subprocesses concurrently with all 9 Python suites
 isolated in pre-warmed forked workers (on POSIX before any threads start),
 a local superset of .github/workflows/lint-and-test.yml (CI skips the workspace gate
 and runs the nvmtl suite with --ci).
@@ -145,6 +145,7 @@ def main(argv: list[str]) -> int:
         ("check-invariants", REPO / "macos/test_check_invariants.py", None),
         ("nmtrust", REPO / "macos/test_nmtrust.py", None),
         ("cpufriend-madt", REPO / "macos/modules/power/test_cpufriend_flmh.py", None),
+        ("hybridpm", REPO / "macos/modules/power/hybridpm/test_hybridpm.py", None),
     ]
 
     t0 = time.perf_counter()

@@ -1,0 +1,35 @@
+# FLMHHybridPM：让 Meteor Lake 大核跑到真实睿频
+
+**问题（2026-12-10 实测）**：macOS 的 XCPM 早于 Intel 大小核，写 `IA32_HWP_REQUEST` 时按 100 MHz 一档算；Meteor Lake 大核的 HWP 一档只有 80 MHz（Linux `intel_pstate` 的 hybrid scaling factor）。所以 125H 大核标称 4.5 GHz，实测单线程只有 **3.37 GHz**，全核约 3.6 GHz。
+
+**做法**：Lilu 插件 route XCPM 写本核 HWP 请求的静态函数（`_xcpm_enable_pstate_ctrs + 0x1190`，26.7.1 `25G241` 与本机 26.7.3 `25G342` 逐字节相同；其它版本会在 0x4000 范围内找唯一匹配，找不到就不动，`route=3`）。苹果写完之后，如果本核 `HWP_CAPABILITIES` 的 highest 大于请求的 max，就把 max 换成 highest、desired 按同一比例放大（`hwp_math.h`）。小核的单位就是 100 MHz，highest 不超过 max，所以不受影响。
+
+和参考实现（JulioNectar 的 XE-PM，Raptor Lake）的区别：这里是独立重写，**全程不用 `mp_rendezvous`**（本机以前就是被 rendezvous 类写法在 GuC 中断下搞出 panic，见 AGENTS.md 里的 `IntelSpeedShiftEPP`），所有 MSR 都在 XCPM 本来就在跑的那颗核上写；也不改功耗墙、不碰 PCI 设备。
+
+## 开关
+
+| 方式 | 作用 |
+| --- | --- |
+| boot-arg `-flmhpm` | 必须加才生效（不加时 kext 加载了也什么都不做） |
+| `flmhpmepp=N`（0–255） | 覆盖 XCPM 的能耗偏好 EPP（XCPM 默认 128，Intel 说 ≤102 才不压单核睿频）；不写就保持 XCPM 的值 |
+| `flmhpmcst=1` | XCPM 空闲表里改开 C8/C10、关 C3（只在表项正好是 0x60/0x40/0x10 时才改），可能和 PC10 一直 0% 有关（#27） |
+| `-flmhpmoff` | 彻底关掉插件 |
+| `sudo sysctl -w debug.flmhpm.on=0/1` | 不重启做 A/B；`debug.flmhpm.epp`、`debug.flmhpm.cst` 同理 |
+| `sysctl debug.flmhpm` | 状态：`route`（1 = 已挂上）、`rescaled`（改写次数）、`highest`（实际用到的大核最高档）、`idle_table` |
+
+开机 20 s 后才开始改写，让引导期间保持苹果原样。
+
+## 构建与测试
+
+```bash
+bash build.sh <Lilu-1.7.3-DEBUG/Lilu.kext> <MacKernelSDK> <out>   # 与 NMTrust 同一套工具链，不需要 Xcode
+python3 test_hybridpm.py   # 换算单测 + 本机内核里 XCPM 函数逐字节存在的检查
+```
+
+## 部署（必须先在 U 盘 EFI 上试）
+
+1. kext 放进 `EFI/OC/Kexts/`，`config.plist` 的 `Kernel → Add` 放在 `Lilu.kext` 之后，boot-args 加 `-flmhpm`。
+2. 开机后看 `sysctl debug.flmhpm.route`（应为 1）、`highest`（应约 56），再用 `sudo powermetrics --samplers cpu_power` 看单线程频率是否到 4.4 GHz 以上。
+3. 回退：去掉 `-flmhpm`，或者在 OpenCore 菜单里换回内置盘 EFI。
+
+许可证：BSD-2-Clause（本仓库原创）。思路与 XCPM 位置来自 JulioNectar 的公开说明（Hackintosh-XPS13Plus-IrisXe-Tahoe，XE-PM），没有复制其代码。
