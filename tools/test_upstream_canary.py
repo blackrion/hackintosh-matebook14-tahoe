@@ -15,10 +15,12 @@ sys.path.insert(0, str(HERE))
 import upstream_canary as canary  # noqa: E402
 
 
-def test_load_targets_resolves_groups_in_order() -> None:
+def test_load_targets_routes_drm_and_plugin_trees() -> None:
     manifest = {
         "upstreams": {
             "wtl_nvidia_gfx_core": {"url": "https://example/a.git", "rev": "aaa"},
+            "wtl_nvidia_gfx_plugin": {"url": "https://example/a.git", "rev": "ppp"},
+            "drm_kmod": {"url": "https://example/d.git", "rev": "ddd"},
             "arrow_whatever": {"url": "https://example/b.git", "rev": "bbb"},
             "s0ixstandby": {"url": "https://example/c.git", "rev": "ccc"},
         },
@@ -31,8 +33,11 @@ def test_load_targets_resolves_groups_in_order() -> None:
         },
     }
     targets = {t["name"]: t for t in canary.load_targets(manifest)}
-    assert targets["WTLNvidiaGfx"]["patches"] == ["docs/kms/1.patch", "docs/kms/2.patch", "docs/kms/3.patch", "docs/kms/4.patch"]
-    assert targets["ArrowWhatever"]["patches"] == ["docs/kms/5.patch"]
+    assert targets["WTLNvidiaGfx"]["patches"] == ["docs/kms/1.patch", "docs/kms/2.patch", "docs/kms/4.patch"]
+    assert targets["drm-kmod"]["patches"] == ["docs/kms/3.patch"]
+    assert targets["drm-kmod"]["rev"] == "ddd"
+    assert targets["WTLNvidiaGfx-plugin"]["patches"] == ["docs/kms/5.patch"]
+    assert targets["WTLNvidiaGfx-plugin"]["rev"] == "ppp"
     assert targets["S0ixStandby"]["patches"] == ["docs/s0ix/6.patch"]
     assert targets["WTLNvidiaGfx"]["rev"] == "aaa"
 
@@ -57,6 +62,32 @@ def test_render_marks_conflicts_and_clone_errors() -> None:
     assert "⚠️ A" in text and "⚠️ B" not in text
     assert "applied 1/2" in text and "`y.patch`" in text
     assert "clone failed" in text and "network down" in text
+
+
+def test_patch_stack_is_applied_cumulatively() -> None:
+    """Patch 2 only applies when patch 1's hunk is already in the tree (ordered stack)."""
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        src = root / "src"
+        src.mkdir()
+        _git(["init", "-q"], src)
+        (src / "file.txt").write_text("one\n", encoding="utf-8")
+        _git(["-c", "user.email=a@b", "-c", "user.name=t", "add", "-A"], src)
+        _git(["-c", "user.email=a@b", "-c", "user.name=t", "commit", "-qm", "base"], src)
+
+        patches = root / "patches"
+        patches.mkdir()
+        (patches / "1.patch").write_text(
+            "diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n"
+            "@@ -1 +1,2 @@\n one\n+two\n", encoding="utf-8")
+        (patches / "2.patch").write_text(
+            "diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n"
+            "@@ -1,2 +1,3 @@\n one\n two\n+three\n", encoding="utf-8")
+
+        t = {"name": "stack", "url": str(src), "rev": "base", "patches": ["1.patch", "2.patch"]}
+        res = canary.run_target(t, root / "work", patches)
+        statuses = {p["patch"]: p["status"] for p in res["patches"]}
+        assert statuses == {"1.patch": "ok", "2.patch": "ok"}, res
 
 
 def _git(args: list[str], cwd: pathlib.Path) -> None:

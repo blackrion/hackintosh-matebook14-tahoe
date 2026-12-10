@@ -32,14 +32,22 @@ MANIFEST = REPO_ROOT / "docs" / "manifest.json"
 # Which manifest patch groups belong to which upstream tree.  Keep this explicit: guessing by
 # filename hides a mis-routed patch instead of reporting it.
 TARGETS = [
+    # kms_drm patches touch drivers/gpu/drm/i915/** and only apply to the drm-kmod subtree.
     {
         "name": "WTLNvidiaGfx",
         "upstream": "wtl_nvidia_gfx_core",
-        "groups": ["kms_core", "kms_drm", "kms_bootguard"],
+        "groups": ["kms_core", "kms_bootguard"],
     },
     {
-        "name": "ArrowWhatever",
-        "upstream": "arrow_whatever",
+        "name": "drm-kmod",
+        "upstream": "drm_kmod",
+        "groups": ["kms_drm"],
+    },
+    # Every kms_plugin patch modifies plugin/*, i.e. the WTLNvidiaGfx plugin tree (after the
+    # ArrowWhatever port), not the ArrowWhatever repository itself.
+    {
+        "name": "WTLNvidiaGfx-plugin",
+        "upstream": "wtl_nvidia_gfx_plugin",
         "groups": ["kms_plugin"],
     },
     {
@@ -118,7 +126,12 @@ def run_target(t: dict, workdir: pathlib.Path, patch_root: pathlib.Path) -> dict
             res["patches"].append({"patch": rel, "status": "missing", "detail": "patch file not in repo"})
             continue
         check = _run(["git", "-C", str(dest), "apply", "--check", "--whitespace=nowarn", str(patch)])
-        res["patches"].append(classify(rel, check.returncode, check.stderr))
+        if check.returncode == 0:
+            # apply it for real: the next patch in an ordered stack may depend on this hunk's context
+            applied = _run(["git", "-C", str(dest), "apply", "--whitespace=nowarn", str(patch)])
+            res["patches"].append(classify(rel, applied.returncode, applied.stderr))
+        else:
+            res["patches"].append(classify(rel, check.returncode, check.stderr))
     return res
 
 

@@ -30,7 +30,11 @@ REPO = HERE.parent
 MANIFEST = REPO / "docs" / "manifest.json"
 SCRIPTS = HERE / "scripts"
 
-CORE_GROUPS = ["kms_core", "kms_drm", "kms_bootguard"]
+# kms_drm patches target drivers/gpu/drm/i915/** and belong to the drm-kmod subtree, not the
+# WTLNvidiaGfx main tree; applying them to the wrong tree always fails.
+CORE_WTL_GROUPS = ["kms_core", "kms_bootguard"]
+DRM_GROUPS = ["kms_drm"]
+CORE_GROUPS = [*CORE_WTL_GROUPS, *DRM_GROUPS]  # everything build-core needs
 XEMTL_GROUPS = ["kms_plugin"]
 
 # Vendored script -> path inside the core source tree (they resolve ../.. themselves).
@@ -75,7 +79,7 @@ def script_check(scripts: pathlib.Path = SCRIPTS) -> list[str]:
 def cmd_check(args) -> int:
     manifest = load_manifest()
     problems = []
-    for groups in (CORE_GROUPS, XEMTL_GROUPS):
+    for groups in (CORE_WTL_GROUPS, DRM_GROUPS, XEMTL_GROUPS):
         try:
             patches = patch_files(manifest, groups)
         except SystemExit as e:
@@ -126,10 +130,15 @@ def cmd_build_core(args) -> int:
     src, out = args.src.resolve(), args.out.resolve()
     if not (src / "gpu/xegfx").is_dir():
         raise SystemExit(f"not a core source tree: {src}")
+    drm = (args.drm_src or (src / "deps/xe-src/drm-kmod")).resolve()
+    if not drm.is_dir():
+        raise SystemExit(f"drm-kmod source tree not found: {drm} (pass --drm-src)")
     if not os.environ.get("XEGFX_FW"):
         raise SystemExit("XEGFX_FW is mandatory for build-core (Issue #46)")
     subprocess.run([sys.executable, str(HERE / "xegfx_fw_gate.py"), "check-fw"], check=True)
-    _apply(src, patch_files(load_manifest(), CORE_GROUPS))
+    manifest = load_manifest()
+    _apply(src, patch_files(manifest, CORE_WTL_GROUPS))
+    _apply(drm, patch_files(manifest, DRM_GROUPS))
     _install_scripts(src)
     out.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, "FLMH_REPO_ROOT": str(REPO), "OUTROOT": str(out)}
@@ -187,6 +196,9 @@ def main(argv: list[str]) -> int:
         p = sub.add_parser(name)
         p.add_argument("--src", type=pathlib.Path, required=True)
         p.add_argument("--out", type=pathlib.Path, required=True)
+        if name == "build-core":
+            p.add_argument("--drm-src", type=pathlib.Path,
+                           help="drm-kmod tree for kms_drm patches (default: SRC/deps/xe-src/drm-kmod)")
         if name == "build-xemtl":
             p.add_argument("--vulkan-headers", help="Vulkan-Headers include directory")
     p_v = sub.add_parser("verify-kext")

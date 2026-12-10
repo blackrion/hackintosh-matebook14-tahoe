@@ -21,6 +21,14 @@ def test_manifest_patch_groups_resolve() -> None:
     manifest = stack_build.load_manifest()
     core = stack_build.patch_files(manifest, stack_build.CORE_GROUPS)
     plugin = stack_build.patch_files(manifest, stack_build.XEMTL_GROUPS)
+    # kms_drm targets drivers/gpu/drm/i915/** in the drm-kmod subtree, never the WTL main tree
+    assert stack_build.DRM_GROUPS == ["kms_drm"]
+    assert "kms_drm" not in stack_build.CORE_WTL_GROUPS
+    wtl = stack_build.patch_files(manifest, stack_build.CORE_WTL_GROUPS)
+    drm = stack_build.patch_files(manifest, stack_build.DRM_GROUPS)
+    assert wtl + drm == core
+    for p in drm:
+        assert "drm" in p
     assert len(core) >= 10 and len(plugin) >= 5
     assert all((REPO / p).is_file() for p in core + plugin)
     # the Issue #46 fix lives in the core stack
