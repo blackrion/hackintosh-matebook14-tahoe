@@ -30,7 +30,7 @@
   - KMS 显示：去掉 `-xedisp=1` 退回 `XeGfxIntelFB`，加 `-xeintelfboff` 退回 UEFI；AuxKC 用 `sudo bash /Volumes/OC_ESP/TahoeXeGfx/rollback-auxkc.sh`。
   - 原生 AMFI：`sudo bash macos/nmtrust-ctl.sh off` 退回，磁盘保留禁用态 `AMFIPass.kext` 与恢复看门狗 `com.flmh.nmtrust-recover`。
   - 音频：磁盘保留禁用态 `VoodooHDA_BL.kext` 作为 `SimpleHDA` 回退。
-- **公开仓库零隐私与已知炸机雷区**（由 [macos/check_invariants.py](./macos/check_invariants.py) 自动守门）：模板 `config.plist` 零化 SMBIOS、不提交密钥/硬件 MAC/个人绝对路径、保持 `WriteFlash=False`（不写主板 SPI Flash）；以下历史雷区在无上游根治前不启用：`CpuTopologyRebuild`（BSP=32 卡死）、`spindump`、`IntelSpeedShiftEPP`。后两者的 CPU0 NMI / `mp_rv_action` panic 已于 2026-12-10 查清：根因是**运行时写 NVRAM**（华为固件在 SMM 里擦写 flash，期间 CPU 0 连 NMI 都不应答，一次写入就让整机停顿约 11 ms），`xegfx.nvram_trace=1` 每 250 ms 写一次，它们只是撞上的触发者，见 [docs/reports/2026-12-10-cpu0-rendezvous-panics.md](./docs/reports/2026-12-10-cpu0-rendezvous-panics.md)。所以**任何运行时代码都不要写 NVRAM**，诊断数据写磁盘或内核日志；spindump 等实测通过后再解禁。
+- **公开仓库零隐私与已知炸机雷区**（由 [macos/check_invariants.py](./macos/check_invariants.py) 自动守门）：模板 `config.plist` 零化 SMBIOS、不提交密钥/硬件 MAC/个人绝对路径、保持 `WriteFlash=False`（不写主板 SPI Flash）；以下历史雷区在无上游根治前不启用：`CpuTopologyRebuild`（BSP=32 卡死）、`spindump`、`IntelSpeedShiftEPP`。后两者的 CPU0 NMI / `mp_rv_action` panic 已于 2026-12-10 查清：根因是**运行时写 NVRAM**（华为固件在 SMM 里擦写 flash，期间 CPU 0 连 NMI 都不应答，一次写入就让整机停顿约 11 ms），`xegfx.nvram_trace=1` 每 250 ms 写一次，它们只是撞上的触发者，见 [docs/reports/2026-12-10-cpu0-rendezvous-panics.md](./docs/reports/2026-12-10-cpu0-rendezvous-panics.md)。所以**任何运行时代码都不要写 NVRAM**，诊断数据写磁盘或内核日志。但 11:43 的受控实测证明 NVRAM 不是唯一原因：零 NVRAM 写入时 spindump 依然让 CPU 0 失联、panic 后整机卡死，所以**spindump / fs_usage / 任何 stackshot 工具继续禁用**，根因还在查。
 
 ## 硬件事实与当前基线
 

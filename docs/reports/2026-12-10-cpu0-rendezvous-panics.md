@@ -1,5 +1,13 @@
 # 2026-12-10 CPU 0 不响应 rendezvous / NMI 的 panic：根因排查
 
+## ⚠️ 2026-12-10 11:43 更正：NVRAM 只是诱因之一，CPU 0 还有别的失联原因
+
+在已经确认运行时零 NVRAM 写入的状态下，机主同意后受控跑了一次 `sudo spindump -notarget 10`，结果**同样 panic**（`Kernel-2026-12-10-114326.panic`）：`mp_kdp_enter() NMI pending on cpus: 0 1`，`expected 16 acks but received 15`，panic 后 CPU 0 一直不回来，机器卡死，只能强制关机。所以：
+
+- 高频写 NVRAM（SMM）确实会让整机停顿，也确实放大了 12-03 到 12-06 的 panic 频率，但**不是唯一原因**：没有 NVRAM 写入时，CPU 0 照样会在 stackshot 的 NMI 汇合里失联。
+- spindump、fs_usage、IntelSpeedShiftEPP **继续禁用**。macOS 自己也会调 spindump（比如关机卡住时生成的 `shutdown_stall` 报告，今天出现过 3 次，都没出事），所以日常也有小概率撞上。
+- 下一步要回答的是"CPU 0 当时在干什么"。CPU 0 是 BSP（APIC 32），GPU 的 MSI 中断也在它上面处理。候选原因：只发给 BSP 的 SMI（要看 `MSR_SMI_COUNT` 0x34 是否只在 CPU 0 上涨），一次永远不返回的 MMIO 读，或者 IPI/NMI 的 APIC 目标路由有问题。打算用 FLMHHybridPM 的 XCPM 钩子（每个核每秒都会跑上千次）记录每个核的 SMI 计数和"两次钩子之间最长消失了多久"，不靠 rendezvous 也能看出 CPU 0 有没有周期性失联。
+
 ## 结论
 
 本机 15 次内核 panic 里，12 次是同一种：系统要所有 CPU 汇合（rendezvous），或者调试器发 NMI 要所有 CPU 应答时，**只有 CPU 0 不应答**，连 NMI 都叫不醒（`15 of 16 responses`、`expected 16 acks but received 15`、`NMI pending on cpus: 0 …`）。CPU 0 是 BSP（APIC 32，P 核）。
@@ -36,7 +44,7 @@ IntelSpeedShiftEPP（rendezvous 写 EPP）、spindump / fs_usage（stackshot 走
 
 1. **运行时不写 NVRAM**：`xegfx.nvram_trace=0` 本来就是 `check_invariants.py` 要求的 boot-arg，这里补上原因。以后诊断用的 trace 一律写磁盘或内核日志，不要写 NVRAM。开机保护的 NVRAM 写入只发生在开机和失败回退时，可以接受。
 2. **rendezvous 本身不是禁区**：FLMHHybridPM 不用 rendezvous 是为了少一个依赖，不是因为 rendezvous 本身有毒。真正要避免的是高频写 NVRAM。
-3. **spindump / fs_usage / IntelSpeedShiftEPP 的禁令**：根因已经消除，但还没在关掉 trace 的状态下实测过 spindump。白果的卡死报告（hang report）、活动监视器的"取样/spindump"都依赖它，下一步应在机主同意的时间点做一次受控实测，通过后解除 `check_invariants.py` 里的 spindump 禁令。IntelSpeedShiftEPP 不必再用，EPP 已由 FLMHHybridPM 设置。
+3. **spindump / fs_usage / IntelSpeedShiftEPP 的禁令**：~~根因已经消除~~（见上面的更正：实测仍会 panic，禁令保留）。白果的卡死报告（hang report）、活动监视器的"取样/spindump"都依赖它，下一步应在机主同意的时间点做一次受控实测，通过后解除 `check_invariants.py` 里的 spindump 禁令。IntelSpeedShiftEPP 不必再用，EPP 已由 FLMHHybridPM 设置。
 
 ## 复现方法
 
