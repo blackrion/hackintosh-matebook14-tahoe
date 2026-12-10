@@ -45,7 +45,15 @@
 - `Mesa ANV`（`ci_wifi_repo/build_mesa_anv_flmh.py`）
 - `VideoToolbox`（`ci_wifi_repo/build_videotoolbox_flmh.py`）
 
-## 4. 运行时配置与回归测试
+## 4. 部署、开关与观测
+
+- **换 Metal 插件**：`sudo bash macos/xemtl-swap.sh install <XeMTLDriver>`，会备份旧二进制（保留 3 份）、原子替换并跑 `nmtrust-sync.sh`；新 CDHash 要**重启**后才受信任。回滚：`sudo bash macos/xemtl-swap.sh rollback`，然后重启。
+- **插件构建**：在 `<workspace>/build/xegfx/src-xemtl/WTLNvidiaGfx/plugin` 已打好补丁的树上，以 `XeMTLDevice.m` 为入口做 unity 构建（`-O2`）；不安装也能测，见 `tools/xemtl/selfsnap_test.m` 的说明。
+- **运行时开关**（都是哨兵文件，大多每秒重读一次）：`/Library/GPUBundles/.xemtl-no-selfsnap` 关掉自采样快照（本机默认放着，#38）；`.xemtl-ccs` 请求压缩扫描（目前没生效，#37）；其余开关见插件里的 `/private/tmp/xemtl-*` 字符串。
+- **观测**：`bash macos/smooth.sh` 报帧间隔、合成耗时、等 vblank、迟到帧与 GPU 频率；`bash macos/smooth.sh bench` 测稳态与神奇效果动画帧率。
+- **开机保护**：`/usr/local/xegfx/m4a2-bootguard.sh`（源码 = 上游 tools + `docs/kms/m4a2-bootguard-fast.patch`），日志 `/Library/XeGfxTrial/boot-stage.log`。WindowServer 出帧后在 90 s 稳定窗口内正常关机不算失败。
+
+## 5. 运行时配置与回归测试
 
 - 运行时与校验文件：`nvrm610.conf`、`DisplayProductID-142.plist`、`com.flmh.disablesleep.plist`、`metal_0033_test.m`
 - 门禁与回归测试：

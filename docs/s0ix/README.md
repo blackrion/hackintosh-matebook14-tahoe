@@ -2,6 +2,14 @@
 
 Source-of-truth patch on top of [`labrouss/S0ixStandby` `v0.8.2`](https://github.com/labrouss/S0ixStandby/releases/tag/v0.8.2) for HUAWEI MateBook 14 2024 (`FLMH-XX-PCB`, Core Ultra 5 125H / Meteor Lake `0xAA`).
 
+## Status (2026-12-10)
+
+- **Promoted to the formal internal `OC_ESP`** with commit `2746435`: `efi_reference/OC/config.plist` enables the FLMH build with `-s0ixd3 -s0ixl12noclkpm` (plus `-s0ixhdapm -s0ixwifipm -s0ixl12 -s0ixclkpm -s0ixpcidump`). `macos/check_invariants.py` refuses those two boot-args unless an enabled `S0ixStandby.kext` whose binary carries the `s0ixl12noclkpm` marker is present: the stock 0.8.2 build has the same `CFBundleVersion`.
+- Daily policy stays `pmset sleep 0 disablesleep 1` until long sleeps are stable and package `PC10 / SLP_S0` leaves `0%` (issue #27).
+- The earlier commit `34fddeb` (2026-12-09) forbade `-s0ixd3` for stock `v0.6.29`, which put `GFX0@2` into `D3hot`. `v0.8.2`'s `scanUnbound()` skips display class `0x03`, and this patch also skips audio `0x04`, so that rule no longer applies.
+- Live `D3 devices` on the daily boot: `00:04.0` DPTF, `00:0a.0` PMT, `00:0b.0` NPU, `00:15.1` LPSS I2C1, `00:16.0` MEI, `00:1e.0` LPSS UART0, `00:1e.2` LPSS SPI. `00:02.0` (GPU) and `00:1f.3` (HDA) stay in `D0`.
+- Upstream is still only pinned by the tag `v0.8.2` (latest upstream commit `1ed6a2aa4` at the time of writing). Pinning the SHA in `docs/manifest.json` and adding a builder is tracked in #40.
+
 ## Why These 3 Changes Are Needed
 
 1. **Protect `SimpleHDA` (`00:1f.3`, `8086:7e28`, class `0x040100`) under `-s0ixd3`**:
@@ -26,7 +34,7 @@ make -C /tmp/S0ixStandby
 
 ## USB Staging & Rollback
 
-Stage onto an external USB test EFI only (never internal `OC_ESP`):
+For further experiments (new flags, a newer upstream), stage onto an external USB test EFI first; the internal `OC_ESP` already carries the verified build:
 
 ```bash
 bash macos/stage-s0ix-usb.sh --stage 3 --xegfx-s0ix-pm --s0ix-deep-pm --s0ix-flmh-pc10 --out /Volumes/TAHOE_OC
