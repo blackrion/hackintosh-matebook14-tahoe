@@ -208,6 +208,12 @@
           "var": "VEDCLOUD_COMMIT"
         }
       ]
+    },
+    "intel_hybrid_cores": {
+      "repo": "rodgod-rr/IntelHybridCores",
+      "url": "https://github.com/rodgod-rr/IntelHybridCores.git",
+      "rev": "42a6ab1c973071e4a72eef37417a59cabcb76e02",
+      "license": "MIT"
     }
   },
   "patches": {
@@ -378,7 +384,8 @@
       "BlueToolFixup.kext",
       "AirportItlwm-Tahoe.kext",
       "XeGfx.kext",
-      "FLMHHybridPM.kext"
+      "FLMHHybridPM.kext",
+      "IntelHybridCores.kext"
     ],
     "kexts_rollback": [
       "ECEnabler.kext",

@@ -22,7 +22,7 @@
 | 触控板（`INTC1083` 原生 GPIO 中断） | ✅ | VoodooI2C 2.9.2 |
 | Wi-Fi 6（AX201，160 MHz）/ 蓝牙 | ✅ | 自研 `AirportItlwm-Tahoe` |
 | 扬声器 | ✅ | SimpleHDA，ALC256 `layout-id=95` |
-| CPU 大核满睿频 | ✅ | `FLMHHybridPM` 修正 XCPM 的 HWP 单位，大核单线程 3.4 → 4.45 GHz；调度优先用大核还在做 |
+| CPU 大核满睿频与大小核调度 | ✅ | `FLMHHybridPM` 修正 XCPM HWP 单位（单线程 3.4 → 4.45 GHz）+ 上游 `IntelHybridCores 0.4.2`（`hcpower=4,2`，前台大核/后台小核 QoS 分流、`hw.nperflevels=2`、活动监视器大小核标签） |
 | 原生 AMFI（不关系统安全） | ✅ | NMTrust CDHash 白名单，`/System` 保持封存 |
 | 睡眠（S0ix） | 🔄 | 全栈已进正式 EFI，合盖秒醒已打通；日常仍 `disablesleep=1`，见 [#27](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/27) |
 | 内置麦克风 | ❌ | [#30](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/30) |

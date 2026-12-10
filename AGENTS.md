@@ -34,7 +34,7 @@
 
 ## 硬件事实与当前基线
 
-- **CPU / ACPI**：`4P+8E` 16T；自定义 MADT（`APIC-FLMH-BSP0.aml`）屏蔽无缓存 LP-E 核（APIC `64, 66`），BSP=`32`。XCPM 用 HWP 包级请求、按 100 MHz 一档下发，大核按 80 MHz 一档执行，`FLMHHybridPM`（`-flmhpm flmhpmepp=0`，见 `macos/modules/power/hybridpm/`）把大核请求改写到真实最高档：单线程从 3.4 GHz 提到 4.45 GHz。已知问题：macOS 按 CPU 编号派活，编号 1–8 正好是小核，所以活先落在小核上（还没修）。
+- **CPU / ACPI**：`4P+8E` 16T；自定义 MADT（`APIC-FLMH-BSP0.aml`）屏蔽无缓存 LP-E 核（APIC `64, 66`），BSP=`32`。XCPM 用 HWP 包级请求、按 100 MHz 一档下发，大核按 80 MHz 一档执行，`FLMHHybridPM`（`-flmhpm flmhpmepp=0`，见 `macos/modules/power/hybridpm/`）把大核请求改写到真实最高档（单线程 3.4 → 4.45 GHz）；大小核 QoS 调度、动态避让超线程、`hw.nperflevels=2`（12 物理核）与活动监视器大小核标签由上游 `IntelHybridCores 0.4.2`（`hcpower=4,2`，插电均衡/电池后台锁小核，已锁定在 `docs/manifest.json`）负责，与 `FLMHHybridPM` 分工互补。
 - **图形栈（活跃 i915 KMS）**：`XeGfx 0.0.44`（ESP-only，含 GGTT reloc、默认 `16` 页自适应退避多页 shmem、`vm_lowmem` shrinker 与常驻 Media GT1 `xegfx-media-gt=3` 4 路 VideoToolbox 零拷贝硬解）+ `XeGfxDisplay 0.5` + `XeGfxAGDC 0.1` + `XeGfxAccel 0.1` + `XeMTLDriver.bundle`（分级显存池 + Tile4 四元组门禁）+ `Mesa ANV 0033` + `libdrm 0032`；`EDO142` OLED 使用 `DisplayProductID-142` 3:2 HiDPI（逻辑宽度需满足 `W % 32 == 0` 以对齐 256B Tile4 pitch）。四层白果架构与唯一真源清单见 [docs/architecture.md](./docs/architecture.md) 与 [docs/manifest.json](./docs/manifest.json)，KMS 补丁顺序见 [docs/kms/README.md](./docs/kms/README.md)。
 - **外设**：`INTC1083` 原生 GPIO 触控板（pin `0x0049`，`VoodooI2C 2.9.2` + `VoodooI2CHID`）；AX201 Wi-Fi 6（`8086:7E40` MA-B API83，`itlwm_he=1` 160MHz）+ `IntelBTPatcher >= 2.5.3`；`SimpleHDA 1.0.3`（ALC256 `layout-id=95`）。本机无物理 SD 读卡器，指纹无 macOS 驱动。
 - **睡眠**：硬件仅支持 S0ix（无 S3）。S0ix 全栈（`S0ixStandby 0.8.2-flmh`、`SSDT-LIDWAKE`、`xegfx.s0ix_pm=1`）已随正式 EFI 部署（`2746435`），但整机 `PC10 / SLP_S0` 仍为 `0%`，日常继续 `pmset sleep 0 disablesleep 1`，直到长睡稳定、PMC 阻塞项清掉（#27）。

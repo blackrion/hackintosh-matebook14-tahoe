@@ -320,7 +320,7 @@ def check_plist(
     cfg_path: pathlib.Path,
     acpi_dir: pathlib.Path | None = None,
     kext_dir: pathlib.Path | None = None,
-    max_kexts: int = 27,
+    max_kexts: int = 28,
     allow_quarantined: bool = False,
     allow_legacy_golden: bool = False,
     allow_missing_kext_dir: bool = False,
@@ -1063,7 +1063,7 @@ def check_manifest(repo_root: pathlib.Path) -> tuple[list[str], str]:
     return errors, f"v{schema_ver}: {len(declared_patches)} patches + {pins_checked} SHA pins ({manifest_bound} manifest-driven){extra} + OpenCore parity OK"
 
 
-def check_repo(repo_root: pathlib.Path, max_kexts: int = 27) -> tuple[list[str], str]:
+def check_repo(repo_root: pathlib.Path, max_kexts: int = 28) -> tuple[list[str], str]:
     errors: list[str] = []
     # Launch git metadata queries upfront so they overlap plist/ACPI/allowlist/doc checks
     git_ls_proc: subprocess.Popen[str] | None = None
@@ -1210,7 +1210,7 @@ def main(argv: list[str] | None = None) -> int:
     p_plist.add_argument("config_plist", type=pathlib.Path)
     p_plist.add_argument("--acpi-dir", type=pathlib.Path, default=None)
     p_plist.add_argument("--kext-dir", type=pathlib.Path, default=None)
-    p_plist.add_argument("--max-kexts", type=int, default=int(os.environ.get("MAX_ENABLED_KEXTS", "27")))
+    p_plist.add_argument("--max-kexts", type=int, default=int(os.environ.get("MAX_ENABLED_KEXTS", "28")))
     p_plist.add_argument("--allow-quarantined", action="store_true", default=os.environ.get("ALLOW_QUARANTINED_KEXT", "0") == "1")
     p_plist.add_argument("--allow-missing-kext-dir", action="store_true", default=False)
 
@@ -1229,7 +1229,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_repo = sub.add_parser("repo")
     p_repo.add_argument("repo_root", type=pathlib.Path, nargs="?", default=pathlib.Path(__file__).resolve().parent.parent)
-    p_repo.add_argument("--max-kexts", type=int, default=int(os.environ.get("MAX_ENABLED_KEXTS", "27")))
+    p_repo.add_argument("--max-kexts", type=int, default=int(os.environ.get("MAX_ENABLED_KEXTS", "28")))
 
     p_man = sub.add_parser("manifest")
     p_man.add_argument("repo_root", type=pathlib.Path, nargs="?", default=pathlib.Path(__file__).resolve().parent.parent)

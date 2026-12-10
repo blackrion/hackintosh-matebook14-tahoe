@@ -19,6 +19,7 @@ and bundled third-party files keep the upstream licence listed below; an `SPDX-L
 | `ci_wifi_repo/firmware/iwlwifi-ma-b0-hr-b0-83.ucode` | Intel Wi-Fi 固件（来自 linux-firmware） | Intel 固件许可（[全文](licenses/LICENCE.iwlwifi_firmware)） | 只允许原样再分发，不得修改或逆向 |
 | `acpi/out/dump/*.aml` | 本机 BIOS 导出的原厂 ACPI 表 | 华为原厂固件数据，**不在本仓库许可范围内** | 仅为兼容性参考 |
 | `docs/reports/` | 本仓库原创报告 | BSD-2-Clause | |
+| 上游构建：`rodgod-rr/IntelHybridCores`（仅在 `docs/manifest.json` 锁定 SHA，不随仓分发源码/二进制） | Intel 大小核 QoS 调度与 `hw.perflevel` Lilu 插件 | **MIT** | 按 `docs/manifest.json` 锁定基点从上游构建 |
 
 ## 想复用这里的东西
 
