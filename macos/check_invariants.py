@@ -19,6 +19,7 @@ import subprocess
 import sys
 
 NVRAM_BOOT_GUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
+NVRAM_APPLE_UI_GUID = "4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14"
 
 REQUIRED_CORE_KEXTS = (
     "Lilu.kext",
@@ -337,6 +338,19 @@ def check_plist(
 
     if cfg.get("NVRAM", {}).get("WriteFlash") is not False:
         errors.append(f"NVRAM->WriteFlash must be False (got {cfg.get('NVRAM', {}).get('WriteFlash')!r})")
+
+    if not allow_legacy_golden:
+        ui_add = cfg.get("NVRAM", {}).get("Add", {}).get(NVRAM_APPLE_UI_GUID, {})
+        if ui_add.get("UIScale") != b"\x02":
+            errors.append(
+                f"NVRAM->Add->{NVRAM_APPLE_UI_GUID}->UIScale must be <02> (got {ui_add.get('UIScale')!r})"
+            )
+        ui_del = cfg.get("NVRAM", {}).get("Delete", {}).get(NVRAM_APPLE_UI_GUID, [])
+        if "UIScale" not in ui_del:
+            errors.append(f"NVRAM->Delete->{NVRAM_APPLE_UI_GUID} must include 'UIScale'")
+        uefi_uiscale = cfg.get("UEFI", {}).get("Output", {}).get("UIScale")
+        if uefi_uiscale != -1:
+            errors.append(f"UEFI->Output->UIScale must be -1 when NVRAM UIScale is set (got {uefi_uiscale!r})")
 
     boot_args = str(cfg.get("NVRAM", {}).get("Add", {}).get(NVRAM_BOOT_GUID, {}).get("boot-args", ""))
     toks = boot_args.split()

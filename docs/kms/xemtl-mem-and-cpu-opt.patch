@@ -246,33 +246,11 @@ index 96d5b82..1d63607 100644
      X(vkCmdPipelineBarrier) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkDeviceWaitIdle) X(vkFreeCommandBuffers) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdSetPrimitiveTopology) X(vkCmdSetPrimitiveRestartEnable) X(vkCmdBindVertexBuffers) X(vkCreateDescriptorSetLayout) X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkDestroyDescriptorSetLayout) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets) X(vkCreateSampler) X(vkDestroySampler) X(vkFreeDescriptorSets) X(vkCmdSetBlendConstants) X(vkCmdSetStencilReference) X(vkCmdSetDepthBias) X(vkCmdFillBuffer) X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) X(vkCmdCopyImage) X(vkCmdBlitImage) X(vkGetBufferDeviceAddress) X(vkCmdWriteTimestamp) X(vkCreateQueryPool) X(vkCmdResetQueryPool) X(vkCmdBeginQuery) X(vkCmdEndQuery) X(vkCmdCopyQueryPoolResults) X(vkGetQueryPoolResults) X(vkDestroyQueryPool) X(vkResetQueryPool) X(vkCmdDrawIndirect) X(vkCmdDrawIndexedIndirect) X(vkCmdDispatchIndirect) X(vkCmdSetCullMode) X(vkCmdSetFrontFace) X(vkCmdSetDepthTestEnable) X(vkCmdSetDepthWriteEnable) X(vkCmdSetDepthCompareOp) \
      X(vkDestroyBuffer) X(vkFreeMemory) X(vkDestroyImage) X(vkDestroyImageView) X(vkDestroyFramebuffer) X(vkDestroyCommandPool) \
      X(vkCmdSetStencilTestEnable) X(vkCmdSetStencilOp) X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) X(vkCmdSetDepthBiasEnable)
-@@ -734,8 +734,12 @@ static int nvmtl_vk_initialize(void)
-         setenv("NVRM_FLUSH_TIMEOUT_MS", budget, 1);
-         nvlog("vk: GPU wait budget %s ms for %s (WindowServer keeps 5000 - a frozen desktop is worse than a dropped frame)", budget, getprogname());
-     }
-+    const char *home_env = getenv("HOME");
-+    int mesa_isolated = (!home_env || !*home_env ||
-+                         strstr(home_env, "/Library/Containers/") != NULL ||
-+                         strstr(home_env, "/Library/Group Containers/") != NULL);
-     if (!getenv("MESA_SHADER_CACHE_DIR") && !getenv("XDG_CACHE_HOME") && !getenv("XEMTL_NO_MESA_CACHE_DIR")) {
--        const char *home = getenv("HOME");
-+        const char *home = home_env;
-         int home_ok = 0;
-         if (home && *home) {
-             char hcache[PATH_MAX], hprobe[PATH_MAX];
-@@ -748,6 +752,7 @@ static int nvmtl_vk_initialize(void)
-             }
-         }
-         if (!home_ok) {
-+            mesa_isolated = 1;
-             char ucd[PATH_MAX], utd[PATH_MAX], p1[PATH_MAX], p2[PATH_MAX], dir[PATH_MAX], probe[PATH_MAX];
-             dir[0] = '\0';
-             const char *prog = getprogname();
-@@ -816,12 +821,24 @@ static int nvmtl_vk_initialize(void)
+@@ -816,12 +816,24 @@ static int nvmtl_vk_initialize(void)
              }
          }
      }
-+    if (mesa_isolated && nvmtl_vk_vendor() == 0x8086 &&
++    if (nvmtl_vk_vendor() == 0x8086 &&
 +        !getenv("XEMTL_NO_MESA_RO_FOZ") &&
 +        !getenv("MESA_DISK_CACHE_READ_ONLY_FOZ_DBS") &&
 +        !getenv("MESA_DISK_CACHE_MULTI_FILE") &&

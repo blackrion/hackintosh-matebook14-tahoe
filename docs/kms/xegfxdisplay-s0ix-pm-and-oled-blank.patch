@@ -152,7 +152,7 @@
      default:
          return IOFramebuffer::setAttribute(attribute, value);
      }
-@@ -2962,12 +3063,16 @@
+@@ -2990,12 +3091,16 @@
      void *fCtx = nullptr;
      thread_call_t fApply = nullptr;
      volatile SInt32 fPending = -1;
@@ -170,7 +170,7 @@
      bool setDisplay(IODisplay *display) APPLE_KEXT_OVERRIDE;
      bool doIntegerSet(OSDictionary *params, const OSSymbol *paramName, UInt32 value) APPLE_KEXT_OVERRIDE;
      bool doDataSet(const OSSymbol *, OSData *) APPLE_KEXT_OVERRIDE { return false; }
-@@ -2977,7 +3082,7 @@
+@@ -3005,7 +3110,7 @@
  OSDefineMetaClassAndStructors(XeGfxBacklightHandler, IODisplayParameterHandler)
  
  XeGfxBacklightHandler *
@@ -179,7 +179,7 @@
  {
      XeGfxBacklightHandler *h = OSTypeAlloc(XeGfxBacklightHandler);
      if (!h || !h->init()) { OSSafeReleaseNULL(h); return nullptr; }
-@@ -2985,11 +3090,30 @@
+@@ -3013,11 +3118,30 @@
      h->fCtx = ctx;
      h->fApply = thread_call_allocate(applyFire, h);
      h->fLevel = level <= 100 ? (SInt32)level : 100;
@@ -210,21 +210,20 @@
  XeGfxBacklightHandler::free()
  {
      fDisplay = nullptr;
-@@ -3071,7 +3195,12 @@
-             : gIODisplayLinearBrightnessKey;
-         syncParam(peer, clamped);
+@@ -3108,7 +3232,11 @@
+         if (gIODisplayUsableLinearBrightnessKey)
+             syncParam(gIODisplayUsableLinearBrightnessKey, linearTarget);
      }
--    fPending = clamped;
-+    SInt32 target = clamped < kXeGfxMinBacklight ? kXeGfxMinBacklight : clamped;
+-    fPending = linearTarget;
 +    if (isUserSet || clamped >= kXeGfxMinBacklight)
-+        fSavedLevel = target;
++        fSavedLevel = linearTarget;
 +    if (fAllowZeroPm && __atomic_load_n(&fBlanked, __ATOMIC_ACQUIRE))
 +        return true;
-+    fPending = target;
++    fPending = linearTarget;
      thread_call_enter(fApply);
      return true;
  }
-@@ -3083,10 +3212,13 @@
+@@ -3120,10 +3248,13 @@
      SInt32 v;
      do { v = me->fPending; } while (!OSCompareAndSwap((UInt32)v, (UInt32)-1, (volatile UInt32 *)&me->fPending));
      if (v < 0) return;
@@ -240,7 +239,7 @@
      else XLOG("B1: setting %d%% failed (0x%x)", (int)percent, rc);
  }
  
-@@ -3134,7 +3266,7 @@
+@@ -3171,7 +3302,7 @@
              XLOG("B1: restore of user backlight %u%% failed, using panel initial %u%%", saved, bootLevel);
          }
      }

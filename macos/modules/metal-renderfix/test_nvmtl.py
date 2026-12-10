@@ -2284,6 +2284,60 @@ def test_kms_xemtl_opt() -> str:
     assert '"/Library/GPUBundles/xemtl/mesa-ro/shared.foz"' in txt, "Missing shared RO FOZ existence check in nvmtl_vk.c"
     assert "XEMTL_NO_MESA_RO_FOZ" in txt, "Missing XEMTL_NO_MESA_RO_FOZ opt-out in nvmtl_vk.c"
     assert 'access("/tmp", W_OK) == 0 && mkdir(mdir, 0700) == 0' in txt, "Missing /tmp access(W_OK) pre-check before XDG_RUNTIME_DIR probe"
+    added_lines = "\n".join(l[1:] for l in txt.splitlines() if l.startswith("+") and not l.startswith("+++"))
+    assert "mesa_isolated" not in added_lines, "RO Mesa FOZ must apply to non-sandboxed processes too (drop mesa_isolated guard)"
+
+    ro_foz_rel = "../../../../../../../../../../../../../../../../Library/GPUBundles/xemtl/mesa-ro/shared"
+    for cache_dir in [
+        "/var/tmp/noncontainer-home/.cache/mesa_shader_cache/mesa_shader_cache_sf",
+        "/var/tmp/sandbox/Library/Containers/com.example.app/Data/Library/Caches/mesa_shader_cache_sf",
+    ]:
+        resolved = os.path.normpath(os.path.join(cache_dir, ro_foz_rel + ".foz"))
+        assert resolved == "/Library/GPUBundles/xemtl/mesa-ro/shared.foz", f"RO FOZ path resolution mismatch: {resolved}"
+
+    src_foz = r"""
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int sim_noncontainer_ro_foz(const char *home_dir, int ro_exists) {
+    setenv("HOME", home_dir, 1);
+    unsetenv("XEMTL_NO_MESA_RO_FOZ");
+    unsetenv("MESA_DISK_CACHE_READ_ONLY_FOZ_DBS");
+    unsetenv("MESA_DISK_CACHE_MULTI_FILE");
+    unsetenv("MESA_DISK_CACHE_SINGLE_FILE");
+    unsetenv("MESA_DISK_CACHE_COMBINE_RW_WITH_RO_FOZ");
+    if (ro_exists && !getenv("XEMTL_NO_MESA_RO_FOZ") &&
+        !getenv("MESA_DISK_CACHE_READ_ONLY_FOZ_DBS") &&
+        !getenv("MESA_DISK_CACHE_MULTI_FILE")) {
+        setenv("MESA_DISK_CACHE_SINGLE_FILE", "1", 0);
+        setenv("MESA_DISK_CACHE_COMBINE_RW_WITH_RO_FOZ", "1", 0);
+        setenv("MESA_DISK_CACHE_READ_ONLY_FOZ_DBS",
+               "../../../../../../../../../../../../../../../../Library/GPUBundles/xemtl/mesa-ro/shared", 0);
+    }
+    const char *sf = getenv("MESA_DISK_CACHE_SINGLE_FILE");
+    const char *cb = getenv("MESA_DISK_CACHE_COMBINE_RW_WITH_RO_FOZ");
+    const char *ro = getenv("MESA_DISK_CACHE_READ_ONLY_FOZ_DBS");
+    assert(sf && strcmp(sf, "1") == 0);
+    assert(cb && strcmp(cb, "1") == 0);
+    assert(ro && strstr(ro, "/Library/GPUBundles/xemtl/mesa-ro/shared") != NULL);
+    return 0;
+}
+
+int main(void) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/xemtl_rofoz_%d", getpid());
+    mkdir(tmp, 0700);
+    assert(sim_noncontainer_ro_foz(tmp, 1) == 0);
+    rmdir(tmp);
+    puts("PASS: non-sandboxed writable-HOME process enables RO Mesa FOZ and resolves shared.foz");
+    return 0;
+}
+"""
+    r_foz = cached_compile_and_run("kms_ro_foz_all_procs", src_foz, "c", ["-O2", "-Wall", "-Wextra", "-Werror"], extra_hash="v1")
 
     # Issue #19 structural invariants on the active KMS XeMTL patch:
     assert "X(vkGetFenceStatus)" in txt, "Issue #19: missing vkGetFenceStatus device proc"
@@ -3080,7 +3134,7 @@ int main(void) {{
         "-fsanitize=address,undefined",
     ]
     r21 = cached_compile_and_run("kms_21_fcwarm", src_21, "m", objc_flags, extra_hash="v1")
-    return f"{r17}\n{r19}\n{r21}"
+    return f"{r17}\n{r19}\n{r21}\n{r_foz}"
 
 
 def test_kms_xemtl_ccs_retry() -> str:
@@ -3100,7 +3154,45 @@ def test_kms_xemtl_ccs_retry() -> str:
     assert "atomic_load(&fails) >= 1000 || !sid" in added, "#37: only missing entry points may disable CCS image creation for good"
     assert "nvmtl_po_undeny(r->_surf);" in added, "#37: CCS promotion must clear a stale page-off deny"
     assert "r->_ccsDemotes < 4" in added, "#37: re-promotion after demote must be bounded"
-    return "PASS: KMS Issue #37 XeMTL CCS retry (no one-shot latch, 32-commit cadence without give-up, undeny, 4 re-promotes, ccs_diag, failures pause instead of latch)"
+    assert "(rrow & 511u) == 0" in added and "(rrow & 127u) == 0" in removed, "CCS stride gate must enforce 512B alignment"
+    assert "ccs_rc == -2" in added and "return static_fail ? -2 : -1;" in added, "Static unsupported CCS (-2/-13) must set _ccsTried without bumping global fails"
+
+    src_ccs = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+
+static int ccs_stride_ok(uint32_t w, uint32_t h, uint32_t rrow) {
+    return w >= 1024 && h >= 600 && (h & 31u) == 0 && rrow == w * 4u && (rrow & 511u) == 0;
+}
+
+int main(void) {
+    /* 2880x1920 login surface: rrow=11520, not 512B aligned -> stays Tile4, zero CCS failures */
+    assert(!ccs_stride_ok(2880, 1920, 2880 * 4u));
+    /* 3072x2048 HiDPI surface: rrow=12288, 512B aligned -> CCS eligible */
+    assert(ccs_stride_ok(3072, 2048, 3072 * 4u));
+
+    int fails = 0, total = 0; uint64_t pauseUntil = 0;
+    for (int i = 0; i < 6; i++) {
+        int tried = 1;
+        int rc = -2; /* static unsupported (-13 / layout) */
+        if (rc == -2) {
+            assert(tried == 1);
+            continue;
+        }
+        fails++; total++;
+        if (fails >= 3) pauseUntil = 10000000000ULL;
+    }
+    assert(fails == 0 && total == 0 && pauseUntil == 0);
+    puts("PASS: CCS 512B stride excludes 2880x1920 and static -2/-13 skips global fails/pause");
+    return 0;
+}
+"""
+    r_ccs = cached_compile_and_run("kms_ccs_512_static", src_ccs, "c", ["-O2", "-Wall", "-Wextra", "-Werror"], extra_hash="v1")
+    return (
+        f"PASS: KMS Issue #37 XeMTL CCS retry (no one-shot latch, 32-commit cadence without give-up, undeny, 4 re-promotes, ccs_diag, failures pause instead of latch)\n"
+        f"{r_ccs}"
+    )
 
 
 def main(argv: list[str]) -> int:

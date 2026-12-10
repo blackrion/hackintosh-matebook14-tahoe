@@ -53,7 +53,7 @@ Fix (matching the existing page-off retry pattern in fromnowon-14-flmh.patch):
      nvmtl_vk_po_detach(sid);
      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
                     ^{ (void)to; });	// holds the private image until then
-@@ -1325,20 +1327,36 @@
+@@ -1325,20 +1327,38 @@
  // nvmtl_po_promote does; from then on it is a page-off copy (CPU locks bring the pages up to date, linear), so the pages'
  // layout is linear again for the accelerator's fallback (a frame it cannot scan compressed is paged off and scanned
  // linear).  Once per surface.
@@ -83,8 +83,11 @@ Fix (matching the existing page-off retry pattern in fromnowon-14-flmh.patch):
 -    if (atomic_load(&fails) >= 3) return;
 +    if (atomic_load(&fails) >= 3) atomic_store(&fails, 0);   // the pause is over
      XeMTLTexture *to = [XeMTLTexture new]; to->_tile4 = NO; to->_ccsWant = YES;
-     if (nvmtl_surface_image_create(to, r->_surf, r->_plane, r->_i.w, r->_i.h, r->_i.fmt, r->_i.bpp, 0, r->_i.storage ? 1 : 0) || !to->_i.ccs_token) {
+-    if (nvmtl_surface_image_create(to, r->_surf, r->_plane, r->_i.w, r->_i.h, r->_i.fmt, r->_i.bpp, 0, r->_i.storage ? 1 : 0) || !to->_i.ccs_token) {
 -        atomic_fetch_add(&fails, 1); nvlog("ccs: surface %u: no compressed image -- stays over its pages", sid); return; }
++    const int ccs_rc = nvmtl_surface_image_create(to, r->_surf, r->_plane, r->_i.w, r->_i.h, r->_i.fmt, r->_i.bpp, 0, r->_i.storage ? 1 : 0);
++    if (ccs_rc || !to->_i.ccs_token) {
++        if (ccs_rc == -2) { nvlog("ccs: surface %u: static unsupported -- stays single texture", sid); return; }
 +        atomic_fetch_add(&fails, 1); nvmtl_po_diag_inc(20); nvmtl_ccs_failed(r, &fails, &total, &pauseUntil, now); nvlog("ccs: surface %u: no compressed image FAIL -- stays over its pages", sid); return; }
      to->_ccsWant = NO;
      to->_q = r->_q; to->_surf = r->_surf; CFRetain(to->_surf); to->_surfOwned = YES; to->_plane = r->_plane;
@@ -94,7 +97,7 @@ Fix (matching the existing page-off retry pattern in fromnowon-14-flmh.patch):
      @synchronized (nvmtl_surface_sync(r)) {
          @synchronized (r) {
              const nvk_image old = r->_i; r->_i = to->_i; to->_i = old;
-@@ -1351,9 +1369,10 @@
+@@ -1351,9 +1371,10 @@
      nvmtl_vk_tile4_note_dim(sid, r->_i.w, r->_i.h, row);
      (void)nvmtl_vk_surface_gpu_mark2(sid, 2, 0);	// the pages are linear from now on (page-off writes them so)
      nvmtl_po_register(r);
@@ -106,7 +109,7 @@ Fix (matching the existing page-off retry pattern in fromnowon-14-flmh.patch):
  }
  // </wtl>
  // §37.7: a second root that cannot share the private copy is about to be made over the surface: the copy goes back to
-@@ -1396,12 +1415,17 @@
+@@ -1396,12 +1417,17 @@
                  }
              }
              if (!r->_surf || !r->_hostImg || r->_vramOn || [roots containsObject:r]) continue;
@@ -115,7 +118,8 @@ Fix (matching the existing page-off retry pattern in fromnowon-14-flmh.patch):
 +            // accelerator scans that. Retry on commit 0 and every 32nd deferred commit while another root is alive
 +            // (no give-up: the check is one map lookup); non-retry commits fall through to Tile4 while waiting.
              if (!r->_ccsTried && r->_plane == 0 && r->_i.w >= 1024 && r->_i.h >= 600 && (r->_i.h & 31u) == 0 &&
-                 r->_i.bpp == 4 && rrow == r->_i.w * 4u && (rrow & 127u) == 0 &&
+-                r->_i.bpp == 4 && rrow == r->_i.w * 4u && (rrow & 127u) == 0 &&
++                r->_i.bpp == 4 && rrow == r->_i.w * 4u && (rrow & 511u) == 0 &&
                  isScan && nvmtl_vk_ccs_on() && nvmtl_vk_po_on()) {
 -                if (!roots) { roots = [NSMutableArray new]; wants = [NSMutableArray new]; }
 -                [roots addObject:r]; [wants addObject:@(-3)]; continue;
@@ -192,21 +196,42 @@ Fix (matching the existing page-off retry pattern in fromnowon-14-flmh.patch):
      }
      out->w = w; out->h = h; out->mips = 1; out->fmt = vkfmt; out->bpp = bpp ? bpp : 4; out->mtl_type = 2; out->layers = 1;
      uint64_t mod = NVMTL_MOD_MTL_RC_CCS;
-@@ -3061,7 +3064,7 @@
+@@ -3061,7 +3064,6 @@
      if (pr && stex) { ici.usage &= ~(VkImageUsageFlags)VK_IMAGE_USAGE_STORAGE_BIT; pr = nvmtl_ccs_probe(ici.format, ici.usage, ici.flags); }
      if (pr) {
-         atomic_fetch_add(&fails, 1);
+-        atomic_fetch_add(&fails, 1);
 -        nvlog("ccs: surface %u %ux%u fmt %u: the driver does not take MTL_RC_CCS (%d) -- stays as it is", sid, w, h, vkfmt, pr);
-+        nvlog("ccs: surface %u %ux%u fmt %u: FAIL -- the driver does not take MTL_RC_CCS (%d) -- stays as it is", sid, w, h, vkfmt, pr);
-         return -1;
+-        return -1;
++        nvlog("ccs: surface %u %ux%u fmt %u: static unsupported -- the driver does not take MTL_RC_CCS (%d) -- stays single texture", sid, w, h, vkfmt, pr);
++        return -2;
      }
      out->storage = (ici.usage & VK_IMAGE_USAGE_STORAGE_BIT) ? 1 : 0; out->usage = (uint32_t)ici.usage;
-@@ -3112,7 +3115,7 @@
+@@ -3112,12 +3114,16 @@
      return 0;
- fail:
-     atomic_fetch_add(&fails, 1);
+-fail:
++fail: ;
+-    atomic_fetch_add(&fails, 1);
 -    nvlog("ccs: surface %u %ux%u: %s failed (%d) -- stays as it is", sid, w, h, why ? why : "?", (int)vr);
-+    nvlog("ccs: surface %u %ux%u: %s FAILED (%d) -- stays as it is", sid, w, h, why ? why : "?", (int)vr);
++    const int static_fail = (vr == VK_ERROR_FORMAT_NOT_SUPPORTED || vr == VK_ERROR_FEATURE_NOT_PRESENT ||
++                             vr == VK_ERROR_UNKNOWN || vr == (VkResult)-13 ||
++                             (why && (!strcmp(why, "no memory type") || !strcmp(why, "modifier") || !strcmp(why, "plane layout"))));
++    if (!static_fail) atomic_fetch_add(&fails, 1);
++    nvlog("ccs: surface %u %ux%u: %s FAILED (%d)%s -- stays as it is", sid, w, h, why ? why : "?", (int)vr,
++          static_fail ? " (static unsupported)" : "");
      if (efd >= 0) close(efd);
      if (bs.token) { struct nvmtl_xg_bo_scanout u = { handle, bs.token, 0 }; (void)p_drmIoctl(drmfd, NVMTL_XG_BO_UNSCANOUT, &u); }
      if (out->view) pvkDestroyImageView(g_dev, (VkImageView)out->view, NULL);
+     if (out->img) pvkDestroyImage(g_dev, (VkImage)out->img, NULL);
+     if (out->mem) pvkFreeMemory(g_dev, (VkDeviceMemory)out->mem, NULL);
+     memset(out, 0, sizeof *out);
+-    return -1;
++    return static_fail ? -2 : -1;
+ }
+--- a/plugin/XeMTLDevice.m
++++ b/plugin/XeMTLDevice.m
+@@ -1221,4 +1221,4 @@
+     // <wtl> §37.14: a compressed scanout image the display scans itself (nvmtl_ccs_promote asks for it)
+     if (t->_ccsWant) {
+-        if (!surf || plane != 0 || a8) return -1;
++        if (!surf || plane != 0 || a8) return -2;
+         const int rc = nvmtl_vk_image_create_ccs((uint32_t)IOSurfaceGetID(surf), w, h, vkf, bpp, stex, &t->_i);
