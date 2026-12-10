@@ -18,6 +18,7 @@ jobs:
           python3 macos/test_nmtrust.py
           python3 macos/test_bug_properties.py
           python3 ci_wifi_repo/test_builders.py
+          python3 tools/test_upstream_watch.py
           python3 macos/modules/metal-renderfix/test_nvmtl.py --ci
           bash macos/test_gpu_boot_fuse.sh
           bash macos/test_macos_dev_deploy.sh

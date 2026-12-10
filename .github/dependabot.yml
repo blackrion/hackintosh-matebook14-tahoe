@@ -1,0 +1,11 @@
+# Keeps the pinned GitHub Actions (actions/checkout, actions/upload-artifact, ...) current with weekly PRs.
+# Kext/driver upstreams are tracked by .github/workflows/upstream-watch.yml instead (they need manual, single-variable review).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    labels: [ci]
+    commit-message:
+      prefix: "ci(deps)"

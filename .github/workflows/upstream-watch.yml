@@ -1,0 +1,25 @@
+name: Upstream Watch (weekly drift report)
+
+# Read-only towards upstreams: compares the pins in docs/manifest.json (and a few watch-only projects) with their
+# upstream heads and keeps one tracking issue (label upstream-watch) up to date. Never edits the manifest.
+on:
+  schedule:
+    - cron: "17 1 * * 1"   # Mondays 01:17 UTC (09:17 Beijing)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Offline self-test
+        run: python3 tools/test_upstream_watch.py
+      - name: Refresh the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/upstream_watch.py --issue
