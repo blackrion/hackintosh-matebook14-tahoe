@@ -255,6 +255,14 @@ diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
 +    os_unfair_lock_lock(&lk); if (![map objectForKey:root]) [map setObject:snap forKey:root]; os_unfair_lock_unlock(&lk);
 +    return snap;
 +}
+@@ -5751,6 +5751,7 @@
+     const BOOL overwrite = nvmtl_surface_full_overwrite(t, (MTLRegion){dof, size}, dl, ds);
+     if (!overwrite) nvmtl_surface_in_for_cb(_cb, t);
+     nvmtl_surf_dirty(_cb, t);
++    nvmtl_snap_note_write(t);   // FLMH (#38): a buffer-to-texture blit writes the target
+     { BOOL vol = [t nvi]->mtl_type == 7; NSUInteger nz = vol ? (size.depth ? size.depth : 1) : 1; NSUInteger per = img ? img : row * size.height; int rc = 0;
+       for (NSUInteger zi = 0; zi < nz && !rc; zi++)
+           rc = nvmtl_vk_cmd_copy_buffer_to_image_level_layer(&_cb->_c, &b->_b, so + zi * per, (uint32_t)row, [t nvi],
 diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
 --- a/plugin/nvmtl_vk.c
 +++ b/plugin/nvmtl_vk.c

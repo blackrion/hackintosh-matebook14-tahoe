@@ -165,70 +165,24 @@ PY
   if cmd_verify_esp --allow-dirty >/dev/null 2>&1; then fail "real cmd_verify_esp swallowed plist failure under if-context!"; fi
 ) & PIDS+=($!)
 
-# 9. legacy-deploy-xegfx isolates XEGFX-XENEXT-REPORT.json, re-extracts newer zip, and refuses active KMS targets (#25)
+# 9/13. Phase 2 (Issue #42): the legacy Track-1 pre-KMS XeGfx deploy arm is gone.
 (
-  CI_DIR="$scratch/xg-ci"; DIST_DIR="$scratch/xg-dist"; ESP_MNT="$scratch/xg-esp"
-  mkdir -p "$CI_DIR" "$DIST_DIR" "$ESP_MNT/EFI/OC/Kexts" "$ESP_MNT/TahoeXeGfx"
-  cp "$scratch/baseline_xegfx_symbols.json" "$CI_DIR/baseline_xegfx_symbols.json"
-  ditto "$XG_OLD" "$ESP_MNT/EFI/OC/Kexts/XeGfx.kext"
-  ditto "$XG_OLD" "$DIST_DIR/XeGfx.kext"; touch -t 202601010000 "$DIST_DIR/XeGfx.kext"
-  ditto -c -k --keepParent "$XG_NEW" "$DIST_DIR/XeGfx-0.0.48-xenext.zip"
-  printf '{"binaryUUID":"00000000-0000-0000-0000-000000000000","binarySHA256":"deadbeef"}\n' > "$DIST_DIR/BUILD-REPORT.json"
-  cp "$DIST_DIR/BUILD-REPORT.json" "$DIST_DIR/FETCH-PROVENANCE.json"
-  printf '{"binary_uuid":"%s","binary_sha256":"%s"}\n' "$XG_NEW_UUID" "$XG_NEW_SHA" > "$DIST_DIR/XEGFX-XENEXT-REPORT.json"
-  kextstat() { printf '   99 0 0xffffff8004f63000 0x1000 0x1000 org.watchthelight.XeGfx (0.0.48) %s <1>\n' "$XG_OLD_UUID"; }
-  # Mock non-KMS Track-1 host for legacy rescue path verification
-  sysctl() { if [ "${1:-}" = "-n" ] && [ "${2:-}" = "kern.bootargs" ]; then printf '%s\n' "xegfx.nvram_trace=0"; else command sysctl "$@"; fi; }
-  kmutil() { printf '%s\n' "org.watchthelight.XeGfxIntelFB (0.10.9)"; }
-  deploy_kext xegfx >/dev/null
-  [ "$(sha256_of "$ESP_MNT/EFI/OC/Kexts/XeGfx.kext/Contents/MacOS/XeGfx")" = "$XG_NEW_SHA" ] || fail xegfx-reextract
-  printf '{"binary_uuid":"11111111-1111-1111-1111-111111111111","binary_sha256":"%s"}\n' "$XG_NEW_SHA" > "$DIST_DIR/XEGFX-XENEXT-REPORT.json"
-  reject deploy_kext xegfx --allow-drift
-) & PIDS+=($!)
-
-# 13. Issue #25: retired deploy-xegfx refused; legacy-deploy-xegfx refuses KMS host & KMS ESP target without touching target kext
-(
-  # 13a. Default deploy-xegfx CLI entry point is retired (exit 2)
+  for cmd in deploy-xegfx legacy-deploy-xegfx; do
+    set +e
+    out="$(bash ./macos-dev.sh "$cmd" 2>&1)"
+    rc_cmd=$?
+    set -e
+    [ "$rc_cmd" -eq 2 ] || fail "$cmd rc=$rc_cmd != 2 (legacy track retired)"
+    printf '%s\n' "$out" | grep -Fq 'removed in Phase 2' || fail "$cmd missing Phase 2 retirement message"
+  done
+  # deploy_kext must never accept the removed xegfx kind either
   set +e
-  out_ret="$(bash ./macos-dev.sh deploy-xegfx 2>&1)"
-  rc_ret=$?
+  out="$(deploy_kext xegfx 2>&1)"
+  rc_kind=$?
   set -e
-  [ "$rc_ret" -eq 2 ] || fail "retired deploy-xegfx rc=$rc_ret != 2"
-  printf '%s\n' "$out_ret" | grep -Fq 'legacy-deploy-xegfx' || fail "retired deploy-xegfx missing rescue hint"
-
-  # 13b. Active KMS host (-xedisp=1 or XeGfxDisplay loaded) refuses legacy-deploy-xegfx and leaves target untouched
-  CI_DIR="$scratch/kms-ci"; DIST_DIR="$scratch/kms-dist"; ESP_MNT="$scratch/kms-esp"
-  mkdir -p "$CI_DIR" "$DIST_DIR" "$ESP_MNT/EFI/OC/Kexts" "$ESP_MNT/TahoeXeGfx"
-  cp "$scratch/baseline_xegfx_symbols.json" "$CI_DIR/baseline_xegfx_symbols.json"
-  ditto "$XG_OLD" "$ESP_MNT/EFI/OC/Kexts/XeGfx.kext"
-  ditto "$XG_NEW" "$DIST_DIR/XeGfx.kext"
-  printf '{"binary_uuid":"%s","binary_sha256":"%s"}\n' "$XG_NEW_UUID" "$XG_NEW_SHA" > "$DIST_DIR/XEGFX-XENEXT-REPORT.json"
-  ORIG_KMS_SHA="$(sha256_of "$ESP_MNT/EFI/OC/Kexts/XeGfx.kext/Contents/MacOS/XeGfx")"
-  kextstat() { printf '   99 0 0xffffff8004f63000 0x1000 0x1000 org.watchthelight.XeGfx (0.0.44) %s <1>\n' "$XG_OLD_UUID"; }
-
-  sysctl() { if [ "${1:-}" = "-n" ] && [ "${2:-}" = "kern.bootargs" ]; then printf '%s\n' "xegfx.nvram_trace=0 -xedisp=1"; else command sysctl "$@"; fi; }
-  kmutil() { printf '%s\n' "org.watchthelight.XeGfxIntelFB (0.10.9)"; }
-  reject deploy_kext xegfx
-  [ "$(sha256_of "$ESP_MNT/EFI/OC/Kexts/XeGfx.kext/Contents/MacOS/XeGfx")" = "$ORIG_KMS_SHA" ] || fail "kms-bootarg-touched"
-  [ ! -e "$ESP_MNT/TahoeXeGfx/XeGfx.kext.golden-0.0.48" ] || fail "kms-bootarg-backup-created"
-
-  # 13c. XeGfxDisplay loaded in kmutil also refuses without touching target
-  sysctl() { if [ "${1:-}" = "-n" ] && [ "${2:-}" = "kern.bootargs" ]; then printf '%s\n' "xegfx.nvram_trace=0"; else command sysctl "$@"; fi; }
-  kmutil() { printf '%s\n' "org.watchthelight.XeGfxDisplay (0.5)"; }
-  reject deploy_kext xegfx
-  [ "$(sha256_of "$ESP_MNT/EFI/OC/Kexts/XeGfx.kext/Contents/MacOS/XeGfx")" = "$ORIG_KMS_SHA" ] || fail "kms-display-touched"
-
-  # 13d. Non-KMS host targeting a KMS ESP (config.plist has -xedisp=1) also refuses without touching target
-  kmutil() { printf '%s\n' "org.watchthelight.XeGfxIntelFB (0.10.9)"; }
-  cp "$(cd .. && pwd)/efi_reference/OC/config.plist" "$ESP_MNT/EFI/OC/config.plist"
-  reject deploy_kext xegfx
-  [ "$(sha256_of "$ESP_MNT/EFI/OC/Kexts/XeGfx.kext/Contents/MacOS/XeGfx")" = "$ORIG_KMS_SHA" ] || fail "kms-esp-plist-touched"
-
-  # 13e. Explicit --force-legacy-prekms allows intentional Track-1 rollback rescue
-  deploy_kext xegfx --force-legacy-prekms >/dev/null
-  [ "$(sha256_of "$ESP_MNT/EFI/OC/Kexts/XeGfx.kext/Contents/MacOS/XeGfx")" = "$XG_NEW_SHA" ] || fail "force-legacy-rescue"
+  [ "$rc_kind" -ne 0 ] || fail "deploy_kext xegfx must be refused"
+  printf '%s\n' "$out" | grep -Fq 'removed in Phase 2' || fail "deploy_kext xegfx missing retirement message"
 ) & PIDS+=($!)
-
 rc=0
 for pid in "${PIDS[@]}"; do wait "$pid" || rc=1; done
 [ "$rc" -eq 0 ] || exit 1

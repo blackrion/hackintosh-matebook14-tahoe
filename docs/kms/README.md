@@ -61,5 +61,5 @@
 - 门禁与回归测试：
   ```bash
   python3 macos/check_invariants.py repo .
-  python3 macos/modules/metal-renderfix/test_nvmtl.py --ci
+  python3 macos/test_kms_xemtl.py
   ```

@@ -8,7 +8,7 @@ and bundled third-party files keep the upstream licence listed below; an `SPDX-L
 | 路径 | 内容 | 许可证 | 说明 |
 | --- | --- | --- | --- |
 | 下表没有列出的所有文件（`macos/` 脚本与测试、`tools/`、`workspace/`、`ci_wifi_repo/*.py`、`acpi/custom/`、`efi_reference/OC/config.plist`、`docs/` 下的文档、配置与 plist） | 本仓库原创 | **BSD-2-Clause** | 随便用、改、商用，保留版权声明即可 |
-| `docs/kms/*.patch`（`m4a2-bootguard-fast.patch` 也在内）、`ci_wifi_repo/patches/xegfx-*.patch`、`macos/modules/metal-renderfix/*.patch` | XeGfx 内核驱动、XeGfxDisplay/Accel/AGDC/IntelFB、XeMTL/NVMTL Metal 插件补丁（基于 NullMoth 驱动，经 WTLNvidiaGfx / WTLIntelGfx / ArrowWhatever） | **PolyForm Noncommercial 1.0.0**（[全文](licenses/POLYFORM-NONCOMMERCIAL-1.0.0.txt)） | 只能非商业使用。Required Notice: Copyright (c) 2026 NullMoth Systems (<https://nullmothsystems.com>) |
+| `docs/kms/*.patch`（`m4a2-bootguard-fast.patch` 也在内）、`ci_wifi_repo/patches/xegfx-*.patch` | XeGfx 内核驱动、XeGfxDisplay/Accel/AGDC/IntelFB、XeMTL/NVMTL Metal 插件补丁（基于 NullMoth 驱动，经 WTLNvidiaGfx / WTLIntelGfx / ArrowWhatever） | **PolyForm Noncommercial 1.0.0**（[全文](licenses/POLYFORM-NONCOMMERCIAL-1.0.0.txt)） | 只能非商业使用。Required Notice: Copyright (c) 2026 NullMoth Systems (<https://nullmothsystems.com>) |
 | `ci_wifi_repo/patches/xegfx-drm-shmem-multipage.patch`、`docs/kms/xegfx-32-drm-plane-surf-override.patch` | freebsd/drm-kmod（drm / i915）补丁 | 与被修改文件相同（drm/i915 为 MIT） | |
 | `ci_wifi_repo/patches/mesa-*.patch`、`hostptr-mesa.patch`、`aw-0033-*.patch`、`fn-0025-*.patch` | Mesa ANV 补丁 | **MIT** | |
 | `ci_wifi_repo/patches/videotoolbox-*.patch` | yusufklncc/intel-gpu-macos-driver 的 VideoToolbox 解码器补丁 | **MIT** | |

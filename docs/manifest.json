@@ -73,23 +73,13 @@
         {
           "file": "ci_wifi_repo/build_mesa_anv_flmh.py",
           "var": "WTL_XENEXT_REV"
-        },
-        {
-          "file": "ci_wifi_repo/build_xegfx_xenext_flmh.py",
-          "var": "WTL_XENEXT_REV"
         }
       ]
     },
     "drm_kmod": {
       "repo": "freebsd/drm-kmod",
       "url": "https://github.com/freebsd/drm-kmod.git",
-      "rev": "c16de0f9fa84f70b9551f69fde837a7f3a73c0e9",
-      "builder_pins": [
-        {
-          "file": "ci_wifi_repo/build_xegfx_xenext_flmh.py",
-          "var": "DRM_KMOD_REV"
-        }
-      ]
+      "rev": "c16de0f9fa84f70b9551f69fde837a7f3a73c0e9"
     },
     "libdrm": {
       "repo": "mesa/drm",
@@ -329,24 +319,10 @@
       "cpufriend_madt": {
         "layer": "L3",
         "script": "macos/modules/power/build_cpufriend_flmh.py"
-      }
-    },
-    "legacy_rollback_builders": {
-      "xegfx_xenext_0048": {
-        "layer": "L2-legacy",
-        "script": "ci_wifi_repo/build_xegfx_xenext_flmh.py"
       },
-      "xegfxaccel_097": {
-        "layer": "L2-legacy",
-        "script": "ci_wifi_repo/build_xegfxaccel_flmh.py"
-      },
-      "xegfxintelfb_0109": {
-        "layer": "L2-legacy",
-        "script": "ci_wifi_repo/build_xegfxintelfb_flmh.py"
-      },
-      "nvmtl_bundle": {
-        "layer": "L2-legacy",
-        "script": "macos/modules/metal-renderfix/build_nvmtl_bundle.sh"
+      "xegfx_stack": {
+        "layer": "L2",
+        "script": "builders/stack_build.py"
       }
     },
     "active_ops": [
@@ -357,16 +333,15 @@
       "macos/nmtrust-ctl.sh",
       "macos/nmtrust-recover.sh",
       "macos/stage-s0ix-usb.sh",
-      "macos/clamshell-sleepd.c",
-      "macos/clamshell-ctl.sh",
       "macos/perf-kpi.sh",
-      "macos/desktop-ready-probe.sh"
+      "macos/desktop-ready-probe.sh",
+      "macos/check_tahoe_abi.py",
+      "tools/upstream_canary.py"
     ],
-    "legacy_rollback_ops": [
-      "macos/setup-all.sh",
-      "macos/activate-gpu-desktop.sh",
-      "macos/rollback-auxkc.sh"
-    ]
+    "abi_baseline": {
+      "script": "macos/check_tahoe_abi.py",
+      "baseline": "docs/abi/tahoe-25G342.json"
+    }
   },
   "opencore": {
     "acpi_active": [

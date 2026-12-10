@@ -4,7 +4,7 @@
 Runs all 11 shell suites via subprocesses concurrently with all 9 Python suites
 isolated in pre-warmed forked workers (on POSIX before any threads start),
 a local superset of .github/workflows/lint-and-test.yml (CI skips the workspace gate
-and runs the nvmtl suite with --ci).
+and runs the KMS/XeMTL suite).
 """
 from __future__ import annotations
 
@@ -112,7 +112,6 @@ def main(argv: list[str]) -> int:
         REPO / "ci_wifi_repo",
         REPO / "acpi/custom",
         REPO / "macos/modules/power",
-        REPO / "macos/modules/metal-renderfix",
         REPO / "macos/modules/touchpad/voodoogpio-mtl",
     ):
         s = str(d)
@@ -120,15 +119,12 @@ def main(argv: list[str]) -> int:
             sys.path.insert(0, s)
 
     shell_suites = [
-        ("gpu-boot-fuse", ["bash", str(REPO / "macos/test_gpu_boot_fuse.sh")]),
         ("macos-dev-deploy", ["bash", str(REPO / "macos/test_macos_dev_deploy.sh")]),
-        ("setup-all", ["bash", str(REPO / "macos/test_setup_all.sh")]),
         ("perf-kpi", ["bash", str(REPO / "macos/test_perf_kpi.sh")]),
         ("smooth", ["bash", str(REPO / "macos/test_smooth.sh")]),
         ("xemtl-swap", ["bash", str(REPO / "macos/test_xemtl_swap.sh")]),
         ("m4a2-bootguard", ["bash", str(REPO / "macos/test_m4a2_bootguard.sh")]),
         ("stage-s0ix-usb", ["bash", str(REPO / "macos/test_stage_s0ix_usb.sh")]),
-        ("clamshell-sleepd", ["bash", str(REPO / "macos/test_clamshell_sleepd.sh")]),
         ("workspace-gate", ["bash", str(ROOT / "scripts/check-workspace.sh"), *(["--full"] if full else [])]),
         ("touchpad-ptp", ["bash", str(REPO / "macos/modules/touchpad/test_ptp_30b_layout.sh")]),
     ]
@@ -138,7 +134,7 @@ def main(argv: list[str]) -> int:
             REPO / "macos/modules/touchpad/voodoogpio-mtl/test_voodoogpio_mtl.py",
             ["--ssdt", str(REPO / "efi_reference/OC/ACPI/SSDT-TPDX.aml")],
         ),
-        ("nvmtl-0004..0021", REPO / "macos/modules/metal-renderfix/test_nvmtl.py", []),
+        ("kms-xemtl", REPO / "macos/test_kms_xemtl.py", []),
         ("ci-builders", REPO / "ci_wifi_repo/test_builders.py", None),
         ("upstream-watch", REPO / "tools/test_upstream_watch.py", None),
         ("bug-properties", REPO / "macos/test_bug_properties.py", None),

@@ -230,7 +230,6 @@ def run_hygiene_and_vendor(gdirs: list[pathlib.Path]) -> None:
             d / "EFI/OC/config.plist",
             acpi_dir=d / "EFI/OC/ACPI",
             kext_dir=d / "EFI/OC/Kexts",
-            allow_legacy_golden=True,
         )
         errors.extend(f"{d.name}: {e}" for e in perrs)
         sf_g = d / "SHA256SUMS"

@@ -27,21 +27,13 @@ Usage:
   bash macos/macos-dev.sh fetch-ci <run_id> [--commit <sha>] [--artifact <name>]
   sudo bash macos/macos-dev.sh mount-esp | verify-esp [--allow-dirty]
   sudo bash macos/macos-dev.sh deploy-wifi [options]
-  sudo bash macos/macos-dev.sh legacy-deploy-xegfx [--force-legacy-prekms] [options]
-    (Track-1 pre-KMS XeGfx 0.0.48 rescue only; refuses active KMS unless forced)
     --expected-run <id> | --expected-commit <sha> | --expected-revision <rev>
     --expected-uuid <uuid> | --expected-sha256 <hex> | --expected-running-uuid <id>
-    --expected-disk-sha256 <hex> | --allow-drift | --force-legacy-prekms
+    --expected-disk-sha256 <hex> | --allow-drift
 EOF
 }
 
 need_val() { [ "$2" -ge 2 ] || { echo "ERROR: $1 requires a value" >&2; exit 2; }; }
-
-require_legacy_prekms_guard() {
-  flmh_guard_legacy_prekms "${1:-legacy-deploy-xegfx}" \
-    "deploys legacy Track-1 pre-KMS XeGfx 0.0.48 and would overwrite active KMS XeGfx 0.0.44 on OC_ESP" \
-    "${2:-${FORCE_LEGACY_PREKMS:-0}}"
-}
 
 format_kms_late_cumulative() {
   local late="$1" pipe="$2"
@@ -497,14 +489,10 @@ deploy_kext() {
       baseline="$BASELINE_JSON"; bin_rel="Contents/MacOS/AirportItlwm"
       bundle_id="com.zxystd.AirportItlwm"; golden_report="$REPO_ROOT/efi_reference/BUILD-REPORT-v0.1.5.json"
       report_json="$DIST_DIR/BUILD-REPORT.json"; prov_json="$DIST_DIR/FETCH-PROVENANCE.json" ;;
-    xegfx)
-      require_legacy_prekms_guard "legacy-deploy-xegfx" "$force_legacy_prekms" || exit 1
-      [ "${FLMH_TEST_NO_ROOT:-0}" = "1" ] || [ ! -e /Library/Extensions/XeGfx.kext ] || { echo "ABORT: /Library/Extensions/XeGfx.kext exists!" >&2; exit 1; }
-      kext_name="XeGfx.kext"; zip_name="XeGfx-0.0.48-xenext.zip"
-      baseline="$CI_DIR/baseline_xegfx_symbols.json"; bin_rel="Contents/MacOS/XeGfx"
-      bundle_id="org.watchthelight.XeGfx"; golden_report=""
-      report_json="$DIST_DIR/XEGFX-XENEXT-REPORT.json"; prov_json="$DIST_DIR/XEGFX-PROVENANCE.json" ;;
-    *) echo "ERROR: Unknown kext kind: $kind" >&2; exit 2 ;;
+    *)
+      echo "ERROR: legacy Track-1 pre-KMS XeGfx deployment was removed in Phase 2 (Issue #42)." >&2
+      echo "  Active KMS XeGfx 0.0.44 is built and deployed through builders/stack_build.py." >&2
+      exit 2 ;;
   esac
 
   local src_kext="$DIST_DIR/$kext_name" zip_path="$DIST_DIR/$zip_name"
@@ -729,10 +717,9 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     build-wifi)   cmd_build_wifi ;;
     fetch-ci)     shift; cmd_fetch_ci "$@" ;;
     deploy-wifi)          shift; deploy_kext wifi "$@" ;;
-    legacy-deploy-xegfx)  shift; deploy_kext xegfx "$@" ;;
-    deploy-xegfx)
-      echo "ERROR: 'deploy-xegfx' targeted legacy Track-1 pre-KMS XeGfx 0.0.48 and is retired from default commands." >&2
-      echo "  Active KMS uses XeGfx 0.0.44; use 'legacy-deploy-xegfx --force-legacy-prekms' only for Track-1 pre-KMS rescue." >&2
+    legacy-deploy-xegfx|deploy-xegfx)
+      echo "ERROR: legacy Track-1 pre-KMS XeGfx deployment was removed in Phase 2 (Issue #42)." >&2
+      echo "  Active KMS XeGfx 0.0.44 is built and deployed through builders/stack_build.py." >&2
       exit 2 ;;
     -h|--help)    usage; exit 0 ;;
     *)            usage; exit 2 ;;
