@@ -24,7 +24,7 @@
    1. `ci_wifi_repo/patches/xegfx-drm-shmem-multipage.patch` — `i915_gem_shmem` 批量连续页接入与 4K 计数
    2. `docs/kms/xegfx-32-drm-plane-surf-override.patch` — `PLANE_SURF` 原子交接 4 行覆写
 5. **Bootguard 脚本补丁（`manifest.json` `patches.kms_bootguard`）**：
-   - `docs/kms/m4a2-bootguard-fast.patch` — 快速阶段轮询、有界首帧等待、主动 handoff / 崩溃分账与已登录会话免杀（`#31` / `#33`）
+   - `docs/kms/m4a2-bootguard-fast.patch` — 快速阶段轮询、有界首帧等待、主动 handoff / 崩溃分账与已登录会话免杀（`#31` / `#33`）；WindowServer 已出帧后在 90 s settle 窗口内正常关机/重启（launchd SIGTERM）会在票据记 `shutdown=clean`，下次开机不再误判为卡死而回退 IntelFB（2026-12-10 实机误报修复）
 
 ## 2. 用户态 Metal 插件（`XeMTLDriver.bundle`）
 

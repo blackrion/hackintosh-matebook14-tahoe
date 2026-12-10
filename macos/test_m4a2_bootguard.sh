@@ -386,5 +386,54 @@ else
     [ -n "$LOG4" ] && tail -n 20 "$LOG4" >&2
 fi
 
+# --- Scenarios 5-7 (full mode): a clean shutdown inside the settle window is not a failed claim boot ---
+if [ "$MODE" = full ]; then
+    mk_mocks() { # dir
+        mkdir -p "$1/logs"
+        cat > "$1/mock_sysctl.sh" <<'EOF2'
+#!/bin/bash
+key="${@: -1}"
+case "$key" in
+    debug.xegfxaccel_boot) echo 2 ;; debug.xegfxaccel_iop) echo 1 ;; debug.xegfxaccel_heads_piped) echo 16 ;;
+    debug.xegfxaccelfb) echo 1 ;; debug.xegfxaccel_surface_gpu_on) echo 1 ;; debug.xegfxaccel_pipe_perform) echo 15 ;;
+    *) echo 0 ;;
+esac
+EOF2
+        printf '#!/bin/bash\necho 210\n' > "$1/mock_wspid.sh"
+        printf '#!/bin/bash\necho "KILLED:$*" >> "$M4A2_MOCK_STATE/killed"\n' > "$1/mock_kill.sh"
+        chmod +x "$1"/mock_*.sh
+    }
+    run_guard() { # dir settle
+        M4A2_SIM=1 M4A2_SIM_HANDOFF=1 M4A2_SIM_DIAG=0 M4A2_LOGBASE="$1/logs" M4A2_MOCK_STATE="$1" \
+        M4A2_SYSCTL="$1/mock_sysctl.sh" M4A2_WS_PID_CMD="$1/mock_wspid.sh" M4A2_SIM_KILL_HOOK="$1/mock_kill.sh" \
+        M4A2_WS_NOWAIT_FILE="$1/nowait" M4A2_CONSOLE_USER="_windowserver" \
+        M4A2_POLL=0.1 M4A2_STAGE_POLL=0.05 M4A2_HANDOFF_POLL=0.05 M4A2_HANDOFF_GRACE_TICKS=3 M4A2_WS_SETTLE="$2" \
+        bash "$TEST_SCRIPT" --dry-run --logdir "$1/logs" >/dev/null 2>&1
+    }
+    # 5. ticket of a boot whose WindowServer presented and that shut down cleanly -> accepted, claim proceeds
+    S5="$TMP/s5"; mk_mocks "$S5"
+    printf 'boot_uuid=OLD-BOOT\nstamp=x\nws_ok=1\nshutdown=clean\n' > "$S5/logs/.m4a2-boot-ticket"
+    run_guard "$S5" 1
+    if grep -q 'shut down cleanly during settle' "$S5/logs/boot-stage.log" && ls "$S5/logs"/m4a2-ok-*.log >/dev/null 2>&1 \
+       && ! grep -q 'previous-claim-boot-unfinished' "$S5/logs/boot-stage.log"; then
+        pass "Scenario 5: clean shutdown during settle is not counted as a failed claim boot"
+    else fail "Scenario 5 failed"; tail -n 5 "$S5/logs/boot-stage.log" >&2; fi
+    # 6. ticket without the clean-shutdown mark (panic, hang, power loss) -> still a failure, no retry
+    S6="$TMP/s6"; mk_mocks "$S6"
+    printf 'boot_uuid=OLD-BOOT\nstamp=x\nws_ok=1\n' > "$S6/logs/.m4a2-boot-ticket"
+    run_guard "$S6" 1
+    if grep -q 'previous-claim-boot-unfinished' "$S6/logs/boot-stage.log"; then
+        pass "Scenario 6: an unsettled ticket without a clean shutdown still reverts to IntelFB"
+    else fail "Scenario 6 failed"; tail -n 5 "$S6/logs/boot-stage.log" >&2; fi
+    # 7. SIGTERM (launchd at shutdown) during settle after WindowServer presented marks the ticket clean
+    S7="$TMP/s7"; mk_mocks "$S7"
+    run_guard "$S7" 30 & G7=$!
+    for _i in $(seq 1 150); do grep -qx 'ws_ok=1' "$S7/logs/.m4a2-boot-ticket" 2>/dev/null && break; sleep 0.1; done
+    pkill -TERM -f "$S7/logs" 2>/dev/null || true; wait "$G7" 2>/dev/null || true
+    if grep -qx 'ws_ok=1' "$S7/logs/.m4a2-boot-ticket" && grep -qx 'shutdown=clean' "$S7/logs/.m4a2-boot-ticket"; then
+        pass "Scenario 7: SIGTERM during settle after a presenting WindowServer marks the ticket shutdown=clean"
+    else fail "Scenario 7 failed"; cat "$S7/logs/.m4a2-boot-ticket" >&2 2>/dev/null; fi
+fi
+
 echo "Summary: $PASS passed, $FAIL failed (mode=$MODE)"
 [ "$FAIL" -eq 0 ]
