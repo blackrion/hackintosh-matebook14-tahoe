@@ -3095,9 +3095,12 @@ def test_kms_xemtl_ccs_retry() -> str:
     assert "_ccsDefer >= 512" not in added, "#37: a second root that outlives a fixed commit budget must not latch CCS off (14:16 boot)"
     assert "nvmtl_po_diag_inc(21)" in added and "# ccs_diag: try=" in added, "#37: CCS defers/outcomes must be counted without XEMTL_VERBOSE"
     assert "no compressed image FAIL" in added, "#37: promote failures must be logged without XEMTL_VERBOSE"
+    assert "compressed scanout given up after 3 failures" not in added and "static void nvmtl_ccs_failed(" in added, \
+        "#37: early (login-screen) promote failures must not switch CCS off for the session (14:34 boot)"
+    assert "atomic_load(&fails) >= 1000 || !sid" in added, "#37: only missing entry points may disable CCS image creation for good"
     assert "nvmtl_po_undeny(r->_surf);" in added, "#37: CCS promotion must clear a stale page-off deny"
     assert "r->_ccsDemotes < 4" in added, "#37: re-promotion after demote must be bounded"
-    return "PASS: KMS Issue #37 XeMTL CCS retry (no one-shot latch, 32-commit cadence without give-up, undeny, 4 re-promotes, ccs_diag)"
+    return "PASS: KMS Issue #37 XeMTL CCS retry (no one-shot latch, 32-commit cadence without give-up, undeny, 4 re-promotes, ccs_diag, failures pause instead of latch)"
 
 
 def main(argv: list[str]) -> int:

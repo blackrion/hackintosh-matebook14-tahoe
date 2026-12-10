@@ -19,7 +19,11 @@ Fix (matching the existing page-off retry pattern in fromnowon-14-flmh.patch):
   (touch /tmp/nvmtl-texcensus-request; read /private/tmp/xemtl-texcensus.txt), and every promote failure
   is logged without XEMTL_VERBOSE.
 - On nvmtl_po_demote() of a CCS surface while CCS remains enabled, allow up to 4 bounded re-promotions.
-- Genuine Vulkan/relayout failures still latch `_ccsTried = YES` immediately inside nvmtl_ccs_promote().
+- A failed promotion no longer ends CCS for the session (14:34 boot: the login screen's surfaces 1/3/4 failed
+  in nvmtl_vk_image_create_ccs, the 3-failure latch then refused the desktop's surfaces 42-44 without trying).
+  The surface is tried again 32 commits later, every 3rd failure pauses all attempts for 10 s, 24 in all switch
+  CCS off until the next login; only missing entry points still switch it off at once. Every failure reason
+  in nvmtl_vk_image_create_ccs is logged without XEMTL_VERBOSE.
 ---
 --- a/plugin/NVMTLObjects.h
 +++ b/plugin/NVMTLObjects.h
@@ -49,27 +53,48 @@ Fix (matching the existing page-off retry pattern in fromnowon-14-flmh.patch):
      nvmtl_vk_po_detach(sid);
      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
                     ^{ (void)to; });	// holds the private image until then
-@@ -1330,15 +1332,16 @@
-     static _Atomic int fails;
+@@ -1325,20 +1327,36 @@
+ // nvmtl_po_promote does; from then on it is a page-off copy (CPU locks bring the pages up to date, linear), so the pages'
+ // layout is linear again for the accelerator's fallback (a frame it cannot scan compressed is paged off and scanned
+ // linear).  Once per surface.
++// FLMH (#37): after a failed promotion the surface is tried again 32 commits later; every 3rd failure pauses all for 10 s
++static void nvmtl_ccs_failed(XeMTLTexture *r, _Atomic int *fails, _Atomic int *total, _Atomic uint64_t *pauseUntil, uint64_t now)
++{
++    const int t = atomic_fetch_add(total, 1) + 1;
++    if (atomic_load(fails) >= 3) atomic_store(pauseUntil, now + 10000000000ull);
++    if (t < 24) { r->_ccsTried = NO; r->_ccsDefer = 1; }
++    else nvlog("ccs: FAIL -- %d failed promotions, compressed scanout off until the next login", t);
++}
+ static void nvmtl_ccs_promote(XeMTLTexture *r)
+ {
+-    static _Atomic int fails;
++    // FLMH (#37): the first surfaces of a boot (the login screen's, before WindowServer's DRM file and marks are all
++    // there) failed 3 times and that switched CCS off for the whole session, so the desktop's surfaces were never tried
++    // (14:34 boot).  Now 3 failures pause it for 10 s and the surface is tried again later; 24 in all switch it off.
++    static _Atomic int fails, total; static _Atomic uint64_t pauseUntil;
      const uint32_t sid = IOSurfaceGetID(r->_surf);
++    extern void nvmtl_po_diag_inc(unsigned idx);
++    if (atomic_load(&total) >= 24) { r->_ccsTried = YES; return; }
++    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    if (now < atomic_load(&pauseUntil)) { r->_ccsDefer = 1; return; }   // _ccsTried stays NO: again 32 commits later
      r->_ccsTried = YES;
-+    extern void nvmtl_po_diag_inc(unsigned idx); nvmtl_po_diag_inc(18);   // FLMH (#37)
++    nvmtl_po_diag_inc(18);
      { extern void nvmtl_roots_dump(uint32_t, const char *); nvmtl_roots_dump(sid, "ccs promote"); }   // §37.14 diagnosis
 -    if (atomic_load(&fails) >= 3) return;
-+    if (atomic_load(&fails) >= 3) { nvmtl_po_diag_inc(20); nvlog("ccs: surface %u: FAIL -- compressed scanout given up after 3 failures", sid); return; }
++    if (atomic_load(&fails) >= 3) atomic_store(&fails, 0);   // the pause is over
      XeMTLTexture *to = [XeMTLTexture new]; to->_tile4 = NO; to->_ccsWant = YES;
      if (nvmtl_surface_image_create(to, r->_surf, r->_plane, r->_i.w, r->_i.h, r->_i.fmt, r->_i.bpp, 0, r->_i.storage ? 1 : 0) || !to->_i.ccs_token) {
 -        atomic_fetch_add(&fails, 1); nvlog("ccs: surface %u: no compressed image -- stays over its pages", sid); return; }
-+        atomic_fetch_add(&fails, 1); nvmtl_po_diag_inc(20); nvlog("ccs: surface %u: no compressed image FAIL -- stays over its pages", sid); return; }
++        atomic_fetch_add(&fails, 1); nvmtl_po_diag_inc(20); nvmtl_ccs_failed(r, &fails, &total, &pauseUntil, now); nvlog("ccs: surface %u: no compressed image FAIL -- stays over its pages", sid); return; }
      to->_ccsWant = NO;
      to->_q = r->_q; to->_surf = r->_surf; CFRetain(to->_surf); to->_surfOwned = YES; to->_plane = r->_plane;
      to->_fmt = r->_fmt; to->_usage = r->_usage; to->_stex = to->_i.storage != 0;
 -    if (!nvmtl_tile4_relayout([r device], r, to)) { atomic_fetch_add(&fails, 1); nvlog("ccs: surface %u: copy from its pages failed -- stays over them", sid); return; }
-+    if (!nvmtl_tile4_relayout([r device], r, to)) { atomic_fetch_add(&fails, 1); nvmtl_po_diag_inc(20); nvlog("ccs: surface %u: copy from its pages FAILED -- stays over them", sid); return; }
++    if (!nvmtl_tile4_relayout([r device], r, to)) { atomic_fetch_add(&fails, 1); nvmtl_po_diag_inc(20); nvmtl_ccs_failed(r, &fails, &total, &pauseUntil, now); nvlog("ccs: surface %u: copy from its pages FAILED -- stays over them", sid); return; }
      @synchronized (nvmtl_surface_sync(r)) {
          @synchronized (r) {
              const nvk_image old = r->_i; r->_i = to->_i; to->_i = old;
-@@ -1351,9 +1354,10 @@
+@@ -1351,9 +1369,10 @@
      nvmtl_vk_tile4_note_dim(sid, r->_i.w, r->_i.h, row);
      (void)nvmtl_vk_surface_gpu_mark2(sid, 2, 0);	// the pages are linear from now on (page-off writes them so)
      nvmtl_po_register(r);
@@ -81,7 +106,7 @@ Fix (matching the existing page-off retry pattern in fromnowon-14-flmh.patch):
  }
  // </wtl>
  // §37.7: a second root that cannot share the private copy is about to be made over the surface: the copy goes back to
-@@ -1396,12 +1400,17 @@
+@@ -1396,12 +1415,17 @@
                  }
              }
              if (!r->_surf || !r->_hostImg || r->_vramOn || [roots containsObject:r]) continue;
@@ -102,7 +127,7 @@ Fix (matching the existing page-off retry pattern in fromnowon-14-flmh.patch):
              }
              // </wtl>
              const int want = nvmtl_tile4_want(r->_surf, r->_plane, r->_i.w, r->_i.h, r->_i.fmt, r->_usage | MTLTextureUsageRenderTarget);
-@@ -1411,9 +1420,15 @@
+@@ -1411,9 +1435,15 @@
          }
      }
      for (NSUInteger i = 0; i < roots.count; i++) {
@@ -144,3 +169,44 @@ Fix (matching the existing page-off retry pattern in fromnowon-14-flmh.patch):
  }
  static struct { uint32_t sid; const void *surf; } g_po_deny[64], g_po_no_eager[64];
  // v15: 16-slot MRU strong pin pool for WindowServer page-off roots drawn >= 2 times.
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -3034,7 +3034,10 @@
+     static _Atomic int fails;
+     static PFN_vkGetMemoryFdKHR gfd; static PFN_vkGetImageDrmFormatModifierPropertiesEXT gmp; static PFN_vkGetImageSubresourceLayout gsl;
+     memset(out, 0, sizeof *out);
+-    if (atomic_load(&fails) >= 4 || !sid || !nvmtl_vk_ccs_on() || nvmtl_vk_init() || !nvmtl_mark_conn()) return -1;
++    if (atomic_load(&fails) >= 1000 || !sid) return -1;   // FLMH (#37): 1000 = entry points missing; other failures retry (nvmtl_ccs_promote paces them)
++    if (!nvmtl_vk_ccs_on()) { nvlog("ccs: surface %u: FAIL -- compressed scanout is off now", sid); return -1; }
++    if (nvmtl_vk_init()) { nvlog("ccs: surface %u: FAIL -- no Vulkan device yet", sid); return -1; }
++    if (!nvmtl_mark_conn()) { nvlog("ccs: surface %u: FAIL -- no accelerator mark connection yet", sid); return -1; }
+     // its own Vulkan entry points, whatever loaded libdrm first: the surface imports (§37.17) do it at the first
+     // import, and keying these on p_drmIoctl left them NULL -- WindowServer called address 0 (11-03 19:39)
+     if (!gfd || !gmp || !gsl) {
+@@ -3045,7 +3048,7 @@
+     if (!nvmtl_drm_syms() || !gfd || !gmp || !gsl) {
+         nvlog("ccs: missing an entry point (libdrm %s, vkGetMemoryFdKHR %s, modifier properties %s, layout %s) -- compressed scanout off",
+               p_drmIoctl && p_drmPrimeFDToHandle ? "ok" : "MISSING", gfd ? "ok" : "MISSING", gmp ? "ok" : "MISSING", gsl ? "ok" : "MISSING");
+-        atomic_store(&fails, 4); return -1;
++        atomic_store(&fails, 1000); return -1;
+     }
+     out->w = w; out->h = h; out->mips = 1; out->fmt = vkfmt; out->bpp = bpp ? bpp : 4; out->mtl_type = 2; out->layers = 1;
+     uint64_t mod = NVMTL_MOD_MTL_RC_CCS;
+@@ -3061,7 +3064,7 @@
+     if (pr && stex) { ici.usage &= ~(VkImageUsageFlags)VK_IMAGE_USAGE_STORAGE_BIT; pr = nvmtl_ccs_probe(ici.format, ici.usage, ici.flags); }
+     if (pr) {
+         atomic_fetch_add(&fails, 1);
+-        nvlog("ccs: surface %u %ux%u fmt %u: the driver does not take MTL_RC_CCS (%d) -- stays as it is", sid, w, h, vkfmt, pr);
++        nvlog("ccs: surface %u %ux%u fmt %u: FAIL -- the driver does not take MTL_RC_CCS (%d) -- stays as it is", sid, w, h, vkfmt, pr);
+         return -1;
+     }
+     out->storage = (ici.usage & VK_IMAGE_USAGE_STORAGE_BIT) ? 1 : 0; out->usage = (uint32_t)ici.usage;
+@@ -3112,7 +3115,7 @@
+     return 0;
+ fail:
+     atomic_fetch_add(&fails, 1);
+-    nvlog("ccs: surface %u %ux%u: %s failed (%d) -- stays as it is", sid, w, h, why ? why : "?", (int)vr);
++    nvlog("ccs: surface %u %ux%u: %s FAILED (%d) -- stays as it is", sid, w, h, why ? why : "?", (int)vr);
+     if (efd >= 0) close(efd);
+     if (bs.token) { struct nvmtl_xg_bo_scanout u = { handle, bs.token, 0 }; (void)p_drmIoctl(drmfd, NVMTL_XG_BO_UNSCANOUT, &u); }
+     if (out->view) pvkDestroyImageView(g_dev, (VkImageView)out->view, NULL);
