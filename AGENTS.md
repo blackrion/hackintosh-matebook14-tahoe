@@ -14,6 +14,7 @@
 ## 工作方式
 
 - **自行决定实现路径**：只要不触发下方边界，具体方案、工具选择（优先用 shell / Python / clang / `ioreg` / `sysctl` 等通用工具）、代码风格（匹配周边文件）、探针编写与隔离实验都可以直接推进。
+- **开发工具选择**：系统默认的 `xcode-select` 保持指向 `/Library/Developer/CommandLineTools`。开机保护、NMTrust 看门狗这些开机脚本调用的 `/usr/bin/python3` 是转发程序，默认指向 Xcode 时每次开机要先跑 `xcodebuild` 首启检查，开机保护会因此卡 40–55 s（2026-12-10 实测）。要用 Xcode（26.6 Universal，最后一个支持 Intel 的版本）的工具时，在命令前加 `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`。
 - **区分日常基线与隔离实验**：未完善的能力（VideoToolbox 硬解、S0ix 唤醒、AWDL/AirDrop、USB-C DP、SOF 麦克风等）都可以放手验证；高风险实验通过一次性 NVRAM 熔断、独立测试目录或临时配置与日常 EFI 隔离。
 - **Upstream-first（上游优先）**：优先对齐 `watchthelight-labs/WTLIntelGfx`、`ArrowWhatever` + `Fromnowon`、`OpenIntelWireless/itlwm`、`samwu07` 等上游方案，避免重造难以维护的底层轮子（如手写内核显示缩放器）；针对 FLMH 特有硬件缺口，写小而清晰、带测试的可逆本地补丁即可。
 - **按风险控制变更粒度**：脚本、文档、CI 和独立模块改动可以一次批量完成；涉及内核、显示栈或引导链且需要重启（reboot）的高风险切换，优先保持单变量（single-variable），方便出问题时定位回滚。
