@@ -60,7 +60,7 @@ static uint64_t flmhSetReq(uint64_t mult, uint64_t a1, uint64_t a2, uint64_t a3)
     if (gOn || gEpp >= 0) {
         const uint64_t v = rdmsr64(MSR_HWP_REQUEST);
         const uint32_t highest = (uint32_t)(rdmsr64(MSR_HWP_CAPABILITIES) & 0xff);
-        const uint64_t nv = flmh_hwp_rescale(v, gOn ? highest : 0, gEpp);
+        const uint64_t nv = flmh_hwp_rescale_any(v, (v & FLMH_HWP_PKG_CONTROL) && gHasHwpPkg ? rdmsr64(0x772) : 0, gOn ? highest : 0, gEpp);
         if (nv != v) {
             wrmsr64(MSR_HWP_REQUEST, nv);
             OSIncrementAtomic64(&gRescaled);

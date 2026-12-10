@@ -25,4 +25,30 @@ static inline uint64_t flmh_hwp_rescale(uint64_t req, uint32_t highest, int epp)
     if (epp >= 0 && epp <= 255) nv = (nv & ~0xFF000000ULL) | ((uint64_t)epp << 24);
     return nv;
 }
+
+// The same under package control, which is what XCPM uses on FLMH (2026-12-10 trial: every per-core request had bit 42
+// set; IA32_HWP_REQUEST_PKG max 45, desired 25, EPP 128; per-core requests override only EPP and desired through the
+// bit 60/61 valid flags).  A per-core field overrides the package one when its valid bit is set (59 window, 60 EPP,
+// 61 desired, 62 max, 63 min), so on a core whose highest exceeds the effective max the core's own max (bit 62) and
+// desired (bit 61, scaled from the per-core or the package value) are written; the package request stays XCPM's.
+#define FLMH_HWP_VALID_EPP (1ULL << 60)
+#define FLMH_HWP_VALID_DES (1ULL << 61)
+#define FLMH_HWP_VALID_MAX (1ULL << 62)
+static inline uint64_t flmh_hwp_rescale_any(uint64_t req, uint64_t pkg, uint32_t highest, int epp)
+{
+    if (!(req & FLMH_HWP_PKG_CONTROL)) return flmh_hwp_rescale(req, highest, epp);
+    uint64_t nv = req;
+    const uint32_t max = (req & FLMH_HWP_VALID_MAX) ? (uint32_t)(req >> 8) & 0xff : (uint32_t)(pkg >> 8) & 0xff;
+    const uint32_t des = (req & FLMH_HWP_VALID_DES) ? (uint32_t)(req >> 16) & 0xff : (uint32_t)(pkg >> 16) & 0xff;
+    if (max != 0 && highest > max && highest < 0xff) {
+        nv = (nv & ~0xFF00ULL) | ((uint64_t)highest << 8) | FLMH_HWP_VALID_MAX;
+        if (des) {
+            uint32_t d = (des * highest + max / 2) / max;
+            if (d > highest) d = highest;
+            nv = (nv & ~0xFF0000ULL) | ((uint64_t)d << 16) | FLMH_HWP_VALID_DES;
+        }
+    }
+    if (epp >= 0 && epp <= 255) nv = (nv & ~0xFF000000ULL) | ((uint64_t)epp << 24) | FLMH_HWP_VALID_EPP;
+    return nv;
+}
 #endif
