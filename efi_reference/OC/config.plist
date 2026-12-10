@@ -771,6 +771,24 @@
 				<key>PlistPath</key>
 				<string>Contents/Info.plist</string>
 			</dict>
+			<dict>
+				<key>Arch</key>
+				<string>x86_64</string>
+				<key>BundlePath</key>
+				<string>FLMHHybridPM.kext</string>
+				<key>Comment</key>
+				<string>FLMHHybridPM 0.1.0 (Meteor Lake P-core HWP rescale; -flmhpm, flmhpmepp=0)</string>
+				<key>Enabled</key>
+				<true/>
+				<key>ExecutablePath</key>
+				<string>Contents/MacOS/FLMHHybridPM</string>
+				<key>MaxKernel</key>
+				<string>25.99.99</string>
+				<key>MinKernel</key>
+				<string>25.0.0</string>
+				<key>PlistPath</key>
+				<string>Contents/Info.plist</string>
+			</dict>
 		</array>
 		<key>Block</key>
 		<array/>
@@ -1008,7 +1026,7 @@
 				AAAAAAAAAAAAAAAAAAA=
 				</data>
 				<key>boot-args</key>
-				<string>keepsyms=1 revpatch=sbvmm,cpuname revcpu=1 xegfx.nvram_trace=0 xegfx.irqoff_check=0 itlwm_mtl_internal_aux=1 itlwm_he=1 -xedisp=1 ibtidle=0 -s0ixpwrbtnwake xegfx.s0ix_pm=1 -s0ixhdapm -s0ixwifipm -s0ixl12 -s0ixclkpm -s0ixpcidump -s0ixd3 -s0ixl12noclkpm</string>
+				<string>keepsyms=1 revpatch=sbvmm,cpuname revcpu=1 xegfx.nvram_trace=0 xegfx.irqoff_check=0 itlwm_mtl_internal_aux=1 itlwm_he=1 -xedisp=1 ibtidle=0 -s0ixpwrbtnwake xegfx.s0ix_pm=1 -s0ixhdapm -s0ixwifipm -s0ixl12 -s0ixclkpm -s0ixpcidump -s0ixd3 -s0ixl12noclkpm -flmhpm flmhpmepp=0</string>
 				<key>csr-active-config</key>
 				<data>
 				QwoAAA==

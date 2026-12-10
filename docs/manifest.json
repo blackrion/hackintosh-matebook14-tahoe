@@ -33,7 +33,8 @@
       "display_kms": "active",
       "touchpad_gpio_irq": "active",
       "wifi_continuity": "baseline-airportitlwm-cnvi-pm-verified",
-      "s0ix_standby": "active-0.8.2-flmh-lidwake-nvme-l12-d3-promoted-to-oc-esp"
+      "s0ix_standby": "active-0.8.2-flmh-lidwake-nvme-l12-d3-promoted-to-oc-esp",
+      "cpu_hybrid_pm": "active-flmhhybridpm-0.1.0-pcore-hwp-rescale-epp0"
     },
     "L4_source_of_truth_gates": {
       "status": "active",
@@ -376,7 +377,8 @@
       "IntelBTPatcher.kext",
       "BlueToolFixup.kext",
       "AirportItlwm-Tahoe.kext",
-      "XeGfx.kext"
+      "XeGfx.kext",
+      "FLMHHybridPM.kext"
     ],
     "kexts_rollback": [
       "ECEnabler.kext",
