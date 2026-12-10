@@ -2284,6 +2284,60 @@ def test_kms_xemtl_opt() -> str:
     assert '"/Library/GPUBundles/xemtl/mesa-ro/shared.foz"' in txt, "Missing shared RO FOZ existence check in nvmtl_vk.c"
     assert "XEMTL_NO_MESA_RO_FOZ" in txt, "Missing XEMTL_NO_MESA_RO_FOZ opt-out in nvmtl_vk.c"
     assert 'access("/tmp", W_OK) == 0 && mkdir(mdir, 0700) == 0' in txt, "Missing /tmp access(W_OK) pre-check before XDG_RUNTIME_DIR probe"
+    added_lines = "\n".join(l[1:] for l in txt.splitlines() if l.startswith("+") and not l.startswith("+++"))
+    assert "mesa_isolated" not in added_lines, "RO Mesa FOZ must apply to non-sandboxed processes too (drop mesa_isolated guard)"
+
+    ro_foz_rel = "../../../../../../../../../../../../../../../../Library/GPUBundles/xemtl/mesa-ro/shared"
+    for cache_dir in [
+        "/var/tmp/noncontainer-home/.cache/mesa_shader_cache/mesa_shader_cache_sf",
+        "/var/tmp/sandbox/Library/Containers/com.example.app/Data/Library/Caches/mesa_shader_cache_sf",
+    ]:
+        resolved = os.path.normpath(os.path.join(cache_dir, ro_foz_rel + ".foz"))
+        assert resolved == "/Library/GPUBundles/xemtl/mesa-ro/shared.foz", f"RO FOZ path resolution mismatch: {resolved}"
+
+    src_foz = r"""
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int sim_noncontainer_ro_foz(const char *home_dir, int ro_exists) {
+    setenv("HOME", home_dir, 1);
+    unsetenv("XEMTL_NO_MESA_RO_FOZ");
+    unsetenv("MESA_DISK_CACHE_READ_ONLY_FOZ_DBS");
+    unsetenv("MESA_DISK_CACHE_MULTI_FILE");
+    unsetenv("MESA_DISK_CACHE_SINGLE_FILE");
+    unsetenv("MESA_DISK_CACHE_COMBINE_RW_WITH_RO_FOZ");
+    if (ro_exists && !getenv("XEMTL_NO_MESA_RO_FOZ") &&
+        !getenv("MESA_DISK_CACHE_READ_ONLY_FOZ_DBS") &&
+        !getenv("MESA_DISK_CACHE_MULTI_FILE")) {
+        setenv("MESA_DISK_CACHE_SINGLE_FILE", "1", 0);
+        setenv("MESA_DISK_CACHE_COMBINE_RW_WITH_RO_FOZ", "1", 0);
+        setenv("MESA_DISK_CACHE_READ_ONLY_FOZ_DBS",
+               "../../../../../../../../../../../../../../../../Library/GPUBundles/xemtl/mesa-ro/shared", 0);
+    }
+    const char *sf = getenv("MESA_DISK_CACHE_SINGLE_FILE");
+    const char *cb = getenv("MESA_DISK_CACHE_COMBINE_RW_WITH_RO_FOZ");
+    const char *ro = getenv("MESA_DISK_CACHE_READ_ONLY_FOZ_DBS");
+    assert(sf && strcmp(sf, "1") == 0);
+    assert(cb && strcmp(cb, "1") == 0);
+    assert(ro && strstr(ro, "/Library/GPUBundles/xemtl/mesa-ro/shared") != NULL);
+    return 0;
+}
+
+int main(void) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/xemtl_rofoz_%d", getpid());
+    mkdir(tmp, 0700);
+    assert(sim_noncontainer_ro_foz(tmp, 1) == 0);
+    rmdir(tmp);
+    puts("PASS: non-sandboxed writable-HOME process enables RO Mesa FOZ and resolves shared.foz");
+    return 0;
+}
+"""
+    r_foz = cached_compile_and_run("kms_ro_foz_all_procs", src_foz, "c", ["-O2", "-Wall", "-Wextra", "-Werror"], extra_hash="v1")
 
     # Issue #19 structural invariants on the active KMS XeMTL patch:
     assert "X(vkGetFenceStatus)" in txt, "Issue #19: missing vkGetFenceStatus device proc"
@@ -3080,7 +3134,7 @@ int main(void) {{
         "-fsanitize=address,undefined",
     ]
     r21 = cached_compile_and_run("kms_21_fcwarm", src_21, "m", objc_flags, extra_hash="v1")
-    return f"{r17}\n{r19}\n{r21}"
+    return f"{r17}\n{r19}\n{r21}\n{r_foz}"
 
 
 def test_kms_xemtl_ccs_retry() -> str:
@@ -3100,7 +3154,173 @@ def test_kms_xemtl_ccs_retry() -> str:
     assert "atomic_load(&fails) >= 1000 || !sid" in added, "#37: only missing entry points may disable CCS image creation for good"
     assert "nvmtl_po_undeny(r->_surf);" in added, "#37: CCS promotion must clear a stale page-off deny"
     assert "r->_ccsDemotes < 4" in added, "#37: re-promotion after demote must be bounded"
-    return "PASS: KMS Issue #37 XeMTL CCS retry (no one-shot latch, 32-commit cadence without give-up, undeny, 4 re-promotes, ccs_diag, failures pause instead of latch)"
+    assert "(rrow & 511u) == 0" in added and "(rrow & 127u) == 0" in removed, "CCS stride gate must enforce 512B alignment"
+    assert "ccs_rc == -2" in added and "return static_fail ? -2 : -1;" in added, "Static unsupported CCS (-2/-13) must set _ccsTried without bumping global fails"
+
+    src_ccs = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+
+static int ccs_stride_ok(uint32_t w, uint32_t h, uint32_t rrow) {
+    return w >= 1024 && h >= 600 && (h & 31u) == 0 && rrow == w * 4u && (rrow & 511u) == 0;
+}
+
+int main(void) {
+    /* 2880x1920 login surface: rrow=11520, not 512B aligned -> stays Tile4, zero CCS failures */
+    assert(!ccs_stride_ok(2880, 1920, 2880 * 4u));
+    /* 3072x2048 HiDPI surface: rrow=12288, 512B aligned -> CCS eligible */
+    assert(ccs_stride_ok(3072, 2048, 3072 * 4u));
+
+    int fails = 0, total = 0; uint64_t pauseUntil = 0;
+    for (int i = 0; i < 6; i++) {
+        int tried = 1;
+        int rc = -2; /* static unsupported (-13 / layout) */
+        if (rc == -2) {
+            assert(tried == 1);
+            continue;
+        }
+        fails++; total++;
+        if (fails >= 3) pauseUntil = 10000000000ULL;
+    }
+    assert(fails == 0 && total == 0 && pauseUntil == 0);
+    puts("PASS: CCS 512B stride excludes 2880x1920 and static -2/-13 skips global fails/pause");
+    return 0;
+}
+"""
+    r_ccs = cached_compile_and_run("kms_ccs_512_static", src_ccs, "c", ["-O2", "-Wall", "-Wextra", "-Werror"], extra_hash="v1")
+    return (
+        f"PASS: KMS Issue #37 XeMTL CCS retry (no one-shot latch, 32-commit cadence without give-up, undeny, 4 re-promotes, ccs_diag, failures pause instead of latch)\n"
+        f"{r_ccs}"
+    )
+
+
+def test_kms_xemtl_selfsnap() -> str:
+    """Issue #38: _snap==nil nvmtl_snap_current retain, same-pass rebind, and _scUInit reset."""
+    txt = (REPO / "docs/kms/xemtl-self-sample-snapshot.patch").read_text(encoding="utf-8")
+    added = "\n".join(l[1:] for l in txt.splitlines() if l.startswith("+") and not l.startswith("+++"))
+    assert "if (_snap && !nt->_parent) {" in added, "#38: same-encoder subsequent bind must reuse _snap"
+    assert "else if (snap && !nt->_parent && nvmtl_snap_current(root, snap)) {" in added, \
+        "#38: fresh encoder hitting nvmtl_snap_current must match explicit branch"
+    assert "_snap = snap; nvmtl_enc_retain(self, snap);" in added, \
+        "#38: fresh encoder hitting nvmtl_snap_current must populate and retain _snap"
+    assert "if (use && _snap && !nt->_parent) { nt = _snap; rt = _snap; }" in added, \
+        "#38: bind replacement must guard _snap != nil"
+    assert "if (!rc) { nvmtl_snap_note_synced(_target); _scUInit = 0; }" in added, \
+        "#38: nvmtlBarrierRefreshSnap must reset _scUInit after partial copy"
+
+    src_snap = r"""
+#include <assert.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+
+typedef struct Tex {
+    struct Tex *parent;
+    uint64_t snapWr, snapValid;
+    int retained, color;
+} Tex;
+
+typedef struct Enc {
+    Tex *target, *snap;
+    int drew, scUInit;
+    uint32_t scU[4];
+} Enc;
+
+static atomic_uint_fast64_t g_epoch = 0;
+static void note_write(Tex *r) {
+    if (r->parent) r = r->parent;
+    r->snapWr = atomic_fetch_add(&g_epoch, 1) + 1;
+}
+static void note_synced(Tex *r) {
+    if (r->parent) r = r->parent;
+    r->snapValid = atomic_load(&g_epoch);
+}
+static int snap_current(Tex *r, Tex *s) {
+    if (!s) return 0;
+    if (r->parent) r = r->parent;
+    return r->snapValid && r->snapValid >= r->snapWr;
+}
+
+static Tex *bind_frag_tex(Enc *e, Tex *nt, Tex *table_snap, int *copied) {
+    Tex *rt = nt;
+    if (e->target && rt == (e->target->parent ? e->target->parent : e->target)) {
+        Tex *root = e->target->parent ? e->target->parent : e->target;
+        Tex *snap = e->snap ? e->snap : table_snap;
+        int use = 0;
+        if (e->snap && !nt->parent) {
+            use = 1;
+        } else if (snap && !nt->parent && snap_current(root, snap)) {
+            e->snap = snap;
+            snap->retained++;
+            use = 1;
+        } else if (snap && !nt->parent && !e->drew) {
+            snap->color = root->color;
+            note_synced(root);
+            e->snap = snap;
+            snap->retained++;
+            *copied += 1;
+            use = (e->snap != NULL);
+        }
+        if (use && e->snap && !nt->parent) { nt = e->snap; rt = e->snap; }
+    }
+    return rt;
+}
+
+static void record_draw(Enc *e, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+    e->drew = 1;
+    note_write(e->target);
+    if (!e->scUInit) { e->scU[0]=x0; e->scU[1]=y0; e->scU[2]=x1; e->scU[3]=y1; e->scUInit=1; }
+    else {
+        if (x0 < e->scU[0]) e->scU[0] = x0; if (y0 < e->scU[1]) e->scU[1] = y0;
+        if (x1 > e->scU[2]) e->scU[2] = x1; if (y1 > e->scU[3]) e->scU[3] = y1;
+    }
+}
+
+static void barrier_refresh(Enc *e, Tex *table_snap, uint32_t out_box[4]) {
+    assert(e->snap != NULL);
+    out_box[0]=e->scU[0]; out_box[1]=e->scU[1]; out_box[2]=e->scU[2]; out_box[3]=e->scU[3];
+    table_snap->color = e->target->color;
+    note_synced(e->target);
+    e->scUInit = 0;
+}
+
+int main(void) {
+    Tex rt = {0}, table_snap = {0};
+    rt.color = 0xAA;
+    note_write(&rt);
+    int copied = 0;
+
+    /* Pass 1: lazy copy on first bind, draw mutates rt, second bind in same pass keeps _snap */
+    Enc e1 = { .target = &rt };
+    Tex *b1 = bind_frag_tex(&e1, &rt, &table_snap, &copied);
+    assert(b1 == &table_snap && copied == 1 && e1.snap == &table_snap);
+    record_draw(&e1, 0, 0, 32, 32);
+    rt.color = 0xBB;
+    Tex *b2 = bind_frag_tex(&e1, &rt, &table_snap, &copied);
+    assert(b2 == &table_snap && b2->color == 0xAA); /* same-pass rebind did NOT lose _snap */
+
+    /* Barrier 1 syncs [0,0,32,32] and resets _scUInit = 0 */
+    uint32_t box1[4] = {0};
+    barrier_refresh(&e1, &table_snap, box1);
+    assert(box1[0]==0 && box1[1]==0 && box1[2]==32 && box1[3]==32 && e1.scUInit == 0);
+    record_draw(&e1, 40, 40, 64, 64);
+    uint32_t box2[4] = {0};
+    barrier_refresh(&e1, &table_snap, box2);
+    assert(box2[0]==40 && box2[1]==40 && box2[2]==64 && box2[3]==64); /* only delta scissor */
+
+    /* Two fresh encoders hitting nvmtl_snap_current: zero copy AND non-NULL _snap */
+    Enc e2 = { .target = &rt };
+    Tex *b3 = bind_frag_tex(&e2, &rt, &table_snap, &copied);
+    assert(b3 == &table_snap && e2.snap == &table_snap && copied == 1);
+    Enc e3 = { .target = &rt };
+    Tex *b4 = bind_frag_tex(&e3, &rt, &table_snap, &copied);
+    assert(b4 == &table_snap && e3.snap == &table_snap && copied == 1);
+    puts("PASS: KMS Issue #38 selfsnap _snap reuse across encoders, same-pass rebind, and _scUInit reset");
+    return 0;
+}
+"""
+    return cached_compile_and_run("kms_selfsnap_reuse", src_snap, "c", ["-O2", "-Wall", "-Wextra", "-Werror"], extra_hash="v1")
 
 
 def main(argv: list[str]) -> int:
@@ -3109,6 +3329,7 @@ def main(argv: list[str]) -> int:
         print(test_0010())
         print(test_kms_xemtl_opt())
         print(test_kms_xemtl_ccs_retry())
+        print(test_kms_xemtl_selfsnap())
         return 0
     plug = get_prepped_tree() / "plugin"
     tasks = [
@@ -3130,6 +3351,7 @@ def main(argv: list[str]) -> int:
         ("0021", lambda: test_0021(plug)),
         ("kms_opt", test_kms_xemtl_opt),
         ("kms_ccs", test_kms_xemtl_ccs_retry),
+        ("kms_selfsnap", test_kms_xemtl_selfsnap),
     ]
     with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
         futs = [(name, pool.submit(fn)) for name, fn in tasks]

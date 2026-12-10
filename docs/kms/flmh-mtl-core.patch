@@ -746,15 +746,43 @@ index 3a798eae..532d66be 100644
      setProperty("XeGfxK3Modes", (unsigned long long)fK3Count, 32);
  }
  
-@@ -2946,6 +2954,7 @@ XeGfxFramebuffer::setAttributeForConnection(IOIndex connectIndex,
+@@ -2946,6 +2954,35 @@ XeGfxFramebuffer::setAttributeForConnection(IOIndex connectIndex,
   * backlight) on a thread call, because IODisplay calls doIntegerSet() with the framebuffer lock held.
   */
  static const SInt32 kXeGfxMinBacklight = 5;   /* never 0: some panels switch the backlight off completely */
 +static const char kXeGfxUserBacklight[] = "xegfx-b1-user-pct";
++
++/* Perceptual (0..100) -> linear DPCD 0x340 (%) Gamma 2.2 LUT mapped over usable 5..100 range */
++static const uint8_t kXeGfxPerceptToLinear[101] = {
++     0,  5,  5,  5,  5,  5,  5,  5,  5,  5,  6,  6,  6,  6,  6,  6,  7,  7,  7,  7,
++     8,  8,  8,  9,  9,  9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 16, 16, 17,
++    18, 18, 19, 20, 21, 21, 22, 23, 24, 25, 26, 27, 28, 29, 29, 30, 32, 33, 34, 35,
++    36, 37, 38, 39, 41, 42, 43, 44, 46, 47, 48, 50, 51, 53, 54, 55, 57, 58, 60, 62,
++    63, 65, 66, 68, 70, 71, 73, 75, 77, 79, 80, 82, 84, 86, 88, 90, 92, 94, 96, 98,
++    100
++};
++static inline SInt32 xgPerceptualToLinear(SInt32 p)
++{
++    if (p <= 0) return 0;
++    if (p >= 100) return 100;
++    return (SInt32)kXeGfxPerceptToLinear[p];
++}
++static inline SInt32 xgLinearToPerceptual(SInt32 lin)
++{
++    if (lin <= 0) return 0;
++    if (lin >= 100) return 100;
++    SInt32 best = 1, bestDiff = 100;
++    for (SInt32 i = 1; i <= 100; i++) {
++        SInt32 d = (SInt32)kXeGfxPerceptToLinear[i] - lin;
++        if (d < 0) d = -d;
++        if (d < bestDiff) { bestDiff = d; best = i; }
++    }
++    return best;
++}
  
  class XeGfxBacklightHandler : public IODisplayParameterHandler {
      OSDeclareDefaultStructors(XeGfxBacklightHandler)
-@@ -2954,6 +2963,8 @@ class XeGfxBacklightHandler : public IODisplayParameterHandler {
+@@ -2954,6 +2991,8 @@ class XeGfxBacklightHandler : public IODisplayParameterHandler {
      thread_call_t fApply = nullptr;
      volatile SInt32 fPending = -1;
      SInt32 fLevel = 100;
@@ -763,7 +791,7 @@ index 3a798eae..532d66be 100644
      static void applyFire(thread_call_param_t me, thread_call_param_t);
  public:
      static XeGfxBacklightHandler *with(XeGfxKmsBacklightFn fn, void *ctx, uint32_t level);
-@@ -2981,6 +2992,7 @@ XeGfxBacklightHandler::with(XeGfxKmsBacklightFn fn, void *ctx, uint32_t level)
+@@ -2981,6 +3020,7 @@ XeGfxBacklightHandler::with(XeGfxKmsBacklightFn fn, void *ctx, uint32_t level)
  void
  XeGfxBacklightHandler::free()
  {
@@ -771,7 +799,7 @@ index 3a798eae..532d66be 100644
      if (fApply) {
          thread_call_cancel(fApply);
          while (!thread_call_free(fApply)) { thread_call_cancel(fApply); IOSleep(1); }
-@@ -2989,31 +3001,77 @@ XeGfxBacklightHandler::free()
+@@ -2989,31 +3029,86 @@ XeGfxBacklightHandler::free()
      IODisplayParameterHandler::free();
  }
  
@@ -795,16 +823,23 @@ index 3a798eae..532d66be 100644
      OSObject *old = display->copyProperty(gIODisplayParametersKey);
      OSDictionary *cur = OSDynamicCast(OSDictionary, old);
 -    OSDictionary *params = cur ? OSDictionary::withDictionary(cur) : OSDictionary::withCapacity(2);
-+    OSDictionary *params = cur ? OSDictionary::withDictionary(cur) : OSDictionary::withCapacity(4);
++    OSDictionary *params = cur ? OSDictionary::withDictionary(cur) : OSDictionary::withCapacity(5);
      OSSafeReleaseNULL(old);
      if (!params) return false;
++    const SInt32 percept = xgLinearToPerceptual(fLevel);
++    const SInt32 usable = fLevel < kXeGfxMinBacklight ? kXeGfxMinBacklight : fLevel;
      IODisplay::addParameter(params, gIODisplayBrightnessKey, 0, 100);
-     IODisplay::setParameter(params, gIODisplayBrightnessKey, fLevel);
+-    IODisplay::setParameter(params, gIODisplayBrightnessKey, fLevel);
++    IODisplay::setParameter(params, gIODisplayBrightnessKey, percept);
      IODisplay::addParameter(params, gIODisplayLinearBrightnessKey, 0, 100);
      IODisplay::setParameter(params, gIODisplayLinearBrightnessKey, fLevel);
++    if (gIODisplayUsableLinearBrightnessKey) {
++        IODisplay::addParameter(params, gIODisplayUsableLinearBrightnessKey, kXeGfxMinBacklight, 100);
++        IODisplay::setParameter(params, gIODisplayUsableLinearBrightnessKey, usable);
++    }
 +    if (gIODisplayBrightnessProbeKey) {
 +        IODisplay::addParameter(params, gIODisplayBrightnessProbeKey, 0, 100);
-+        IODisplay::setParameter(params, gIODisplayBrightnessProbeKey, fLevel);
++        IODisplay::setParameter(params, gIODisplayBrightnessProbeKey, percept);
 +    }
 +    if (gIODisplayLinearBrightnessProbeKey) {
 +        IODisplay::addParameter(params, gIODisplayLinearBrightnessProbeKey, 0, 100);
@@ -813,7 +848,8 @@ index 3a798eae..532d66be 100644
      display->setProperty(gIODisplayParametersKey, params);
      params->release();
 -    XLOG("B1: brightness parameters on %s, panel at %d%%", display->getName(), (int)fLevel);
-+    XLOG("B1: brightness parameters on %s, panel at %d%% (with probe)", display->getName(), (int)fLevel);
++    XLOG("B1: brightness parameters on %s, panel linear %d%% perceptual %d%% (gamma2.2+usable)",
++         display->getName(), (int)fLevel, (int)percept);
      return true;
  }
  
@@ -823,38 +859,40 @@ index 3a798eae..532d66be 100644
 +XeGfxBacklightHandler::doIntegerSet(OSDictionary *params, const OSSymbol *paramName, UInt32 value)
 +{
 +    /* Pure curve conversion probe used by CoreDisplay::GetUserBrightness /
-+     * RefreshUserBrightness: linear-brightness-probe <-> brightness-probe (1:1
-+     * on this 0..100 panel). Never touch panel hardware or user-pref NVRAM. */
++     * RefreshUserBrightness: Gamma 2.2 curve between linear-brightness-probe
++     * and brightness-probe. Never touch panel hardware or user-pref NVRAM. */
 +    if ((gIODisplayLinearBrightnessProbeKey && paramName == gIODisplayLinearBrightnessProbeKey) ||
 +        (gIODisplayBrightnessProbeKey && paramName == gIODisplayBrightnessProbeKey)) {
 +        SInt32 clamped = value > 100 ? 100 : (SInt32)value;
-+        const OSSymbol *peer = (paramName == gIODisplayLinearBrightnessProbeKey)
++        const bool fromLinear = (paramName == gIODisplayLinearBrightnessProbeKey);
++        const OSSymbol *peer = fromLinear
 +            ? gIODisplayBrightnessProbeKey
 +            : gIODisplayLinearBrightnessProbeKey;
-+        syncParam(peer, clamped);
++        syncParam(peer, fromLinear ? xgLinearToPerceptual(clamped) : xgPerceptualToLinear(clamped));
 +        return true;
 +    }
      if (paramName != gIODisplayBrightnessKey && paramName != gIODisplayLinearBrightnessKey) return false;
 -    fPending = value > 100 ? 100 : (SInt32)value;
 +    SInt32 clamped = value > 100 ? 100 : (SInt32)value;
-+    /* On this panel the slider/Fn keys update linear-brightness. setForKey
-+     * supplies the leaf {value,min,max}; PM/fade writes are not user prefs. */
++    const bool isLinearKey = (paramName == gIODisplayLinearBrightnessKey);
++    const SInt32 linearRaw = isLinearKey ? clamped : xgPerceptualToLinear(clamped);
++    const SInt32 linearTarget = linearRaw < kXeGfxMinBacklight ? kXeGfxMinBacklight : linearRaw;
++    const SInt32 perceptVal = isLinearKey ? xgLinearToPerceptual(linearTarget) : clamped;
++    /* setForKey supplies the leaf {value,min,max}; PM/fade writes are not user prefs. */
 +    const bool isUserSet = params && params->getObject("value") && value <= 100;
-+    if (isUserSet && paramName == gIODisplayLinearBrightnessKey) {
-+        XeGfxFramebuffer *fb = OSDynamicCast(XeGfxFramebuffer, getProvider());
-+        if (fb) fb->rememberUserBacklight(clamped < kXeGfxMinBacklight ? kXeGfxMinBacklight : clamped);
-+    }
 +    if (isUserSet) {
-+        const OSSymbol *peer = (paramName == gIODisplayLinearBrightnessKey)
-+            ? gIODisplayBrightnessKey
-+            : gIODisplayLinearBrightnessKey;
-+        syncParam(peer, clamped);
++        XeGfxFramebuffer *fb = OSDynamicCast(XeGfxFramebuffer, getProvider());
++        if (fb) fb->rememberUserBacklight(linearTarget);
++        syncParam(isLinearKey ? gIODisplayBrightnessKey : gIODisplayLinearBrightnessKey,
++                  isLinearKey ? perceptVal : linearTarget);
++        if (gIODisplayUsableLinearBrightnessKey)
++            syncParam(gIODisplayUsableLinearBrightnessKey, linearTarget);
 +    }
-+    fPending = clamped;
++    fPending = linearTarget;
      thread_call_enter(fApply);
      return true;
  }
-@@ -3032,6 +3090,20 @@ XeGfxBacklightHandler::applyFire(thread_call_param_t p, thread_call_param_t)
+@@ -3032,6 +3133,20 @@ XeGfxBacklightHandler::applyFire(thread_call_param_t p, thread_call_param_t)
      else XLOG("B1: setting %d%% failed (0x%x)", (int)percent, rc);
  }
  
@@ -875,7 +913,7 @@ index 3a798eae..532d66be 100644
  /* B1: before IOFramebuffer::start(), because IOFramebuffer::open looks for "backlight" (gIOFBHaveBacklight) */
  void
  XeGfxFramebuffer::publishBacklight()
-@@ -3049,6 +3121,19 @@ XeGfxFramebuffer::publishBacklight()
+@@ -3049,6 +3158,19 @@ XeGfxFramebuffer::publishBacklight()
          XLOG("B1: core has no panel backlight (0x%x) -- no brightness control", rc);
          return;
      }
@@ -895,7 +933,7 @@ index 3a798eae..532d66be 100644
      fBacklight = XeGfxBacklightHandler::with(fn, fCtx, level);
      if (!fBacklight) { XLOG("B1: backlight handler allocation failed"); return; }
      fBacklight->setName("backlight");
-@@ -3124,6 +3209,12 @@ XeGfxFramebuffer::loadNubEdid(IOService *provider)
+@@ -3124,6 +3246,12 @@ XeGfxFramebuffer::loadNubEdid(IOService *provider)
          fConn.panelWidthMm  = (uint16_t)wmm;
          fConn.panelHeightMm = (uint16_t)hmm;
      }

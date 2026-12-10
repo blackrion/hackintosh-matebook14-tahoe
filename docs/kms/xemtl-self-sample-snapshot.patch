@@ -12,35 +12,50 @@ barrier).  Where framebuffer fetch declares the self-dependency, a draw sampling
 by-region barrier first.
 
 Runtime switch (re-read every second, no WindowServer restart): /Library/GPUBundles/.xemtl-no-selfsnap or
-/private/tmp/xemtl-no-selfsnap turns all of it off.
+/private/tmp/xemtl-no-selfsnap turns all of it off.  XEMTL_SELFSNAP=1 forces it on in one process for offline tests.
 
-Measured on FLMH (7D55, 3072x2048 HiDPI, 2026-12-10): with it on, WindowServer composite p50 went from
-4.6 ms to 17-34 ms (its blur/glass passes self-sample constantly, each gets a full-screen copy), so the FLMH
-deployment keeps /Library/GPUBundles/.xemtl-no-selfsnap in place; turn it on only to check a ghosting report.
+FLMH #38 follow-up (2026-12-10): the upstream version copied the full target at every LOAD pass once a target entered
+the snapshot table, which cost WindowServer 4-7x composite time on 3072x2048 (blur passes self-sample constantly).
+This revision keeps the same correctness rule and cuts the copies down:
+ 1. the pre-pass copy is lazy: it is taken at the first self-sampling texture bind of a pass, while the target still
+    holds the pass-start pixels (the begun pass is ended and restarted with LOAD; no draws have happened yet, so nothing
+    is lost) - passes that never self-sample never copy;
+ 2. a write epoch per target makes the copy conditional: render draws/clears, blit texture destinations, mip generation
+    and compute texture writes invalidate the snapshot, a copy or a barrier refresh re-validates it, and a pass whose
+    snapshot is still exact skips the copy entirely;
+ 3. the barrier refresh copy is narrowed to the union of the scissors effective at the pass's draws (writes cannot
+    escape it, so outside the union the snapshot already equals the target).
+
 ---
+diff --git a/plugin/NVMTLObjects.h b/plugin/NVMTLObjects.h
 --- a/plugin/NVMTLObjects.h
 +++ b/plugin/NVMTLObjects.h
-@@ -298,6 +298,7 @@
+@@ -299,6 +299,9 @@
  @interface XeMTLIndirectCommand () - (void)nvmtlCopyFrom:(XeMTLIndirectCommand *)o; @end
  NSUInteger nvmtl_air_max_tg(XeMTLFunction *fn);
  @interface XeMTLRenderCommandEncoder () { @public NSString *_label; } @end
 +@interface XeMTLRenderCommandEncoder () { @public XeMTLTexture *_snap; } @end   /* FLMH: pre-pass copy of a self-sampled target */
++@interface XeMTLRenderCommandEncoder () { @public BOOL _drew; uint32_t _scU[4]; int _scUInit; } @end   /* FLMH: this encoder recorded a draw; union of the effective scissors at its draws */
++@interface XeMTLTexture () { @public uint64_t _snapWr, _snapValid; } @end   /* FLMH: write epoch and the epoch the snapshot was last synchronised at */
  @interface XeMTLRenderCommandEncoder () { @public uint32_t _vstride[NVMTL_NVIN]; uint32_t _vstrideSet; } @end
  @interface XeMTLComputeCommandEncoder () { @public NSString *_label; } @end
  @interface XeMTLBlitCommandEncoder () { @public NSString *_label; } @end
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
 --- a/plugin/NVMTLObjects.m
 +++ b/plugin/NVMTLObjects.m
-@@ -25,7 +25,24 @@
-     else { FILE *f = fopen("/private/tmp/xemtl-ws-nowait", "r"); if (f) { v = 1; fclose(f); } }
+@@ -26,6 +26,46 @@
      if (v != on && on >= 0) nvlog("cw: no-wait %s", v ? "ON (scheduled branch)" : "off (waitUntilCompleted)");
      on = v; checked = now; return v;
-+}
+ }
 +// FLMH (WTLIntelGfx 3d35d48 / 6290196 / 02ca433, after jxy333967): a pass that samples its own render target reads, on
 +// Apple GPUs, the pixels the pass started with (tile memory); on Intel that read races the render cache, which showed as
 +// ghosting, clipped window corners and translucent areas drawn transparent.  Such targets get a private copy taken
 +// before each pass that loads them, refreshed at a texture barrier.  /Library/GPUBundles/.xemtl-no-selfsnap (kept across
 +// boots) or /private/tmp/xemtl-no-selfsnap turns it off at run time (re-read every second) for an A/B test.
 +static int nvmtl_self_snap_off(void) {
++    static int force = -1;
++    if (force < 0) { const char *e = getenv("XEMTL_SELFSNAP"); force = (e && e[0] == '1') ? 1 : 0; }   /* FLMH: test override */
++    if (force) return 0;
 +    static _Atomic int off; static _Atomic uint64_t checked;
 +    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 +    if (now - atomic_load(&checked) > 1000000000ull) {
@@ -49,26 +64,95 @@ deployment keeps /Library/GPUBundles/.xemtl-no-selfsnap in place; turn it on onl
 +        if (v != atomic_exchange(&off, v)) nvlog("self-sampled targets: snapshot %s", v ? "OFF (sentinel)" : "on");
 +    }
 +    return atomic_load(&off);
- }
++}
 +@class XeMTLTexture;
 +static XeMTLTexture *nvmtl_self_snap(XeMTLTexture *root, BOOL make);
++// FLMH (#38): write epochs make the pre-pass copy conditional.  A snapshot stays exact while the target has not been
++// written since the copy or barrier refresh that synchronised it; only then may a pass reuse it without copying.
++// render draws/clears, blit texture destinations and compute writes bump the target's epoch conservatively (a false
++// invalidation costs one copy, a false validation would be wrong output, so every unknown writer invalidates).
++static _Atomic uint64_t nvmtl_snap_epoch;
++static void nvmtl_snap_note_write(XeMTLTexture *root) {
++    if (!root) return;
++    if (root->_parent) root = root->_parent;
++    root->_snapWr = atomic_fetch_add_explicit(&nvmtl_snap_epoch, 1, memory_order_relaxed) + 1;
++}
++static void nvmtl_snap_note_synced(XeMTLTexture *root) {
++    if (!root) return;
++    if (root->_parent) root = root->_parent;
++    root->_snapValid = atomic_load_explicit(&nvmtl_snap_epoch, memory_order_acquire);
++}
++static BOOL nvmtl_snap_current(XeMTLTexture *root, XeMTLTexture *snap) {
++    if (!snap) return NO;
++    if (root->_parent) root = root->_parent;
++    return root->_snapValid && root->_snapValid >= root->_snapWr;
++}
  // <wtl> cw census extras: draws/host transfers from the Vulkan layer and the encoder-78 set counters
  void nvmtl_vk_frame_counts(uint64_t out[4]);
  static void nvmtl_census_extra(char *out, size_t n);
-@@ -3901,6 +3918,12 @@
+@@ -3557,6 +3597,19 @@
+     if (__builtin_expect(_ps->_descFrag && !(_ps->_descFrag->_embeddedPlanState == 1 && _ps->_descFrag->_staticSamplersState == 1), 0))
+         nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, _ps->_descFrag, _fbufAt, _fbufOff);
+     nvmtl_vk_cmd_bind_set(&_cb->_c,&selected->_p);
++    // FLMH (#38): every draw wrote the target inside its effective scissor and ends "no draws yet" for this encoder
++    _drew = YES;
++    if (_target && !nvmtl_self_snap_off()) {
++        XeMTLTexture *root = _target->_parent ? _target->_parent : _target;
++        nvmtl_snap_note_write(root);
++        const uint32_t x0 = _hasSC ? _sc[0] : 0, y0 = _hasSC ? _sc[1] : 0;
++        const uint32_t x1 = _hasSC ? _sc[0] + _sc[2] : _pass.w, y1 = _hasSC ? _sc[1] + _sc[3] : _pass.h;
++        if (!_scUInit) { _scU[0] = x0; _scU[1] = y0; _scU[2] = x1; _scU[3] = y1; _scUInit = 1; }
++        else {
++            if (x0 < _scU[0]) _scU[0] = x0; if (y0 < _scU[1]) _scU[1] = y0;
++            if (x1 > _scU[2]) _scU[2] = x1; if (y1 > _scU[3]) _scU[3] = y1;
++        }
++    }
+     return YES;
+ }
+ - (BOOL)nvmtlSamplePositionError:(NSString *)message {
+@@ -3905,6 +3958,41 @@
      }
      nvtrace("FTEX[%lu] %ux%u surf %u view %d", (unsigned long)i, [nt nvi]->w, [nt nvi]->h,
          rt->_surf ? (unsigned)IOSurfaceGetID(rt->_surf) : 0u, nt->_parent != nil);
-+    // FLMH: the pass samples its own target -- read the copy taken before the pass, else barrier its draws and make the
-+    // copy for the next pass that loads this target (nvmtl_self_snap)
++    // FLMH: the pass samples its own target.  Apple semantics: the sample reads the pixels the pass started with.
++    // (a) once this encoder holds _snap, later setFragmentTexture binds in the same pass keep reusing _snap;
++    // (b) if a fresh encoder finds a snapshot synchronised with the target, retain it onto _snap without copying;
++    // (c) before this encoder's first draw the target still holds the pass-start pixels: snapshot them now, ending and
++    //     restarting the begun pass with LOAD when needed (no draws yet, so nothing is lost);
++    // (d) anything else keeps the by-region barrier path and the copy is left to the next barrier or qualifying pass.
 +    if (__builtin_expect(_target != nil, 1) && rt == (_target->_parent ? _target->_parent : _target) && !nvmtl_self_snap_off()) {
-+        if (_snap && !nt->_parent) { nt = _snap; rt = _snap; }
++        XeMTLTexture *root = _target->_parent ? _target->_parent : _target;
++        XeMTLTexture *snap = _snap ? _snap : nvmtl_self_snap(root, NO);
++        BOOL use = NO;
++        if (_snap && !nt->_parent) {
++            use = YES;
++        } else if (snap && !nt->_parent && nvmtl_snap_current(root, snap)) {
++            _snap = snap; nvmtl_enc_retain(self, snap);
++            use = YES;
++        } else if (snap && !nt->_parent && !_drew && (_pass.load & NVMTL_LOAD_COLOUR(0)) && !_passDepth && !_pass.ds
++            && !_resolve && !_visActive && !root->_parent && !root->_baseLevel && !root->_baseSlice
++            && !_pass.col_level[0] && !_pass.col_layer[0]) {
++            nvk_image *ri = [root nvi], *si = snap ? [snap nvi] : NULL;
++            XeMTLRenderPipelineState *ps = _ps;
++            if (snap && ri->samples <= 1 && ri->fmt == si->fmt && ri->w == si->w && ri->h == si->h) {
++                if (_begun) { nvmtl_vk_cmd_end_render(&_cb->_c); _begun = NO; }
++                if (!nvmtl_vk_cmd_copy_image(&_cb->_c, ri, 0, 0, si, 0, 0, ri->w, ri->h)) {
++                    nvmtl_snap_note_synced(root);
++                    _snap = snap; nvmtl_enc_retain(self, snap);
++                    if (ps) { uint32_t keep = _pass.load; _pass.load |= NVMTL_LOAD_ALL;
++                        [self setRenderPipelineState:ps];   // restarts the pass and reapplies its state
++                        _pass.load = keep; }
++                    use = _snap != nil;
++                }
++            }
++        }
++        if (use && _snap && !nt->_parent) { nt = _snap; rt = _snap; }
 +        else { _cb->_c.self_tex = 1; (void)nvmtl_self_snap(rt, YES); }
 +    }
      if (__builtin_expect(_cb->_c.pt_open && _cb->_c.pt_pool, 0)) {
          extern void nvmtl_vk_dt_tex(nvk_cmdbuf *c, uint32_t i, const nvk_image *im);
          nvmtl_vk_dt_tex(&_cb->_c, (uint32_t)i, [rt nvi]);
-@@ -4296,10 +4319,31 @@
+@@ -4300,10 +4388,39 @@
  - (void)useHeap:(id<MTLHeap>)h {}
  - (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)st {}
  - (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { nvmtl_sample_counter(_cb, sb, i, self, b); }
@@ -86,7 +170,15 @@ deployment keeps /Library/GPUBundles/.xemtl-no-selfsnap in place; turn it on onl
 +        nvmtl_vk_cmd_barrier(&_cb->_c); return; }
 +    XeMTLRenderPipelineState *ps = _ps;
 +    nvmtl_vk_cmd_end_render(&_cb->_c); _begun = NO;
-+    int rc = nvmtl_vk_cmd_copy_image(&_cb->_c, t, 0, 0, sn, 0, 0, t->w, t->h);
++    // FLMH (#38): writes inside this pass cannot escape the union of the scissors effective at its draws; outside that
++    // union the snapshot still equals the target, so only the union is copied back
++    uint32_t cx = 0, cy = 0, cw = t->w, ch = t->h;
++    if (_scUInit) {
++        uint32_t x1 = _scU[2] > t->w ? t->w : _scU[2], y1 = _scU[3] > t->h ? t->h : _scU[3];
++        if (_scU[0] < x1 && _scU[1] < y1) { cx = _scU[0]; cy = _scU[1]; cw = x1 - cx; ch = y1 - cy; }
++    }
++    int rc = nvmtl_vk_cmd_copy_image(&_cb->_c, t, cx, cy, sn, cx, cy, cw, ch);
++    if (!rc) { nvmtl_snap_note_synced(_target); _scUInit = 0; }
 +    uint32_t keep = _pass.load; _pass.load |= NVMTL_LOAD_ALL;
 +    [self setRenderPipelineState:ps];   // begins the pass again and reapplies its state
 +    _pass.load = keep;
@@ -102,21 +194,47 @@ deployment keeps /Library/GPUBundles/.xemtl-no-selfsnap in place; turn it on onl
  - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b { nvmtl_vk_cmd_barrier(&_cb->_c); }
  - (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off {
      XeMTLBuffer *nb = (XeMTLBuffer *)buf;
-@@ -5813,6 +5857,13 @@
+@@ -5323,6 +5440,9 @@
+     nvmtl_zprobe_record(nt, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, (unsigned)i, nt->_stex ? 1u : 0u);
+     nvmtl_retain_resource(_cb, nt);
+     nvmtl_surface_in_for_cb(_cb, nt); if (nt->_stex) nvmtl_surf_dirty(_cb, nt);
++    // FLMH (#38): a compute write is invisible to the draw/blit write epochs; invalidate this texture's snapshot
++    if (nt->_stex || (nt->_usage & MTLTextureUsageShaderWrite) || nvmtl_function_writes_texture(_ps ? _ps->_function : nil, i))
++        nvmtl_snap_note_write(nt);
+     if (nt->_tbView) nvmtl_vk_bind_texel_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, nt->_tbView, nt->_tbStorage);
+     else {
+     if (nvmtl_vk_cmd_prepare_sampled_image(&_cb->_c, [nt nvi], nt->_stex)) { nvlog("compute setTexture: image layout preparation refused"); return; }
+@@ -5536,6 +5656,7 @@
+         && nvmtl_surface_full_overwrite(d, (MTLRegion){dof, size}, dl, ds);
+     if (!overwrite) nvmtl_surface_in_for_cb(_cb, d);
+     nvmtl_surf_dirty(_cb, d);
++    nvmtl_snap_note_write(d);   // FLMH (#38): a blit write invalidates the target's snapshot
+     if (nvmtl_vk_cmd_copy_image_sub3(&_cb->_c, [s nvi], (uint32_t)sl + s->_baseLevel, (uint32_t)ss + s->_baseSlice, (uint32_t)so.x, (uint32_t)so.y, (uint32_t)so.z,
+                                 [d nvi], (uint32_t)dl + d->_baseLevel, (uint32_t)ds + d->_baseSlice, (uint32_t)dof.x, (uint32_t)dof.y, (uint32_t)dof.z,
+                                 (uint32_t)size.width, (uint32_t)size.height, (uint32_t)(size.depth ? size.depth : 1)))
+@@ -5566,6 +5687,7 @@
+     { int was = nvtrace_scope([t nvi]->w, [t nvi]->h); nvtrace("MIPS tex %ux%u surf %u", [t nvi]->w, [t nvi]->h, nvmtl_surf_id(t)); g_trace_mute = was; }
+     (t->_parent ?: t)->_mipsWritten = YES;
+     nvmtl_surface_in_for_cb(_cb, t); nvmtl_surf_dirty(_cb, t);
++    nvmtl_snap_note_write(t);   // FLMH (#38): mip generation writes the target
+     if (nvmtl_vk_cmd_image_gen_mipmaps(&_cb->_c, [t nvi])) nvlog("generateMipmapsForTexture: FAILED");
+ }
+ - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl toTexture:(id<MTLTexture>)dst
+@@ -5817,6 +5939,13 @@
      nvmtl_vk_cmd_set_provoking_last(&_c, 0);
      (void)nvmtl_vk_cmd_set_depth_clip(&_c, 1);
      e->_visBuf = (XeMTLBuffer *)visBuf;
-+    // FLMH: a target that was sampled inside its own pass gets a copy of its starting pixels for this pass's draws
-+    if (t0 && la0 == MTLLoadActionLoad && !nvmtl_self_snap_off()) {
-+        XeMTLTexture *r = t0->_parent ? t0->_parent : t0, *snap = nvmtl_self_snap(r, NO);
-+        nvk_image *ri = snap ? [r nvi] : NULL, *si = snap ? [snap nvi] : NULL;
-+        if (snap && ri->fmt == si->fmt && ri->w == si->w && ri->h == si->h
-+            && !nvmtl_vk_cmd_copy_image(&_c, ri, 0, 0, si, 0, 0, ri->w, ri->h)) { e->_snap = snap; [_resources addObject:snap]; }
++    // FLMH (#38): no more unconditional pre-pass copy.  The copy happens lazily at the first self-sampling bind while
++    // the target still holds the pass-start pixels, or is skipped when the snapshot is still synchronised (epochs).
++    // A clear (anything but LOAD) writes the whole target, so it invalidates the snapshot here.
++    if (t0 && !nvmtl_self_snap_off()) {
++        XeMTLTexture *r = t0->_parent ? t0->_parent : t0;
++        if (la0 != MTLLoadActionLoad) nvmtl_snap_note_write(r);
 +    }
      BOOL ca8 = t0 && t0->_fmt == MTLPixelFormatA8Unorm;   // alpha lives in the red lane
      e->_clear[0] = ca8 ? (float)cc.alpha : (float)cc.red; e->_clear[1] = (float)cc.green; e->_clear[2] = (float)cc.blue; e->_clear[3] = (float)cc.alpha;
      if (![e nvmtlBuildPass:d]) e->_refused = YES;
-@@ -6576,3 +6627,20 @@
+@@ -6580,3 +6709,20 @@
      memcpy(b->_hostPtr, b->_b.map, b->_hostLen);
      nvmtl_perf_note(NVP_SYNCOUT, t0, b->_hostLen);
  }
@@ -137,19 +255,10 @@ deployment keeps /Library/GPUBundles/.xemtl-no-selfsnap in place; turn it on onl
 +    os_unfair_lock_lock(&lk); if (![map objectForKey:root]) [map setObject:snap forKey:root]; os_unfair_lock_unlock(&lk);
 +    return snap;
 +}
---- a/plugin/nvmtl_vk.h
-+++ b/plugin/nvmtl_vk.h
-@@ -72,6 +72,7 @@
-                  unsigned in_rp, occlusion_reset; uint32_t wseq;
-                  void *fetchview[NVMTL_NCOL];   /* the open pass's colour views, read by [[color(n)]] framebuffer fetch */
-                  unsigned fetch_draw, topo;   /* the bound pipeline reads [[color(n)]] in this pass; last MTLPrimitiveType set */
-+                 unsigned self_tex;   /* FLMH (WTLIntelGfx 3d35d48): a texture bound in the open pass is also its colour attachment */
-                  // <wtl>
-                  /* the last framebuffer fetch set made in this command buffer and what it points at: a draw whose pass
-                     and mask are the same reuses it (Core Animation draws hundreds of fetch draws per pass) */
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
 --- a/plugin/nvmtl_vk.c
 +++ b/plugin/nvmtl_vk.c
-@@ -5042,6 +5042,15 @@
+@@ -5045,6 +5045,15 @@
      pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                            VK_DEPENDENCY_BY_REGION_BIT, 1, &mb, 0, NULL, 0, NULL);
  }
@@ -165,7 +274,7 @@ deployment keeps /Library/GPUBundles/.xemtl-no-selfsnap in place; turn it on onl
  // <wtl>
  static VkDescriptorSet nvmtl_fetch_set_make(nvk_cmdbuf *c, uint32_t mask);
  static VkDescriptorSet nvmtl_fetch_set(nvk_cmdbuf *c, uint32_t mask)
-@@ -5511,7 +5520,7 @@
+@@ -5514,7 +5523,7 @@
          { 0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
            VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0 },
          { 0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
@@ -174,7 +283,7 @@ deployment keeps /Library/GPUBundles/.xemtl-no-selfsnap in place; turn it on onl
      VkRenderPassCreateInfo rpci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, NULL, 0, n, atts, 1, &sp, fetch ? 3u : 2u, deps };
      return pvkCreateRenderPass(g_dev, &rpci, NULL, out);
  }
-@@ -6959,7 +6968,7 @@
+@@ -6962,7 +6971,7 @@
                c->pt_k[c->pt_n] = tci ? tci->kind : 0; c->pt_iw[c->pt_n] = tci ? tci->w : 0; c->pt_ih[c->pt_n] = tci ? tci->h : 0; }
        } }
      pvkCmdBeginRenderPass(c->cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
@@ -183,7 +292,7 @@ deployment keeps /Library/GPUBundles/.xemtl-no-selfsnap in place; turn it on onl
      for (uint32_t i = 0; i < NVMTL_NCOL; i++) c->fetchview[i] = (i < ncol && cf[i]) ? ps->colview[i] : NULL;
      /* v20: pipeline binding deferred to draw-time nvmtlBindSamplerPipeline */
      c->fetch_bound_set = NULL;
-@@ -7153,7 +7162,7 @@
+@@ -7156,7 +7165,7 @@
          { VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2, NULL, 0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
            VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0, 0 },
          { VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2, NULL, 0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
@@ -192,7 +301,7 @@ deployment keeps /Library/GPUBundles/.xemtl-no-selfsnap in place; turn it on onl
      VkRenderPassCreateInfo2 rci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2, NULL, 0, n, atts, 1, &sp, fetch ? 3u : 2u, deps2, 0, NULL };
      return pvkCreateRenderPass2(g_dev, &rci, NULL, out);
  }
-@@ -7469,6 +7478,7 @@
+@@ -7472,6 +7481,7 @@
      const uint64_t _xd_draw0 = mach_absolute_time();
      c->dt_cnt = count * (instances ? instances : 1);   // <wtl> §37.19
      const uint32_t n = instances ? instances : 1;
@@ -200,7 +309,7 @@ deployment keeps /Library/GPUBundles/.xemtl-no-selfsnap in place; turn it on onl
      if (nvmtl_fetch_split(c, count, n)) {
          for (uint32_t k = 0; k < n; k++) for (uint32_t i = 0; i + 3 <= count; i += 3) {
              if (k || i) nvmtl_fetch_barrier(c);
-@@ -7573,6 +7583,7 @@
+@@ -7576,6 +7586,7 @@
      }
      if (c->nobind) return;
      const uint32_t n = instances ? instances : 1;
@@ -208,3 +317,14 @@ deployment keeps /Library/GPUBundles/.xemtl-no-selfsnap in place; turn it on onl
      if (nvmtl_fetch_split(c, count, n)) {
          for (uint32_t k = 0; k < n; k++) for (uint32_t i = 0; i + 3 <= count; i += 3) {
              if (k || i) nvmtl_fetch_barrier(c);
+diff --git a/plugin/nvmtl_vk.h b/plugin/nvmtl_vk.h
+--- a/plugin/nvmtl_vk.h
++++ b/plugin/nvmtl_vk.h
+@@ -72,6 +72,7 @@
+                  unsigned in_rp, occlusion_reset; uint32_t wseq;
+                  void *fetchview[NVMTL_NCOL];   /* the open pass's colour views, read by [[color(n)]] framebuffer fetch */
+                  unsigned fetch_draw, topo;   /* the bound pipeline reads [[color(n)]] in this pass; last MTLPrimitiveType set */
++                 unsigned self_tex;   /* FLMH (WTLIntelGfx 3d35d48): a texture bound in the open pass is also its colour attachment */
+                  // <wtl>
+                  /* the last framebuffer fetch set made in this command buffer and what it points at: a draw whose pass
+                     and mask are the same reuses it (Core Animation draws hundreds of fetch draws per pass) */

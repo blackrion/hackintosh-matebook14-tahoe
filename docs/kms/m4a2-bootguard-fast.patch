@@ -29,7 +29,7 @@
      WS_SETTLE=${M4A2_WS_SETTLE:-90}
  fi
  WS_MAX_CRASH=${M4A2_WS_MAX_CRASH:-3}
-@@ -163,21 +169,34 @@
+@@ -163,21 +169,33 @@
  log "boot=${BOOT_UUID} dry_run=${DRY_RUN} sim=${SIM} logdir=${LOG}"
  log "deadlines core=${DEADLINE_CORE}s nub=${DEADLINE_NUB}s fb=${DEADLINE_FB}s open=${DEADLINE_OPEN}s ws=${DEADLINE_WS}s; claim_t_max=${CLAIM_T_MAX}; ws_settle=${WS_SETTLE}s max_crashes=${WS_MAX_CRASH}"
  
@@ -62,7 +62,7 @@
 +# flush critical lines; fast-path variant skips fsync on transient stage ticks.
  boot_stage_log() {
      printf '%s %s: %s\n' "$($DATE '+%F %T')" "$SELF" "$*" >>"$BOOTLOG" 2>/dev/null
-     flush_file "$BOOTLOG" || log "boot-stage trail flush exceeded deadline"
+-    flush_file "$BOOTLOG" || log "boot-stage trail flush exceeded deadline"
  }
 +boot_stage_log_fast() {
 +    printf '%s %s: %s\n' "$($DATE '+%F %T')" "$SELF" "$*" >>"$BOOTLOG" 2>/dev/null
@@ -384,7 +384,7 @@
          _ab=$($SYSCTL -n debug.xegfxaccel_boot 2>/dev/null || echo 0)
          _aiop=$($SYSCTL -n debug.xegfxaccel_iop 2>/dev/null || echo 0)
          _apiped=$($SYSCTL -n debug.xegfxaccel_heads_piped 2>/dev/null || echo 0)
-@@ -942,28 +1052,80 @@
+@@ -942,28 +1052,81 @@
              _ready=1
              break
          fi
@@ -415,6 +415,7 @@
 +            log "ws-handoff: first WindowServer presenting (pid=${WS_FINAL_PID:-?}, pipe_perform=${_aperf:-0}, grace_ticks=${_gt}); no rescue kill needed"
 +            boot_stage_log_fast "ws-handoff: first WindowServer ok pid=${WS_FINAL_PID:-?} pipe_perform=${_aperf:-0}"
 +            [ "${TICKET_OWNED:-0}" = 1 ] && echo "ws_ok=1" >>"$TICKET" 2>/dev/null || true
++            WS_OK_RECORDED=1
 +        else
              _old_pid=${WS_FINAL_PID:-}
 -            if [ "$DRY_RUN" = 1 ]; then
@@ -513,15 +514,20 @@
                  WS_FINAL_PID="$_new_pid"
                  _ws_last="$_new_pid"
                  WS_RESTARTS=0
-@@ -987,10 +1165,11 @@
+@@ -987,10 +1165,15 @@
      fi
  fi
  
 -log "WindowServer up (pid ${WS_FINAL_PID:-?}); settling for ${WS_SETTLE}s, tolerating $(( WS_MAX_CRASH - 1 )) restart(s)"
 +log "WindowServer up (pid ${WS_FINAL_PID:-?}); settling for ${WS_SETTLE}s, tolerating $(( WS_MAX_CRASH - 1 )) crash restart(s) (handoff_restarts=${WS_HANDOFF_RESTARTS})"
  
++SETTLE_POLL="$POLL"
++if [ -z "${M4A2_POLL:-}" ] && [ "$SIM" != 1 ] && { [ "${WS_OK_RECORDED:-0}" = 1 ] || grep -qx 'ws_ok=1' "$TICKET" 2>/dev/null; }; then
++    SETTLE_POLL=5
++fi
  while [ "$(( $(elapsed) - SETTLE_START ))" -lt "$WS_SETTLE" ]; do
-     sleep "$POLL"
+-    sleep "$POLL"
++    sleep "$SETTLE_POLL"
 +    maybe_clean_ws_nowait settle 0
      claim_snapshot
      if [ -f "$LOG/probe-timeout" ]; then

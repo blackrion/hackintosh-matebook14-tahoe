@@ -13,14 +13,14 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/flmh-stage-s0ix-test.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
-reject() { if "$@" >/dev/null 2>&1; then fail "unexpectedly succeeded: $*"; fi; }
+expect_fail() { if "$@" >/dev/null 2>&1; then fail "unexpectedly succeeded: $*"; fi; }
 
 # 1. Safety guards: must refuse OC_ESP, /System, /Library, and invalid stages
-reject bash "$STAGE_SH" --stage 2 --out /Volumes/OC_ESP
-reject bash "$STAGE_SH" --stage 2 --out /Volumes/OC_ESP/sub
-reject bash "$STAGE_SH" --stage 2 --out /System/Library
-reject bash "$STAGE_SH" --stage 2 --out /Library/Extensions
-reject bash "$STAGE_SH" --stage 9 --out "$TMP/bad"
+expect_fail bash "$STAGE_SH" --stage 2 --out /Volumes/OC_ESP
+expect_fail bash "$STAGE_SH" --stage 2 --out /Volumes/OC_ESP/sub
+expect_fail bash "$STAGE_SH" --stage 2 --out /System/Library
+expect_fail bash "$STAGE_SH" --stage 2 --out /Library/Extensions
+expect_fail bash "$STAGE_SH" --stage 9 --out "$TMP/bad"
 
 # Build a synthetic s0ix-experimental fixture if running in standalone CI without outer workspace
 if [ ! -d "$S0IX_SRC/unpacked-0.8.2/S0ixStandby.kext" ]; then
@@ -100,7 +100,7 @@ assert all(len(m3["sha256"][k]) == 64 for k in ("SSDT-BAT0.aml", "SSDT-DEEPIDLE.
 PYEOF
 
 # 5. FLMH PC10 binary guard: reject stock kext lacking -s0ixl12noclkpm; accept patched kext and add -s0ixd3 -s0ixl12noclkpm
-reject bash "$STAGE_SH" --stage 3 --xegfx-s0ix-pm --s0ix-deep-pm --s0ix-flmh-pc10 \
+expect_fail bash "$STAGE_SH" --stage 3 --xegfx-s0ix-pm --s0ix-deep-pm --s0ix-flmh-pc10 \
   --s0ix-kext "$S0IX_SRC/unpacked-0.8.2/S0ixStandby.kext" \
   --base-efi "$REPO_ROOT/efi_reference" --s0ix-src "$S0IX_SRC" --out "$TMP/stage3-stock-reject"
 

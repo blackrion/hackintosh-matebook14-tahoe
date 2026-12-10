@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Build the FLMH-patched S0ixStandby.kext (0.8.2-flmh) reproducibly for HUAWEI MateBook 14 2024
+Build the FLMH-patched S0ixStandby.kext (0.8.3-flmh) reproducibly for HUAWEI MateBook 14 2024
 (FLMH-XX-PCB, Core Ultra 5 125H / Meteor Lake 0xAA, macOS 26 Tahoe).
 
 Upstream license: BSD-3-Clause (labrouss/S0ixStandby).
 
 Inputs (all pinned by exact commit SHA in docs/manifest.json):
-- labrouss/S0ixStandby @ upstreams.s0ixstandby (v0.8.2)
+- labrouss/S0ixStandby @ upstreams.s0ixstandby (v0.8.3)
 - acidanthera/MacKernelSDK @ upstreams.mackernelsdk_s0ix
 - patches.s0ix (docs/s0ix/s0ix-mtl-flmh.patch: SimpleHDA D3 guard, -s0ixl12noclkpm, MTL PMC LTR map)
 
@@ -43,7 +43,7 @@ DIST = SCRIPT_DIR / "dist"
 S0IX_REPO, S0IX_COMMIT = manifest_upstream("s0ixstandby")
 MACKERNELSDK_REPO, MACKERNELSDK_COMMIT = manifest_upstream("mackernelsdk_s0ix")
 S0IX_PATCHES = manifest_patches("s0ix")
-S0IX_VER = "0.8.2"
+S0IX_VER = "0.8.3"
 BUNDLE_ID = "com.labrouss.S0ixStandby"
 FLMH_MARKER = b"s0ixl12noclkpm"
 

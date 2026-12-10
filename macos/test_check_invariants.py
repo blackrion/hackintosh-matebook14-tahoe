@@ -84,6 +84,19 @@ def main() -> int:
         c["NVRAM"]["WriteFlash"] = True
         _expect_fail(ci.check_plist(_write_plist(tmp / "wf.plist", c))[0], "WriteFlash", "WriteFlash=True")
 
+        # 3b. Missing/wrong NVRAM UIScale rejected for active configs, allowed for legacy golden
+        c = copy.deepcopy(base_cfg)
+        c["NVRAM"]["Add"][ci.NVRAM_APPLE_UI_GUID]["UIScale"] = b"\x01"
+        p_uiscale = _write_plist(tmp / "uiscale.plist", c)
+        _expect_fail(ci.check_plist(p_uiscale)[0], "UIScale", "wrong UIScale")
+        assert not ci.check_plist(
+            p_uiscale, acpi_dir=acpi_dir, kext_dir=kdir, allow_legacy_golden=True
+        )[0], "allow_legacy_golden should tolerate legacy NVRAM"
+
+        c = copy.deepcopy(base_cfg)
+        c["NVRAM"]["Delete"][ci.NVRAM_APPLE_UI_GUID].remove("UIScale")
+        _expect_fail(ci.check_plist(_write_plist(tmp / "uiscale-del.plist", c))[0], "UIScale", "missing UIScale Delete")
+
         # 4. Non-ASCII Comment rejected
         c = copy.deepcopy(base_cfg)
         c["Kernel"]["Add"][0]["Comment"] = "Lilu \u2014 bad dash"

@@ -29,10 +29,13 @@ echo "=== m4a2-bootguard-fast.patch offline tests ==="
 if [ -f "$PATCH" ] && grep -q 'HANDOFF_GRACE_TICKS' "$PATCH" \
    && grep -q 'WS_HANDOFF_RESTARTS' "$PATCH" \
    && grep -q 'maybe_clean_ws_nowait settle 0' "$PATCH" \
-   && grep -q 'skipped SIGKILL because user session' "$PATCH"; then
-    pass "patch contains grace window, separated restart counters, settle ws-nowait cleanup, and user-session guard"
+   && grep -q 'SETTLE_POLL=5' "$PATCH" \
+   && grep -q 'WS_OK_RECORDED=1' "$PATCH" \
+   && grep -q 'skipped SIGKILL because user session' "$PATCH" \
+   && grep -q -- '-    flush_file "\$BOOTLOG"' "$PATCH"; then
+    pass "patch contains grace window, settle 5s relax, zero-python boot_stage_log, separated counters, and user-session guard"
 else
-    fail "patch missing expected #31/#33 markers"
+    fail "patch missing expected #31/#33/Phase-1 markers"
 fi
 
 # 2. Extract and run full patched script (if host base script exists) OR minimal harness (CI)
