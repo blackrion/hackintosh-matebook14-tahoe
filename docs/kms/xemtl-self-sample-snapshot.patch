@@ -13,6 +13,10 @@ by-region barrier first.
 
 Runtime switch (re-read every second, no WindowServer restart): /Library/GPUBundles/.xemtl-no-selfsnap or
 /private/tmp/xemtl-no-selfsnap turns all of it off.
+
+Measured on FLMH (7D55, 3072x2048 HiDPI, 2026-12-10): with it on, WindowServer composite p50 went from
+4.6 ms to 17-34 ms (its blur/glass passes self-sample constantly, each gets a full-screen copy), so the FLMH
+deployment keeps /Library/GPUBundles/.xemtl-no-selfsnap in place; turn it on only to check a ghosting report.
 ---
 --- a/plugin/NVMTLObjects.h
 +++ b/plugin/NVMTLObjects.h

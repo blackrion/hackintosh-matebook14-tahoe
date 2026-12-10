@@ -26,5 +26,5 @@
   ```
   sudo bash macos/xemtl-swap.sh install ../build/xegfx/stage-xemtl-selfsnap/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver
   ```
-  回滚：`sudo bash macos/xemtl-swap.sh rollback`，然后重启。不想重启、只想 A/B 对比时：`sudo touch /Library/GPUBundles/.xemtl-no-selfsnap`，每秒生效一次。
+  ⚠️ 装上后实测：快照开启时 WindowServer 合成慢 4–7 倍（p50 4.6 ms → 17–34 ms），所以本机用 `sudo touch /Library/GPUBundles/.xemtl-no-selfsnap` 常关。回滚：`sudo bash macos/xemtl-swap.sh rollback`，然后重启。不想重启、只想 A/B 对比时：`sudo touch /Library/GPUBundles/.xemtl-no-selfsnap`，每秒生效一次。
 - **IntelFB 补丁**：只影响回退路径，下次重编 AuxKC kext 时会随补丁链一起生效，不需要单独部署。
