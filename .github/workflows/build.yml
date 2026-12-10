@@ -27,7 +27,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build legacy rollback XeGfxIntelFB 0.10.9-flmh
         run: |
           sw_vers && xcrun clang++ --version && python3 --version
@@ -45,7 +45,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build official WTLIntelGfx xe-next XeGfx.kext (Track-1 pre-KMS)
         run: |
           sw_vers && xcrun clang --version && python3 --version
@@ -63,7 +63,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build XeGfxAccel 0.9.7 (XGDR, Track-1 pre-KMS)
         run: |
           sw_vers && xcrun clang++ --version && python3 --version

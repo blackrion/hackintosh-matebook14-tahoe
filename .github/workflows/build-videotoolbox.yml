@@ -20,7 +20,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build x86_64 libintelxeav1dec + FFmpeg 9.0.2 LGPL libs + vtdec
         run: |
           sw_vers && xcrun clang --version && python3 --version

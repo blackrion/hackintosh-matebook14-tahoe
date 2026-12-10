@@ -13,7 +13,7 @@ jobs:
       WTL_COMMIT: 137618a55b8ae067b44596a7fe759c25b5f1a99b
       SAMWU_COMMIT: d7e7ec7dea8ce13d08e03e760c397a3461e6952c
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Prepare pinned WTLIntelGfx & samwu07 sources
         run: |
           set -euo pipefail
