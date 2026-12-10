@@ -42,10 +42,31 @@ static bool gHasHwp = false, gHasHwpPkg = false;   // CPUID.06H:EAX bits 7 / 11 
 static SInt64 gCalls = 0, gSkipNoHwp = 0, gSkipPkg = 0, gSkipNotHigher = 0;
 static uint64_t gLastPmEnable = 0, gLastReq = 0, gLastCap = 0, gLastPkgReq = 0;
 
+// CPU 0 investigation (2026-12-10: CPU 0 misses rendezvous and NMIs during stackshots, docs/reports/
+// 2026-12-10-cpu0-rendezvous-panics.md).  Per logical CPU, from inside XCPM's own frequent routine (no IPIs):
+// MSR_SMI_COUNT (0x34, SMIs this CPU has taken) and the longest gap between two calls on that CPU.  A CPU that
+// keeps disappearing into SMM shows a fast-growing SMI count; a long gap on a busy CPU means it was not running
+// kernel code for that long.  debug.flmhpm.percpu shows them, writing debug.flmhpm.percpu_reset clears the gaps.
+static constexpr int kMaxCpu = 32;
+static uint64_t gCpuSmi[kMaxCpu], gCpuLastAbs[kMaxCpu], gCpuMaxGapAbs[kMaxCpu], gCpuMaxGapAt[kMaxCpu];
+static uint64_t gCpuCalls[kMaxCpu];
+extern "C" int cpu_number(void);
+static void percpuNote()
+{
+    const int c = cpu_number();
+    if (c < 0 || c >= kMaxCpu) return;
+    const uint64_t now = mach_absolute_time(), last = gCpuLastAbs[c];
+    if (last && now > last && now - last > gCpuMaxGapAbs[c]) { gCpuMaxGapAbs[c] = now - last; gCpuMaxGapAt[c] = now; }
+    gCpuLastAbs[c] = now;
+    gCpuCalls[c]++;
+    if ((gCpuCalls[c] & 63) == 1) gCpuSmi[c] = rdmsr64(0x34);   // MSR_SMI_COUNT, sampled (an RDMSR is ~100 ns)
+}
+
 static uint64_t flmhSetReq(uint64_t mult, uint64_t a1, uint64_t a2, uint64_t a3)
 {
     const uint64_t r = FunctionCast(flmhSetReq, gOrgSetReq)(mult, a1, a2, a3);
     OSIncrementAtomic64(&gCalls);
+    percpuNote();
     if (!gHasHwp) { OSIncrementAtomic64(&gSkipNoHwp); return r; }   // no HWP MSRs at all: reading them would #GP
     // XCPM calls this before it enables HWP; the HWP MSRs #GP until IA32_PM_ENABLE bit 0 is set.
     const uint64_t pm = rdmsr64(MSR_PM_ENABLE);
@@ -163,6 +184,38 @@ SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, last_pm_enable, CTLFLAG_RD, &gLastPmEnable,
 SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, last_req, CTLFLAG_RD, &gLastReq, "MSR 0x774 at the last call (after Apple's write)");
 SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, last_cap, CTLFLAG_RD, &gLastCap, "MSR 0x771 at the last call");
 SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, last_pkg_req, CTLFLAG_RD, &gLastPkgReq, "MSR 0x772 at the last call");
+static int sysctlPercpu SYSCTL_HANDLER_ARGS
+{
+    char buf[kMaxCpu * 80];
+    size_t n = 0;
+    const uint64_t now = mach_absolute_time();
+    for (int c = 0; c < kMaxCpu && n < sizeof(buf); c++) {
+        if (!gCpuCalls[c]) continue;
+        uint64_t gapNs = 0, agoNs = 0;
+        absolutetime_to_nanoseconds(gCpuMaxGapAbs[c], &gapNs);
+        if (gCpuMaxGapAt[c] && now > gCpuMaxGapAt[c]) absolutetime_to_nanoseconds(now - gCpuMaxGapAt[c], &agoNs);
+        const int w = snprintf(buf + n, sizeof(buf) - n, "cpu%d smi=%llu calls=%llu maxgap_ms=%llu (%llu s ago)\n", c,
+                               gCpuSmi[c], gCpuCalls[c], gapNs / 1000000ULL, agoNs / 1000000000ULL);
+        if (w <= 0) break;
+        n += (size_t)w;
+    }
+    if (n >= sizeof(buf)) n = sizeof(buf) - 1;
+    buf[n] = 0;
+    return SYSCTL_OUT(req, buf, n + 1);
+}
+static int sysctlPercpuReset SYSCTL_HANDLER_ARGS
+{
+    int v = 0;
+    int err = SYSCTL_OUT(req, &v, sizeof(v));
+    if (err || !req->newptr) return err;
+    if ((err = SYSCTL_IN(req, &v, sizeof(v)))) return err;
+    for (int c = 0; c < kMaxCpu; c++) { gCpuMaxGapAbs[c] = 0; gCpuMaxGapAt[c] = 0; }
+    return 0;
+}
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, percpu, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, sysctlPercpu, "A",
+            "per CPU: SMI count, XCPM calls, longest gap between calls");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, percpu_reset, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, sysctlPercpuReset, "I",
+            "write anything to clear the per-CPU longest gaps (root)");
 SYSCTL_STRING(_debug_flmhpm, OID_AUTO, idle_table, CTLFLAG_RD, gCstHints, sizeof(gCstHints), "XCPM idle table hint:enable");
 
 static void onPatcherLoad(void *, KernelPatcher &patcher)
@@ -197,6 +250,8 @@ static void onPatcherLoad(void *, KernelPatcher &patcher)
     sysctl_register_oid(&sysctl__debug_flmhpm_idle_table);
     sysctl_register_oid(&sysctl__debug_flmhpm_hwp_caps);
     sysctl_register_oid(&sysctl__debug_flmhpm_calls);
+    sysctl_register_oid(&sysctl__debug_flmhpm_percpu);
+    sysctl_register_oid(&sysctl__debug_flmhpm_percpu_reset);
     sysctl_register_oid(&sysctl__debug_flmhpm_skip_nohwp);
     sysctl_register_oid(&sysctl__debug_flmhpm_skip_pkg);
     sysctl_register_oid(&sysctl__debug_flmhpm_skip_nothigher);
