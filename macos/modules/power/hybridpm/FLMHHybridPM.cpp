@@ -37,12 +37,27 @@ static uint64_t gRouteOff = 0;   // offset of the routed site from _xcpm_enable_
 static SInt64 gRescaled = 0;     // requests rewritten
 static int gHighestSeen = 0;     // largest HWP highest performance seen on a rescaled core
 static mach_vm_address_t gOrgSetReq = 0, gCstTablePtr = 0;
+// diagnostics: how often XCPM's routine runs and why a request was left alone
+static bool gHasHwp = false, gHasHwpPkg = false;   // CPUID.06H:EAX bits 7 / 11 (leaf 6 is not spoofed)
+static SInt64 gCalls = 0, gSkipNoHwp = 0, gSkipPkg = 0, gSkipNotHigher = 0;
+static uint64_t gLastPmEnable = 0, gLastReq = 0, gLastCap = 0, gLastPkgReq = 0;
 
 static uint64_t flmhSetReq(uint64_t mult, uint64_t a1, uint64_t a2, uint64_t a3)
 {
     const uint64_t r = FunctionCast(flmhSetReq, gOrgSetReq)(mult, a1, a2, a3);
+    OSIncrementAtomic64(&gCalls);
+    if (!gHasHwp) { OSIncrementAtomic64(&gSkipNoHwp); return r; }   // no HWP MSRs at all: reading them would #GP
     // XCPM calls this before it enables HWP; the HWP MSRs #GP until IA32_PM_ENABLE bit 0 is set.
-    if ((gOn || gEpp >= 0) && (rdmsr64(MSR_PM_ENABLE) & 1)) {
+    const uint64_t pm = rdmsr64(MSR_PM_ENABLE);
+    gLastPmEnable = pm;
+    if (!(pm & 1)) { OSIncrementAtomic64(&gSkipNoHwp); return r; }
+    {
+        const uint64_t v0 = rdmsr64(MSR_HWP_REQUEST), cap0 = rdmsr64(MSR_HWP_CAPABILITIES);
+        gLastReq = v0; gLastCap = cap0; if (gHasHwpPkg) gLastPkgReq = rdmsr64(0x772);
+        if (v0 & FLMH_HWP_PKG_CONTROL) OSIncrementAtomic64(&gSkipPkg);
+        else if ((cap0 & 0xff) <= ((v0 >> 8) & 0xff)) OSIncrementAtomic64(&gSkipNotHigher);
+    }
+    if (gOn || gEpp >= 0) {
         const uint64_t v = rdmsr64(MSR_HWP_REQUEST);
         const uint32_t highest = (uint32_t)(rdmsr64(MSR_HWP_CAPABILITIES) & 0xff);
         const uint64_t nv = flmh_hwp_rescale(v, gOn ? highest : 0, gEpp);
@@ -138,10 +153,24 @@ SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, route_off, CTLFLAG_RD, &gRouteOff, "routed 
 SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, rescaled, CTLFLAG_RD, &gRescaled, "HWP requests rewritten");
 SYSCTL_INT(_debug_flmhpm, OID_AUTO, highest, CTLFLAG_RD, &gHighestSeen, 0, "largest P-core HWP highest applied");
 SYSCTL_PROC(_debug_flmhpm, OID_AUTO, cst, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, sysctlCst, "I", "1 = C8/C10 on (root, live)");
+static int gHwpCaps = 0;
+SYSCTL_INT(_debug_flmhpm, OID_AUTO, hwp_caps, CTLFLAG_RD, &gHwpCaps, 0, "bit0 HWP, bit1 HWP package request (CPUID 06H)");
+SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, calls, CTLFLAG_RD, &gCalls, "XCPM request routine calls");
+SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, skip_nohwp, CTLFLAG_RD, &gSkipNoHwp, "calls with IA32_PM_ENABLE.HWP = 0");
+SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, skip_pkg, CTLFLAG_RD, &gSkipPkg, "requests under package control (bit 42)");
+SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, skip_nothigher, CTLFLAG_RD, &gSkipNotHigher, "cores whose highest <= requested max (E-cores)");
+SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, last_pm_enable, CTLFLAG_RD, &gLastPmEnable, "MSR 0x770 at the last call");
+SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, last_req, CTLFLAG_RD, &gLastReq, "MSR 0x774 at the last call (after Apple's write)");
+SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, last_cap, CTLFLAG_RD, &gLastCap, "MSR 0x771 at the last call");
+SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, last_pkg_req, CTLFLAG_RD, &gLastPkgReq, "MSR 0x772 at the last call");
 SYSCTL_STRING(_debug_flmhpm, OID_AUTO, idle_table, CTLFLAG_RD, gCstHints, sizeof(gCstHints), "XCPM idle table hint:enable");
 
 static void onPatcherLoad(void *, KernelPatcher &patcher)
 {
+    uint32_t a, b, c, d;
+    asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(6), "c"(0));
+    gHasHwp = (a >> 7) & 1; gHasHwpPkg = (a >> 11) & 1;
+    gHwpCaps = (gHasHwp ? 1 : 0) | (gHasHwpPkg ? 2 : 0);
     gCstTablePtr = patcher.solveSymbol(KernelPatcher::KernelID, "_xcpm_cstate_table");
     patcher.clearError();
     const mach_vm_address_t base = patcher.solveSymbol(KernelPatcher::KernelID, "_xcpm_enable_pstate_ctrs");
@@ -166,13 +195,23 @@ static void onPatcherLoad(void *, KernelPatcher &patcher)
     sysctl_register_oid(&sysctl__debug_flmhpm_highest);
     sysctl_register_oid(&sysctl__debug_flmhpm_cst);
     sysctl_register_oid(&sysctl__debug_flmhpm_idle_table);
+    sysctl_register_oid(&sysctl__debug_flmhpm_hwp_caps);
+    sysctl_register_oid(&sysctl__debug_flmhpm_calls);
+    sysctl_register_oid(&sysctl__debug_flmhpm_skip_nohwp);
+    sysctl_register_oid(&sysctl__debug_flmhpm_skip_pkg);
+    sysctl_register_oid(&sysctl__debug_flmhpm_skip_nothigher);
+    sysctl_register_oid(&sysctl__debug_flmhpm_last_pm_enable);
+    sysctl_register_oid(&sysctl__debug_flmhpm_last_req);
+    sysctl_register_oid(&sysctl__debug_flmhpm_last_cap);
+    sysctl_register_oid(&sysctl__debug_flmhpm_last_pkg_req);
 
     uint64_t dl = 0;
     if (thread_call_t t = thread_call_allocate(applyProfile, nullptr)) {
         clock_interval_to_deadline(20, kSecondScale, &dl);
         thread_call_enter_delayed(t, dl);
     }
-    SYSLOG("flmhpm", "route %d (+0x%llx), idle table %s; profile in 20 s", gRoute, gRouteOff, gCstTablePtr ? "found" : "missing");
+    SYSLOG("flmhpm", "route %d (+0x%llx), HWP %d pkg %d, idle table %s; profile in 20 s", gRoute, gRouteOff, gHasHwp, gHasHwpPkg,
+           gCstTablePtr ? "found" : "missing");
 }
 
 static void pluginStart()
