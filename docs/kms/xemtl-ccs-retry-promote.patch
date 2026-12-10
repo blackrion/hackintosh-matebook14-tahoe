@@ -13,7 +13,11 @@ nvmtl_po_demote() cleared `_ccs` without allowing recovery after a transient scr
 Fix (matching the existing page-off retry pattern in fromnowon-14-flmh.patch):
 - Ignore stale g_po_deny on actively rendered scanout surfaces and call nvmtl_po_undeny() on CCS promotion.
 - On transient nvmtl_roots_others(), defer instead of permanently latching `_ccsTried`: retry every 32nd
-  commit up to 512 commits, letting non-retry commits fall through to Tile4 immediately while waiting.
+  commit for as long as another root is alive (v1 gave up after 512 commits, ~5-10 s, and the 14:16 boot
+  still ended with no CCS), letting non-retry commits fall through to Tile4 immediately while waiting.
+- Always-on diagnostics: `# ccs_diag: try ok fail defer_roots demote_retry` in the texture census dump
+  (touch /tmp/nvmtl-texcensus-request; read /private/tmp/xemtl-texcensus.txt), and every promote failure
+  is logged without XEMTL_VERBOSE.
 - On nvmtl_po_demote() of a CCS surface while CCS remains enabled, allow up to 4 bounded re-promotions.
 - Genuine Vulkan/relayout failures still latch `_ccsTried = YES` immediately inside nvmtl_ccs_promote().
 ---
@@ -41,26 +45,50 @@ Fix (matching the existing page-off retry pattern in fromnowon-14-flmh.patch):
              r->_surfSeed = IOSurfaceGetSeed(r->_surf); r->_surfSynced = YES;
          }
      }
-+    if (wasCcs && nvmtl_vk_ccs_on() && r->_ccsDemotes < 4) { r->_ccsDemotes++; r->_ccsTried = NO; r->_ccsDefer = 0; }
++    if (wasCcs && nvmtl_vk_ccs_on() && r->_ccsDemotes < 4) { r->_ccsDemotes++; r->_ccsTried = NO; r->_ccsDefer = 0; extern void nvmtl_po_diag_inc(unsigned idx); nvmtl_po_diag_inc(22); }
      nvmtl_vk_po_detach(sid);
      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
                     ^{ (void)to; });	// holds the private image until then
-@@ -1351,6 +1353,7 @@
+@@ -1330,15 +1332,16 @@
+     static _Atomic int fails;
+     const uint32_t sid = IOSurfaceGetID(r->_surf);
+     r->_ccsTried = YES;
++    extern void nvmtl_po_diag_inc(unsigned idx); nvmtl_po_diag_inc(18);   // FLMH (#37)
+     { extern void nvmtl_roots_dump(uint32_t, const char *); nvmtl_roots_dump(sid, "ccs promote"); }   // §37.14 diagnosis
+-    if (atomic_load(&fails) >= 3) return;
++    if (atomic_load(&fails) >= 3) { nvmtl_po_diag_inc(20); nvlog("ccs: surface %u: FAIL -- compressed scanout given up after 3 failures", sid); return; }
+     XeMTLTexture *to = [XeMTLTexture new]; to->_tile4 = NO; to->_ccsWant = YES;
+     if (nvmtl_surface_image_create(to, r->_surf, r->_plane, r->_i.w, r->_i.h, r->_i.fmt, r->_i.bpp, 0, r->_i.storage ? 1 : 0) || !to->_i.ccs_token) {
+-        atomic_fetch_add(&fails, 1); nvlog("ccs: surface %u: no compressed image -- stays over its pages", sid); return; }
++        atomic_fetch_add(&fails, 1); nvmtl_po_diag_inc(20); nvlog("ccs: surface %u: no compressed image FAIL -- stays over its pages", sid); return; }
+     to->_ccsWant = NO;
+     to->_q = r->_q; to->_surf = r->_surf; CFRetain(to->_surf); to->_surfOwned = YES; to->_plane = r->_plane;
+     to->_fmt = r->_fmt; to->_usage = r->_usage; to->_stex = to->_i.storage != 0;
+-    if (!nvmtl_tile4_relayout([r device], r, to)) { atomic_fetch_add(&fails, 1); nvlog("ccs: surface %u: copy from its pages failed -- stays over them", sid); return; }
++    if (!nvmtl_tile4_relayout([r device], r, to)) { atomic_fetch_add(&fails, 1); nvmtl_po_diag_inc(20); nvlog("ccs: surface %u: copy from its pages FAILED -- stays over them", sid); return; }
+     @synchronized (nvmtl_surface_sync(r)) {
+         @synchronized (r) {
+             const nvk_image old = r->_i; r->_i = to->_i; to->_i = old;
+@@ -1351,9 +1354,10 @@
      nvmtl_vk_tile4_note_dim(sid, r->_i.w, r->_i.h, row);
      (void)nvmtl_vk_surface_gpu_mark2(sid, 2, 0);	// the pages are linear from now on (page-off writes them so)
      nvmtl_po_register(r);
 +    extern void nvmtl_po_undeny(IOSurfaceRef s); nvmtl_po_undeny(r->_surf);
      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
                     ^{ (void)to; });	// holds the image over the pages until then
-     nvlog("ccs: surface %u %ux%u is drawn compressed and scanned so", sid, r->_i.w, r->_i.h);
-@@ -1396,12 +1399,17 @@
+-    nvlog("ccs: surface %u %ux%u is drawn compressed and scanned so", sid, r->_i.w, r->_i.h);
++    nvmtl_po_diag_inc(19); nvlog("ccs: surface %u %ux%u is drawn compressed and scanned so", sid, r->_i.w, r->_i.h);
+ }
+ // </wtl>
+ // §37.7: a second root that cannot share the private copy is about to be made over the surface: the copy goes back to
+@@ -1396,12 +1400,17 @@
                  }
              }
              if (!r->_surf || !r->_hostImg || r->_vramOn || [roots containsObject:r]) continue;
 -            // <wtl> §37.14: a scanout surface over its pages is drawn compressed instead, when the accelerator scans that
 +            // <wtl> §37.14 + FLMH (#37): a scanout surface over its pages is drawn compressed instead, when the
-+            // accelerator scans that. Retry on commit 0 and every 32nd deferred commit (up to 512) if a transient
-+            // login/transition root is still alive; non-retry commits fall through to Tile4 while waiting.
++            // accelerator scans that. Retry on commit 0 and every 32nd deferred commit while another root is alive
++            // (no give-up: the check is one map lookup); non-retry commits fall through to Tile4 while waiting.
              if (!r->_ccsTried && r->_plane == 0 && r->_i.w >= 1024 && r->_i.h >= 600 && (r->_i.h & 31u) == 0 &&
                  r->_i.bpp == 4 && rrow == r->_i.w * 4u && (rrow & 127u) == 0 &&
                  isScan && nvmtl_vk_ccs_on() && nvmtl_vk_po_on()) {
@@ -70,11 +98,11 @@ Fix (matching the existing page-off retry pattern in fromnowon-14-flmh.patch):
 +                    if (!roots) { roots = [NSMutableArray new]; wants = [NSMutableArray new]; }
 +                    [roots addObject:r]; [wants addObject:@(-3)]; continue;
 +                }
-+                if (++r->_ccsDefer >= 512) r->_ccsTried = YES;
++                r->_ccsDefer++;
              }
              // </wtl>
              const int want = nvmtl_tile4_want(r->_surf, r->_plane, r->_i.w, r->_i.h, r->_i.fmt, r->_usage | MTLTextureUsageRenderTarget);
-@@ -1411,9 +1419,14 @@
+@@ -1411,9 +1420,15 @@
          }
      }
      for (NSUInteger i = 0; i < roots.count; i++) {
@@ -85,9 +113,34 @@ Fix (matching the existing page-off retry pattern in fromnowon-14-flmh.patch):
 +            if (!nvmtl_roots_others(r->_surf, r)) {
 +                if (nvmtl_po_denied(r->_surf)) { extern void nvmtl_po_diag_inc(unsigned idx); nvmtl_po_diag_inc(15); }
 +                nvmtl_ccs_promote(r);
-+            } else if (++r->_ccsDefer >= 512) {
-+                r->_ccsTried = YES;
++            } else {   // another root is alive: try again 32 commits later, for as long as it takes
++                extern void nvmtl_po_diag_inc(unsigned idx); nvmtl_po_diag_inc(21);
++                if (r->_ccsDefer++ == 0) { extern void nvmtl_roots_dump(uint32_t, const char *); nvmtl_roots_dump(IOSurfaceGetID(r->_surf), "ccs deferred"); }
 +            }
          } else if ([wants[i] intValue] == -2) {   // <wtl> §36.12 + v14 fast lazy promote
              XeMTLTexture *r = roots[i]; const uint32_t sid = IOSurfaceGetID(r->_surf);
              const uint32_t rrow = (uint32_t)IOSurfaceGetBytesPerRow(r->_surf);
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -1749,8 +1749,8 @@
+ // A surface whose private copy went within 2 s of being made, or was never drawn (WindowServer wraps some surfaces
+ // it only samples in short-lived render-target textures: each one would be a new 36 MB copy and a full upload), is
+ // not given another one: the last 64 such surfaces, by ID and surface.
+-static _Atomic uint64_t g_po_diag[18];
+-void nvmtl_po_diag_inc(unsigned idx) { if (idx < 18) atomic_fetch_add(&g_po_diag[idx], 1); }
++static _Atomic uint64_t g_po_diag[23];   /* FLMH (#37): 18..22 = CCS promote try/ok/fail/defer_roots/demote_retry */
++void nvmtl_po_diag_inc(unsigned idx) { if (idx < 23) atomic_fetch_add(&g_po_diag[idx], 1); }
+ void nvmtl_po_diag_dump(FILE *f)
+ {
+     if (!f) return;
+@@ -1764,6 +1764,10 @@
+             (unsigned long long)atomic_load(&g_po_diag[12]), (unsigned long long)atomic_load(&g_po_diag[13]),
+             (unsigned long long)atomic_load(&g_po_diag[14]), (unsigned long long)atomic_load(&g_po_diag[15]),
+             (unsigned long long)atomic_load(&g_po_diag[16]), (unsigned long long)atomic_load(&g_po_diag[17]));
++    fprintf(f, "# ccs_diag: try=%llu ok=%llu fail=%llu defer_roots=%llu demote_retry=%llu\n",   /* FLMH (#37) */
++            (unsigned long long)atomic_load(&g_po_diag[18]), (unsigned long long)atomic_load(&g_po_diag[19]),
++            (unsigned long long)atomic_load(&g_po_diag[20]), (unsigned long long)atomic_load(&g_po_diag[21]),
++            (unsigned long long)atomic_load(&g_po_diag[22]));
+ }
+ static struct { uint32_t sid; const void *surf; } g_po_deny[64], g_po_no_eager[64];
+ // v15: 16-slot MRU strong pin pool for WindowServer page-off roots drawn >= 2 times.

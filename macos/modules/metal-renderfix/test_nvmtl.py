@@ -3092,11 +3092,12 @@ def test_kms_xemtl_ccs_retry() -> str:
     assert latch in removed and latch not in added, "#37: the one-shot _ccsTried latch must be removed"
     assert "uint16_t _ccsDefer; uint8_t _ccsDemotes;" in added, "#37: missing bounded retry state"
     assert "(r->_ccsDefer & 31u) == 0" in added, "#37: retry cadence must be every 32nd commit"
-    assert added.count("++r->_ccsDefer >= 512) r->_ccsTried = YES;") + added.count("++r->_ccsDefer >= 512) {") == 2, \
-        "#37: both the waiting and the multi-root paths must give up after 512 commits"
+    assert "_ccsDefer >= 512" not in added, "#37: a second root that outlives a fixed commit budget must not latch CCS off (14:16 boot)"
+    assert "nvmtl_po_diag_inc(21)" in added and "# ccs_diag: try=" in added, "#37: CCS defers/outcomes must be counted without XEMTL_VERBOSE"
+    assert "no compressed image FAIL" in added, "#37: promote failures must be logged without XEMTL_VERBOSE"
     assert "nvmtl_po_undeny(r->_surf);" in added, "#37: CCS promotion must clear a stale page-off deny"
     assert "r->_ccsDemotes < 4" in added, "#37: re-promotion after demote must be bounded"
-    return "PASS: KMS Issue #37 XeMTL CCS bounded retry (no one-shot latch, 32/512 cadence, undeny, 4 re-promotes)"
+    return "PASS: KMS Issue #37 XeMTL CCS retry (no one-shot latch, 32-commit cadence without give-up, undeny, 4 re-promotes, ccs_diag)"
 
 
 def main(argv: list[str]) -> int:
