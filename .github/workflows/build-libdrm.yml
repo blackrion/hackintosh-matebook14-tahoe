@@ -18,7 +18,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install meson and ninja for libdrm
         run: brew install meson ninja
       - name: Build libdrm.2.dylib (XGDR)

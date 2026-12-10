@@ -19,7 +19,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build Tahoe-safe VoodooI2C 2.9.2-flmh + VoodooI2CHID + VoodooGPIO-MTL
         run: |
           sw_vers && xcodebuild -version && python3 --version
