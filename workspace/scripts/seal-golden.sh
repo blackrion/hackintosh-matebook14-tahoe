@@ -118,7 +118,7 @@ if [ -d "/usr/local/xegfx" ]; then
   done
   shopt -u nullglob
 fi
-for ld in /Library/LaunchDaemons/com.xegfx.m4a2bootguard.plist /Library/LaunchDaemons/com.flmh.disablesleep.plist /Library/LaunchDaemons/com.flmh.nmtrust-recover.plist; do
+for ld in /Library/LaunchDaemons/com.xegfx.m4a2bootguard.plist /Library/LaunchDaemons/com.flmh.disablesleep.plist /Library/LaunchDaemons/com.flmh.nmtrust-recover.plist /Library/LaunchDaemons/com.flmh.gpu-boost.plist; do
   if [ -f "$ld" ]; then
     mkdir -p "$STAGE/LaunchDaemons"
     cp -p "$ld" "$STAGE/LaunchDaemons/$(basename "$ld")"

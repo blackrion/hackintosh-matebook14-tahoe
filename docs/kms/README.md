@@ -56,7 +56,8 @@
 
 ## 5. 运行时配置与回归测试
 
-- 运行时与校验文件：`nvrm610.conf`、`DisplayProductID-142.plist`、`com.flmh.disablesleep.plist`、`metal_0033_test.m`
+- 运行时与校验文件：`nvrm610.conf`、`DisplayProductID-142.plist`、`com.flmh.disablesleep.plist`、`com.flmh.gpu-boost.plist`、`metal_0033_test.m`
+- **迟到帧提频阈值（`#39`）**：`XeGfxAccel` 默认 `debug.xegfxaccel_iop_xe_boost_us=3000`（按 240 Hz 设），在本机 120 Hz 下核显下限几乎一直钉在 2200 MHz。`com.flmh.gpu-boost.plist`（装到 `/Library/LaunchDaemons/`）开机后把它设为 `5800`（约为 8.3 ms 帧预算的 70%）。实测（2026-12-10，CCS 开，三轮交替中位数）：整机 14.4 → 13.4 W，下限被抬高的时间 100% → 约 40%，稳态动画仍约 120 fps；完全关掉提频（`0`）是 12.6 W，但最小化动画最长卡顿从约 50 ms 升到 89 ms。安装：`sudo install -m 644 -o root -g wheel docs/kms/com.flmh.gpu-boost.plist /Library/LaunchDaemons/ && sudo launchctl bootstrap system /Library/LaunchDaemons/com.flmh.gpu-boost.plist`；撤销：`sudo launchctl bootout system/com.flmh.gpu-boost && sudo rm /Library/LaunchDaemons/com.flmh.gpu-boost.plist`（重启后回到 3000）。
 - 门禁与回归测试：
   ```bash
   python3 macos/check_invariants.py repo .
