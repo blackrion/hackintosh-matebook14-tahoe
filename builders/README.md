@@ -18,8 +18,11 @@ depends on an undocumented workspace. Pins, patch groups and order all come from
 python3 builders/stack_build.py check
 
 # core stack (XeGfx + XeGfxDisplay + XeGfxAccel + XeGfxAGDC + XeGfxIntelFB)
+#   kms_core/kms_bootguard apply to the WTLNvidiaGfx tree; kms_drm applies to the drm-kmod
+#   subtree (default: <src>/deps/xe-src/drm-kmod, override with --drm-src).
 export XEGFX_FW="$HOME/Hackintosh/build/xegfx/deps/xe-src/linux-firmware"
 python3 builders/stack_build.py build-core --src <WTLNvidiaGfx-core-tree> --out build/phase2
+#   ... --drm-src <drm-kmod-tree>
 
 # XeMTLDriver (Metal plugin)
 python3 builders/stack_build.py build-xemtl --src <WTLNvidiaGfx-plugin-tree> --out build/phase2
