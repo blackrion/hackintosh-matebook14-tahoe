@@ -36,7 +36,7 @@ jobs:
           sw_vers && xcrun clang --version && meson --version && ninja --version && python3 --version
           python3 -c "import mako, yaml, packaging; print('python deps ok')"
           python3 build_mesa_anv_flmh.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: Mesa-ANV-FLMH-ZeroWeak
           path: |

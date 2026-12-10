@@ -24,7 +24,7 @@ jobs:
         run: |
           sw_vers && xcodebuild -version && python3 --version
           python3 build_voodooi2c_flmh.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: VoodooI2C-FLMH-Tahoe
           path: |

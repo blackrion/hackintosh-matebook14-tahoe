@@ -25,7 +25,7 @@ jobs:
         run: |
           sw_vers && xcrun clang++ --version && meson --version && python3 --version
           python3 build_libdrm_flmh.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: libdrm-FLMH-XGDR
           path: |
