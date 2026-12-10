@@ -110,20 +110,26 @@ diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
      return YES;
  }
  - (BOOL)nvmtlSamplePositionError:(NSString *)message {
-@@ -3905,6 +3958,35 @@
+@@ -3905,6 +3958,41 @@
      }
      nvtrace("FTEX[%lu] %ux%u surf %u view %d", (unsigned long)i, [nt nvi]->w, [nt nvi]->h,
          rt->_surf ? (unsigned)IOSurfaceGetID(rt->_surf) : 0u, nt->_parent != nil);
 +    // FLMH: the pass samples its own target.  Apple semantics: the sample reads the pixels the pass started with.
-+    // (a) a snapshot synchronised with the target (no writes since the last copy or barrier refresh) is reused as is;
-+    // (b) before this encoder's first draw the target still holds the pass-start pixels: snapshot them now, ending and
++    // (a) once this encoder holds _snap, later setFragmentTexture binds in the same pass keep reusing _snap;
++    // (b) if a fresh encoder finds a snapshot synchronised with the target, retain it onto _snap without copying;
++    // (c) before this encoder's first draw the target still holds the pass-start pixels: snapshot them now, ending and
 +    //     restarting the begun pass with LOAD when needed (no draws yet, so nothing is lost);
-+    // (c) anything else keeps the by-region barrier path and the copy is left to the next barrier or qualifying pass.
++    // (d) anything else keeps the by-region barrier path and the copy is left to the next barrier or qualifying pass.
 +    if (__builtin_expect(_target != nil, 1) && rt == (_target->_parent ? _target->_parent : _target) && !nvmtl_self_snap_off()) {
 +        XeMTLTexture *root = _target->_parent ? _target->_parent : _target;
 +        XeMTLTexture *snap = _snap ? _snap : nvmtl_self_snap(root, NO);
-+        BOOL use = snap && !nt->_parent && nvmtl_snap_current(root, snap);
-+        if (!use && snap && !nt->_parent && !_drew && (_pass.load & NVMTL_LOAD_COLOUR(0)) && !_passDepth && !_pass.ds
++        BOOL use = NO;
++        if (_snap && !nt->_parent) {
++            use = YES;
++        } else if (snap && !nt->_parent && nvmtl_snap_current(root, snap)) {
++            _snap = snap; nvmtl_enc_retain(self, snap);
++            use = YES;
++        } else if (snap && !nt->_parent && !_drew && (_pass.load & NVMTL_LOAD_COLOUR(0)) && !_passDepth && !_pass.ds
 +            && !_resolve && !_visActive && !root->_parent && !root->_baseLevel && !root->_baseSlice
 +            && !_pass.col_level[0] && !_pass.col_layer[0]) {
 +            nvk_image *ri = [root nvi], *si = snap ? [snap nvi] : NULL;
@@ -140,13 +146,13 @@ diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
 +                }
 +            }
 +        }
-+        if (use && !nt->_parent) { nt = _snap; rt = _snap; }
++        if (use && _snap && !nt->_parent) { nt = _snap; rt = _snap; }
 +        else { _cb->_c.self_tex = 1; (void)nvmtl_self_snap(rt, YES); }
 +    }
      if (__builtin_expect(_cb->_c.pt_open && _cb->_c.pt_pool, 0)) {
          extern void nvmtl_vk_dt_tex(nvk_cmdbuf *c, uint32_t i, const nvk_image *im);
          nvmtl_vk_dt_tex(&_cb->_c, (uint32_t)i, [rt nvi]);
-@@ -4300,10 +4382,39 @@
+@@ -4300,10 +4388,39 @@
  - (void)useHeap:(id<MTLHeap>)h {}
  - (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)st {}
  - (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { nvmtl_sample_counter(_cb, sb, i, self, b); }
@@ -172,7 +178,7 @@ diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
 +        if (_scU[0] < x1 && _scU[1] < y1) { cx = _scU[0]; cy = _scU[1]; cw = x1 - cx; ch = y1 - cy; }
 +    }
 +    int rc = nvmtl_vk_cmd_copy_image(&_cb->_c, t, cx, cy, sn, cx, cy, cw, ch);
-+    if (!rc) nvmtl_snap_note_synced(_target);
++    if (!rc) { nvmtl_snap_note_synced(_target); _scUInit = 0; }
 +    uint32_t keep = _pass.load; _pass.load |= NVMTL_LOAD_ALL;
 +    [self setRenderPipelineState:ps];   // begins the pass again and reapplies its state
 +    _pass.load = keep;
@@ -188,7 +194,7 @@ diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
  - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b { nvmtl_vk_cmd_barrier(&_cb->_c); }
  - (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off {
      XeMTLBuffer *nb = (XeMTLBuffer *)buf;
-@@ -5323,6 +5434,9 @@
+@@ -5323,6 +5440,9 @@
      nvmtl_zprobe_record(nt, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, (unsigned)i, nt->_stex ? 1u : 0u);
      nvmtl_retain_resource(_cb, nt);
      nvmtl_surface_in_for_cb(_cb, nt); if (nt->_stex) nvmtl_surf_dirty(_cb, nt);
@@ -198,7 +204,7 @@ diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
      if (nt->_tbView) nvmtl_vk_bind_texel_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, nt->_tbView, nt->_tbStorage);
      else {
      if (nvmtl_vk_cmd_prepare_sampled_image(&_cb->_c, [nt nvi], nt->_stex)) { nvlog("compute setTexture: image layout preparation refused"); return; }
-@@ -5536,6 +5650,7 @@
+@@ -5536,6 +5656,7 @@
          && nvmtl_surface_full_overwrite(d, (MTLRegion){dof, size}, dl, ds);
      if (!overwrite) nvmtl_surface_in_for_cb(_cb, d);
      nvmtl_surf_dirty(_cb, d);
@@ -206,7 +212,7 @@ diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
      if (nvmtl_vk_cmd_copy_image_sub3(&_cb->_c, [s nvi], (uint32_t)sl + s->_baseLevel, (uint32_t)ss + s->_baseSlice, (uint32_t)so.x, (uint32_t)so.y, (uint32_t)so.z,
                                  [d nvi], (uint32_t)dl + d->_baseLevel, (uint32_t)ds + d->_baseSlice, (uint32_t)dof.x, (uint32_t)dof.y, (uint32_t)dof.z,
                                  (uint32_t)size.width, (uint32_t)size.height, (uint32_t)(size.depth ? size.depth : 1)))
-@@ -5566,6 +5681,7 @@
+@@ -5566,6 +5687,7 @@
      { int was = nvtrace_scope([t nvi]->w, [t nvi]->h); nvtrace("MIPS tex %ux%u surf %u", [t nvi]->w, [t nvi]->h, nvmtl_surf_id(t)); g_trace_mute = was; }
      (t->_parent ?: t)->_mipsWritten = YES;
      nvmtl_surface_in_for_cb(_cb, t); nvmtl_surf_dirty(_cb, t);
@@ -214,7 +220,7 @@ diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
      if (nvmtl_vk_cmd_image_gen_mipmaps(&_cb->_c, [t nvi])) nvlog("generateMipmapsForTexture: FAILED");
  }
  - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl toTexture:(id<MTLTexture>)dst
-@@ -5817,6 +5933,13 @@
+@@ -5817,6 +5939,13 @@
      nvmtl_vk_cmd_set_provoking_last(&_c, 0);
      (void)nvmtl_vk_cmd_set_depth_clip(&_c, 1);
      e->_visBuf = (XeMTLBuffer *)visBuf;
@@ -228,7 +234,7 @@ diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
      BOOL ca8 = t0 && t0->_fmt == MTLPixelFormatA8Unorm;   // alpha lives in the red lane
      e->_clear[0] = ca8 ? (float)cc.alpha : (float)cc.red; e->_clear[1] = (float)cc.green; e->_clear[2] = (float)cc.blue; e->_clear[3] = (float)cc.alpha;
      if (![e nvmtlBuildPass:d]) e->_refused = YES;
-@@ -6580,3 +6703,20 @@
+@@ -6580,3 +6709,20 @@
      memcpy(b->_hostPtr, b->_b.map, b->_hostLen);
      nvmtl_perf_note(NVP_SYNCOUT, t0, b->_hostLen);
  }

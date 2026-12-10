@@ -1,4 +1,4 @@
-# Agent Operational Charter — Huawei MateBook 14 2024 (FLMH-X / White-Mac LTS)
+# Agent Operational Charter — Huawei MateBook 14 2024 (`FLMH-XX-PCB` / White-Mac LTS)
 
 Read this file and [docs/architecture.md](docs/architecture.md) before modifying anything in this repository.
 
@@ -10,10 +10,16 @@ Read this file and [docs/architecture.md](docs/architecture.md) before modifying
 4. **Public Repo Zero-Privacy Leak**: Keep template `efi_reference/OC/config.plist` SMBIOS identifiers (`SystemSerialNumber`, `MLB`, `SystemUUID`, `ROM`) zeroed. Never commit personal home paths, MAC addresses, tokens, or keys. When generating an external USB test drive, inherit real SMBIOS identifiers locally from the host `OC_ESP` only on local staging media (to protect Apple ID / iMessage trust).
 5. **No Stackshot Panic Triggers Until CPU 0 NMI Is Fixed**: Until `CPU 0` NMI rendezvous loss is root-caused and resolved, forbid stackshot-triggering tools (`spindump` / `stackshot` / panic-inducing sampling daemons) in repo automation and scripts.
 
-## 2. Target Hardware Baseline (FLMH-X / macOS Tahoe 26.x)
+## 2. Target Hardware Baseline (`FLMH-XX-PCB` / macOS Tahoe `26.7.3` `25G342`)
 
-- **Platform**: Huawei MateBook 14 2024 (`FLMH-X`), Intel Core Ultra 5 125H (Meteor Lake-H, Arc Xe-LPG `0x7D55`), 32 GB LPDDR5x, `EDO142` 2880x1920 120 Hz OLED eDP (`16:10`), Intel AX211 CNVi Wi-Fi/BT, I2C Precision Touchpad, USB UVC FHD Camera (`0x3277:0x00A0`), SPI Fingerprint (`SIL6250`).
-- **Active Verified Stack**: `XeGfx 0.0.44` (KMS + `XeGfxDisplay` + `XeGfxAccel` + `XeGfxAGDC`) + `XeMTLDriver` (Mesa ANV Vulkan over Apple Metal); 4-stream hardware video decode, HEVC hardware encode, and ~1.25 s clamshell S0ix wake are ready on the active stack.
+Aligned strictly with [docs/manifest.json](docs/manifest.json):
+
+- **Board & CPU / ACPI**: Huawei MateBook 14 2024 (`FLMH-XX-PCB`), Intel Core Ultra 5 125H (Meteor Lake, `4P+8E` 16T; custom MADT `APIC-FLMH-BSP0.aml` masks cacheless LP-E cores `64, 66`, `BSP=32`). `FLMHHybridPM` rescues P-core HWP package/epp0 limits while upstream `IntelHybridCores 0.4.2` (`hcpower=4,2`) handles heterogenous QoS and HT avoidance.
+- **Graphics & Panel**: Intel Arc Xe-LPG (`8086:7D55`); `EDO142` `2880×1920@120Hz` OLED (`3:2` aspect, `300×200 mm`, eDP DPCD `0x340` backlight, 3:2 HiDPI via `DisplayProductID-142`, logical widths `W % 32 == 0` for 256B Tile4 pitch).
+- **Wireless & Bluetooth**: `Intel AX201 CNVi (8086:7E40 MA-B0 API83 / BT 8087:0026)` via `AirportItlwm-Tahoe.kext` (`itlwm_he=1`, 160 MHz) + `IntelBTPatcher` + `BlueToolFixup`.
+- **Audio & Input**: Realtek `ALC256` via `SimpleHDA 1.0.3` (`layout-id=95`, `/System` SSV intact; `VoodooHDA_BL.kext` kept disabled for rollback); `INTC1083` native GPIO touchpad (pin `0x0049`, `VoodooI2C 2.9.2` + `VoodooI2CHID`).
+- **Other Peripherals & Sleep**: USB UVC FHD Camera (`0x3277:0x00A0`), SPI Fingerprint (`SIL6250`, no macOS driver), no physical SD card reader. S0ix-only platform (`S0ixStandby` ~1.25 s clamshell wake ready; daily `pmset sleep 0 disablesleep 1` kept until `PC10 / SLP_S0 > 0%`).
+- **Active Verified Graphics Stack**: `XeGfx 0.0.44` (KMS + `XeGfxDisplay` + `XeGfxAccel` + `XeGfxAGDC`) + `XeMTLDriver` + `Mesa ANV 0033` + `libdrm 0032`; 4-stream HW video decode (`xegfx-media-gt=3`) and HEVC HW encode are active and verified.
 
 ## 3. Collaboration & Release Workflow
 
@@ -21,17 +27,21 @@ Read this file and [docs/architecture.md](docs/architecture.md) before modifying
 - **Upstream-first & single-variable verification**: Keep upstream patch trees clean (`Upstream-first`), and test high-risk EFI, ACPI, kernel, or OpenCore quirk changes with **single-variable** isolation on an external USB boot disk before touching the internal `OC_ESP`.
 - **No Unconfirmed Live System Writes**: Do not overwrite internal `OC_ESP` or system `/Library` bundles without owner confirmation. Build into staging directories, list `tmutil localsnapshot` + install + rollback commands, and pause for owner verification.
 
-## 4. Zero-Glue Engineering Rules
+## 4. Zero-Glue Engineering Rules & Host Recovery
 
 1. **No New Polling Sentinels or Glue Daemons**: Do NOT introduce new `/tmp` or `.xemtl-*` polling sentinel files, and do NOT add new boot-time `LaunchDaemon`s just to override sysctl/kernel defaults.
 2. **Co-located Platform Constants**: Platform tunables and board quirks belong inside their owning subsystem source/config (`flmh_board_*` / `IOKitPersonalities`), not scattered across shell wrappers.
 3. **Clean Cross-Layer State**: Communicate state across driver/compositor boundaries via `IORegistry` properties or `IOKitPersonalities`, never via ad-hoc filesystem semaphores.
 4. **Thin-Hook Upstream Patching**: Isolate FLMH-specific board logic into standalone `flmh_board_*` files and maintain orthogonal feature slices per topic. Never layer patch-on-patch edits across unrelated topics.
-5. **Host Toolchain Hygiene**: Keep active `xcode-select` at `/Library/Developer/CommandLineTools` unless explicitly overridden via `DEVELOPER_DIR` for a scoped build.
+5. **Host Toolchain Hygiene (`xcode-select` 40–55 s Boot Delay Rule)**: Keep system `xcode-select` pointed at `/Library/Developer/CommandLineTools`. Boot-time guards (`m4a2-bootguard` / `nmtrust-recover`) invoke the `/usr/bin/python3` shim; when `xcode-select` points to full Xcode (`Xcode.app`), every boot triggers `xcodebuild` first-launch checks and stalls boot protection for **40–55 s**. Override `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` per-command when Xcode is required.
+6. **Bootguard KMS Failure Recovery Cheat Sheet**: `m4a2-bootguard` logs to `/Library/XeGfxTrial/boot-stage.log` and falls back to `XeGfxIntelFB` if WindowServer fails to settle within 90 s. Once a false trip is ruled out, re-arm KMS takeover manually and trigger a manual reboot:
+   ```sh
+   sudo nvram xegfx-disp-phase=%02%00%00%00 xegfx-disp-trial=%01%00%00%00 xegfx-disp-starts=%00%00%00%00 xegfx-disp-fail=%00%00%00%00
+   ```
 
 ## 5. Dual-Layer Non-USB Rollback Target
 
-- **Userland & Kernel Extension Rollback**: Automatically create a `tmutil localsnapshot` APFS snapshot prior to `/Library` GPU bundle or `AuxKC` updates so single-user/recovery rollback works without external USB media.
+- **Userland & Kernel Extension Rollback**: Automatically create a `tmutil localsnapshot` APFS snapshot prior to `/Library` GPU bundle (`sudo bash macos/xemtl-swap.sh install <bin>`) or `AuxKC` updates so single-user/recovery rollback works without external USB media. Keep `AMFIPass.kext` and `VoodooHDA_BL.kext` disabled on disk as fallback slots.
 - **Bootloader Rescue Entry**: Maintain a dedicated `EFI/OC-GOLDEN/OpenCore.efi` rescue entry in `OC_ESP`. Once daily LTS configuration is verified stable, set `ShowPicker=False` (boot straight to Apple logo; hold `Option` to select Windows 11 or `OC-GOLDEN`).
 
 ## 6. Invariant Gate Calibration
