@@ -37,6 +37,7 @@
    4. `docs/kms/xemtl-safe-objc-forward.patch` — 移植 NullMoth 3.4 `#708` 安全类索引修复：移除 `NVMTLForward.m` 全进程 `objc_copyClassList(&n)` 枚举，改为基于 dyld 图形框架镜像的 `objc_copyClassNamesForImage` + `objc_lookUpClass` 白名单索引与空/元类安全边界，消除「信息（Messages）」等大量 ObjC 类 App 的启动崩溃风险
    5. `docs/kms/xemtl-video-encode-register.patch` — 在 `XeMTLDevice.m` 初始化与 `VTEncoderXPCService` 构造函数中注册 `/Library/GPUBundles/xemtl/libintelxevenc.dylib`（`IntelXeVEnc_Register()`，HEVC / H.264 / AV1 VideoToolbox 硬件编码，受 `XeGfxResident` Media GT 就绪与 `XEMTL_NO_VIDEOENC` 开关保护）
    6. `docs/kms/xemtl-self-sample-snapshot.patch` — 移植上游 WTLIntelGfx `3d35d48` / `6290196` / `02ca433`（jxy333967 修复，`8086:7D55` 实测）：在本 pass 内采样自身渲染目标时改读 pass 开始前的快照，`textureBarrier` / `memoryBarrierWithScope(RenderTargets)` 时刷新快照，消除重影、窗口圆角被裁、半透明区域画成全透明；`/Library/GPUBundles/.xemtl-no-selfsnap` 或 `/private/tmp/xemtl-no-selfsnap` 运行时关闭（每秒重读，免重启 WindowServer）。**实测（2026-12-10，25G342，3072×2048 HiDPI）：开启时 WindowServer 合成 p50 从 4.6 ms 涨到 17–34 ms（毛玻璃/模糊 pass 大量自采样，每个都多一次整屏拷贝），本机部署默认放置 `/Library/GPUBundles/.xemtl-no-selfsnap` 关闭；只在确实看到重影/透明区域异常时再临时打开验证。**
+   7. `docs/kms/xemtl-ccs-retry-promote.patch` — 修复渲染压缩扫描（CCS）间歇性失灵（`#37`）：登录分辨率切换期间若扫描面首帧短暂存在第二个 root 或残留 `g_po_deny`，原逻辑直接锁死 `_ccsTried = YES` 导致整次开机退回未压缩 Tile4；改为与 page-off 一致的忽略陈旧 `g_po_deny`、每 32 帧重试（上限 512 帧，等待期间照常走 Tile4）及受控降级恢复（最多 4 次）
 
 ## 3. 用户态 Vulkan / DRM / VideoToolbox
 
@@ -49,7 +50,7 @@
 
 - **换 Metal 插件**：`sudo bash macos/xemtl-swap.sh install <XeMTLDriver>`，会备份旧二进制（保留 3 份）、原子替换并跑 `nmtrust-sync.sh`；新 CDHash 要**重启**后才受信任。回滚：`sudo bash macos/xemtl-swap.sh rollback`，然后重启。
 - **插件构建**：在 `<workspace>/build/xegfx/src-xemtl/WTLNvidiaGfx/plugin` 已打好补丁的树上，以 `XeMTLDevice.m` 为入口做 unity 构建（`-O2`）；不安装也能测，见 `tools/xemtl/selfsnap_test.m` 的说明。
-- **运行时开关**（都是哨兵文件，大多每秒重读一次）：`/Library/GPUBundles/.xemtl-no-selfsnap` 关掉自采样快照（本机默认放着，#38）；`.xemtl-ccs` 请求压缩扫描（目前没生效，#37）；其余开关见插件里的 `/private/tmp/xemtl-*` 字符串。
+- **运行时开关**（都是哨兵文件，大多每秒重读一次）：`/Library/GPUBundles/.xemtl-no-selfsnap` 关掉自采样快照（本机默认放着，#38）；`.xemtl-ccs` 请求压缩扫描（#37 已修瞬态锁死，命中时合成 p50 ~2.2 ms）；其余开关见插件里的 `/private/tmp/xemtl-*` 字符串。
 - **观测**：`bash macos/smooth.sh` 报帧间隔、合成耗时、等 vblank、迟到帧与 GPU 频率；`bash macos/smooth.sh bench` 测稳态与神奇效果动画帧率。
 - **开机保护**：`/usr/local/xegfx/m4a2-bootguard.sh`（源码 = 上游 tools + `docs/kms/m4a2-bootguard-fast.patch`），日志 `/Library/XeGfxTrial/boot-stage.log`。WindowServer 出帧后在 90 s 稳定窗口内正常关机不算失败。
 

@@ -241,7 +241,8 @@
       "docs/kms/xemtl-mem-and-cpu-opt.patch",
       "docs/kms/xemtl-safe-objc-forward.patch",
       "docs/kms/xemtl-video-encode-register.patch",
-      "docs/kms/xemtl-self-sample-snapshot.patch"
+      "docs/kms/xemtl-self-sample-snapshot.patch",
+      "docs/kms/xemtl-ccs-retry-promote.patch"
     ],
     "kms_bootguard": [
       "docs/kms/m4a2-bootguard-fast.patch"

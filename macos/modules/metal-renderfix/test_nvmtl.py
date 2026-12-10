@@ -3083,11 +3083,28 @@ int main(void) {{
     return f"{r17}\n{r19}\n{r21}"
 
 
+def test_kms_xemtl_ccs_retry() -> str:
+    """Issue #37: a transient second root / stale page-off deny must not latch CCS off for the whole session."""
+    txt = (REPO / "docs/kms/xemtl-ccs-retry-promote.patch").read_text(encoding="utf-8")
+    added = "\n".join(l[1:] for l in txt.splitlines() if l.startswith("+") and not l.startswith("+++"))
+    removed = "\n".join(l[1:] for l in txt.splitlines() if l.startswith("-") and not l.startswith("---"))
+    latch = "if (!nvmtl_po_denied(r->_surf) && !nvmtl_roots_others(r->_surf, r)) nvmtl_ccs_promote(r); else r->_ccsTried = YES;"
+    assert latch in removed and latch not in added, "#37: the one-shot _ccsTried latch must be removed"
+    assert "uint16_t _ccsDefer; uint8_t _ccsDemotes;" in added, "#37: missing bounded retry state"
+    assert "(r->_ccsDefer & 31u) == 0" in added, "#37: retry cadence must be every 32nd commit"
+    assert added.count("++r->_ccsDefer >= 512) r->_ccsTried = YES;") + added.count("++r->_ccsDefer >= 512) {") == 2, \
+        "#37: both the waiting and the multi-root paths must give up after 512 commits"
+    assert "nvmtl_po_undeny(r->_surf);" in added, "#37: CCS promotion must clear a stale page-off deny"
+    assert "r->_ccsDemotes < 4" in added, "#37: re-promotion after demote must be bounded"
+    return "PASS: KMS Issue #37 XeMTL CCS bounded retry (no one-shot latch, 32/512 cadence, undeny, 4 re-promotes)"
+
+
 def main(argv: list[str]) -> int:
     ci_only = "--ci" in argv
     if ci_only:
         print(test_0010())
         print(test_kms_xemtl_opt())
+        print(test_kms_xemtl_ccs_retry())
         return 0
     plug = get_prepped_tree() / "plugin"
     tasks = [
@@ -3108,6 +3125,7 @@ def main(argv: list[str]) -> int:
         ("0020", lambda: test_0020(plug)),
         ("0021", lambda: test_0021(plug)),
         ("kms_opt", test_kms_xemtl_opt),
+        ("kms_ccs", test_kms_xemtl_ccs_retry),
     ]
     with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
         futs = [(name, pool.submit(fn)) for name, fn in tasks]

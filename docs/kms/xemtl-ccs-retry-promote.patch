@@ -1,0 +1,93 @@
+Subject: [PATCH] XeMTLDriver: retry CCS scanout promotion after transient multi-root or stale page-off deny (#37)
+
+On FLMH (8086:7D55, 3072x2048 HiDPI, macOS 26.7.3), compressed scanout (CCS) succeeded on 2 of 7 boots
+(iop_xe_ccs_regs=3, composite p50 ~2.2 ms, steady 101 fps) and silently stayed at 0 on the other 5 boots.
+
+Root cause: in nvmtl_tile4_after_commit, the CCS branch (`wants == -3`) did:
+  if (!nvmtl_po_denied(r->_surf) && !nvmtl_roots_others(r->_surf, r)) nvmtl_ccs_promote(r); else r->_ccsTried = YES;
+During the login 2880x1920 -> 3072x2048 transition, a transient second texture root (or a stale g_po_deny
+entry from an earlier undrawn texture on the same IOSurface) hits the `else` branch on the very first
+scanout commit and permanently latches `_ccsTried = YES` for the entire WindowServer session. Similarly,
+nvmtl_po_demote() cleared `_ccs` without allowing recovery after a transient screenshot/capture root.
+
+Fix (matching the existing page-off retry pattern in fromnowon-14-flmh.patch):
+- Ignore stale g_po_deny on actively rendered scanout surfaces and call nvmtl_po_undeny() on CCS promotion.
+- On transient nvmtl_roots_others(), defer instead of permanently latching `_ccsTried`: retry every 32nd
+  commit up to 512 commits, letting non-retry commits fall through to Tile4 immediately while waiting.
+- On nvmtl_po_demote() of a CCS surface while CCS remains enabled, allow up to 4 bounded re-promotions.
+- Genuine Vulkan/relayout failures still latch `_ccsTried = YES` immediately inside nvmtl_ccs_promote().
+---
+--- a/plugin/NVMTLObjects.h
++++ b/plugin/NVMTLObjects.h
+@@ -56,6 +56,7 @@
+   BOOL _poDrawn; uint64_t _poBornNs;      // <wtl> §36.12: the GPU drew the copy (it must reach the pages before it goes), and when it was made
+   BOOL _poCand, _poEverDrawn; uint32_t _poDraws;        // <wtl> §36.12: drawn over its pages until it proves long-lived (nvmtl_po_promote); commits drawing it
+   BOOL _ccs, _ccsWant, _ccsTried;         // <wtl> §37.14: the private copy is a compressed scanout image (nvmtl_ccs_promote); make one; tried once
++  uint16_t _ccsDefer; uint8_t _ccsDemotes; /* FLMH (#37): bounded retry on transient multi-root/demote */
+   BOOL _stex;
+   uint64_t _resid;
+   NSUInteger _usage;
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -1262,6 +1262,7 @@
+     static _Atomic int fails;
+     extern void nvmtl_po_pin_remove(XeMTLTexture *r); nvmtl_po_pin_remove(r);
+     const uint32_t sid = IOSurfaceGetID(r->_surf);
++    const BOOL wasCcs = r->_ccs;
+     r->_poDemote = NO;
+     if (atomic_load(&fails) >= 3) return;
+     XeMTLTexture *to = [XeMTLTexture new]; to->_tile4 = NO;
+@@ -1279,6 +1280,7 @@
+             r->_surfSeed = IOSurfaceGetSeed(r->_surf); r->_surfSynced = YES;
+         }
+     }
++    if (wasCcs && nvmtl_vk_ccs_on() && r->_ccsDemotes < 4) { r->_ccsDemotes++; r->_ccsTried = NO; r->_ccsDefer = 0; }
+     nvmtl_vk_po_detach(sid);
+     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                    ^{ (void)to; });	// holds the private image until then
+@@ -1351,6 +1353,7 @@
+     nvmtl_vk_tile4_note_dim(sid, r->_i.w, r->_i.h, row);
+     (void)nvmtl_vk_surface_gpu_mark2(sid, 2, 0);	// the pages are linear from now on (page-off writes them so)
+     nvmtl_po_register(r);
++    extern void nvmtl_po_undeny(IOSurfaceRef s); nvmtl_po_undeny(r->_surf);
+     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                    ^{ (void)to; });	// holds the image over the pages until then
+     nvlog("ccs: surface %u %ux%u is drawn compressed and scanned so", sid, r->_i.w, r->_i.h);
+@@ -1396,12 +1399,17 @@
+                 }
+             }
+             if (!r->_surf || !r->_hostImg || r->_vramOn || [roots containsObject:r]) continue;
+-            // <wtl> §37.14: a scanout surface over its pages is drawn compressed instead, when the accelerator scans that
++            // <wtl> §37.14 + FLMH (#37): a scanout surface over its pages is drawn compressed instead, when the
++            // accelerator scans that. Retry on commit 0 and every 32nd deferred commit (up to 512) if a transient
++            // login/transition root is still alive; non-retry commits fall through to Tile4 while waiting.
+             if (!r->_ccsTried && r->_plane == 0 && r->_i.w >= 1024 && r->_i.h >= 600 && (r->_i.h & 31u) == 0 &&
+                 r->_i.bpp == 4 && rrow == r->_i.w * 4u && (rrow & 127u) == 0 &&
+                 isScan && nvmtl_vk_ccs_on() && nvmtl_vk_po_on()) {
+-                if (!roots) { roots = [NSMutableArray new]; wants = [NSMutableArray new]; }
+-                [roots addObject:r]; [wants addObject:@(-3)]; continue;
++                if ((r->_ccsDefer & 31u) == 0) {
++                    if (!roots) { roots = [NSMutableArray new]; wants = [NSMutableArray new]; }
++                    [roots addObject:r]; [wants addObject:@(-3)]; continue;
++                }
++                if (++r->_ccsDefer >= 512) r->_ccsTried = YES;
+             }
+             // </wtl>
+             const int want = nvmtl_tile4_want(r->_surf, r->_plane, r->_i.w, r->_i.h, r->_i.fmt, r->_usage | MTLTextureUsageRenderTarget);
+@@ -1411,9 +1419,14 @@
+         }
+     }
+     for (NSUInteger i = 0; i < roots.count; i++) {
+-        if ([wants[i] intValue] == -3) {   // <wtl> §37.14
++        if ([wants[i] intValue] == -3) {   // <wtl> §37.14 + FLMH (#37)
+             XeMTLTexture *r = roots[i];
+-            if (!nvmtl_po_denied(r->_surf) && !nvmtl_roots_others(r->_surf, r)) nvmtl_ccs_promote(r); else r->_ccsTried = YES;
++            if (!nvmtl_roots_others(r->_surf, r)) {
++                if (nvmtl_po_denied(r->_surf)) { extern void nvmtl_po_diag_inc(unsigned idx); nvmtl_po_diag_inc(15); }
++                nvmtl_ccs_promote(r);
++            } else if (++r->_ccsDefer >= 512) {
++                r->_ccsTried = YES;
++            }
+         } else if ([wants[i] intValue] == -2) {   // <wtl> §36.12 + v14 fast lazy promote
+             XeMTLTexture *r = roots[i]; const uint32_t sid = IOSurfaceGetID(r->_surf);
+             const uint32_t rrow = (uint32_t)IOSurfaceGetBytesPerRow(r->_surf);
