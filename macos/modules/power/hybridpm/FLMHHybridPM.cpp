@@ -199,3 +199,8 @@ PluginConfiguration ADDPR(config) {
     KernelVersion::Tahoe, KernelVersion::Tahoe,
     pluginStart
 };
+
+// The kernel (and OpenCore's injector) only take a kext with a _kmod_info symbol; Xcode generates it, this build does not.
+extern "C" kern_return_t FLMHHybridPM_kern_start(kmod_info_t *, void *);
+extern "C" kern_return_t FLMHHybridPM_kern_stop(kmod_info_t *, void *);
+extern "C" { KMOD_EXPLICIT_DECL(com.flmh.FLMHHybridPM, "0.1.0", FLMHHybridPM_kern_start, FLMHHybridPM_kern_stop) }

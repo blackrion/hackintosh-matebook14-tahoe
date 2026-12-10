@@ -15,5 +15,7 @@ xcrun clang++ "${FLAGS[@]}" -Wno-sign-conversion -Wno-shadow -c "$SDK/Library/pl
 xcrun clang++ -arch x86_64 -mmacosx-version-min=15.0 -fapple-kext -nostdlib -Xlinker -kext -L"$MKSDK/Library/x86_64" -lkmodc++ -lkmod -lcc_kext \
   "$OUT/hybridpm.o" "$OUT/plugin_start.o" -o "$OUT/FLMHHybridPM.kext/Contents/MacOS/FLMHHybridPM" 2> "$OUT/link.err" || { cat "$OUT/link.err"; exit 1; }
 cp Info.plist "$OUT/FLMHHybridPM.kext/Contents/Info.plist"
+# no _kmod_info = the kernel and OpenCore silently skip the kext (the first 0.1.0 trial boot, 2026-12-10)
+nm "$OUT/FLMHHybridPM.kext/Contents/MacOS/FLMHHybridPM" | grep -q " D _kmod_info$" || { echo "STOP: no _kmod_info in the binary" >&2; exit 1; }
 codesign -f -s - "$OUT/FLMHHybridPM.kext" >/dev/null 2>&1 || true
 echo "FLMHHybridPM $(shasum -a 256 "$OUT/FLMHHybridPM.kext/Contents/MacOS/FLMHHybridPM" | cut -c1-12) $(stat -f %z "$OUT/FLMHHybridPM.kext/Contents/MacOS/FLMHHybridPM") B, warnings $(grep -c ': warning:' "$OUT/build.err" || true)"
