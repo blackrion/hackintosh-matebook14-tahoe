@@ -168,7 +168,7 @@
     "s0ixstandby": {
       "repo": "labrouss/S0ixStandby",
       "url": "https://github.com/labrouss/S0ixStandby.git",
-      "rev": "1ed6a2aa4d1c51d93448cf51fde4c72ad26a8656",
+      "rev": "0b1187c8a25ef00e1e7c735eb7b49de7d77ccbca",
       "builder_pins": [
         {
           "file": "ci_wifi_repo/build_s0ixstandby_flmh.py",

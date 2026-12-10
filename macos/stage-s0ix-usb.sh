@@ -7,7 +7,7 @@
 #
 # Stages:
 #   1 (ec-nolock) : Base EFI + 8-bit NoLock SSDT-BAT0.aml + ECEnabler disabled + Ice Lake CPUID
-#   2 (deepidle)  : Stage 1 + flmh-exact/SSDT-DEEPIDLE.aml + S0ixStandby v0.8.2 + -s0ixpwrbtnwake + S0ixTools/
+#   2 (deepidle)  : Stage 1 + flmh-exact/SSDT-DEEPIDLE.aml + S0ixStandby v0.8.3 + -s0ixpwrbtnwake + S0ixTools/
 #   3 (wake-prw0) : Stage 2 + flmh-exact/SSDT-LIDWAKE.aml + SSDT-LID-PRW0.aml + SSDT-PWRB-PRW0.aml
 set -euo pipefail
 export LC_ALL=C
@@ -39,12 +39,12 @@ Usage:
   bash macos/stage-s0ix-usb.sh --stage <1|2|3> --out <usb_or_dir> [options]
 
 Options:
-  --stage <1|2|3>     1=ec-nolock, 2=deepidle (S0ixStandby v0.8.2), 3=wake-prw0 (LIDWAKE _PRW + LID/PWRB PRW0)
+  --stage <1|2|3>     1=ec-nolock, 2=deepidle (S0ixStandby v0.8.3), 3=wake-prw0 (LIDWAKE _PRW + LID/PWRB PRW0)
   --out <dir>         Target removable USB mount or local staging directory (never OC_ESP or system ESP)
   --base-efi <dir>    Source EFI directory (default: newest firmware/golden/baseline-*/EFI, else efi_reference)
   --s0ix-src <dir>    Override s0ix-experimental directory
   --xegfx-kext <dir>  Overlay an experimental XeGfx.kext bundle onto the staged USB EFI
-  --s0ix-kext <dir>   Override S0ixStandby.kext bundle path (default: unpacked-0.8.2, or unpacked-0.8.2-flmh with --s0ix-flmh-pc10)
+  --s0ix-kext <dir>   Override S0ixStandby.kext bundle path (default: unpacked-0.8.2, or unpacked-0.8.3-flmh with --s0ix-flmh-pc10)
   --xegfx-s0ix-pm     Add boot-arg xegfx.s0ix_pm=1 & disable UEFIGraphicsFB.kext on USB EFI (arms XeGfx i915 S0ix PM + clears fWsWait)
   --s0ix-deep-pm      Add safe sleep-time S0ixStandby PM & PCI dump flags (-s0ixhdapm -s0ixwifipm -s0ixl12 -s0ixclkpm -s0ixpcidump; never -s0ixd3)
   --s0ix-flmh-pc10    Use FLMH-patched S0ixStandby (SimpleHDA D3 guard + MTL LTR + -s0ixl12noclkpm) and add -s0ixd3 -s0ixl12noclkpm
@@ -136,8 +136,8 @@ if [ -d "$BASE_EFI/OC/Kexts/Lilu.kext" ]; then HAS_FULL_KEXTS=1; fi
 FLMH_EXACT="$S0IX_SRC/flmh-exact"
 if [ -n "$S0IX_KEXT_OVERRIDE" ]; then
   S0IX_KEXT="$S0IX_KEXT_OVERRIDE"
-elif [ "$S0IX_FLMH_PC10" -eq 1 ] && [ -d "$S0IX_SRC/unpacked-0.8.2-flmh/S0ixStandby.kext" ]; then
-  S0IX_KEXT="$S0IX_SRC/unpacked-0.8.2-flmh/S0ixStandby.kext"
+elif [ "$S0IX_FLMH_PC10" -eq 1 ] && [ -d "$S0IX_SRC/unpacked-0.8.3-flmh/S0ixStandby.kext" ]; then
+  S0IX_KEXT="$S0IX_SRC/unpacked-0.8.3-flmh/S0ixStandby.kext"
 else
   S0IX_KEXT="$S0IX_SRC/unpacked-0.8.2/S0ixStandby.kext"
 fi
@@ -146,7 +146,7 @@ USBMAP_SRC="$REPO_ROOT/efi_reference/OC/Kexts/USBMap.kext"
 [ -f "$REPO_ROOT/efi_reference/OC/ACPI/SSDT-BAT0.aml" ] || { echo "ERROR: Missing repo SSDT-BAT0.aml" >&2; exit 1; }
 if [ "$STAGE" -ge 2 ]; then
   [ -f "$FLMH_EXACT/SSDT-DEEPIDLE.aml" ] || { echo "ERROR: Missing $FLMH_EXACT/SSDT-DEEPIDLE.aml" >&2; exit 1; }
-  [ -d "$S0IX_KEXT" ] || { echo "ERROR: Missing $S0IX_KEXT (run S0ixStandby v0.8.2 staging first)" >&2; exit 1; }
+  [ -d "$S0IX_KEXT" ] || { echo "ERROR: Missing $S0IX_KEXT (run S0ixStandby v0.8.3 staging first)" >&2; exit 1; }
   if [ "$S0IX_FLMH_PC10" -eq 1 ]; then
     if ! grep -aq 's0ixl12noclkpm' "$S0IX_KEXT/Contents/MacOS/S0ixStandby"; then
       echo "ERROR: --s0ix-flmh-pc10 requires FLMH-patched S0ixStandby.kext (SimpleHDA D3 guard + -s0ixl12noclkpm): $S0IX_KEXT" >&2
@@ -323,7 +323,7 @@ def ensure_s0ix_kext() -> None:
     entry = {
         "Arch": "x86_64",
         "BundlePath": "S0ixStandby.kext",
-        "Comment": "S0ixStandby v0.8.2 (USB experimental S0ix)",
+        "Comment": "S0ixStandby v0.8.3 (USB experimental S0ix)",
         "Enabled": True,
         "ExecutablePath": "Contents/MacOS/S0ixStandby",
         "MaxKernel": "",
