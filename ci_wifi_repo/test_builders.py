@@ -1342,6 +1342,7 @@ def test_xegfx_kms_pg_and_mediagt() -> str:
 def test_manifest_driven_builders() -> str:
     import _ci_lib as cl
     import build_nmtrust_flmh as nm_mod
+    import build_s0ixstandby_flmh as s0ix_mod
     import build_voodooi2c_flmh as v2c_mod
     import patch_and_build_tahoe_ax201 as wifi_mod
 
@@ -1356,6 +1357,9 @@ def test_manifest_driven_builders() -> str:
     assert vt_mod.IGPU_REV == up["intel_gpu_macos_driver"]["rev"]
     assert nm_mod.NULLMOTH_COMMIT == up["nullmoth_nmtrust"]["rev"]
     assert nm_mod.MACKERNELSDK_COMMIT == up["mackernelsdk_nmtrust"]["rev"]
+    assert s0ix_mod.S0IX_COMMIT == up["s0ixstandby"]["rev"]
+    assert s0ix_mod.MACKERNELSDK_COMMIT == up["mackernelsdk_s0ix"]["rev"]
+    assert len(s0ix_mod.S0IX_PATCHES) == len(man["patches"]["s0ix"])
     assert v2c_mod.VOODOOI2C_COMMIT == up["voodooi2c"]["rev"]
     assert v2c_mod.VOODOOINPUT_COMMIT == up["voodooinput"]["rev"]
     assert wifi_mod.VEDCLOUD_COMMIT == up["vedcloud_tahoe_wifi"]["rev"]

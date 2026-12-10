@@ -20,6 +20,7 @@ ci_wifi_repo/build_voodooi2c/
 ci_wifi_repo/build_mesa_anv/
 ci_wifi_repo/build_videotoolbox/
 ci_wifi_repo/build_nmtrust/
+ci_wifi_repo/build_s0ixstandby/
 ci_wifi_repo/dist/
 macos/modules/power/dist/
 

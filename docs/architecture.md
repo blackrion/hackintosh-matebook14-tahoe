@@ -74,6 +74,6 @@
    - `bash macos/macos-dev.sh doctor` 提供单命令四层离线+实机体检（自动发现实时内核参数与清单漂移）；
    - 工作区编排（`Makefile`、`run-tests.py`、`check-workspace.sh`、`seal-golden.sh`）收进仓库 [workspace/](../workspace/README.md)，工作区根目录以链接引用。
 5. **上游与依赖跟踪（GitHub）**：
-   - [tools/upstream_watch.py](../tools/upstream_watch.py) + `.github/workflows/upstream-watch.yml` 每周一对比清单里全部锁定 SHA（以及 S0ixStandby、ForbiddenItlwm 等只关注不锁定的项目）与上游最新提交，结果写进一个跟踪 Issue（#36）；只报告，不改清单；
+   - [tools/upstream_watch.py](../tools/upstream_watch.py) + `.github/workflows/upstream-watch.yml` 每周一对比清单里全部锁定 SHA（以及 ForbiddenItlwm 等只关注不锁定的项目）与上游最新提交，结果写进一个跟踪 Issue（#36）；只报告，不改清单；
    - `.github/dependabot.yml` 每周给 GitHub Actions 的版本升级开 PR；
    - 许可证按目录区分：原创部分为 BSD-2-Clause，补丁沿用上游许可证，见 [LICENSES.md](../LICENSES.md)。

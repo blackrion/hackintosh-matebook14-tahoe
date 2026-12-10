@@ -165,6 +165,28 @@
         }
       ]
     },
+    "s0ixstandby": {
+      "repo": "labrouss/S0ixStandby",
+      "url": "https://github.com/labrouss/S0ixStandby.git",
+      "rev": "1ed6a2aa4d1c51d93448cf51fde4c72ad26a8656",
+      "builder_pins": [
+        {
+          "file": "ci_wifi_repo/build_s0ixstandby_flmh.py",
+          "var": "S0IX_COMMIT"
+        }
+      ]
+    },
+    "mackernelsdk_s0ix": {
+      "repo": "acidanthera/MacKernelSDK",
+      "url": "https://github.com/acidanthera/MacKernelSDK.git",
+      "rev": "3f750085caa17ec3a7880f11c11bf4f48cd6a164",
+      "builder_pins": [
+        {
+          "file": "ci_wifi_repo/build_s0ixstandby_flmh.py",
+          "var": "MACKERNELSDK_COMMIT"
+        }
+      ]
+    },
     "voodooi2c": {
       "repo": "VoodooI2C/VoodooI2C",
       "url": "https://github.com/VoodooI2C/VoodooI2C.git",
@@ -259,7 +281,7 @@
       "ci_wifi_repo/patches/videotoolbox-gen12-av1-and-64-bindings.patch",
       "ci_wifi_repo/patches/videotoolbox-encoder-anv-relocatable.patch"
     ],
-    "s0ix_experimental": [
+    "s0ix": [
       "docs/s0ix/s0ix-mtl-flmh.patch"
     ],
     "wifi_ax201": [
@@ -299,6 +321,10 @@
       "touchpad_voodooi2c": {
         "layer": "L3",
         "script": "ci_wifi_repo/build_voodooi2c_flmh.py"
+      },
+      "s0ixstandby": {
+        "layer": "L3",
+        "script": "ci_wifi_repo/build_s0ixstandby_flmh.py"
       },
       "cpufriend_madt": {
         "layer": "L3",

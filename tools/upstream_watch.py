@@ -22,7 +22,6 @@ ISSUE_LABEL = "upstream-watch"
 
 # Projects this repo follows but does not pin (yet): (repo, ref we are on, why it matters).
 WATCH_ONLY = [
-    ("labrouss/S0ixStandby", "v0.8.2", "S0ix 待机 kext；已进正式 EFI 但 manifest 尚未锁 SHA"),
     ("retropineaple/ForbiddenItlwm", None, "AirDrop/接力（AWDL）上游；本机 AX201 7E40 需移植 MA-B0 适配"),
 ]
 
