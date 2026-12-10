@@ -32,3 +32,7 @@ python3 macos/check_invariants.py repo .                # 离线仓库门禁（�
 - **KMS 原生视频硬解（VideoToolbox，✅ 已验证）**：`xegfx-media-gt=3` 常驻开启 Media GT1（6 引擎 + HuC），`H.264 / HEVC 8&10-bit / AV1 / VP9` 零拷贝 `IOSurface` 硬件解码实机全通。
 - **S0ix 待机与显示恢复**：日常先维持 `pmset sleep 0 disablesleep 1`，同步追踪合盖唤醒与上游 KMS 显示恢复链路。
 - **USB-C DP 外接显示 / AirDrop（AWDL）/ 内置数字麦克风**：持续单点验证，成熟后再并入日常基线。
+
+## 许可证
+
+自己写的部分用 [BSD-2-Clause](LICENSE)；基于上游代码的补丁沿用各上游许可证（NullMoth 系显卡补丁为 PolyForm 非商业，itlwm/VoodooI2C 补丁为 GPL，Mesa/VideoToolbox 补丁为 MIT 等），逐目录对照见 [LICENSES.md](LICENSES.md)。

@@ -1,0 +1,31 @@
+# 许可证对照（License map）
+
+本仓库按目录分许可证：**自己写的部分用 [BSD-2-Clause](LICENSE)**；在上游代码上做的补丁，以及随仓库附带的第三方文件，**沿用上游自己的许可证**，见下表。一个文件头部有 `SPDX-License-Identifier` 时，以文件头为准。一个文件同时匹配多行时，以写得更具体的那一行为准（例如 `docs/kms/xegfx-32-drm-plane-surf-override.patch` 归 drm-kmod 那行，不归 `docs/kms/*.patch`）。
+
+This repository is licensed per directory. Original work is under [BSD-2-Clause](LICENSE). Patches against upstream code
+and bundled third-party files keep the upstream licence listed below; an `SPDX-License-Identifier` header in a file wins.
+
+| 路径 | 内容 | 许可证 | 说明 |
+| --- | --- | --- | --- |
+| 下表没有列出的所有文件（`macos/` 脚本与测试、`tools/`、`workspace/`、`ci_wifi_repo/*.py`、`acpi/custom/`、`efi_reference/OC/config.plist`、`docs/` 下的文档、配置与 plist） | 本仓库原创 | **BSD-2-Clause** | 随便用、改、商用，保留版权声明即可 |
+| `docs/kms/*.patch`（`m4a2-bootguard-fast.patch` 也在内）、`ci_wifi_repo/patches/xegfx-*.patch`、`macos/modules/metal-renderfix/*.patch` | XeGfx 内核驱动、XeGfxDisplay/Accel/AGDC/IntelFB、XeMTL/NVMTL Metal 插件补丁（基于 NullMoth 驱动，经 WTLNvidiaGfx / WTLIntelGfx / ArrowWhatever） | **PolyForm Noncommercial 1.0.0**（[全文](licenses/POLYFORM-NONCOMMERCIAL-1.0.0.txt)） | 只能非商业使用。Required Notice: Copyright (c) 2026 NullMoth Systems (<https://nullmothsystems.com>) |
+| `ci_wifi_repo/patches/xegfx-drm-shmem-multipage.patch`、`docs/kms/xegfx-32-drm-plane-surf-override.patch` | freebsd/drm-kmod（drm / i915）补丁 | 与被修改文件相同（drm/i915 为 MIT） | |
+| `ci_wifi_repo/patches/mesa-*.patch`、`hostptr-mesa.patch`、`aw-0033-*.patch`、`fn-0025-*.patch` | Mesa ANV 补丁 | **MIT** | |
+| `ci_wifi_repo/patches/videotoolbox-*.patch` | yusufklncc/intel-gpu-macos-driver 的 VideoToolbox 解码器补丁 | **MIT** | |
+| `ci_wifi_repo/patches/tahoe-ax201*.patch` | OpenIntelWireless/itlwm（AirportItlwm）补丁 | **GPL-2.0** | 改过再发布必须同样以 GPL-2.0 开源 |
+| `macos/modules/touchpad/*.patch` | VoodooI2C / VoodooI2CHID 补丁 | **GPL-3.0**（同 VoodooI2C） | 同上 |
+| `macos/modules/touchpad/voodoogpio-mtl/` | VoodooGPIO Meteor Lake 插件（参照 Linux pinctrl-intel） | **GPL-2.0**（见文件头） | |
+| `docs/s0ix/s0ix-mtl-flmh.patch` | labrouss/S0ixStandby 补丁 | **BSD-3-Clause** | |
+| `ci_wifi_repo/firmware/iwlwifi-ma-b0-hr-b0-83.ucode` | Intel Wi-Fi 固件（来自 linux-firmware） | Intel 固件许可（[全文](licenses/LICENCE.iwlwifi_firmware)） | 只允许原样再分发，不得修改或逆向 |
+| `acpi/out/dump/*.aml` | 本机 BIOS 导出的原厂 ACPI 表 | 华为原厂固件数据，**不在本仓库许可范围内** | 仅为兼容性参考 |
+| `docs/reports/` | 本仓库原创报告 | BSD-2-Clause | |
+
+## 想复用这里的东西
+
+- **思路、方案、测量数据**：随便参考，不受上面任何限制。
+- **BSD-2-Clause 部分**：复制时保留 `LICENSE` 里的版权声明。
+- **补丁**：先看它属于哪个上游，按那个上游的规则用。PolyForm 那部分不能商用，GPL 那部分改了再发布要开源。
+
+## 本仓库引入第三方代码时
+
+新补丁一律写明上游仓库、基点提交与许可证（`docs/manifest.json` 记录上游与 SHA）。不复制许可证不兼容的代码，比如把 GPL 代码粘进 BSD 文件。
