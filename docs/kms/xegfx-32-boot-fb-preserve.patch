@@ -874,7 +874,7 @@ diff -ruN base/gpu/xkpi/src/i915/xg_display_hook.c new/gpu/xkpi/src/i915/xg_disp
  	}
  
  	/* drm.debug only for the K2a checks: at kms=3 its output made the boot commit take 12.7 s instead of 1 s */
-@@ -2697,6 +3250,27 @@
+@@ -2697,6 +3250,28 @@
  			 * 60 Hz commit, a refresh modeset and a joiner modeset after it.  The same rules as K3/J1 (8 bpc, DSC
  			 * above 60 Hz, PSR off).  A refused commit leaves the pipe as it was; the 60 Hz commit follows.
  			 */
@@ -895,6 +895,7 @@ diff -ruN base/gpu/xkpi/src/i915/xg_display_hook.c new/gpu/xkpi/src/i915/xg_disp
 +				if (xg_kms_try_fastset(display, active, edp, fb, m) == 0) {
 +					xg_disp_line(display, "kms: K4 skipped: fastset committed the preserved GOP boot fb; deferring 3072x2048 to the A1 handoff");
 +					want = NULL;
++					booted = m;	/* the fastset below must not run the same commit twice */
 +				} else {
 +					xg_disp_line(display, "kms: K4 skip vetoed: fastset/initial_commit failed; committing with the placeholder chain");
 +				}
@@ -902,7 +903,7 @@ diff -ruN base/gpu/xkpi/src/i915/xg_display_hook.c new/gpu/xkpi/src/i915/xg_disp
  			if (want != NULL && (want != m || bw != fb->width || bh != fb->height)) {
  				struct drm_mode_fb_cmd2 bcmd = {};
  				struct drm_framebuffer *bfb = fb;
-@@ -2736,9 +3310,27 @@
+@@ -2736,9 +3311,27 @@
  				}
  			}
  			if (booted == NULL) {

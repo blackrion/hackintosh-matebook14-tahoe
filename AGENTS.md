@@ -41,6 +41,7 @@ Aligned strictly with [docs/manifest.json](docs/manifest.json):
 
 ## 5. Dual-Layer Non-USB Rollback Target
 
+- **USB-First Experiments (Hard Red Line)**: All EFI / ACPI / core `XeGfx.kext` experiments must first be deployed and verified on the external USB boot disk's EFI partition. Never overwrite the internal steady-state `OC_ESP` until the change has booted cleanly from USB; pulling the USB must always return the machine to the internal steady-state boot.
 - **Snapshot Before Any Disk Write (Hard Red Line)**: Before modifying anything under `/Library/Extensions`, `/Library/GPUBundles`, `/usr/local/xegfx`, or `OC_ESP`, first run `tmutil localsnapshot` and verify the snapshot exists. A snapshot created after a kext write (as happened 2026-12-10: kexts written 20:05, snapshot only at 20:39) is worthless — never repeat that ordering.
 - **Kernel/Userland Reboot Isolation (Hard Red Line)**: Never change kernel-level components (`OC_ESP` / `AuxKC`) and userland graphics components (`XeMTLDriver` / `Mesa`) in the same reboot cycle. Ship one layer, reboot, verify, then ship the other — otherwise a boot failure cannot be attributed to a single variable.
 - **Userland & Kernel Extension Rollback**: Automatically create a `tmutil localsnapshot` APFS snapshot prior to `/Library` GPU bundle (`sudo bash macos/xemtl-swap.sh install <bin>`) or `AuxKC` updates so single-user/recovery rollback works without external USB media. Keep `AMFIPass.kext` and `VoodooHDA_BL.kext` disabled on disk as fallback slots.
