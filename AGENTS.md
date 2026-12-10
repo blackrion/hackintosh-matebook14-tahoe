@@ -41,6 +41,8 @@ Aligned strictly with [docs/manifest.json](docs/manifest.json):
 
 ## 5. Dual-Layer Non-USB Rollback Target
 
+- **Snapshot Before Any Disk Write (Hard Red Line)**: Before modifying anything under `/Library/Extensions`, `/Library/GPUBundles`, `/usr/local/xegfx`, or `OC_ESP`, first run `tmutil localsnapshot` and verify the snapshot exists. A snapshot created after a kext write (as happened 2026-12-10: kexts written 20:05, snapshot only at 20:39) is worthless — never repeat that ordering.
+- **Kernel/Userland Reboot Isolation (Hard Red Line)**: Never change kernel-level components (`OC_ESP` / `AuxKC`) and userland graphics components (`XeMTLDriver` / `Mesa`) in the same reboot cycle. Ship one layer, reboot, verify, then ship the other — otherwise a boot failure cannot be attributed to a single variable.
 - **Userland & Kernel Extension Rollback**: Automatically create a `tmutil localsnapshot` APFS snapshot prior to `/Library` GPU bundle (`sudo bash macos/xemtl-swap.sh install <bin>`) or `AuxKC` updates so single-user/recovery rollback works without external USB media. Keep `AMFIPass.kext` and `VoodooHDA_BL.kext` disabled on disk as fallback slots.
 - **Bootloader Rescue Entry**: Maintain a dedicated `EFI/OC-GOLDEN/OpenCore.efi` rescue entry in `OC_ESP`. Once daily LTS configuration is verified stable, set `ShowPicker=False` (boot straight to Apple logo; hold `Option` to select Windows 11 or `OC-GOLDEN`).
 
