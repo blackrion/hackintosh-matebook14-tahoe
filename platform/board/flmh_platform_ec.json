@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "board": "FLMH-XX-PCB",
+  "battery": {
+    "acpi_path": "_SB.PC00.LPCB.HWEC.BAT0",
+    "ec_method": "ECCD",
+    "charge_limit_percent": 80,
+    "ec_args": [
+      2,
+      178,
+      1,
+      "WBUF",
+      2
+    ],
+    "limit_arg_index": 4
+  },
+  "wmi": {
+    "device": "_SB.WMI1",
+    "note": "Huawei WMI1 _WDG GUIDs are read from DSDT/SSDT; the threshold command is planned through the EC method, never executed by this repo tool."
+  },
+  "smc_sensors": [
+    {
+      "smc_key": "TC0P",
+      "source": "TMP1",
+      "unit": "celsius_x256",
+      "description": "CPU proximity"
+    },
+    {
+      "smc_key": "TG0P",
+      "source": "TMP1",
+      "unit": "celsius_x256",
+      "description": "GPU proximity"
+    },
+    {
+      "smc_key": "TB0T",
+      "source": "BAT0",
+      "unit": "celsius_x256",
+      "description": "Battery temperature"
+    },
+    {
+      "smc_key": "F0Ac",
+      "source": "FAN1",
+      "unit": "rpm",
+      "description": "Fan 1 actual speed"
+    },
+    {
+      "smc_key": "F1Ac",
+      "source": "FAN2",
+      "unit": "rpm",
+      "description": "Fan 2 actual speed"
+    }
+  ]
+}

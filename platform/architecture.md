@@ -66,7 +66,9 @@ During Phase 1 -> Phase 3, the repository converges from `subsystems/display-kms
    - Reorganize files into `platform/`, `subsystems/*`, `efi/`, `./flmh`, `tests/` with byte/tree-equivalence verification against Phase 1.
    - Extract `flmh_board_*` into `platform/board/flmh_board_mtl.json` and re-slice the 19 graphics patches into 9 orthogonal topic slices; remove the deprecated `/tmp` selfsnap sentinel and `com.flmh.gpu-boost.plist`.
    - Resolve `#38` self-sampling snapshot cost with lazy, scissor-local copies; implement 3-tier GPU priority isolation (`WindowServer` > foreground > background analysis); ship the offline Mesa FOZ bake/verify tool. Physical p50 `<= 5 ms` acceptance stays on the USB lab boot.
-4. **Phase 4 — Hardware Longevity, CPU 0 NMI Root Fix, Ecosystem & Rescue**:
-   - Hardware longevity: independent `displaysleep` -> `0%` DPCD OLED blanking under `disablesleep=1`, SDR burn-in brightness cap, fixed `hibernatemode 0`, calibrated `EDO142` ICC, battery charge threshold + SMC telemetry, UTC clock & BT key sync.
+4. **Phase 4 — Hardware Longevity, CPU 0 NMI Root Fix, Ecosystem & Rescue** (4A in review):
+   - Hardware longevity: independent `displaysleep` -> `0%` DPCD OLED blanking under `disablesleep=1`, SDR burn-in brightness cap, fixed `hibernatemode 0`, calibrated `EDO142` ICC (`edo142_icc.py`), battery charge threshold + SMC telemetry (`subsystems/platform-ec/`), UTC clock & BT key sync (read-only plan).
+   - S0ixStandby `0.9.1` (`e11ddbfb52`) with `-s0ixlpssd3` / `-s0ixecfilter` in the `lab-s0ix` USB slot; the internal OC_ESP remains untouched.
+   - OC-GOLDEN rescue toolchain (`./flmh golden seal|verify|stage|picker`), reference config and `daily-lts` picker state unchanged.
    - Kernel/APIC reliability: Type 9 `x2APIC` MADT preservation (strip LP-E 64/66 only) + eliminate `XeGfx` interrupt-off spinlocks to fix `CPU 0/1` NMI panics; single-variable USB validation of `csr-active-config` (`-0x0800`), `ForceExitBootServices=False`, `AdviseFeatures=True`.
    - Ecosystem & Rescue: `S0ixStandby v0.8.3` `PC10`/`SLP_S0 > 0%`, `SidecarFix-Xe` wired 60 fps + USB-C DP (`#29`), SOF IPC4 `'imic'` Siri (`#30`), `AirportItlwm` MLD-AWDL (`#28`), `RidgeKey` slot, and `EFI/OC-GOLDEN/OpenCore.efi` with `ShowPicker=False`.

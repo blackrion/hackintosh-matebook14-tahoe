@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "board": "FLMH-XX-PCB",
+  "panel": {
+    "name": "EDO142",
+    "width": 2880,
+    "height": 1920,
+    "refresh_hz": 120,
+    "width_mm": 300,
+    "height_mm": 200,
+    "technology": "OLED"
+  },
+  "power": {
+    "hibernatemode": 0,
+    "disablesleep": 1,
+    "displaysleep_minutes": 2,
+    "dpcd_blank_percent": 0,
+    "backlight_user_min_percent": 5,
+    "sdr_max_percent": 80,
+    "sdr_max_nits": 400
+  },
+  "icc": {
+    "description": "EDO142 2880x1920@120Hz OLED (FLMH-XX-PCB)",
+    "manufacturer": "FLMH",
+    "model": "EDO1",
+    "gamma": 2.2,
+    "version": 4
+  }
+}

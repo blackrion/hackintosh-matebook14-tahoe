@@ -383,7 +383,7 @@ def check_plist(
         errors.append("Required AMFI trust kext missing or disabled: enable AMFIPass.kext or NMTrust.kext")
 
     # -s0ixd3 / -s0ixl12noclkpm are only safe with the FLMH-patched S0ixStandby (display + SimpleHDA D3 guard); the
-    # stock 0.8.2 build has the same CFBundleVersion, so the binary marker is the only way to tell them apart.
+    # stock build has the same CFBundleVersion, so the binary marker is the only way to tell them apart.
     s0ix_flmh_args = [a for a in ("-s0ixd3", "-s0ixl12noclkpm") if a in toks]
     if s0ix_flmh_args:
         s0ix_entry = next((e for e in enabled_entries if e.get("BundlePath") == "S0ixStandby.kext"), None)

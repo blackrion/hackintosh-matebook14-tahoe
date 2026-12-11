@@ -7,9 +7,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 WORKSPACE_ROOT="${HACKINTOSH_ROOT:-$(cd "$REPO_ROOT/.." && pwd)}"
 STAGE_SH="$REPO_ROOT/subsystems/power-s0ix/stage-s0ix-usb.sh"
-S0IX_SRC="$WORKSPACE_ROOT/firmware/staged-kexts/s0ix-experimental"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/flmh-stage-s0ix-test.XXXXXX")"
+S0IX_SRC="$TMP/s0ix-fixture"
 trap 'rm -rf "$TMP"' EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -24,7 +24,6 @@ expect_fail bash "$STAGE_SH" --stage 9 --out "$TMP/bad"
 
 # Build a synthetic s0ix-experimental fixture if running in standalone CI without outer workspace
 if [ ! -d "$S0IX_SRC/unpacked-0.8.2/S0ixStandby.kext" ]; then
-  S0IX_SRC="$TMP/s0ix-fixture"
   mkdir -p "$S0IX_SRC/flmh-exact" "$S0IX_SRC/unpacked-0.8.2/S0ixStandby.kext/Contents/MacOS" "$S0IX_SRC/tools"
   # Copy valid ACPI AML header (checksum=0) from SSDT-BAT0.aml as fixture stand-ins
   cp "$REPO_ROOT/efi/reference/OC/ACPI/SSDT-BAT0.aml" "$S0IX_SRC/flmh-exact/SSDT-DEEPIDLE.aml"
@@ -43,6 +42,17 @@ EOF
   printf 'int s0ix_stub(void) { return 0; }\n' > "$TMP/stub.c"
   xcrun clang -arch x86_64 -dynamiclib "$TMP/stub.c" -o "$S0IX_SRC/unpacked-0.8.2/S0ixStandby.kext/Contents/MacOS/S0ixStandby"
   printf '#!/bin/bash\necho ok\n' > "$S0IX_SRC/tools/s0ix-status.sh"
+  # 0.9.1 fixture is the default for new -s0ixlpssd3/-s0ixecfilter runs; keep the 0.8.2 tree as the "old kext" case.
+  cp -R "$S0IX_SRC/unpacked-0.8.2/S0ixStandby.kext" "$S0IX_SRC/unpacked-0.9.1-flmh/S0ixStandby.kext" 2>/dev/null || {
+    mkdir -p "$S0IX_SRC/unpacked-0.9.1-flmh/S0ixStandby.kext/Contents/MacOS"
+    cp -R "$S0IX_SRC/unpacked-0.8.2/S0ixStandby.kext/Contents" "$S0IX_SRC/unpacked-0.9.1-flmh/S0ixStandby.kext/"
+  }
+  /usr/bin/python3 - "$S0IX_SRC/unpacked-0.9.1-flmh/S0ixStandby.kext/Contents/Info.plist" <<'PYVER'
+import plistlib, pathlib, sys
+p = pathlib.Path(sys.argv[1]); d = plistlib.loads(p.read_bytes())
+d["CFBundleShortVersionString"] = "0.9.1"; d["CFBundleVersion"] = "0.9.1"
+p.write_bytes(plistlib.dumps(d))
+PYVER
 fi
 
 # 2. Stage 1: ec-nolock (no ECEnabler, Ice Lake CPUID, no S0ixStandby)
@@ -50,7 +60,9 @@ bash "$STAGE_SH" --stage 1 --base-efi "$REPO_ROOT/efi/reference" --s0ix-src "$S0
 # 3. Stage 2: deepidle (SSDT-DEEPIDLE + S0ixStandby after NMTrust/Lilu + -s0ixpwrbtnwake + S0ixTools)
 bash "$STAGE_SH" --stage 2 --base-efi "$REPO_ROOT/efi/reference" --s0ix-src "$S0IX_SRC" --out "$TMP/stage2" >/dev/null
 # 4. Stage 3: wake-prw0 (Stage 2 + SSDT-LID-PRW0 + SSDT-PWRB-PRW0 + opt-in --xegfx-s0ix-pm --s0ix-deep-pm)
-bash "$STAGE_SH" --stage 3 --xegfx-s0ix-pm --s0ix-deep-pm --base-efi "$REPO_ROOT/efi/reference" --s0ix-src "$S0IX_SRC" --out "$TMP/stage3" >/dev/null
+bash "$STAGE_SH" --stage 3 --xegfx-s0ix-pm --s0ix-deep-pm --s0ix-lpssd3 --s0ix-ecfilter --base-efi "$REPO_ROOT/efi/reference" --s0ix-src "$S0IX_SRC" --out "$TMP/stage3" >/dev/null
+# New 0.9.1-only flags must refuse an old 0.8.2 kext rather than silently staging them.
+expect_fail bash "$STAGE_SH" --stage 3 --s0ix-lpssd3 --s0ix-kext "$S0IX_SRC/unpacked-0.8.2/S0ixStandby.kext" --base-efi "$REPO_ROOT/efi/reference" --s0ix-src "$S0IX_SRC" --out "$TMP/stage3-old-kext"
 
 /usr/bin/python3 - "$TMP" <<'PYEOF'
 import base64, json, pathlib, plistlib, sys
@@ -94,6 +106,7 @@ k3_on = [k["BundlePath"] for k in c3["Kernel"]["Add"] if k.get("Enabled")]
 assert "UEFIGraphicsFB.kext" not in k3_on, "Stage 3 with --xegfx-s0ix-pm must disable UEFIGraphicsFB.kext"
 ba3 = c3["NVRAM"]["Add"][GUID]["boot-args"].split()
 assert "xegfx.s0ix_pm=1" in ba3 and "-s0ixd3" not in ba3 and "-s0ixhdapm" in ba3 and "-s0ixwifipm" in ba3 and "-s0ixpcidump" in ba3
+assert "-s0ixlpssd3" in ba3 and "-s0ixecfilter" in ba3
 m3 = json.loads((tmp / "stage3/S0IX-STAGE-MANIFEST.json").read_text(encoding="utf-8"))
 assert m3["stage"] == 3 and m3["stage_name"] == "wake-prw0"
 assert all(len(m3["sha256"][k]) == 64 for k in ("SSDT-BAT0.aml", "SSDT-DEEPIDLE.aml", "SSDT-LIDWAKE.aml", "SSDT-LID-PRW0.aml", "SSDT-PWRB-PRW0.aml", "S0ixStandby"))

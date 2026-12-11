@@ -6,6 +6,9 @@
   ./flmh deploy --slot daily-lts [--dry-run] [--yes]
   ./flmh usb --slot lab-graphics --target DIR [--esp DIR] [--dry-run]
   ./flmh foz bake --cache DIR --out PACK | verify PACK | plan PACK
+  ./flmh golden verify|seal --target DIR | stage --source DIR --target DIR [--dry-run]
+  ./flmh golden picker --config PLIST --show-picker true|false [--timeout N] [--dry-run]
+  ./flmh longevity plan | validate --pmset SNAPSHOT
 
 Safety rules encoded here:
   * deploy always plans `tmutil localsnapshot` first and refuses to mix kernel-layer and
@@ -175,6 +178,30 @@ def _inherit_smbios(target_cfg: pathlib.Path, esp: pathlib.Path) -> list[str]:
     return keys
 
 
+BOOT_GUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
+
+
+def _boot_args_edit(cfg: dict, add: list[str], remove: list[str]) -> list[str]:
+    ba = cfg.setdefault("NVRAM", {}).setdefault("Add", {}).setdefault(BOOT_GUID, {})
+    toks = str(ba.get("boot-args", "")).split()
+    drop = {t.split("=", 1)[0] for t in remove}
+    toks = [t for t in toks if t.split("=", 1)[0] not in drop]
+    for t in add:
+        if t.split("=", 1)[0] not in {x.split("=", 1)[0] for x in toks}:
+            toks.append(t)
+    ba["boot-args"] = " ".join(toks)
+    return toks
+
+
+def _boot_args_write(cfg_path: pathlib.Path, add: list[str], remove: list[str]) -> list[str]:
+    cfg = plistlib.loads(cfg_path.read_bytes())
+    toks = _boot_args_edit(cfg, add, remove)
+    tmp = cfg_path.with_suffix(cfg_path.suffix + ".tmp")
+    tmp.write_bytes(plistlib.dumps(cfg))
+    tmp.replace(cfg_path)
+    return toks
+
+
 def cmd_usb(args) -> int:
     slot = load_slot(args.slot)
     target = pathlib.Path(args.target).resolve()
@@ -201,6 +228,8 @@ def cmd_usb(args) -> int:
             print(f"DRY-RUN: {op['kind']} {src} -> {dst}")
         if slot.get("inherit_smbios") and not args.no_inherit:
             print(f"DRY-RUN: inherit SMBIOS from {esp} (read-only, target only)")
+        if slot.get("boot_args_add") or slot.get("boot_args_remove"):
+            print(f"DRY-RUN: boot-args +{slot.get('boot_args_add', [])} -{slot.get('boot_args_remove', [])}")
         print("PASS: usb plan")
         return 0
 
@@ -213,6 +242,9 @@ def cmd_usb(args) -> int:
     if slot.get("inherit_smbios") and not args.no_inherit:
         keys = _inherit_smbios(target / "EFI" / "OC" / "config.plist", esp)
         print(f"+ inherited SMBIOS keys: {', '.join(keys)}")
+    if slot.get("boot_args_add") or slot.get("boot_args_remove"):
+        toks = _boot_args_write(target / "EFI" / "OC" / "config.plist", slot.get("boot_args_add", []), slot.get("boot_args_remove", []))
+        print(f"+ boot-args: {' '.join(toks)}")
     if slot.get("marker"):
         (target / "FLMH-SLOT").write_text(args.slot + "\n", encoding="utf-8")
     print("PASS: usb slot staged")
@@ -228,6 +260,34 @@ def cmd_foz(args) -> int:
         cmd += ["verify", args.pack]
     else:
         cmd += ["plan", args.pack]
+    return _run(cmd)
+
+
+def cmd_longevity(args) -> int:
+    tool = ROOT / "subsystems" / "display-kms" / "oled_guard.py"
+    cmd = [sys.executable, str(tool), args.longevity_cmd]
+    if args.longevity_cmd == "validate":
+        cmd += ["--pmset", args.pmset]
+    return _run(cmd)
+
+
+def cmd_golden(args) -> int:
+    tool = ROOT / "platform" / "tools" / "oc_golden.py"
+    cmd = [sys.executable, str(tool), args.golden_cmd]
+    if args.golden_cmd in ("verify", "seal"):
+        cmd += ["--target", args.target]
+        if args.golden_cmd == "seal" and getattr(args, "dry_run", False):
+            cmd.append("--dry-run")
+    elif args.golden_cmd == "stage":
+        cmd += ["--source", args.source, "--target", args.target]
+        if args.dry_run:
+            cmd.append("--dry-run")
+    else:
+        cmd += ["--config", args.config, "--show-picker", args.show_picker]
+        if args.timeout is not None:
+            cmd += ["--timeout", str(args.timeout)]
+        if args.dry_run:
+            cmd.append("--dry-run")
     return _run(cmd)
 
 
@@ -261,6 +321,18 @@ def main(argv: list[str]) -> int:
     fp = fsub.add_parser("plan")
     fp.add_argument("pack")
 
+    l = sub.add_parser("longevity")
+    lsub = l.add_subparsers(dest="longevity_cmd", required=True)
+    lp = lsub.add_parser("plan")
+    lv = lsub.add_parser("validate"); lv.add_argument("--pmset", required=True)
+
+    g = sub.add_parser("golden")
+    gsub = g.add_subparsers(dest="golden_cmd", required=True)
+    gv = gsub.add_parser("verify"); gv.add_argument("--target", required=True)
+    gs = gsub.add_parser("seal"); gs.add_argument("--target", required=True); gs.add_argument("--dry-run", action="store_true")
+    gt = gsub.add_parser("stage"); gt.add_argument("--source", required=True); gt.add_argument("--target", required=True); gt.add_argument("--dry-run", action="store_true")
+    gp = gsub.add_parser("picker"); gp.add_argument("--config", required=True); gp.add_argument("--show-picker", choices=("true", "false"), required=True); gp.add_argument("--timeout", type=int); gp.add_argument("--dry-run", action="store_true")
+
     u = sub.add_parser("usb")
     u.add_argument("--slot", default="lab-graphics")
     u.add_argument("--target", required=True)
@@ -280,6 +352,10 @@ def main(argv: list[str]) -> int:
             return cmd_deploy(args)
         if args.cmd == "foz":
             return cmd_foz(args)
+        if args.cmd == "golden":
+            return cmd_golden(args)
+        if args.cmd == "longevity":
+            return cmd_longevity(args)
         return cmd_usb(args)
     except FlmhError as e:
         print(f"flmh: {e}", file=sys.stderr)
