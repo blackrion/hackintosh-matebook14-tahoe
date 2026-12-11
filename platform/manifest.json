@@ -33,7 +33,7 @@
       "display_kms": "active",
       "touchpad_gpio_irq": "active",
       "wifi_continuity": "baseline-airportitlwm-cnvi-pm-verified",
-      "s0ix_standby": "active-0.8.2-flmh-lidwake-nvme-l12-d3-promoted-to-oc-esp",
+      "s0ix_standby": "active-0.9.1-flmh-lab-s0ix-lidwake-nvme-l12-d3",
       "cpu_hybrid_pm": "active-flmhhybridpm-0.1.0-pcore-hwp-rescale-epp0"
     },
     "L4_source_of_truth_gates": {
@@ -158,13 +158,14 @@
     "s0ixstandby": {
       "repo": "labrouss/S0ixStandby",
       "url": "https://github.com/labrouss/S0ixStandby.git",
-      "rev": "0b1187c8a25ef00e1e7c735eb7b49de7d77ccbca",
+      "rev": "e11ddbfb52fbb0f19ed23828957a240731175b63",
       "builder_pins": [
         {
           "file": "subsystems/wireless/ci_wifi_repo/build_s0ixstandby_flmh.py",
           "var": "S0IX_COMMIT"
         }
-      ]
+      ],
+      "tag": "v0.9.1"
     },
     "mackernelsdk_s0ix": {
       "repo": "acidanthera/MacKernelSDK",
@@ -330,7 +331,12 @@
       "flmh",
       "efi/slots/daily-lts.json",
       "efi/slots/lab-graphics.json",
-      "efi/slots/lab-wireless.json"
+      "efi/slots/lab-wireless.json",
+      "efi/slots/lab-s0ix.json",
+      "subsystems/display-kms/oled_guard.py",
+      "subsystems/display-kms/edo142_icc.py",
+      "subsystems/platform-ec/huawei_wmi.py",
+      "subsystems/platform-ec/dual_boot_sync.py"
     ],
     "abi_baseline": {
       "script": "platform/tools/check_tahoe_abi.py",

@@ -46,7 +46,33 @@ SMBIOS = {"PlatformInfo": {"Generic": {"SystemProductName": "MacBookPro16,1",
 
 def test_help() -> None:
     r = run(["--help"])
-    assert r.returncode == 0 and "deploy" in r.stdout and "usb" in r.stdout and "foz" in r.stdout
+    assert r.returncode == 0 and "deploy" in r.stdout and "usb" in r.stdout and "foz" in r.stdout and "golden" in r.stdout and "longevity" in r.stdout
+
+
+def _load_flmh():
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("flmh_test_mod", str(REPO / "flmh"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def test_lab_s0ix_slot_boot_args() -> None:
+    slot = json.loads((REPO / "efi/slots/lab-s0ix.json").read_text(encoding="utf-8"))
+    assert slot["layer"] == "kernel"
+    assert slot["boot_args_add"] == ["-s0ixlpssd3", "-s0ixecfilter"]
+    mod = _load_flmh()
+    cfg = {}
+    toks = mod._boot_args_edit(cfg, slot["boot_args_add"], [])
+    assert "-s0ixlpssd3" in toks and "-s0ixecfilter" in toks
+    assert cfg["NVRAM"]["Add"][mod.BOOT_GUID]["boot-args"].count("-s0ixlpssd3") == 1
+    mod._boot_args_edit(cfg, ["-s0ixecfilter"], ["-s0ixlpssd3"])
+    ba = cfg["NVRAM"]["Add"][mod.BOOT_GUID]["boot-args"]
+    assert "-s0ixlpssd3" not in ba and "-s0ixecfilter" in ba
+    r = run(["usb", "--slot", "lab-s0ix", "--target", "/tmp/flmh-lab-s0ix-test", "--no-inherit", "--dry-run"])
+    assert r.returncode == 0 and "-s0ixlpssd3" in r.stdout and "-s0ixecfilter" in r.stdout
 
 
 def test_foz_subcommands_are_reachable() -> None:

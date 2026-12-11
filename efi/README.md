@@ -6,4 +6,8 @@
 - `slots/lab-*.json` are external USB experiments: `./flmh usb --slot lab-graphics --target /Volumes/LAB`.
   They inherit the real SMBIOS **read-only** from a mounted `OC_ESP` into the target only — the
   repository is never written with machine identifiers.
+- `slots/lab-s0ix.json` is the S0ixStandby 0.9.1 USB lab slot (single kernel layer) and adds
+  `-s0ixlpssd3` / `-s0ixecfilter` only to the staged target.
 - `slots/lab-mixed-refused.json` exists so the tests can prove a kernel+userland mixed plan is rejected.
+- `reference/OC-GOLDEN/` is the rescue-slot template. `./flmh golden seal|verify|stage|picker` works on an
+  external target only; the real `OpenCore.efi` is never committed and the reference `ShowPicker` stays unchanged.

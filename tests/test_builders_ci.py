@@ -523,6 +523,9 @@ def test_manifest_driven_builders() -> str:
     assert nm_mod.NULLMOTH_COMMIT == up["nullmoth_nmtrust"]["rev"]
     assert nm_mod.MACKERNELSDK_COMMIT == up["mackernelsdk_nmtrust"]["rev"]
     assert s0ix_mod.S0IX_COMMIT == up["s0ixstandby"]["rev"]
+    assert s0ix_mod.S0IX_VER == "0.9.1"
+    assert up["s0ixstandby"]["rev"].startswith("e11ddbfb52")
+    assert up["s0ixstandby"].get("tag") == "v0.9.1"
     assert s0ix_mod.MACKERNELSDK_COMMIT == up["mackernelsdk_s0ix"]["rev"]
     assert len(s0ix_mod.S0IX_PATCHES) == len(man["patches"]["s0ix"])
     assert v2c_mod.VOODOOI2C_COMMIT == up["voodooi2c"]["rev"]

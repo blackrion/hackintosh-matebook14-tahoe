@@ -1,0 +1,11 @@
+{
+  "name": "lab-s0ix",
+  "layer": "kernel",
+  "inherit_smbios": true,
+  "marker": true,
+  "boot_args_add": ["-s0ixlpssd3", "-s0ixecfilter"],
+  "ops": [
+    {"kind": "kext-dir", "layer": "kernel", "source": "subsystems/power-s0ix/dist/S0ixStandby.kext", "dest": "EFI/OC/Kexts/S0ixStandby.kext"},
+    {"kind": "acpi", "layer": "kernel", "source": "subsystems/acpi/sources/s0ix", "dest": "EFI/OC/ACPI"}
+  ]
+}

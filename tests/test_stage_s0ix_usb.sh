@@ -50,7 +50,7 @@ bash "$STAGE_SH" --stage 1 --base-efi "$REPO_ROOT/efi/reference" --s0ix-src "$S0
 # 3. Stage 2: deepidle (SSDT-DEEPIDLE + S0ixStandby after NMTrust/Lilu + -s0ixpwrbtnwake + S0ixTools)
 bash "$STAGE_SH" --stage 2 --base-efi "$REPO_ROOT/efi/reference" --s0ix-src "$S0IX_SRC" --out "$TMP/stage2" >/dev/null
 # 4. Stage 3: wake-prw0 (Stage 2 + SSDT-LID-PRW0 + SSDT-PWRB-PRW0 + opt-in --xegfx-s0ix-pm --s0ix-deep-pm)
-bash "$STAGE_SH" --stage 3 --xegfx-s0ix-pm --s0ix-deep-pm --base-efi "$REPO_ROOT/efi/reference" --s0ix-src "$S0IX_SRC" --out "$TMP/stage3" >/dev/null
+bash "$STAGE_SH" --stage 3 --xegfx-s0ix-pm --s0ix-deep-pm --s0ix-lpssd3 --s0ix-ecfilter --base-efi "$REPO_ROOT/efi/reference" --s0ix-src "$S0IX_SRC" --out "$TMP/stage3" >/dev/null
 
 /usr/bin/python3 - "$TMP" <<'PYEOF'
 import base64, json, pathlib, plistlib, sys
@@ -94,6 +94,7 @@ k3_on = [k["BundlePath"] for k in c3["Kernel"]["Add"] if k.get("Enabled")]
 assert "UEFIGraphicsFB.kext" not in k3_on, "Stage 3 with --xegfx-s0ix-pm must disable UEFIGraphicsFB.kext"
 ba3 = c3["NVRAM"]["Add"][GUID]["boot-args"].split()
 assert "xegfx.s0ix_pm=1" in ba3 and "-s0ixd3" not in ba3 and "-s0ixhdapm" in ba3 and "-s0ixwifipm" in ba3 and "-s0ixpcidump" in ba3
+assert "-s0ixlpssd3" in ba3 and "-s0ixecfilter" in ba3
 m3 = json.loads((tmp / "stage3/S0IX-STAGE-MANIFEST.json").read_text(encoding="utf-8"))
 assert m3["stage"] == 3 and m3["stage_name"] == "wake-prw0"
 assert all(len(m3["sha256"][k]) == 64 for k in ("SSDT-BAT0.aml", "SSDT-DEEPIDLE.aml", "SSDT-LIDWAKE.aml", "SSDT-LID-PRW0.aml", "SSDT-PWRB-PRW0.aml", "S0ixStandby"))

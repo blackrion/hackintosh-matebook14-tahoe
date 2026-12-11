@@ -7,7 +7,7 @@
 #
 # Stages:
 #   1 (ec-nolock) : Base EFI + 8-bit NoLock SSDT-BAT0.aml + ECEnabler disabled + Ice Lake CPUID
-#   2 (deepidle)  : Stage 1 + flmh-exact/SSDT-DEEPIDLE.aml + S0ixStandby v0.8.3 + -s0ixpwrbtnwake + S0ixTools/
+#   2 (deepidle)  : Stage 1 + flmh-exact/SSDT-DEEPIDLE.aml + S0ixStandby v0.9.1 + -s0ixpwrbtnwake + S0ixTools/
 #   3 (wake-prw0) : Stage 2 + flmh-exact/SSDT-LIDWAKE.aml + SSDT-LID-PRW0.aml + SSDT-PWRB-PRW0.aml
 set -euo pipefail
 export LC_ALL=C
@@ -32,6 +32,8 @@ S0IX_KEXT_OVERRIDE=""
 XEGFX_S0IX_PM=0
 S0IX_DEEP_PM=0
 S0IX_FLMH_PC10=0
+S0IX_LPSSD3=0
+S0IX_ECFILTER=0
 
 usage() {
   cat <<'EOF'
@@ -39,15 +41,17 @@ Usage:
   bash subsystems/power-s0ix/stage-s0ix-usb.sh --stage <1|2|3> --out <usb_or_dir> [options]
 
 Options:
-  --stage <1|2|3>     1=ec-nolock, 2=deepidle (S0ixStandby v0.8.3), 3=wake-prw0 (LIDWAKE _PRW + LID/PWRB PRW0)
+  --stage <1|2|3>     1=ec-nolock, 2=deepidle (S0ixStandby v0.9.1), 3=wake-prw0 (LIDWAKE _PRW + LID/PWRB PRW0)
   --out <dir>         Target removable USB mount or local staging directory (never OC_ESP or system ESP)
   --base-efi <dir>    Source EFI directory (default: newest firmware/golden/baseline-*/EFI, else efi/reference)
   --s0ix-src <dir>    Override s0ix-experimental directory
   --xegfx-kext <dir>  Overlay an experimental XeGfx.kext bundle onto the staged USB EFI
-  --s0ix-kext <dir>   Override S0ixStandby.kext bundle path (default: unpacked-0.8.2, or unpacked-0.8.3-flmh with --s0ix-flmh-pc10)
+  --s0ix-kext <dir>   Override S0ixStandby.kext bundle path (default: unpacked-0.8.2, or unpacked-0.9.1-flmh with --s0ix-flmh-pc10)
   --xegfx-s0ix-pm     Add boot-arg xegfx.s0ix_pm=1 & disable UEFIGraphicsFB.kext on USB EFI (arms XeGfx i915 S0ix PM + clears fWsWait)
   --s0ix-deep-pm      Add safe sleep-time S0ixStandby PM & PCI dump flags (-s0ixhdapm -s0ixwifipm -s0ixl12 -s0ixclkpm -s0ixpcidump; never -s0ixd3)
-  --s0ix-flmh-pc10    Use FLMH-patched S0ixStandby (SimpleHDA D3 guard + MTL LTR + -s0ixl12noclkpm) and add -s0ixd3 -s0ixl12noclkpm
+  --s0ix-flmh-pc10    Use FLMH-patched S0ixStandby 0.9.1 (SimpleHDA D3 guard + MTL LTR + -s0ixl12noclkpm) and add -s0ixd3 -s0ixl12noclkpm
+  --s0ix-lpssd3       Add -s0ixlpssd3 (0.9.1: LPSS D3hot during Deep Idle for VoodooI2C/INTC1083)
+  --s0ix-ecfilter     Add -s0ixecfilter (0.9.1: consume EC dark-wake events during Deep Idle)
   --keep-smbios       Accepted for compatibility; SMBIOS is always copied verbatim from --base-efi (golden carries the
                       real serials -- the staged USB EFI is private, never commit or share it)
   -h, --help          Show this help
@@ -65,6 +69,8 @@ while [ $# -gt 0 ]; do
     --xegfx-s0ix-pm) XEGFX_S0IX_PM=1; shift ;;
     --s0ix-deep-pm)  S0IX_DEEP_PM=1; shift ;;
     --s0ix-flmh-pc10) S0IX_FLMH_PC10=1; shift ;;
+    --s0ix-lpssd3)   S0IX_LPSSD3=1; shift ;;
+    --s0ix-ecfilter) S0IX_ECFILTER=1; shift ;;
     --keep-smbios)   KEEP_SMBIOS=1; shift ;;
     -h|--help)       usage; exit 0 ;;
     *)               echo "ERROR: Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -136,6 +142,8 @@ if [ -d "$BASE_EFI/OC/Kexts/Lilu.kext" ]; then HAS_FULL_KEXTS=1; fi
 FLMH_EXACT="$S0IX_SRC/flmh-exact"
 if [ -n "$S0IX_KEXT_OVERRIDE" ]; then
   S0IX_KEXT="$S0IX_KEXT_OVERRIDE"
+elif [ "$S0IX_FLMH_PC10" -eq 1 ] && [ -d "$S0IX_SRC/unpacked-0.9.1-flmh/S0ixStandby.kext" ]; then
+  S0IX_KEXT="$S0IX_SRC/unpacked-0.9.1-flmh/S0ixStandby.kext"
 elif [ "$S0IX_FLMH_PC10" -eq 1 ] && [ -d "$S0IX_SRC/unpacked-0.8.3-flmh/S0ixStandby.kext" ]; then
   S0IX_KEXT="$S0IX_SRC/unpacked-0.8.3-flmh/S0ixStandby.kext"
 else
@@ -146,7 +154,7 @@ USBMAP_SRC="$REPO_ROOT/efi/reference/OC/Kexts/USBMap.kext"
 [ -f "$REPO_ROOT/efi/reference/OC/ACPI/SSDT-BAT0.aml" ] || { echo "ERROR: Missing repo SSDT-BAT0.aml" >&2; exit 1; }
 if [ "$STAGE" -ge 2 ]; then
   [ -f "$FLMH_EXACT/SSDT-DEEPIDLE.aml" ] || { echo "ERROR: Missing $FLMH_EXACT/SSDT-DEEPIDLE.aml" >&2; exit 1; }
-  [ -d "$S0IX_KEXT" ] || { echo "ERROR: Missing $S0IX_KEXT (run S0ixStandby v0.8.3 staging first)" >&2; exit 1; }
+  [ -d "$S0IX_KEXT" ] || { echo "ERROR: Missing $S0IX_KEXT (run S0ixStandby v0.9.1 staging first)" >&2; exit 1; }
   if [ "$S0IX_FLMH_PC10" -eq 1 ]; then
     if ! grep -aq 's0ixl12noclkpm' "$S0IX_KEXT/Contents/MacOS/S0ixStandby"; then
       echo "ERROR: --s0ix-flmh-pc10 requires FLMH-patched S0ixStandby.kext (SimpleHDA D3 guard + -s0ixl12noclkpm): $S0IX_KEXT" >&2
@@ -246,7 +254,7 @@ if [ -n "$XEGFX_KEXT" ]; then
 fi
 
 # Mutate staged config.plist atomically and emit S0IX-STAGE-MANIFEST.json
-/usr/bin/python3 - "$OUT_DIR" "$STAGE" "$KEEP_SMBIOS" "$BASE_EFI" "$SYNC_NMTRUST" "$SYNC_USBMAP" "$XEGFX_S0IX_PM" "$S0IX_DEEP_PM" "$S0IX_FLMH_PC10" <<'PYEOF'
+/usr/bin/python3 - "$OUT_DIR" "$STAGE" "$KEEP_SMBIOS" "$BASE_EFI" "$SYNC_NMTRUST" "$SYNC_USBMAP" "$XEGFX_S0IX_PM" "$S0IX_DEEP_PM" "$S0IX_FLMH_PC10" "$S0IX_LPSSD3" "$S0IX_ECFILTER" <<'PYEOF'
 import base64, hashlib, json, os, pathlib, plistlib, tempfile, sys
 
 out_dir = pathlib.Path(sys.argv[1])
@@ -257,6 +265,8 @@ sync_usbmap = sys.argv[6] == "1"
 xegfx_s0ix_pm = sys.argv[7] == "1"
 s0ix_deep_pm = sys.argv[8] == "1"
 s0ix_flmh_pc10 = sys.argv[9] == "1"
+s0ix_lpssd3 = sys.argv[10] == "1"
+s0ix_ecfilter = sys.argv[11] == "1"
 cfg_path = out_dir / "EFI/OC/config.plist"
 cfg = plistlib.loads(cfg_path.read_bytes())
 
@@ -323,7 +333,7 @@ def ensure_s0ix_kext() -> None:
     entry = {
         "Arch": "x86_64",
         "BundlePath": "S0ixStandby.kext",
-        "Comment": "S0ixStandby v0.8.3 (USB experimental S0ix)",
+        "Comment": "S0ixStandby v0.9.1 (USB experimental S0ix)",
         "Enabled": True,
         "ExecutablePath": "Contents/MacOS/S0ixStandby",
         "MaxKernel": "",
@@ -399,6 +409,14 @@ if s0ix_flmh_pc10:
     for flg in ("-s0ixd3", "-s0ixl12", "-s0ixl12noclkpm"):
         if flg not in toks:
             toks.append(flg)
+if s0ix_lpssd3 and stage >= 2:
+    if "-s0ixlpssd3" not in toks: toks.append("-s0ixlpssd3")
+else:
+    toks = [t for t in toks if t != "-s0ixlpssd3"]
+if s0ix_ecfilter and stage >= 2:
+    if "-s0ixecfilter" not in toks: toks.append("-s0ixecfilter")
+else:
+    toks = [t for t in toks if t != "-s0ixecfilter"]
 ba_dict["boot-args"] = " ".join(toks)
 
 fd, tmp = tempfile.mkstemp(prefix=".cfg.", dir=str(cfg_path.parent))

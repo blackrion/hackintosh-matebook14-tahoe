@@ -64,17 +64,18 @@ python3 platform/tools/upstream_watch.py                # 看各上游比锁定�
 
 | 路径 | 内容 |
 | --- | --- |
-| `flmh` | 统一入口：`./flmh check` / `build` / `deploy` / `usb`（Python 3 + bash） |
+| `flmh` | 统一入口：`check` / `build` / `deploy` / `usb` / `foz` / `golden` / `longevity`（Python 3 + bash） |
 | `platform/` | 板级规格、`manifest.json`、Tahoe ABI 基线（`abi/`）、归档报告（`reports/`）与跨域工具（`tools/`：门禁、巡检、部署 CLI） |
 | `subsystems/acpi/` | 自写 Darwin SSDT 源码（`sources/`）与原厂 ACPI dump（`artifacts/dump/`） |
 | `subsystems/cpu-pm/` | CPUFriend/FLMHHybridPM 构建与 HWP 数学验证 |
-| `subsystems/display-kms/` | XeGfx 0.0.44 全套补丁（`patches/`）与四件套构建器（`builders/`，含固件硬门禁） |
+| `subsystems/display-kms/` | XeGfx 0.0.44 补丁（`patches/`）、四件套构建器（`builders/`）与 OLED 护屏/EDO142 ICC 工具 |
 | `subsystems/graphics-metal/` | XeMTLDriver 交换与直连测试（`xemtl-swap.sh`、`selfsnap_test.m`、`latency/`） |
-| `subsystems/power-s0ix/` | S0ix 补丁与 U 盘分阶段脚本（`patch/`、`stage-s0ix-usb.sh`） |
+| `subsystems/power-s0ix/` | S0ix 补丁与 U 盘分阶段脚本（S0ixStandby 0.9.1，`lab-s0ix` 槽位） |
+| `subsystems/platform-ec/` | 华为 WMI/EC 充电阈值、VirtualSMC 遥测映射与双系统 UTC/蓝牙同步（只读计划） |
 | `subsystems/security/` | NMTrust 同步/恢复与 GPU 插件白名单 |
 | `subsystems/wireless/` | Wi-Fi/蓝牙构建配方与补丁（`ci_wifi_repo/`）、设计文档（`docs/`） |
 | `subsystems/input/` | VoodooI2C/VoodooGPIO 触控板补丁与构建 |
-| `efi/` | 脱敏 OpenCore 模板（`reference/`）与 `daily-lts` / `lab-*` 启动槽位（`slots/`） |
+| `efi/` | 脱敏 OpenCore 模板（`reference/`）、`OC-GOLDEN` 救生舱模板与 `daily-lts` / `lab-*` 槽位 |
 | `tests/` | 全部单元测试（Python 与 shell），`python3 tests/…` 直接运行 |
 | `workspace/` | 工作区 `Makefile` 与入口 |
 
@@ -85,6 +86,8 @@ python3 platform/tools/upstream_watch.py                # 看各上游比锁定�
 ./flmh build --src <core-tree> --out build/out
 ./flmh deploy --slot daily-lts --dry-run
 ./flmh usb --slot lab-graphics --target /Volumes/LAB --esp /Volumes/OC_ESP --dry-run
+./flmh golden verify --target /Volumes/LAB
+./flmh longevity plan
 ```
 
 `deploy` 永远先规划 `tmutil localsnapshot`，并拒绝在同一次调用里混装内核层与用户态层；

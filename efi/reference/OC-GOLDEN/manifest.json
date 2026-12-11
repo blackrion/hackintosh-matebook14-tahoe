@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "root": "EFI/OC-GOLDEN",
+  "required": ["OpenCore.efi", "OC/config.plist", "SHA256SUMS"],
+  "never_commit": ["OpenCore.efi", "OC/config.plist", "SHA256SUMS"],
+  "note": "Template only. seal/verify operate on an external target; the real OpenCore.efi comes from the owner's sealed golden EFI."
+}
