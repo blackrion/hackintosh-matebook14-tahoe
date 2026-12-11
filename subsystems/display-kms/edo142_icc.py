@@ -49,8 +49,12 @@ def _mluc(text: str) -> bytes:
 
 
 def _textdesc(text: str) -> bytes:
+    """ICC v2 textDescriptionType: ASCII length, ASCII+NUL, Unicode language/count, ScriptCode tail."""
     raw = text.encode("ascii", "replace") + b"\0"
-    return b"desc" + b"\0" * 4 + raw
+    return (b"desc" + b"\0" * 4 + struct.pack(">I", len(raw)) + raw
+            + struct.pack(">II", 0, 0)          # Unicode language code, Unicode count
+            + struct.pack(">H", 0) + b"\0"      # ScriptCode code, ScriptCode count
+            + b"\0" * 67)                       # fixed ScriptCode string
 
 
 def _xyz(v: tuple[float, float, float]) -> bytes:

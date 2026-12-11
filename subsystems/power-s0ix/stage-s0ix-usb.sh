@@ -146,6 +146,8 @@ elif [ "$S0IX_FLMH_PC10" -eq 1 ] && [ -d "$S0IX_SRC/unpacked-0.9.1-flmh/S0ixStan
   S0IX_KEXT="$S0IX_SRC/unpacked-0.9.1-flmh/S0ixStandby.kext"
 elif [ "$S0IX_FLMH_PC10" -eq 1 ] && [ -d "$S0IX_SRC/unpacked-0.8.3-flmh/S0ixStandby.kext" ]; then
   S0IX_KEXT="$S0IX_SRC/unpacked-0.8.3-flmh/S0ixStandby.kext"
+elif [ -d "$S0IX_SRC/unpacked-0.9.1-flmh/S0ixStandby.kext" ]; then
+  S0IX_KEXT="$S0IX_SRC/unpacked-0.9.1-flmh/S0ixStandby.kext"
 else
   S0IX_KEXT="$S0IX_SRC/unpacked-0.8.2/S0ixStandby.kext"
 fi
@@ -158,6 +160,30 @@ if [ "$STAGE" -ge 2 ]; then
   if [ "$S0IX_FLMH_PC10" -eq 1 ]; then
     if ! grep -aq 's0ixl12noclkpm' "$S0IX_KEXT/Contents/MacOS/S0ixStandby"; then
       echo "ERROR: --s0ix-flmh-pc10 requires FLMH-patched S0ixStandby.kext (SimpleHDA D3 guard + -s0ixl12noclkpm): $S0IX_KEXT" >&2
+      exit 1
+    fi
+  fi
+  if [ "$S0IX_LPSSD3" -eq 1 ] || [ "$S0IX_ECFILTER" -eq 1 ]; then
+    _s0ix_ver=$(/usr/bin/python3 - "$S0IX_KEXT" <<'PYVER'
+import plistlib, pathlib, sys
+try:
+    info = plistlib.loads((pathlib.Path(sys.argv[1]) / "Contents/Info.plist").read_bytes())
+    print(info.get("CFBundleShortVersionString") or info.get("CFBundleVersion") or "0")
+except Exception:
+    print("0")
+PYVER
+)
+    _s0ix_ok=$(/usr/bin/python3 - "$_s0ix_ver" <<'PYCMP'
+import sys
+try:
+    parts = tuple(int(x) for x in sys.argv[1].split(".")[:3])
+except ValueError:
+    parts = (0,)
+print(1 if parts >= (0, 9, 1) else 0)
+PYCMP
+)
+    if [ "$_s0ix_ok" != 1 ]; then
+      echo "ERROR: -s0ixlpssd3/-s0ixecfilter need S0ixStandby >= 0.9.1 (selected $_s0ix_ver at $S0IX_KEXT)" >&2
       exit 1
     fi
   fi

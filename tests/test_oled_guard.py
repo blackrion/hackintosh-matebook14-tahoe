@@ -28,19 +28,55 @@ def test_policy_and_plan() -> str:
 
 def test_validate_good_and_bad() -> str:
     policy = oled_guard.load_policy()
-    good = " hibernatemode        0\n disablesleep         1\n displaysleep         2\n sleep                0\n"
-    assert oled_guard.validate(policy, oled_guard.parse_pmset(good)) == []
-    bad = " hibernatemode        3\n disablesleep         0\n displaysleep         0\n sleep                10\n"
+    good = """Battery Power:
+ hibernatemode        0
+ SleepDisabled        1
+ displaysleep         2
+ sleep                0
+AC Power:
+ hibernatemode        0
+ disablesleep         1
+ displaysleep         2
+ sleep                0
+"""
+    parsed = oled_guard.parse_pmset(good)
+    assert set(parsed) == {"Battery Power", "AC Power"}
+    assert parsed["Battery Power"]["disablesleep"] == 1
+    assert parsed["AC Power"]["disablesleep"] == 1
+    assert oled_guard.validate(policy, parsed) == []
+
+    bad = """Battery Power:
+ hibernatemode        3
+ SleepDisabled        0
+ displaysleep         0
+ sleep                10
+AC Power:
+ hibernatemode        0
+ disablesleep         1
+ displaysleep         2
+ sleep                0
+"""
     errors = oled_guard.validate(policy, oled_guard.parse_pmset(bad))
-    assert any("hibernatemode" in e for e in errors)
-    assert any("disablesleep" in e for e in errors)
-    assert any("displaysleep" in e for e in errors)
-    return "PASS: longevity validator rejects hibernatemode 3, disablesleep 0 and a disabled displaysleep timer"
+    assert any(e.startswith("[Battery Power]") and "hibernatemode" in e for e in errors)
+    assert any(e.startswith("[Battery Power]") and "disablesleep" in e for e in errors)
+    assert any(e.startswith("[Battery Power]") and "displaysleep" in e for e in errors)
+    assert any(e.startswith("[Battery Power]") and "sleep must be 0" in e for e in errors)
+    assert not any(e.startswith("[AC Power]") for e in errors), "AC section must be validated independently"
+    return "PASS: longevity validator keeps Battery/AC sections separate and rejects bad values per section"
+
+
+def test_missing_sleep_fails_closed() -> str:
+    policy = oled_guard.load_policy()
+    text = "AC Power:\n hibernatemode 0\n disablesleep 1\n displaysleep 2\n"
+    errors = oled_guard.validate(policy, oled_guard.parse_pmset(text))
+    assert any("sleep is missing" in e for e in errors)
+    return "PASS: a pmset snapshot without an explicit sleep field fails closed"
 
 
 def main() -> int:
     print(test_policy_and_plan())
     print(test_validate_good_and_bad())
+    print(test_missing_sleep_fails_closed())
     return 0
 
 

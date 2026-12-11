@@ -41,23 +41,53 @@ def test_seal_verify_and_tamper() -> str:
     return "PASS: golden seal/verify catches a tampered OpenCore.efi"
 
 
-def test_stage_guard_and_dry_run() -> str:
+def test_stage_source_variants_guard_and_dry_run() -> str:
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)
-        src = root / "source"
-        _tree(src)
-        target = root / "LAB"
-        dst = oc_golden.stage(src, target, dry=True)
-        assert not dst.exists(), "dry-run must not create the target"
-        oc_golden.stage(src, target, dry=False)
-        assert (target / "EFI" / "OC-GOLDEN" / "OpenCore.efi").is_file()
+        g = _tree(root / "source")              # source/EFI/OC-GOLDEN
+        src_efi = g.parents[1]
+        for src in (src_efi, g.parent, g):
+            target = root / ("LAB-" + src.name)
+            dst = oc_golden.stage(src, target, dry=True)
+            assert not dst.exists(), "dry-run must not create the target"
+            oc_golden.stage(src, target, dry=False)
+            assert (target / "EFI" / "OC-GOLDEN" / "OpenCore.efi").is_file()
+
+        broken = root / "broken"
+        (broken / "EFI" / "OC-GOLDEN").mkdir(parents=True)
+        (broken / "EFI" / "OC-GOLDEN" / "OpenCore.efi").write_bytes(b"\xcf\xfa\xed\xfe")
         try:
-            oc_golden.stage(src, REPO, dry=True)
+            oc_golden.stage(broken, root / "LAB-broken", dry=True)
+        except oc_golden.GoldenError as exc:
+            assert "config.plist" in str(exc)
+        else:
+            raise AssertionError("a golden tree without OC/config.plist must be refused")
+
+        link = root / "repo-link"
+        link.symlink_to(REPO, target_is_directory=True)
+        try:
+            oc_golden.stage(src_efi, link, dry=True)
         except oc_golden.GoldenError as exc:
             assert "protected" in str(exc)
         else:
-            raise AssertionError("staging into the repository must be refused")
-    return "PASS: golden stage is dry-run safe and refuses the repository as a target"
+            raise AssertionError("a symlink into the repository must be refused")
+    return "PASS: golden stage accepts all three source layouts, needs config.plist and refuses symlinked repo targets"
+
+
+def test_seal_dry_run_and_atomic_temp() -> str:
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        _tree(root)
+        lines = oc_golden.seal(root, dry=True)
+        assert lines and not (root / "EFI/OC-GOLDEN/SHA256SUMS").exists()
+        oc_golden.seal(root, dry=False)
+        assert (root / "EFI/OC-GOLDEN/SHA256SUMS").is_file()
+        assert not list((root / "EFI/OC-GOLDEN").glob(".SHA256SUMS.*.tmp"))
+        cfg = root / "config.plist"
+        cfg.write_bytes(plistlib.dumps({"Misc": {"Boot": {"ShowPicker": True}}}))
+        oc_golden.picker(cfg, False, dry=False)
+        assert not list(root.glob(".config.plist.*.tmp"))
+    return "PASS: golden seal has a dry-run and seal/picker leave no writable temporary file"
 
 
 def test_picker_dry_run_and_reference_guard() -> str:
@@ -93,7 +123,8 @@ def test_flmh_cli() -> str:
 
 def main() -> int:
     print(test_seal_verify_and_tamper())
-    print(test_stage_guard_and_dry_run())
+    print(test_stage_source_variants_guard_and_dry_run())
+    print(test_seal_dry_run_and_atomic_temp())
     print(test_picker_dry_run_and_reference_guard())
     print(test_flmh_cli())
     return 0

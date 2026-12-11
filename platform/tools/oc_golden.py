@@ -15,6 +15,7 @@ import pathlib
 import plistlib
 import shutil
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 GOLDEN = "EFI/OC-GOLDEN"
@@ -36,8 +37,23 @@ def _sha(path: pathlib.Path) -> str:
 
 
 def _root(target: pathlib.Path) -> pathlib.Path:
-    target = target.resolve()
-    return target / GOLDEN
+    return _guard_target(target) / GOLDEN
+
+
+def _atomic_write(path: pathlib.Path, data: bytes, mode: int | None = None) -> None:
+    fd = tempfile.NamedTemporaryFile(prefix="." + path.name + ".", suffix=".tmp", dir=str(path.parent), delete=False)
+    tmp = pathlib.Path(fd.name)
+    try:
+        with fd:
+            fd.write(data)
+            fd.flush()
+            os.fsync(fd.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _guard_target(target: pathlib.Path) -> pathlib.Path:
@@ -49,7 +65,7 @@ def _guard_target(target: pathlib.Path) -> pathlib.Path:
     return t
 
 
-def seal(target: pathlib.Path) -> list[str]:
+def seal(target: pathlib.Path, dry: bool = False) -> list[str]:
     root = _root(target)
     if not (root / "OpenCore.efi").is_file() or not (root / "OC" / "config.plist").is_file():
         raise GoldenError(f"{root} is not a golden tree (OpenCore.efi + OC/config.plist required)")
@@ -61,11 +77,12 @@ def seal(target: pathlib.Path) -> list[str]:
         if rel.startswith(".."):
             raise GoldenError(f"golden file escapes the tree: {rel}")
         lines.append(f"{_sha(p)}  {rel}")
-    sums = root / "SHA256SUMS"
-    tmp = sums.with_suffix(".tmp")
-    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    os.chmod(tmp, 0o444)
-    os.replace(tmp, sums)
+    if dry:
+        print(f"DRY-RUN: would seal {root} ({len(lines)} files)")
+        for line in lines:
+            print("  " + line)
+        return lines
+    _atomic_write(root / "SHA256SUMS", ("\n".join(lines) + "\n").encode("utf-8"), 0o444)
     return lines
 
 
@@ -111,12 +128,16 @@ def _show_picker(cfg: dict) -> bool | None:
     return cfg.get("Misc", {}).get("Boot", {}).get("ShowPicker")
 
 
-def stage(source: pathlib.Path, target: pathlib.Path, dry: bool = False) -> pathlib.Path:
+def _golden_source(source: pathlib.Path) -> pathlib.Path:
     src = source.resolve()
-    if (src / GOLDEN).is_dir():
-        src = src / GOLDEN
-    if not (src / "OpenCore.efi").is_file():
-        raise GoldenError(f"source has no OpenCore.efi: {src}")
+    for candidate in (src, src / "OC-GOLDEN", src / "EFI" / "OC-GOLDEN"):
+        if (candidate / "OpenCore.efi").is_file() and (candidate / "OC" / "config.plist").is_file():
+            return candidate
+    raise GoldenError(f"source has no OpenCore.efi + OC/config.plist: {src}")
+
+
+def stage(source: pathlib.Path, target: pathlib.Path, dry: bool = False) -> pathlib.Path:
+    src = _golden_source(source)
     dst = _guard_target(target) / GOLDEN
     if dry:
         print(f"DRY-RUN: copy {src} -> {dst}")
@@ -127,7 +148,7 @@ def stage(source: pathlib.Path, target: pathlib.Path, dry: bool = False) -> path
 
 
 def picker(config: pathlib.Path, show: bool, timeout: int | None = None, dry: bool = False) -> dict:
-    cfg_path = config.resolve()
+    cfg_path = _guard_target(config)
     if cfg_path == REFERENCE_CONFIG.resolve() or ROOT in cfg_path.parents:
         raise GoldenError("refusing to edit the repository reference config; target an external OC config")
     if not cfg_path.is_file():
@@ -140,9 +161,7 @@ def picker(config: pathlib.Path, show: bool, timeout: int | None = None, dry: bo
     boot["ShowPicker"] = bool(show)
     if timeout is not None:
         boot["Timeout"] = int(timeout)
-    tmp = cfg_path.with_suffix(cfg_path.suffix + ".tmp")
-    tmp.write_bytes(plistlib.dumps(cfg))
-    os.replace(tmp, cfg_path)
+    _atomic_write(cfg_path, plistlib.dumps(cfg))
     return boot
 
 
@@ -154,6 +173,7 @@ def main(argv: list[str]) -> int:
     v.add_argument("--json", action="store_true")
     s = sub.add_parser("seal")
     s.add_argument("--target", type=pathlib.Path, required=True)
+    s.add_argument("--dry-run", action="store_true")
     st = sub.add_parser("stage")
     st.add_argument("--source", type=pathlib.Path, required=True)
     st.add_argument("--target", type=pathlib.Path, required=True)
@@ -170,8 +190,8 @@ def main(argv: list[str]) -> int:
             print(json.dumps(info, indent=2, sort_keys=True) if args.json else f"PASS: golden tree verified ({info['files']} files, ShowPicker={info['show_picker']})")
             return 0
         if args.cmd == "seal":
-            lines = seal(args.target)
-            print(f"PASS: sealed {args.target / GOLDEN} ({len(lines)} files)")
+            lines = seal(args.target, dry=args.dry_run)
+            print(f"{'DRY-RUN' if args.dry_run else 'PASS'}: {'would seal' if args.dry_run else 'sealed'} {args.target / GOLDEN} ({len(lines)} files)")
             return 0
         if args.cmd == "stage":
             dst = stage(args.source, args.target, dry=args.dry_run)

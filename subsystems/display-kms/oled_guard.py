@@ -19,6 +19,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 POLICY = ROOT / "platform" / "board" / "flmh_longevity.json"
 _PMSET_RE = re.compile(r"^\s*([A-Za-z]+)\s+(-?\d+)\s*$")
+_SECTION_RE = re.compile(r"^\s*(Battery Power|AC Power):\s*$")
 
 
 class LongevityError(RuntimeError):
@@ -35,29 +36,59 @@ def load_policy(path: pathlib.Path = POLICY) -> dict:
     return data
 
 
-def parse_pmset(text: str) -> dict[str, int]:
-    out: dict[str, int] = {}
+def parse_pmset(text: str) -> dict[str, dict[str, int]]:
+    """Parse `pmset -g custom` into separate Battery Power / AC Power sections.
+
+    `SleepDisabled` and `disablesleep` are the same setting under different macOS versions; both are normalised
+    to `disablesleep`, but a value in one section never overwrites the other section.
+    """
+    sections: dict[str, dict[str, int]] = {}
+    current: str | None = None
     for line in text.splitlines():
+        sm = _SECTION_RE.match(line)
+        if sm:
+            current = sm.group(1)
+            sections.setdefault(current, {})
+            continue
         m = _PMSET_RE.match(line)
-        if m:
-            out[m.group(1)] = int(m.group(2))
-    return out
+        if m and current:
+            key = "disablesleep" if m.group(1) == "SleepDisabled" else m.group(1)
+            sections[current][key] = int(m.group(2))
+    if not sections:
+        # Accept a bare snapshot for backwards-compatible callers, but never merge two real sections.
+        flat = {}
+        for line in text.splitlines():
+            m = _PMSET_RE.match(line)
+            if m:
+                key = "disablesleep" if m.group(1) == "SleepDisabled" else m.group(1)
+                flat[key] = int(m.group(2))
+        sections["AC Power"] = flat
+    return sections
 
 
-def validate(policy: dict, pmset: dict[str, int]) -> list[str]:
+def validate(policy: dict, pmset: dict[str, dict[str, int]]) -> list[str]:
     p = policy["power"]
     errors: list[str] = []
-    if pmset.get("hibernatemode") != p["hibernatemode"]:
-        errors.append(f"hibernatemode must be {p['hibernatemode']} (got {pmset.get('hibernatemode')!r})")
-    if pmset.get("disablesleep") != p["disablesleep"]:
-        errors.append(f"disablesleep must be {p['disablesleep']} (got {pmset.get('disablesleep')!r})")
-    ds = pmset.get("displaysleep")
-    if ds is None or ds <= 0:
-        errors.append("displaysleep must be a positive independent timer so the OLED blanks at 0% DPCD")
-    elif ds > 30:
-        errors.append(f"displaysleep={ds} min is too long for burn-in protection (policy allows <= 30)")
-    if pmset.get("sleep") not in (0, None):
-        errors.append("sleep must be 0 with disablesleep=1 so displaysleep is the independent blank path")
+    sections = pmset if any(k in pmset for k in ("Battery Power", "AC Power")) else {"AC Power": pmset}
+    for section, values in sections.items():
+        prefix = f"[{section}] "
+        if "hibernatemode" not in values:
+            errors.append(prefix + "hibernatemode is missing")
+        elif values["hibernatemode"] != p["hibernatemode"]:
+            errors.append(prefix + f"hibernatemode must be {p['hibernatemode']} (got {values['hibernatemode']!r})")
+        if "disablesleep" not in values:
+            errors.append(prefix + "disablesleep/SleepDisabled is missing")
+        elif values["disablesleep"] != p["disablesleep"]:
+            errors.append(prefix + f"disablesleep must be {p['disablesleep']} (got {values['disablesleep']!r})")
+        ds = values.get("displaysleep")
+        if ds is None or ds <= 0:
+            errors.append(prefix + "displaysleep must be a positive independent timer so the OLED blanks at 0% DPCD")
+        elif ds > 30:
+            errors.append(prefix + f"displaysleep={ds} min is too long for burn-in protection (policy allows <= 30)")
+        if "sleep" not in values:
+            errors.append(prefix + "sleep is missing (must be explicitly 0)")
+        elif values["sleep"] != 0:
+            errors.append(prefix + "sleep must be 0 with disablesleep=1 so displaysleep is the independent blank path")
     if not 30 <= p["sdr_max_percent"] <= 100:
         errors.append("sdr_max_percent must be between 30 and 100")
     if not 100 <= p["sdr_max_nits"] <= 1000:

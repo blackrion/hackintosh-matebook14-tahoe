@@ -34,10 +34,18 @@ The builder clones both upstreams at the SHAs in `platform/manifest.json`, appli
 
 ## USB Staging & Rollback
 
-For further experiments (new flags, a newer upstream), stage onto an external USB test EFI first; the internal `OC_ESP` already carries the verified build:
+For further experiments (new flags, a newer upstream), stage onto an external USB test EFI first. The `lab-s0ix` slot expects the built kext at `subsystems/power-s0ix/dist/S0ixStandby.kext`:
 
 ```bash
-bash subsystems/power-s0ix/stage-s0ix-usb.sh --stage 3 --xegfx-s0ix-pm --s0ix-deep-pm --s0ix-flmh-pc10 --out /Volumes/TAHOE_OC
+python3 subsystems/wireless/ci_wifi_repo/build_s0ixstandby_flmh.py --stage-dir subsystems/power-s0ix/dist
+./flmh usb --slot lab-s0ix --target /Volumes/TAHOE_OC --esp /Volumes/OC_ESP --dry-run
+./flmh usb --slot lab-s0ix --target /Volumes/TAHOE_OC --esp /Volumes/OC_ESP
+```
+
+The scripted stage path is still available for ACPI/kext experiments:
+
+```bash
+bash subsystems/power-s0ix/stage-s0ix-usb.sh --stage 3 --xegfx-s0ix-pm --s0ix-deep-pm --s0ix-flmh-pc10   --s0ix-lpssd3 --s0ix-ecfilter --out /Volumes/TAHOE_OC
 ```
 
 To roll back, unplug the USB stick and reboot from internal `OC_ESP`, or re-run `stage-s0ix-usb.sh` without `--s0ix-flmh-pc10`.

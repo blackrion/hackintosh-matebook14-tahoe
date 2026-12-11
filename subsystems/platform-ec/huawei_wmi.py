@@ -63,7 +63,12 @@ def validate(policy: dict, dsdt_markers: dict) -> list[str]:
 
 def plan(policy: dict) -> list[str]:
     b = policy["battery"]
-    args = ", ".join(str(a) for a in b["ec_args"])
+    ec_args = list(b["ec_args"])
+    idx = int(b.get("limit_arg_index", len(ec_args) - 1))
+    if not 0 <= idx < len(ec_args):
+        raise PlatformEcError(f"limit_arg_index {idx} is outside ec_args")
+    ec_args[idx] = b["charge_limit_percent"]
+    args = ", ".join(str(a) for a in ec_args)
     lines = [
         f"# dry-run: no EC/WMI write is performed by this tool",
         f"battery threshold: {b['charge_limit_percent']}% on {b['acpi_path']}",

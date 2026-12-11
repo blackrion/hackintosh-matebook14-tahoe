@@ -53,6 +53,18 @@ def test_icc_v2_v4_headers_and_tags() -> str:
         assert info["class"] == "mntr" and info["color_space"] == "RGB " and info["pcs"] == "XYZ "
         assert set(["desc", "cprt", "wtpt", "rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC", "chad"]).issubset(info["tags"])
         assert info["tags"]["desc"]["type"] == desc_type
+        if version == 2:
+            off = info["tags"]["desc"]["offset"]
+            ascii_count = struct.unpack_from(">I", data, off + 8)[0]
+            assert ascii_count == len(panel["description"]) + 1
+            assert data[off + 12:off + 12 + ascii_count] == panel["description"].encode("ascii") + b"\0"
+            unicode_lang, unicode_count = struct.unpack_from(">II", data, off + 12 + ascii_count)
+            assert unicode_lang == 0 and unicode_count == 0
+            script_off = off + 12 + ascii_count + 4 + 4 + 2 * unicode_count
+            assert struct.unpack_from(">H", data, script_off)[0] == 0
+            assert data[script_off + 2] == 0
+            assert len(data[script_off + 3:script_off + 3 + 67]) == 67
+            assert info["tags"]["desc"]["size"] == 12 + ascii_count + 4 + 4 + 2 * unicode_count + 2 + 1 + 67
         assert data[36:40] == b"acsp"
         assert any(data[84:100]), "profile ID must be populated"
         wtpt = _sf32(data, info["tags"]["wtpt"]["offset"])
