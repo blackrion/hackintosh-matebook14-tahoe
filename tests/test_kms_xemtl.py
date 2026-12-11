@@ -1028,8 +1028,8 @@ def test_kms_xemtl_selfsnap() -> str:
     assert "_snapPend = YES;" in added, "#38: first self-sampling bind must arm the deferred copy"
     assert "- (void)nvmtlSnapCopyForDraw {" in added, "#38: missing deferred scissor copy method"
     assert "[self nvmtlSnapCopyForDraw];" in added, "#38: every draw must flush the deferred snapshot copy"
-    assert "nvmtl_vk_cmd_copy_image(&_cb->_c, t, cx, cy, sn, cx, cy, cw, ch)" in added, \
-        "#38: deferred copy must be narrowed to the effective scissor"
+    assert "nvmtl_vk_cmd_copy_image(&_cb->_c, t, 0, 0, sn, 0, 0, t->w, t->h)" in added, \
+        "#38: the first snapshot copy must be full-surface so out-of-scissor samples never read dirty pixels"
     assert "/private/tmp/xemtl-no-selfsnap" not in added, "#38/#43: the /tmp selfsnap sentinel must be gone"
 
     src_snap = r"""
@@ -1046,7 +1046,7 @@ typedef struct Tex {
 
 typedef struct Enc {
     Tex *target, *snap;
-    int drew, scUInit, snapPend, hasSC, snapCopies;
+    int drew, scUInit, snapPend, hasSC, snapCopies, lastCopyFull;
     uint32_t sc[4], scU[4];
 } Enc;
 
@@ -1067,23 +1067,19 @@ static int snap_current(Tex *r, Tex *s) {
 
 typedef struct { uint32_t x, y, w, h; } Box;
 
-/* Deferred scissor copy: the bind only arms it; the draw supplies the effective scissor. */
+/* The deferred first copy is always full-surface: a blur shader can sample outside its scissor. */
 static Box snap_copy_for_draw(Enc *e, uint32_t tw, uint32_t th) {
     Box b = {0, 0, tw, th};
     if (!e->snapPend || !e->snap) return b;
     e->snapPend = 0;
-    if (e->hasSC) {
-        uint32_t x1 = e->sc[0] + e->sc[2], y1 = e->sc[1] + e->sc[3];
-        if (x1 > tw) x1 = tw; if (y1 > th) y1 = th;
-        if (e->sc[0] < x1 && e->sc[1] < y1) { b.x = e->sc[0]; b.y = e->sc[1]; b.w = x1 - b.x; b.h = y1 - b.y; }
-    }
     e->snap->color = e->target->color;
     note_synced(e->target);
     e->snapCopies++;
+    e->lastCopyFull = 1;
     return b;
 }
 
-static Tex *bind_frag_tex(Enc *e, Tex *nt, Tex *table_snap, int *copied) {
+static Tex *bind_frag_tex(Enc *e, Tex *nt, Tex *table_snap) {
     Tex *rt = nt;
     if (e->target && rt == (e->target->parent ? e->target->parent : e->target)) {
         Tex *root = e->target->parent ? e->target->parent : e->target;
@@ -1097,12 +1093,11 @@ static Tex *bind_frag_tex(Enc *e, Tex *nt, Tex *table_snap, int *copied) {
             use = 1;
         } else if (snap && !nt->parent && !e->drew) {
             e->snap = snap;
-            e->snapPend = 1;          /* copy is taken at the draw, inside its scissor */
+            e->snapPend = 1;          /* full copy taken at the first draw */
             snap->retained++;
             use = (e->snap != NULL);
         }
         if (use && e->snap && !nt->parent) { nt = e->snap; rt = e->snap; }
-        (void)copied;
     }
     return rt;
 }
@@ -1118,6 +1113,7 @@ static void record_draw(Enc *e, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t 
     }
 }
 
+/* Barrier refresh is the only scissor-local copy: it copies back regions this pass wrote. */
 static Box barrier_refresh(Enc *e, Tex *table_snap) {
     Box b = {0, 0, 64, 64};
     assert(e->snap != NULL);
@@ -1133,38 +1129,34 @@ int main(void) {
     rt.color = 0xAA;
     note_write(&rt);
 
-    /* First self-sampling bind arms a copy; the draw's scissor narrows it. */
+    /* First self-sampling bind arms a copy; the first draw copies the WHOLE surface even with a small scissor. */
     Enc e1 = { .target = &rt, .hasSC = 1, .sc = { 10, 20, 30, 40 } };
-    Tex *b1 = bind_frag_tex(&e1, &rt, &table_snap, NULL);
+    Tex *b1 = bind_frag_tex(&e1, &rt, &table_snap);
     assert(b1 == &table_snap && e1.snap == &table_snap && e1.snapPend == 1 && e1.snapCopies == 0);
+    Box first = snap_copy_for_draw(&e1, 64, 64);
+    assert(e1.snapCopies == 1 && e1.snapPend == 0 && e1.lastCopyFull == 1);
+    assert(first.x == 0 && first.y == 0 && first.w == 64 && first.h == 64);
     record_draw(&e1, 10, 20, 40, 60);
-    assert(e1.snapCopies == 1 && e1.snapPend == 0);
 
     /* Same-pass rebind keeps _snap and does not copy again. */
     rt.color = 0xBB;
-    Tex *b2 = bind_frag_tex(&e1, &rt, &table_snap, NULL);
+    Tex *b2 = bind_frag_tex(&e1, &rt, &table_snap);
     assert(b2 == &table_snap && b2->color == 0xAA && e1.snapCopies == 1);
 
-    /* Barrier refresh copies only the union of the draws. */
+    /* Barrier refresh copies only the union of the draws (the pass's own writes). */
     Box box1 = barrier_refresh(&e1, &table_snap);
     assert(box1.x==10 && box1.y==20 && box1.w==30 && box1.h==40 && e1.scUInit == 0);
 
     /* A fresh encoder with a current snapshot reuses it with no copy. */
     Enc e2 = { .target = &rt };
-    Tex *b3 = bind_frag_tex(&e2, &rt, &table_snap, NULL);
+    Tex *b3 = bind_frag_tex(&e2, &rt, &table_snap);
     assert(b3 == &table_snap && e2.snap == &table_snap && e2.snapPend == 0 && e2.snapCopies == 0);
 
-    /* Scissor is clamped to the target (invalidate first so a fresh copy is armed). */
-    note_write(&rt);
-    Enc e3 = { .target = &rt, .hasSC = 1, .sc = { 60, 60, 40, 40 } };
-    assert(bind_frag_tex(&e3, &rt, &table_snap, NULL) == &table_snap);
-    Box b3s = snap_copy_for_draw(&e3, 64, 64);
-    assert(b3s.x==60 && b3s.y==60 && b3s.w==4 && b3s.h==4);
-    puts("PASS: KMS Issue #38 lazy, scissor-local self-sampling snapshot (deferred copy + clamped scissor + epoch reuse)");
+    puts("PASS: KMS Issue #38 full first snapshot copy + scissor-local barrier refresh + epoch reuse");
     return 0;
 }
 """
-    return cached_compile_and_run("kms_selfsnap_scissor", src_snap, "c", ["-O2", "-Wall", "-Wextra", "-Werror"], extra_hash="v2")
+    return cached_compile_and_run("kms_selfsnap_full_first", src_snap, "c", ["-O2", "-Wall", "-Wextra", "-Werror"], extra_hash="v3")
 
 
 

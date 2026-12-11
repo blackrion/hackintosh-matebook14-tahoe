@@ -35,7 +35,7 @@ def test_load_targets_routes_drm_and_plugin_trees() -> None:
     }
     targets = {t["name"]: t for t in canary.load_targets(manifest)}
     assert targets["WTLNvidiaGfx"]["patches"] == ["subsystems/display-kms/patches/1.patch", "subsystems/display-kms/patches/2.patch"]
-    assert targets["WTLNvidiaGfx"]["includes"] == ["gpu/**", "kexts/**", "tools/**"]
+    assert targets["WTLNvidiaGfx"]["includes"] == ["gpu/**", "kexts/**", "tools/**", "flmh_board_mtl.h"]
     assert targets["drm-kmod"]["patches"] == ["subsystems/display-kms/patches/3.patch"]
     assert targets["drm-kmod"]["rev"] == "ddd"
     assert targets["drm-kmod"]["includes"] == ["drivers/**"]

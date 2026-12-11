@@ -40,7 +40,7 @@ XEMTL_GROUPS = ["kms_plugin"]
 
 # A slice may carry paths for several trees (board identity: core+plugin; boot handoff: core+drm+bootguard).
 # `git apply --include` routes each tree without splitting the patch file again.
-CORE_INCLUDES = ("gpu/**", "kexts/**", "tools/**")
+CORE_INCLUDES = ("gpu/**", "kexts/**", "tools/**", "flmh_board_mtl.h")
 DRM_INCLUDES = ("drivers/**",)
 PLUGIN_INCLUDES = ("plugin/**",)
 

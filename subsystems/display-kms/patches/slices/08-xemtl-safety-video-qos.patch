@@ -274,7 +274,7 @@ index 1ab1001..26793b4 100644
      // NVMTL_DEBUG_WAIT_EACH=1: every command buffer is waited for and its completion traced, so a GPU hang is pinned to
 diff --git a/plugin/NVMTLQoS.h b/plugin/NVMTLQoS.h
 new file mode 100644
-index 0000000..eb9fad5
+index 0000000..ed7554e
 --- /dev/null
 +++ b/plugin/NVMTLQoS.h
 @@ -0,0 +1,12 @@
@@ -287,15 +287,15 @@ index 0000000..eb9fad5
 +int nvmtl_qos_is_frontmost(void);
 +float nvmtl_qos_queue_priority(nvmtl_qos_class c);
 +int nvmtl_qos_global_priority(nvmtl_qos_class c);   /* VK_QUEUE_GLOBAL_PRIORITY_* (0 when unknown) */
-+int nvmtl_qos_should_throttle(nvmtl_qos_class c, uint64_t now_ns);
++int nvmtl_qos_acquire(nvmtl_qos_class c);          /* background: block until a real token is available */
 +void nvmtl_qos_commit_gate(void);
 +#endif
 diff --git a/plugin/NVMTLQoS.m b/plugin/NVMTLQoS.m
 new file mode 100644
-index 0000000..bf1b628
+index 0000000..ec40097
 --- /dev/null
 +++ b/plugin/NVMTLQoS.m
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,91 @@
 +/* FLMH (#43): XeMTLDriver userland QoS shield.
 + *
 + * WindowServer keeps the high global queue priority and is never throttled.  A foreground app gets the medium
@@ -303,6 +303,7 @@ index 0000000..bf1b628
 + * backupd, ...) get the low priority and a token bucket, so a large Photos/Spotlight batch cannot starve the
 + * compositor.  All classification is local: no sysctl, no boot-arg, no filesystem sentinel. */
 +#import "NVMTLQoS.h"
++#include <pthread.h>
 +#include <string.h>
 +#include <stdlib.h>
 +#include <time.h>
@@ -337,28 +338,54 @@ index 0000000..bf1b628
 +
 +typedef struct { uint64_t tokens_q16; uint64_t last_ns; } nvmtl_qos_bucket;
 +static nvmtl_qos_bucket g_bucket[3];
++static pthread_mutex_t g_qos_lock = PTHREAD_MUTEX_INITIALIZER;   /* one lock: the buckets are shared by every encoder */
++#define NVMTL_QOS_CAP_Q16            (4ull << 16)
++#define NVMTL_QOS_RATE_Q16_PER_S     (60ull << 16)
 +
-+int nvmtl_qos_should_throttle(nvmtl_qos_class c, uint64_t now_ns) {
-+    if (c != NVMTL_QOS_BACKGROUND) return 0;   /* WindowServer and foreground apps are never throttled */
-+    nvmtl_qos_bucket *b = &g_bucket[c];
-+    const uint64_t cap = 4ull << 16, rate_per_ms = (60ull << 16) / 1000ull;   /* 4 bursts, 60 submits/s */
-+    if (!b->last_ns) { b->tokens_q16 = cap; b->last_ns = now_ns; }
-+    uint64_t dt_ms = (now_ns - b->last_ns) / 1000000ull;
-+    if (dt_ms) {
-+        uint64_t add = dt_ms * rate_per_ms;
-+        b->tokens_q16 = (b->tokens_q16 + add > cap) ? cap : b->tokens_q16 + add;
-+        b->last_ns += dt_ms * 1000000ull;
++static void nvmtl_qos_refill_locked(nvmtl_qos_bucket *b, uint64_t now_ns) {
++    if (!b->last_ns) { b->tokens_q16 = NVMTL_QOS_CAP_Q16; b->last_ns = now_ns; return; }
++    uint64_t dt_ns = now_ns - b->last_ns;
++    if (dt_ns) {
++        uint64_t add = (dt_ns * NVMTL_QOS_RATE_Q16_PER_S) / 1000000000ull;
++        b->tokens_q16 = (b->tokens_q16 + add > NVMTL_QOS_CAP_Q16) ? NVMTL_QOS_CAP_Q16 : b->tokens_q16 + add;
++        b->last_ns = now_ns;
 +    }
-+    if (b->tokens_q16 >= (1ull << 16)) { b->tokens_q16 -= 1ull << 16; return 0; }
-+    return 1;
++}
++
++static int nvmtl_qos_try_locked(nvmtl_qos_class c, nvmtl_qos_bucket *b, uint64_t now_ns) {
++    if (c != NVMTL_QOS_BACKGROUND) return 1;
++    nvmtl_qos_refill_locked(b, now_ns);
++    if (b->tokens_q16 >= (1ull << 16)) { b->tokens_q16 -= 1ull << 16; return 1; }
++    return 0;
++}
++
++static uint64_t nvmtl_qos_wait_locked(nvmtl_qos_class c, nvmtl_qos_bucket *b, uint64_t now_ns) {
++    if (c != NVMTL_QOS_BACKGROUND) return 0;
++    nvmtl_qos_refill_locked(b, now_ns);
++    if (b->tokens_q16 >= (1ull << 16)) return 0;
++    uint64_t need = (1ull << 16) - b->tokens_q16;
++    return (need * 1000000000ull + NVMTL_QOS_RATE_Q16_PER_S - 1) / NVMTL_QOS_RATE_Q16_PER_S;
++}
++
++int nvmtl_qos_acquire(nvmtl_qos_class c) {
++    if (c != NVMTL_QOS_BACKGROUND) return 1;
++    for (;;) {
++        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), wait = 0;
++        pthread_mutex_lock(&g_qos_lock);
++        int ok = nvmtl_qos_try_locked(c, &g_bucket[c], now);
++        if (!ok) wait = nvmtl_qos_wait_locked(c, &g_bucket[c], now);
++        pthread_mutex_unlock(&g_qos_lock);
++        if (ok) return 1;
++        if (wait < 1000000ull) wait = 1000000ull;
++        if (wait > 50000000ull) wait = 50000000ull;   /* re-check at least every 50 ms */
++        usleep((useconds_t)((wait + 999ull) / 1000ull));
++    }
 +}
 +
 +void nvmtl_qos_commit_gate(void) {
 +    static nvmtl_qos_class cls = (nvmtl_qos_class)-1;
 +    if ((int)cls < 0) cls = nvmtl_qos_classify(getprogname(), nvmtl_qos_is_frontmost());
-+    if (cls != NVMTL_QOS_BACKGROUND) return;
-+    /* At most one 1 ms sleep per commit: the token bucket, not a blocking wait, is the limit. */
-+    if (nvmtl_qos_should_throttle(cls, clock_gettime_nsec_np(CLOCK_UPTIME_RAW))) usleep(1000);
++    (void)nvmtl_qos_acquire(cls);   /* background blocks until its 60/s token is available */
 +}
 diff --git a/plugin/XeMTLDevice.m b/plugin/XeMTLDevice.m
 index 3218bcf..929dd5e 100644

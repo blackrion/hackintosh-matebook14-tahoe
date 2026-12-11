@@ -137,7 +137,7 @@ index 04ccd7e..fea1b57 100644
  @interface XeMTLComputeCommandEncoder () { @public NSString *_label; } @end
  @interface XeMTLBlitCommandEncoder () { @public NSString *_label; } @end
 diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
-index 26793b4..f334d90 100644
+index 26793b4..d64c394 100644
 --- a/plugin/NVMTLObjects.m
 +++ b/plugin/NVMTLObjects.m
 @@ -27,6 +27,47 @@ static int nvmtl_ws_no_wait(void) {
@@ -253,9 +253,9 @@ index 26793b4..f334d90 100644
 +        } else if (snap && !nt->_parent && !_drew && (_pass.load & NVMTL_LOAD_COLOUR(0)) && !_passDepth && !_pass.ds
 +            && !_resolve && !_visActive && !root->_parent && !root->_baseLevel && !root->_baseSlice
 +            && !_pass.col_level[0] && !_pass.col_layer[0]) {
-+            // FLMH (#38): arm the copy now, take it at the first draw when the effective scissor is known.  The pass is
-+            // ended and restarted with LOAD there, so only the pixels that draw can sample are copied (a blur pass on a
-+            // 3072x2048 target no longer copies the whole surface before every pass).
++            // FLMH (#38): arm the copy now and take it at the first draw.  That first copy is full-surface (blur shaders
++            // can sample outside their scissor), but it happens only for passes that actually self-sample; later barrier
++            // refreshes narrow to the scissor union of the writes.  A 3072x2048 pass that never self-samples copies nothing.
 +            nvk_image *ri = [root nvi], *si = [snap nvi];
 +            if (snap && ri->samples <= 1 && ri->fmt == si->fmt && ri->w == si->w && ri->h == si->h) {
 +                _snap = snap; nvmtl_enc_retain(self, snap); _snapPend = YES;
@@ -268,7 +268,7 @@ index 26793b4..f334d90 100644
      if (__builtin_expect(_cb->_c.pt_open && _cb->_c.pt_pool, 0)) {
          extern void nvmtl_vk_dt_tex(nvk_cmdbuf *c, uint32_t i, const nvk_image *im);
          nvmtl_vk_dt_tex(&_cb->_c, (uint32_t)i, [rt nvi]);
-@@ -4297,10 +4386,65 @@ - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUI
+@@ -4297,10 +4386,61 @@ - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUI
  - (void)useHeap:(id<MTLHeap>)h {}
  - (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)st {}
  - (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { nvmtl_sample_counter(_cb, sb, i, self, b); }
@@ -276,30 +276,26 @@ index 26793b4..f334d90 100644
 +// FLMH (WTLIntelGfx 02ca433): draws after a barrier must see the earlier ones, but they read the pre-pass copy (_snap):
 +// end the physical pass, copy the target into it, resume with LOAD.  Single colour, single sample root targets only;
 +// everything else keeps the plain barrier.
-+// FLMH (#38): take the deferred pre-pass copy for the draw about to be recorded, narrowed to its scissor.  The pass
-+// must not have drawn yet, so ending and restarting it with LOAD loses nothing.  A copy failure falls back to the plain
-+// barrier path (the caller still sees the target, never a partially copied snapshot).
++// FLMH (#38): take the deferred pre-pass copy for the draw about to be recorded.  The FIRST copy of a snapshot is
++// always full-surface: a blur shader can sample neighbours outside the draw's scissor, and marking a partial copy as
++// globally synced would let those reads see dirty pixels.  Later barrier refreshes may stay scissor-local because they
++// copy back only regions this pass actually wrote.  The pass must not have drawn yet, so ending and restarting it with
++// LOAD loses nothing; a copy failure falls back to the plain barrier path.
 +- (void)nvmtlSnapCopyForDraw {
 +    if (!_snapPend || !_snap || !_target || !_begun) return;
 +    _snapPend = NO;
 +    nvk_image *t = [_target nvi], *sn = [_snap nvi];
 +    if (t->samples > 1 || t->layers > 1 || t->mips > 1 || t->fmt != sn->fmt || t->w != sn->w || t->h != sn->h) return;
-+    uint32_t cx = 0, cy = 0, cw = t->w, ch = t->h;
-+    if (_hasSC) {
-+        uint32_t x1 = _sc[0] + _sc[2], y1 = _sc[1] + _sc[3];
-+        if (x1 > t->w) x1 = t->w; if (y1 > t->h) y1 = t->h;
-+        if (_sc[0] < x1 && _sc[1] < y1) { cx = _sc[0]; cy = _sc[1]; cw = x1 - cx; ch = y1 - cy; }
-+    }
 +    XeMTLRenderPipelineState *ps = _ps;
 +    nvmtl_vk_cmd_end_render(&_cb->_c); _begun = NO;
-+    int rc = nvmtl_vk_cmd_copy_image(&_cb->_c, t, cx, cy, sn, cx, cy, cw, ch);
++    int rc = nvmtl_vk_cmd_copy_image(&_cb->_c, t, 0, 0, sn, 0, 0, t->w, t->h);
 +    if (!rc) nvmtl_snap_note_synced(_target);
 +    uint32_t keep = _pass.load; _pass.load |= NVMTL_LOAD_ALL;
 +    [self setRenderPipelineState:ps];   // begins the pass again and reapplies its state
 +    _pass.load = keep;
-+    if (rc || !_begun) { [self nvmtlSamplePositionError:@"self-sampling snapshot: scissor copy failed"]; return; }
++    if (rc || !_begun) { [self nvmtlSamplePositionError:@"self-sampling snapshot: full copy failed"]; return; }
 +    static _Atomic int told; if (atomic_fetch_add(&told, 1) == 0)
-+        nvlog("self-sampled target: first copy narrowed to %ux%u at %u,%u (scissor-local, #38)", cw, ch, cx, cy);
++        nvlog("self-sampled target: first copy full %ux%u (barrier refreshes stay scissor-local, #38)", t->w, t->h);
 +}
 +- (void)nvmtlBarrierRefreshSnap {
 +    [self nvmtlSnapCopyForDraw];
@@ -336,7 +332,7 @@ index 26793b4..f334d90 100644
  - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b { nvmtl_vk_cmd_barrier(&_cb->_c); }
  - (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off {
      XeMTLBuffer *nb = (XeMTLBuffer *)buf;
-@@ -5320,6 +5464,9 @@ - (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
+@@ -5320,6 +5460,9 @@ - (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
      nvmtl_zprobe_record(nt, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, (unsigned)i, nt->_stex ? 1u : 0u);
      nvmtl_retain_resource(_cb, nt);
      nvmtl_surface_in_for_cb(_cb, nt); if (nt->_stex) nvmtl_surf_dirty(_cb, nt);
@@ -346,7 +342,7 @@ index 26793b4..f334d90 100644
      if (nt->_tbView) nvmtl_vk_bind_texel_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, nt->_tbView, nt->_tbStorage);
      else {
      if (nvmtl_vk_cmd_prepare_sampled_image(&_cb->_c, [nt nvi], nt->_stex)) { nvlog("compute setTexture: image layout preparation refused"); return; }
-@@ -5533,6 +5680,7 @@ - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLev
+@@ -5533,6 +5676,7 @@ - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLev
          && nvmtl_surface_full_overwrite(d, (MTLRegion){dof, size}, dl, ds);
      if (!overwrite) nvmtl_surface_in_for_cb(_cb, d);
      nvmtl_surf_dirty(_cb, d);
@@ -354,7 +350,7 @@ index 26793b4..f334d90 100644
      if (nvmtl_vk_cmd_copy_image_sub3(&_cb->_c, [s nvi], (uint32_t)sl + s->_baseLevel, (uint32_t)ss + s->_baseSlice, (uint32_t)so.x, (uint32_t)so.y, (uint32_t)so.z,
                                  [d nvi], (uint32_t)dl + d->_baseLevel, (uint32_t)ds + d->_baseSlice, (uint32_t)dof.x, (uint32_t)dof.y, (uint32_t)dof.z,
                                  (uint32_t)size.width, (uint32_t)size.height, (uint32_t)(size.depth ? size.depth : 1)))
-@@ -5563,6 +5711,7 @@ - (void)generateMipmapsForTexture:(id<MTLTexture>)tex {
+@@ -5563,6 +5707,7 @@ - (void)generateMipmapsForTexture:(id<MTLTexture>)tex {
      { int was = nvtrace_scope([t nvi]->w, [t nvi]->h); nvtrace("MIPS tex %ux%u surf %u", [t nvi]->w, [t nvi]->h, nvmtl_surf_id(t)); g_trace_mute = was; }
      (t->_parent ?: t)->_mipsWritten = YES;
      nvmtl_surface_in_for_cb(_cb, t); nvmtl_surf_dirty(_cb, t);
@@ -362,7 +358,7 @@ index 26793b4..f334d90 100644
      if (nvmtl_vk_cmd_image_gen_mipmaps(&_cb->_c, [t nvi])) nvlog("generateMipmapsForTexture: FAILED");
  }
  - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl toTexture:(id<MTLTexture>)dst
-@@ -5626,6 +5775,7 @@ - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceByte
+@@ -5626,6 +5771,7 @@ - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceByte
      const BOOL overwrite = nvmtl_surface_full_overwrite(t, (MTLRegion){dof, size}, dl, ds);
      if (!overwrite) nvmtl_surface_in_for_cb(_cb, t);
      nvmtl_surf_dirty(_cb, t);
@@ -370,7 +366,7 @@ index 26793b4..f334d90 100644
      { BOOL vol = [t nvi]->mtl_type == 7; NSUInteger nz = vol ? (size.depth ? size.depth : 1) : 1; NSUInteger per = img ? img : row * size.height; int rc = 0;
        for (NSUInteger zi = 0; zi < nz && !rc; zi++)
            rc = nvmtl_vk_cmd_copy_buffer_to_image_level_layer(&_cb->_c, &b->_b, so + zi * per, (uint32_t)row, [t nvi],
-@@ -5814,6 +5964,13 @@ - (NSMutableDictionary *)userDictionary {
+@@ -5814,6 +5960,13 @@ - (NSMutableDictionary *)userDictionary {
      nvmtl_vk_cmd_set_provoking_last(&_c, 0);
      (void)nvmtl_vk_cmd_set_depth_clip(&_c, 1);
      e->_visBuf = (XeMTLBuffer *)visBuf;
@@ -384,7 +380,7 @@ index 26793b4..f334d90 100644
      BOOL ca8 = t0 && t0->_fmt == MTLPixelFormatA8Unorm;   // alpha lives in the red lane
      e->_clear[0] = ca8 ? (float)cc.alpha : (float)cc.red; e->_clear[1] = (float)cc.green; e->_clear[2] = (float)cc.blue; e->_clear[3] = (float)cc.alpha;
      if (![e nvmtlBuildPass:d]) e->_refused = YES;
-@@ -6578,3 +6735,20 @@ static void nvmtl_buffer_sync_out(XeMTLBuffer *b)
+@@ -6578,3 +6731,20 @@ static void nvmtl_buffer_sync_out(XeMTLBuffer *b)
      memcpy(b->_hostPtr, b->_b.map, b->_hostLen);
      nvmtl_perf_note(NVP_SYNCOUT, t0, b->_hostLen);
  }

@@ -49,6 +49,7 @@ def test_canary_routes_slices_to_each_tree() -> str:
     assert any("03-boot-display-handoff.patch" in p for p in targets["WTLNvidiaGfx"]["patches"])
     assert any("03-boot-display-handoff.patch" in p for p in targets["drm-kmod"]["patches"])
     assert any("09-xemtl-render-correctness.patch" in p for p in targets["WTLNvidiaGfx-plugin"]["patches"])
+    assert targets["WTLNvidiaGfx"]["includes"] == ["gpu/**", "kexts/**", "tools/**", "flmh_board_mtl.h"]
     assert targets["drm-kmod"]["includes"] == ["drivers/**"]
     assert targets["WTLNvidiaGfx-plugin"]["includes"] == ["plugin/**"]
     assert len(targets["WTLNvidiaGfx"]["patches"]) == len(set(targets["WTLNvidiaGfx"]["patches"])), \
@@ -61,6 +62,8 @@ def test_slice_markers() -> str:
     s3 = (REPO / "subsystems/display-kms/patches/slices/03-boot-display-handoff.patch").read_text(encoding="utf-8")
     s8 = (REPO / "subsystems/display-kms/patches/slices/08-xemtl-safety-video-qos.patch").read_text(encoding="utf-8")
     s9 = (REPO / "subsystems/display-kms/patches/slices/09-xemtl-render-correctness.patch").read_text(encoding="utf-8")
+    assert "flmh_board_mtl.h" in stack_build.CORE_INCLUDES, \
+        "build-core must route the root board header added by slice 01"
     for needle in ("flmh_board_mtl.h", "FLMH_BOARD_DEVICE_ID_MTL", "FLMH_BOARD_DEVICE_ID_MTL_ALT"):
         assert needle in s1, f"slice 01 missing {needle}"
     for needle in ("tools/m4a2-bootguard.sh", "drivers/gpu/drm/i915", "FLMH_BOARD_BOOST_US", "shutdown=clean"):

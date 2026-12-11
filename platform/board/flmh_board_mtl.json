@@ -25,6 +25,7 @@
   },
   "shader_cache": {
     "system_foz": "/Library/GPUBundles/xemtl/mesa-ro/shared.foz",
+    "system_foz_index": "/Library/GPUBundles/xemtl/mesa-ro/shared_idx.foz",
     "first_open_budget_ms": 300
   }
 }

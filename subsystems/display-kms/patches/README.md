@@ -40,9 +40,11 @@ daemon. The old 3000 us value was tuned for 240 Hz and pinned the iGPU floor alm
 A pass that samples its own render target reads the pixels the pass started with. The snapshot copy is now:
 
 1. **lazy** — taken at the first self-sampling draw, never for passes that do not self-sample;
-2. **scissor-local** — narrowed to the effective scissor of that draw (and to the union of later scissors on a
-   barrier refresh), so a 3072×2048 blur pass no longer copies the whole surface before every pass;
-3. **epoch-validated** — a snapshot that is still exact after a barrier/barrier refresh is reused without a copy.
+2. **full first copy** — the initial snapshot is a complete surface copy, because a blur shader can sample neighbours
+   outside the draw's scissor; marking a partial copy globally valid would expose dirty pixels;
+3. **scissor-local refresh** — later barrier copies are narrowed to the union of the scissor writes, so repeated
+   self-sampling passes do not copy the whole 3072×2048 surface again;
+4. **epoch-validated** — a snapshot that is still exact after a barrier refresh is reused without a copy.
 
 `/Library/GPUBundles/.xemtl-no-selfsnap` remains only as a temporary A/B switch. The deprecated
 `/private/tmp/xemtl-no-selfsnap` sentinel is removed: a debugging file must not survive a reboot as an invisible
@@ -63,8 +65,8 @@ The gate runs at command-buffer commit. Offline tests compile the same classific
 ## Offline system shader cache (Mesa FOZ)
 
 `subsystems/graphics-metal/foz_bake.py` collects read-only Mesa FOZ cache objects, bakes a deterministic
-`.fozpack` (manifest + `shared.foz` payload), verifies hashes and prints the `/Library/GPUBundles/xemtl/mesa-ro/`
-install plan. It never writes outside its output path:
+`.fozpack` (manifest + **both** `shared.foz` and `shared_idx.foz`, the files the plugin reads), verifies hashes and
+prints the `/Library/GPUBundles/xemtl/mesa-ro/` install plan. It never writes outside its output path:
 
 ```sh
 python3 subsystems/graphics-metal/foz_bake.py bake --cache DIR --out shared.fozpack

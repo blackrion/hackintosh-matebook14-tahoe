@@ -37,7 +37,7 @@ TARGETS = [
         "name": "WTLNvidiaGfx",
         "upstream": "wtl_nvidia_gfx_core",
         "groups": ["kms_core"],
-        "includes": ["gpu/**", "kexts/**", "tools/**"],
+        "includes": ["gpu/**", "kexts/**", "tools/**", "flmh_board_mtl.h"],
     },
     {
         "name": "drm-kmod",
