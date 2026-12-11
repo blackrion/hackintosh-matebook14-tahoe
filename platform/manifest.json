@@ -230,34 +230,24 @@
   },
   "patches": {
     "kms_core": [
-      "subsystems/display-kms/patches/flmh-mtl-core.patch",
-      "subsystems/display-kms/patches/fromnowon-core-flmh.patch",
+      "subsystems/display-kms/patches/slices/01-board-identity.patch",
+      "subsystems/display-kms/patches/slices/02-cross-process-surfaces.patch",
       "subsystems/wireless/ci_wifi_repo/patches/xegfx-kms-shmem-multipage-and-lowmem.patch",
       "subsystems/wireless/ci_wifi_repo/patches/xegfx-kms-mtl-pg-and-mediagt.patch",
-      "subsystems/display-kms/patches/xegfx-31-boot-handoff-event.patch",
-      "subsystems/display-kms/patches/xegfx-32-boot-fb-preserve.patch",
-      "subsystems/display-kms/patches/xegfx-s0ix-dup-willsleep-guard.patch",
-      "subsystems/display-kms/patches/xegfx-s0ix-pm-suspend-resume.patch",
-      "subsystems/display-kms/patches/xegfx-malloc-critnest-nowait.patch",
-      "subsystems/display-kms/patches/xegfxdisplay-s0ix-pm-and-oled-blank.patch",
-      "subsystems/display-kms/patches/xegfxdisplay-wait-accel-before-fb-start.patch",
-      "subsystems/display-kms/patches/xegfxintelfb-guard-clear-per-start.patch"
+      "subsystems/display-kms/patches/slices/03-boot-display-handoff.patch",
+      "subsystems/display-kms/patches/slices/04-s0ix-power.patch",
+      "subsystems/display-kms/patches/slices/05-kms-memory-alloc.patch"
     ],
     "kms_drm": [
       "subsystems/wireless/ci_wifi_repo/patches/xegfx-drm-shmem-multipage.patch",
-      "subsystems/display-kms/patches/xegfx-32-drm-plane-surf-override.patch"
+      "subsystems/display-kms/patches/slices/03-boot-display-handoff.patch"
     ],
     "kms_plugin": [
-      "subsystems/display-kms/patches/flmh-mtl-plugin.patch",
-      "subsystems/display-kms/patches/fromnowon-14-flmh.patch",
-      "subsystems/display-kms/patches/xemtl-mem-and-cpu-opt.patch",
-      "subsystems/display-kms/patches/xemtl-safe-objc-forward.patch",
-      "subsystems/display-kms/patches/xemtl-video-encode-register.patch",
-      "subsystems/display-kms/patches/xemtl-self-sample-snapshot.patch",
-      "subsystems/display-kms/patches/xemtl-ccs-retry-promote.patch"
-    ],
-    "kms_bootguard": [
-      "subsystems/display-kms/patches/m4a2-bootguard-fast.patch"
+      "subsystems/display-kms/patches/slices/01-board-identity.patch",
+      "subsystems/display-kms/patches/slices/06-xemtl-buffer-pool.patch",
+      "subsystems/display-kms/patches/slices/07-xemtl-cache-memory.patch",
+      "subsystems/display-kms/patches/slices/08-xemtl-safety-video-qos.patch",
+      "subsystems/display-kms/patches/slices/09-xemtl-render-correctness.patch"
     ],
     "mesa_anv": [
       "subsystems/wireless/ci_wifi_repo/patches/aw-0033-mesa-anv-xemtl-residency-pointer-push.patch",
@@ -399,5 +389,103 @@
       "AMFIPass.kext",
       "VoodooHDA_BL.kext"
     ]
+  },
+  "patch_slices": [
+    {
+      "id": "01-board-identity",
+      "topic": "FLMH board identity, PCI IDs and board parameter header",
+      "routes": [
+        "kms_core",
+        "kms_plugin"
+      ],
+      "files": [
+        "subsystems/display-kms/patches/slices/01-board-identity.patch"
+      ]
+    },
+    {
+      "id": "02-cross-process-surfaces",
+      "topic": "XGDR virtual renderD and cross-process IOSurface GPU fences",
+      "routes": [
+        "kms_core"
+      ],
+      "files": [
+        "subsystems/display-kms/patches/slices/02-cross-process-surfaces.patch"
+      ]
+    },
+    {
+      "id": "03-boot-display-handoff",
+      "topic": "#31/#32 boot handoff, EFI framebuffer preserve, display readiness, 120 Hz boost, bootguard",
+      "routes": [
+        "kms_core",
+        "kms_drm"
+      ],
+      "files": [
+        "subsystems/display-kms/patches/slices/03-boot-display-handoff.patch"
+      ]
+    },
+    {
+      "id": "04-s0ix-power",
+      "topic": "S0ix duplicate-WillSleep guard, PM suspend/resume and OLED blanking",
+      "routes": [
+        "kms_core"
+      ],
+      "files": [
+        "subsystems/display-kms/patches/slices/04-s0ix-power.patch"
+      ]
+    },
+    {
+      "id": "05-kms-memory-alloc",
+      "topic": "critical-section safe kernel allocation",
+      "routes": [
+        "kms_core"
+      ],
+      "files": [
+        "subsystems/display-kms/patches/slices/05-kms-memory-alloc.patch"
+      ]
+    },
+    {
+      "id": "06-xemtl-buffer-pool",
+      "topic": "graded VRAM pool, Tile4 tuple recycling, async cache I/O and video decode registration",
+      "routes": [
+        "kms_plugin"
+      ],
+      "files": [
+        "subsystems/display-kms/patches/slices/06-xemtl-buffer-pool.patch"
+      ]
+    },
+    {
+      "id": "07-xemtl-cache-memory",
+      "topic": "texture suballocator, fence reuse, IOSurface caches and shared RO Mesa FOZ",
+      "routes": [
+        "kms_plugin"
+      ],
+      "files": [
+        "subsystems/display-kms/patches/slices/07-xemtl-cache-memory.patch"
+      ]
+    },
+    {
+      "id": "08-xemtl-safety-video-qos",
+      "topic": "ObjC whitelist safety, HEVC encode registration and three-tier GPU QoS",
+      "routes": [
+        "kms_plugin"
+      ],
+      "files": [
+        "subsystems/display-kms/patches/slices/08-xemtl-safety-video-qos.patch"
+      ]
+    },
+    {
+      "id": "09-xemtl-render-correctness",
+      "topic": "#38 lazy scissor-local self-sampling snapshot and #37 CCS retry",
+      "routes": [
+        "kms_plugin"
+      ],
+      "files": [
+        "subsystems/display-kms/patches/slices/09-xemtl-render-correctness.patch"
+      ]
+    }
+  ],
+  "board": {
+    "config": "platform/board/flmh_board_mtl.json",
+    "header": "subsystems/display-kms/board/flmh_board_mtl.h"
   }
 }

@@ -1,0 +1,1303 @@
+diff --git a/gpu/xegfx/shim/include/xg_fd.h b/gpu/xegfx/shim/include/xg_fd.h
+index dbdba95..6fea115 100644
+--- a/gpu/xegfx/shim/include/xg_fd.h
++++ b/gpu/xegfx/shim/include/xg_fd.h
+@@ -59,6 +59,11 @@ int	xg_fd_xnu_is_compositor(void);
+ void	xg_fd_xnu_selwakeup_all(void);
+ void	xg_fd_xnu_fini(void);
+ 
++/* L3 S0ix PM: PCI D3 sleep gate for DRM open/close/ioctl (Fromnowon 0008, active only when xegfx.s0ix_pm=1) */
++int	xg_sleep_exec_enter(unsigned long cmd);
++int	xg_sleep_wait_gate(unsigned long cmd);
++void	xg_sleep_exec_exit(void);
++
+ #if defined(_KERNEL) && !defined(__cplusplus)
+ struct thread;
+ struct file;
+diff --git a/gpu/xegfx/shim/include/xg_i915.h b/gpu/xegfx/shim/include/xg_i915.h
+index a0bcb9b..32647cc 100644
+--- a/gpu/xegfx/shim/include/xg_i915.h
++++ b/gpu/xegfx/shim/include/xg_i915.h
+@@ -79,6 +79,28 @@ int xg_flip_unmap(unsigned int slot, unsigned long long surface_bytes);
+ #define XG_SCANOUT_GGTT_MAX	2
+ int xg_scanout_ggtt_map(unsigned long long size, unsigned long long pa, unsigned long long *ggtt_out);
+ int xg_scanout_ggtt_unmap(unsigned long long ggtt_offset, unsigned long long size);
++void xg_scanout_ggtt_rebind_all(void);
++
++/* L3 S0ix PM: i915 system suspend/resume bridge (gated by boot-arg xegfx.s0ix_pm=1) */
++struct xg_pm_trace {
++	int		rc_prepare;
++	int		rc_suspend;
++	int		rc_suspend_late;
++	int		rc_resume_early;
++	int		rc_resume;
++	unsigned int	us_prepare;
++	unsigned int	us_suspend;
++	unsigned int	us_suspend_late;
++	unsigned int	us_resume_early;
++	unsigned int	us_resume;
++	unsigned int	us_complete;
++	unsigned int	us_cursor;
++	int		post_wedged;
++	int		pci_d_susp;	/* PCI PMCSR state read back after suspend_late (0=D0, 3/4=D3) */
++	int		pci_d_res;	/* PCI PMCSR state read back after resume */
++};
++int xg_i915_pm_suspend(struct xg_pm_trace *tr);
++int xg_i915_pm_resume(struct xg_pm_trace *tr);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/gpu/xegfx/shim/src/fbsd/xg_pci.c b/gpu/xegfx/shim/src/fbsd/xg_pci.c
+index 08f35ce..37470d0 100644
+--- a/gpu/xegfx/shim/src/fbsd/xg_pci.c
++++ b/gpu/xegfx/shim/src/fbsd/xg_pci.c
+@@ -2013,10 +2013,11 @@ xg_pci_set_powerstate_method(device_t dev, device_t child, int state)
+ 		return (EOPNOTSUPP);
+ 	/* no write for no change; some devices misbehave on D3 -> D3 */
+ 	oldstate = PCI_GET_POWERSTATE(dev, child);
+-	if (oldstate == state)
++	if (oldstate == state ||
++	    (oldstate >= PCI_POWERSTATE_D3_HOT && state >= PCI_POWERSTATE_D3_HOT))
+ 		return (0);
+ 	highest = (oldstate > state) ? oldstate : state;
+-	delay = highest == PCI_POWERSTATE_D3 ? 10000 : highest == PCI_POWERSTATE_D2 ? 200 : 0;
++	delay = highest >= PCI_POWERSTATE_D3_HOT ? 10000 : highest == PCI_POWERSTATE_D2 ? 200 : 0;
+ 	status = (uint16_t)(PCI_READ_CONFIG(dev, child, cfg->pp.pp_location + PCIR_POWER_STATUS, 2) &
+ 	    ~PCIM_PSTAT_DMASK);
+ 	switch (state) {
+@@ -2033,6 +2034,7 @@ xg_pci_set_powerstate_method(device_t dev, device_t child, int state)
+ 			return (EOPNOTSUPP);
+ 		status |= PCIM_PSTAT_D2;
+ 		break;
++	case PCI_POWERSTATE_D3_HOT:
+ 	case PCI_POWERSTATE_D3:
+ 		status |= PCIM_PSTAT_D3;
+ 		break;
+diff --git a/gpu/xegfx/shim/src/xnu/xg_fd.cpp b/gpu/xegfx/shim/src/xnu/xg_fd.cpp
+index 3d20d47..49d0c1f 100644
+--- a/gpu/xegfx/shim/src/xnu/xg_fd.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_fd.cpp
+@@ -193,20 +193,39 @@ xg_fd_restore_wait(const xg_fd_wait_save *sv)
+ 		*sv->dl = sv->dl_v;
+ }
+ 
++static bool
++xg_fd_is_wait_ioctl(unsigned long cmd)
++{
++	if (IOCGROUP(cmd) != 'd')
++		return (false);
++	switch (cmd & 0xff) {
++	case 0xc3:	/* DRM_IOCTL_SYNCOBJ_WAIT */
++	case 0xca:	/* DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT */
++	case 0x6c:	/* DRM_IOCTL_I915_GEM_WAIT */
++		return (true);
++	default:
++		return (false);
++	}
++}
++
+ static int
+ xg_fd_d_open(dev_t dev, int flags, int devtype, struct proc *p)
+ {
+-	int inst = xg_fd_inst_of(dev);
++	int inst = xg_fd_inst_of(dev), error;
+ 
+ 	if (inst < 0)
+ 		return (ENXIO);
+-	return (xg_fd_errno(xg_fd_dev_open(inst, flags)));
++	if ((error = xg_sleep_exec_enter(0)) != 0)
++		return (error);
++	error = xg_fd_errno(xg_fd_dev_open(inst, flags));
++	xg_sleep_exec_exit();
++	return (error);
+ }
+ 
+ static int
+ xg_fd_d_close(dev_t dev, int flags, int devtype, struct proc *p)
+ {
+-	int inst = xg_fd_inst_of(dev);
++	int inst = xg_fd_inst_of(dev), error;
+ 
+ 	if (inst < 0)
+ 		return (0);
+@@ -216,7 +235,11 @@ xg_fd_d_close(dev_t dev, int flags, int devtype, struct proc *p)
+ 		selthreadclear((struct selinfo *)xg_fd_sels[inst].si);
+ 	bzero(&xg_fd_sels[inst], sizeof(xg_fd_sels[inst]));
+ 	IOLockUnlock(xg_fd_sel_lock);
+-	return (xg_fd_errno(xg_fd_dev_close(inst)));
++	if ((error = xg_sleep_exec_enter(0)) != 0)
++		return (error);
++	error = xg_fd_errno(xg_fd_dev_close(inst));
++	xg_sleep_exec_exit();
++	return (error);
+ }
+ 
+ static int
+@@ -258,13 +281,18 @@ static int
+ xg_fd_d_ioctl(dev_t dev, u_long cmd, caddr_t data, int fflag, struct proc *p)
+ {
+ 	int inst = xg_fd_inst_of(dev), error;
++	const bool is_wait = xg_fd_is_wait_ioctl(cmd);
+ 	xg_fd_wait_save sv;
+ 
+ 	if (inst < 0)
+ 		return (ENXIO);
++	if ((error = is_wait ? xg_sleep_wait_gate(cmd) : xg_sleep_exec_enter(cmd)) != 0)
++		return (error);
+ 	xg_fd_rebase_wait(cmd, data, &sv);
+ 	error = xg_fd_ioctl_note(inst, cmd, xg_fd_ioctl_errno(xg_fd_dev_ioctl(inst, cmd, data, fflag)));
+ 	xg_fd_restore_wait(&sv);
++	if (!is_wait)
++		xg_sleep_exec_exit();
+ 	return (error);
+ }
+ 
+@@ -280,10 +308,15 @@ xg_fd_remote_open(int *minor_out)
+ 
+ 	if (slot < 0)
+ 		return (ENOENT);
++	if ((error = xg_sleep_exec_enter(0)) != 0)
++		return (error);
+ 	inst = xg_fd_inst_alloc(slot);
+-	if (inst < 0)
++	if (inst < 0) {
++		xg_sleep_exec_exit();
+ 		return (ENFILE);
++	}
+ 	error = xg_fd_errno(xg_fd_dev_open(inst, FREAD | FWRITE));
++	xg_sleep_exec_exit();
+ 	if (error != 0)
+ 		return (error);	/* xg_fd_dev_open already released inst on failure */
+ 	if (minor_out != NULL)
+@@ -295,7 +328,7 @@ xg_fd_remote_open(int *minor_out)
+ extern "C" int
+ xg_fd_remote_close(int minor, int owner_pid)
+ {
+-	int inst = xg_fd_inst_of(xg_fd_makedev(0, minor));
++	int inst = xg_fd_inst_of(xg_fd_makedev(0, minor)), error;
+ 
+ 	if (inst < 0)
+ 		return (EBADF);
+@@ -306,7 +339,11 @@ xg_fd_remote_close(int minor, int owner_pid)
+ 		selthreadclear((struct selinfo *)xg_fd_sels[inst].si);
+ 	bzero(&xg_fd_sels[inst], sizeof(xg_fd_sels[inst]));
+ 	IOLockUnlock(xg_fd_sel_lock);
+-	return (xg_fd_errno(xg_fd_dev_close(inst)));	/* xg_fd_dev_close releases inst and cdev ref */
++	if ((error = xg_sleep_exec_enter(0)) != 0)
++		return (error);
++	error = xg_fd_errno(xg_fd_dev_close(inst));	/* xg_fd_dev_close releases inst and cdev ref */
++	xg_sleep_exec_exit();
++	return (error);
+ }
+ 
+ /* what d_ioctl would get, with the copies ioctl(2) makes around it; only the opener may use an instance */
+@@ -314,6 +351,7 @@ extern "C" int
+ xg_fd_remote_ioctl(int minor, unsigned long cmd, unsigned long long uarg)
+ {
+ 	int inst = xg_fd_inst_of(xg_fd_makedev(0, minor)), error;
++	const bool is_wait = xg_fd_is_wait_ioctl(cmd);
+ 	size_t len = IOCPARM_LEN(cmd);
+ 	char small[256] __attribute__((aligned(16)));
+ 	char *buf = small;
+@@ -331,17 +369,21 @@ xg_fd_remote_ioctl(int minor, unsigned long cmd, unsigned long long uarg)
+ 	else if ((cmd & IOC_VOID) && len == 0)
+ 		*(user_addr_t *)buf = (user_addr_t)uarg;
+ 	if (error == 0) {
+-		xg_fd_wait_save sv;
+-
+-		const uint64_t t0 = mach_absolute_time();
+-		uint64_t ns;
+-
+-		xg_fd_rebase_wait(cmd, buf, &sv);
+-		error = xg_fd_ioctl_note(inst, cmd, xg_fd_ioctl_errno(xg_fd_dev_ioctl(inst, cmd, buf, 0)));
+-		xg_fd_restore_wait(&sv);
+-		if ((cmd & 0xff) == 0x69) {
+-			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+-			xg_eb_outer(ns);
++		if ((error = is_wait ? xg_sleep_wait_gate(cmd) : xg_sleep_exec_enter(cmd)) == 0) {
++			xg_fd_wait_save sv;
++
++			const uint64_t t0 = mach_absolute_time();
++			uint64_t ns;
++
++			xg_fd_rebase_wait(cmd, buf, &sv);
++			error = xg_fd_ioctl_note(inst, cmd, xg_fd_ioctl_errno(xg_fd_dev_ioctl(inst, cmd, buf, 0)));
++			xg_fd_restore_wait(&sv);
++			if (!is_wait)
++				xg_sleep_exec_exit();
++			if ((cmd & 0xff) == 0x69) {
++				absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++				xg_eb_outer(ns);
++			}
+ 		}
+ 	}
+ 	if (error == 0 && (cmd & IOC_OUT) && len != 0)
+diff --git a/gpu/xegfx/shim/src/xnu/xg_kext.cpp b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+index c296b74..7443227 100644
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+@@ -245,6 +245,7 @@ class XeGfxResident : public IOService {
+ 	OSDeclareDefaultStructors(XeGfxResident)
+ public:
+ 	bool start(IOService *provider) override;
++	IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
+ 	using IOService::callPlatformFunction;
+ 	IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
+ };
+@@ -321,6 +322,176 @@ static char gLog[256 * 1024];	/* last 256 KiB of the shim's console output, for
+ static size_t gLogLen;
+ static IOSimpleLock *gLogLock;
+ static IOLock *gSnapLock;	/* GGTT entry behind PLANE_SURF_1_A at probe time, 0 if unknown */
++static IOPCIDevice *xg_find_pci(uint16_t vendor, uint8_t cls, uint8_t sub);
++
++/*
++ * L3 S0ix PM gate (boot-arg xegfx.s0ix_pm=1, default 0).
++ * When armed, XeGfxResident joins GFX0@2's PM tree so setPowerState(0) drains active DRM ioctls and calls
++ * Linux i915_pm_ops (display DC9 + GT/GuC park + PCI D3hot), and setPowerState(1) resumes PCI D0 + GT/GuC +
++ * display + scanout GGTT rebind + HW cursor reapply (Fromnowon 0005 + 0008).
++ */
++static IOLock *gSleepGateLock;
++static volatile bool gSleepGateClosed;
++static int gSleepActiveExec;
++static bool gPmEnabled;
++static bool gPmJoined;
++static volatile SInt32 gPmState = 1;	/* 1 = D0 awake, 0 = D3 suspended */
++static uint64_t gPmSuspCount, gPmResCount, gPmBlockedIoctls;
++static int gPmLastActiveRem;
++static struct xg_pm_trace gPmLastTrace;
++
++extern "C" int
++xg_sleep_exec_enter(unsigned long cmd)
++{
++	(void)cmd;
++	if (!gPmEnabled || gSleepGateLock == nullptr)
++		return 0;
++	IOLockLock(gSleepGateLock);
++	if (gSleepGateClosed) {
++		gPmBlockedIoctls++;
++		uint64_t deadline = 0;
++		clock_interval_to_deadline(120, NSEC_PER_SEC, &deadline);
++		while (gSleepGateClosed) {
++			int w = IOLockSleepDeadline(gSleepGateLock, (void *)&gSleepGateClosed, deadline, THREAD_INTERRUPTIBLE);
++			if (w != THREAD_AWAKENED && gSleepGateClosed) {
++				IOLockUnlock(gSleepGateLock);
++				return EAGAIN;
++			}
++		}
++	}
++	gSleepActiveExec++;
++	IOLockUnlock(gSleepGateLock);
++	return 0;
++}
++
++extern "C" int
++xg_sleep_wait_gate(unsigned long cmd)
++{
++	(void)cmd;
++	if (!gPmEnabled || gSleepGateLock == nullptr)
++		return 0;
++	IOLockLock(gSleepGateLock);
++	if (gSleepGateClosed) {
++		gPmBlockedIoctls++;
++		uint64_t deadline = 0;
++		clock_interval_to_deadline(120, NSEC_PER_SEC, &deadline);
++		while (gSleepGateClosed) {
++			int w = IOLockSleepDeadline(gSleepGateLock, (void *)&gSleepGateClosed, deadline, THREAD_INTERRUPTIBLE);
++			if (w != THREAD_AWAKENED && gSleepGateClosed) {
++				IOLockUnlock(gSleepGateLock);
++				return EAGAIN;
++			}
++		}
++	}
++	IOLockUnlock(gSleepGateLock);
++	return 0;
++}
++
++extern "C" void
++xg_sleep_exec_exit(void)
++{
++	if (!gPmEnabled || gSleepGateLock == nullptr)
++		return;
++	IOLockLock(gSleepGateLock);
++	if (gSleepActiveExec > 0)
++		gSleepActiveExec--;
++	if (gSleepActiveExec == 0 && gSleepGateClosed)
++		IOLockWakeup(gSleepGateLock, (void *)&gSleepActiveExec, false);
++	IOLockUnlock(gSleepGateLock);
++}
++
++static int
++xg_sleep_gate_close(unsigned int drain_ms)
++{
++	if (gSleepGateLock == nullptr)
++		return 0;
++	IOLockLock(gSleepGateLock);
++	gSleepGateClosed = true;
++	uint64_t deadline = 0;
++	clock_interval_to_deadline(drain_ms, NSEC_PER_MSEC, &deadline);
++	while (gSleepActiveExec > 0) {
++		int w = IOLockSleepDeadline(gSleepGateLock, (void *)&gSleepActiveExec, deadline, THREAD_UNINT);
++		if (w == THREAD_TIMED_OUT)
++			break;
++	}
++	int rem = gSleepActiveExec;
++	IOLockUnlock(gSleepGateLock);
++	return rem;
++}
++
++static void
++xg_sleep_gate_open(void)
++{
++	if (gSleepGateLock == nullptr)
++		return;
++	IOLockLock(gSleepGateLock);
++	gSleepGateClosed = false;
++	IOLockWakeup(gSleepGateLock, (void *)&gSleepGateClosed, false);
++	IOLockUnlock(gSleepGateLock);
++}
++
++static void
++xg_pm_try_join(void)
++{
++	int en = 0;
++	if (!PE_parse_boot_argn("xegfx.s0ix_pm", &en, sizeof(en)) || en == 0)
++		return;
++	if (gPmJoined || gResident == nullptr)
++		return;
++	IOPCIDevice *gpu = xg_find_pci(0x8086, 0x03, 0x00);
++	if (gpu == nullptr) {
++		IOLog("XeGfx: xegfx.s0ix_pm=1 set but Intel GPU IOPCIDevice not found\n");
++		return;
++	}
++	static IOPMPowerState kXePowerStates[2] = {
++		{ kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
++		{ kIOPMPowerStateVersion1, kIOPMPowerOn | kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
++	};
++	gPmEnabled = true;
++	gPmJoined = true;
++	gPmState = 1;
++	gResident->PMinit();
++	gpu->joinPMtree(gResident);
++	gResident->registerPowerDriver(gResident, kXePowerStates, 2);
++	gResident->changePowerStateTo(1);
++	gResident->setProperty("XeGfxS0ixPM", "running");
++	IOLog("XeGfx: S0ix PM armed and joined under %s (boot-arg xegfx.s0ix_pm=1)\n", gpu->getName());
++	gpu->release();
++}
++
++IOReturn
++XeGfxResident::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice)
++{
++	(void)whatDevice;
++	if (!gPmEnabled || gStage < 4)
++		return kIOPMAckImplied;
++	if (powerStateOrdinal == 0) {
++		if (!OSCompareAndSwap(1, 0, &gPmState))
++			return kIOPMAckImplied;
++		gPmLastActiveRem = xg_sleep_gate_close(5000);
++		gPmSuspCount++;
++		int rc = xg_i915_pm_suspend(&gPmLastTrace);
++		setProperty("XeGfxS0ixPM", rc == 0 ? "suspended" : "suspend-err");
++		IOLog("XeGfx: S0ix suspend #%llu rc=%d phases=(%d,%d,%d) us=(%u,%u,%u) active_rem=%d\n",
++		    (unsigned long long)gPmSuspCount, rc,
++		    gPmLastTrace.rc_prepare, gPmLastTrace.rc_suspend, gPmLastTrace.rc_suspend_late,
++		    gPmLastTrace.us_prepare, gPmLastTrace.us_suspend, gPmLastTrace.us_suspend_late,
++		    gPmLastActiveRem);
++		return kIOPMAckImplied;
++	}
++	if (!OSCompareAndSwap(0, 1, &gPmState))
++		return kIOPMAckImplied;
++	gPmResCount++;
++	int rc = xg_i915_pm_resume(&gPmLastTrace);
++	xg_sleep_gate_open();
++	setProperty("XeGfxS0ixPM", gPmLastTrace.post_wedged ? "wedged" : (rc == 0 ? "running" : "resume-err"));
++	IOLog("XeGfx: S0ix resume #%llu rc=%d phases=(%d,%d) us=(%u,%u,%u,cur=%u) wedged=0x%x blocked=%llu\n",
++	    (unsigned long long)gPmResCount, rc,
++	    gPmLastTrace.rc_resume_early, gPmLastTrace.rc_resume,
++	    gPmLastTrace.us_resume_early, gPmLastTrace.us_resume, gPmLastTrace.us_complete, gPmLastTrace.us_cursor,
++	    gPmLastTrace.post_wedged, (unsigned long long)gPmBlockedIoctls);
++	return kIOPMAckImplied;
++}
+ 
+ bool
+ XeGfxResident::start(IOService *provider)
+@@ -406,6 +577,8 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
+ 	/* "xgPlaneLayout" (int want, int *cur out): §32.16 -- the primary plane scans Tile4 (1) or linear (0) frames; want
+ 	 * < 0 only reads it.  A change re-commits the placeholder (plane-only) and re-reads the joiner delta. */
+ 	if (name && name->isEqualTo("xgPlaneLayout") && p2) {
++		if (gSleepGateClosed)
++			return kIOReturnNotReady;
+ 		int err = xg_display_kms_plane_layout((int)(intptr_t)p1, (int *)p2);
+ 		return (err == 0 ? kIOReturnSuccess : err == -EAGAIN ? kIOReturnNotReady : kIOReturnError);
+ 	}
+@@ -413,18 +586,24 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
+ 	 * WindowServer's display transactions committed to the pipe's degamma LUT, CSC and gamma LUT (xg_display_hook.c).
+ 	 * Thread context, sleeps (an atomic commit). */
+ 	if (name && name->isEqualTo("xgPipeColour") && p1 && p3) {
++		if (gSleepGateClosed)
++			return kIOReturnNotReady;
+ 		*(int *)p3 = xg_display_kms_colour((const struct xg_pipe_colour *)p1, (unsigned int *)p2);
+ 		return (kIOReturnSuccess);
+ 	}
+ 	/* "xgPlaneLayout2" (int want, int *cur out, u32 ccs offset, u32 ccs pitch): §37.14 -- as xgPlaneLayout, plus 2 =
+ 	 * Tile4 with render compression (MTL RC CCS), the CCS at that offset and pitch from each frame's start. */
+ 	if (name && name->isEqualTo("xgPlaneLayout2") && p2) {
++		if (gSleepGateClosed)
++			return kIOReturnNotReady;
+ 		int err = xg_display_kms_plane_layout2((int)(intptr_t)p1, (int *)p2, (unsigned int)(uintptr_t)p3,
+ 		    (unsigned int)(uintptr_t)p4);
+ 		return (err == 0 ? kIOReturnSuccess : err == -EAGAIN ? kIOReturnNotReady : kIOReturnError);
+ 	}
+ 	/* "xgPlaneConfig" (struct xg_plane_config_req *req): atomic plane geometry + layout + real PLANE_SURF handoff */
+ 	if (name && name->isEqualTo("xgPlaneConfig") && p1) {
++		if (gSleepGateClosed)
++			return kIOReturnNotReady;
+ 		int err = xg_display_kms_plane_config(p1);
+ 		return (err == 0 ? kIOReturnSuccess : err == -EAGAIN ? kIOReturnNotReady : kIOReturnError);
+ 	}
+@@ -451,6 +630,8 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
+ 	/* "xgGtMin" (int set_mhz or 0 to read, int *min out, int *max out): §37.29 -- XeGfxAccel raises the GPU clock floor
+ 	 * while compositor frames miss their vblank and puts it back after.  Thread context, sleeps (an SLPC request). */
+ 	if (name && name->isEqualTo("xgGtMin") && p2) {
++		if (gSleepGateClosed)
++			return kIOReturnNotReady;
+ 		const int r = xg_i915_gt_min_mhz((int)(intptr_t)p1);
+ 		*(int *)p2 = r;
+ 		if (p3)
+@@ -1727,6 +1908,8 @@ xg_run_stage(int s)
+ 				if (err == -28 && gBootSurf < 0xfee00000u)
+ 					rc = -28;	/* something else sits there: compositing into it would overwrite it */
+ 			}
++			if (rc == 1)
++				xg_pm_try_join();
+ 		}
+ 	}
+ 	if (s == 5)
+@@ -1965,6 +2148,10 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_disp, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_
+ static int
+ xegfx_gt_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
++	if (gSleepGateClosed) {
++		static const char susp[] = "suspended";
++		return SYSCTL_OUT(req, susp, sizeof(susp));
++	}
+ 	char b[256];
+ 	int n = xg_i915_gt_text(b, sizeof(b));
+ 
+@@ -1979,7 +2166,7 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LO
+ static int
+ xegfx_gt_act_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
+-	int v = xg_i915_gt_act_mhz();
++	int v = gSleepGateClosed ? 0 : xg_i915_gt_act_mhz();
+ 
+ 	return SYSCTL_OUT(req, &v, sizeof(v));
+ }
+@@ -1988,17 +2175,47 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt_act, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_L
+ static int
+ xegfx_gt_min_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
++	if (gSleepGateClosed)
++		return EBUSY;
+ 	int v = xg_i915_gt_min_mhz(0), err;
+ 
+ 	err = sysctl_handle_int(nullptr, &v, 0, req);
+ 	if (err || req->newptr == USER_ADDR_NULL)
+ 		return err;
++	if (gSleepGateClosed)
++		return EBUSY;
+ 	v = xg_i915_gt_min_mhz(v);
+ 	return v < 0 ? EINVAL : 0;
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt_min, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+     xegfx_gt_min_sysctl, "I", "GPU minimum clock, MHz (write to set; i915 clamps it to RPn..max)");
+ 
++static int
++xegfx_pm_state_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++	char b[320];
++	int n = snprintf(b, sizeof(b),
++	    "pm_en %d joined %d state %s gate %d active %d rem %d susp %llu res %llu blocked %llu "
++	    "susp_rc (%d,%d,%d) susp_us (%u,%u,%u) res_rc (%d,%d) res_us (%u,%u,%u,cur=%u) pci_d (%d,%d) wedged 0x%x",
++	    gPmEnabled ? 1 : 0, gPmJoined ? 1 : 0, gPmState ? "D0" : "D3",
++	    gSleepGateClosed ? 1 : 0, gSleepActiveExec, gPmLastActiveRem,
++	    (unsigned long long)gPmSuspCount, (unsigned long long)gPmResCount,
++	    (unsigned long long)gPmBlockedIoctls,
++	    gPmLastTrace.rc_prepare, gPmLastTrace.rc_suspend, gPmLastTrace.rc_suspend_late,
++	    gPmLastTrace.us_prepare, gPmLastTrace.us_suspend, gPmLastTrace.us_suspend_late,
++	    gPmLastTrace.rc_resume_early, gPmLastTrace.rc_resume,
++	    gPmLastTrace.us_resume_early, gPmLastTrace.us_resume, gPmLastTrace.us_complete,
++	    gPmLastTrace.us_cursor, gPmLastTrace.pci_d_susp, gPmLastTrace.pci_d_res,
++	    gPmLastTrace.post_wedged);
++	if (n < 0)
++		return EIO;
++	if ((size_t)n >= sizeof(b))
++		n = (int)sizeof(b) - 1;
++	return SYSCTL_OUT(req, b, (size_t)n + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, xegfx_pm_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
++    xegfx_pm_state_sysctl, "A", "XeGfx L3 S0ix PM state, phase RCs/timings, and D3 sleep gate counters");
++
+ /* §32.10: per-stage i915 execbuffer timing (i915_gem_execbuffer.c overlay); the maxes restart at every read */
+ extern "C" int xg_eb_stats_text(char *out, int max);
+ static int
+@@ -2201,6 +2418,7 @@ static struct sysctl_oid *const gOids[] = {
+ 	&sysctl__debug_xegfx_gt,
+ 	&sysctl__debug_xegfx_gt_act,
+ 	&sysctl__debug_xegfx_gt_min,
++	&sysctl__debug_xegfx_pm_state,
+ };
+ 
+ /* Linux's struct va_format, the argument of "%pV" */
+@@ -2761,11 +2979,12 @@ _start(kmod_info_t *ki, void *)
+ 	gStageLock = IOLockAlloc();
+ 	gLogLock = IOSimpleLockAlloc();
+ 	gSnapLock = IOLockAlloc();
++	gSleepGateLock = IOLockAlloc();
+ 	gWdogCall = thread_call_allocate(xg_wdog_fire, nullptr);
+ 	gHoldCall = thread_call_allocate(xg_hold_fire, nullptr);
+ 	gTraceCall = thread_call_allocate(xg_trace_fire, nullptr);
+ 	gLowmemCall = thread_call_allocate(xg_lowmem_fire, nullptr);
+-	if (!gStageLock || !gWdogCall || !gHoldCall || !gTraceCall || !gLowmemCall || !gLogLock || !gSnapLock)
++	if (!gStageLock || !gWdogCall || !gHoldCall || !gTraceCall || !gLowmemCall || !gLogLock || !gSnapLock || !gSleepGateLock)
+ 		return KERN_FAILURE;
+ 	/*
+ 	 * i915 stays off the display until XeGfx owns it, and gets the GuC explicitly: drm-kmod leaves enable_guc at -1 on
+@@ -2882,5 +3101,6 @@ _stop(kmod_info_t *, void *)
+ 	IOLockFree(gStageLock);
+ 	IOSimpleLockFree(gLogLock);
+ 	IOLockFree(gSnapLock);
++	IOLockFree(gSleepGateLock);
+ 	return KERN_SUCCESS;
+ }
+diff --git a/gpu/xkpi/src/i915/xg_i915_exec.c b/gpu/xkpi/src/i915/xg_i915_exec.c
+index 4b42399..a85498b 100644
+--- a/gpu/xkpi/src/i915/xg_i915_exec.c
++++ b/gpu/xkpi/src/i915/xg_i915_exec.c
+@@ -399,3 +399,157 @@ xg_i915_flip_snap_free(void *s)
+ 		dma_fence_put(snap->f[i]);
+ 	kfree(snap);
+ }
++
++/*
++ * L3 S0ix PM bridge: drive Linux i915_pm_ops (prepare -> suspend -> suspend_late on sleep;
++ * resume_early -> resume -> complete + scanout GGTT rebind + cursor reapply on wake).
++ * Invoked only when boot-arg xegfx.s0ix_pm=1 is active.
++ */
++extern const struct dev_pm_ops i915_pm_ops;
++extern void xg_kms_cursor_reapply(void);
++static int gXgPmSavedMinMhz;
++
++static unsigned int
++xg_pm_elapsed_us(ktime_t t0)
++{
++	s64 us = ktime_to_us(ktime_sub(ktime_get(), t0));
++
++	if (us < 0)
++		return (0);
++	if (us > 0xffffffffll)
++		return (0xffffffffu);
++	return ((unsigned int)us);
++}
++
++int
++xg_i915_pm_suspend(struct xg_pm_trace *tr)
++{
++	struct pci_dev *pdev = NULL;
++	struct drm_i915_private *i915 = xg_i915_find(&pdev);
++	ktime_t t0;
++	int rc;
++
++	if (tr != NULL) {
++		tr->rc_prepare = 0;
++		tr->rc_suspend = 0;
++		tr->rc_suspend_late = 0;
++		tr->us_prepare = 0;
++		tr->us_suspend = 0;
++		tr->us_suspend_late = 0;
++		tr->pci_d_susp = -1;
++	}
++	if (i915 == NULL || pdev == NULL)
++		return (-ENODEV);
++
++	gXgPmSavedMinMhz = (int)intel_rps_get_min_frequency(&to_gt(i915)->rps);
++
++	t0 = ktime_get();
++	rc = i915_pm_ops.prepare ? i915_pm_ops.prepare(&pdev->dev) : 0;
++	if (tr != NULL) {
++		tr->rc_prepare = rc;
++		tr->us_prepare = xg_pm_elapsed_us(t0);
++	}
++	if (rc != 0) {
++		pci_dev_put(pdev);
++		return (rc);
++	}
++
++	t0 = ktime_get();
++	rc = i915_pm_ops.suspend ? i915_pm_ops.suspend(&pdev->dev) : 0;
++	if (tr != NULL) {
++		tr->rc_suspend = rc;
++		tr->us_suspend = xg_pm_elapsed_us(t0);
++	}
++	if (rc != 0) {
++		if (i915_pm_ops.complete)
++			(i915_pm_ops.complete)(&pdev->dev);
++		pci_dev_put(pdev);
++		return (rc);
++	}
++
++	t0 = ktime_get();
++	rc = i915_pm_ops.suspend_late ? i915_pm_ops.suspend_late(&pdev->dev) : 0;
++	if (tr != NULL) {
++		tr->rc_suspend_late = rc;
++		tr->us_suspend_late = xg_pm_elapsed_us(t0);
++	}
++	if (rc != 0) {
++		if (i915_pm_ops.resume)
++			(void)i915_pm_ops.resume(&pdev->dev);
++		if (i915_pm_ops.complete)
++			(i915_pm_ops.complete)(&pdev->dev);
++		pci_dev_put(pdev);
++		return (rc);
++	}
++
++	if (tr != NULL)
++		tr->pci_d_susp = pci_get_powerstate(pdev->dev.bsddev);
++	pci_dev_put(pdev);
++	return (0);
++}
++
++int
++xg_i915_pm_resume(struct xg_pm_trace *tr)
++{
++	struct pci_dev *pdev = NULL;
++	struct drm_i915_private *i915 = xg_i915_find(&pdev);
++	struct intel_gt *gt;
++	unsigned int id;
++	ktime_t t0;
++	int rc_early = 0, rc_res = 0, wedged = 0;
++
++	if (tr != NULL) {
++		tr->rc_resume_early = 0;
++		tr->rc_resume = 0;
++		tr->us_resume_early = 0;
++		tr->us_resume = 0;
++		tr->us_complete = 0;
++		tr->us_cursor = 0;
++		tr->post_wedged = 0;
++		tr->pci_d_res = -1;
++	}
++	if (i915 == NULL || pdev == NULL)
++		return (-ENODEV);
++
++	t0 = ktime_get();
++	rc_early = i915_pm_ops.resume_early ? i915_pm_ops.resume_early(&pdev->dev) : 0;
++	if (tr != NULL) {
++		tr->rc_resume_early = rc_early;
++		tr->us_resume_early = xg_pm_elapsed_us(t0);
++	}
++
++	t0 = ktime_get();
++	rc_res = i915_pm_ops.resume ? i915_pm_ops.resume(&pdev->dev) : 0;
++	if (tr != NULL) {
++		tr->rc_resume = rc_res;
++		tr->us_resume = xg_pm_elapsed_us(t0);
++	}
++
++	t0 = ktime_get();
++	if (i915_pm_ops.complete)
++		(i915_pm_ops.complete)(&pdev->dev);
++	if (tr != NULL)
++		tr->us_complete = xg_pm_elapsed_us(t0);
++
++	/* SLPC re-init on resume can leave min softlimit pinned at RP0 (2200 MHz); restore pre-sleep min */
++	if (gXgPmSavedMinMhz > 0)
++		(void)intel_rps_set_min_frequency(&to_gt(i915)->rps, (u32)gXgPmSavedMinMhz);
++
++	/* Rebind persistent KAPI/cursor GGTT slots wiped by i915_ggtt_resume_vm(), then reapply HW cursor (Fromnowon 0005) */
++	t0 = ktime_get();
++	xg_scanout_ggtt_rebind_all();
++	xg_kms_cursor_reapply();
++	if (tr != NULL)
++		tr->us_cursor = xg_pm_elapsed_us(t0);
++
++	for_each_gt(gt, i915, id)
++		if (intel_gt_is_wedged(gt))
++			wedged |= 1 << id;
++	if (tr != NULL) {
++		tr->post_wedged = wedged;
++		tr->pci_d_res = pci_get_powerstate(pdev->dev.bsddev);
++	}
++
++	pci_dev_put(pdev);
++	return (rc_early != 0 ? rc_early : rc_res);
++}
+diff --git a/gpu/xkpi/src/i915/xg_i915_flip.c b/gpu/xkpi/src/i915/xg_i915_flip.c
+index 13a2de6..ba5dc86 100644
+--- a/gpu/xkpi/src/i915/xg_i915_flip.c
++++ b/gpu/xkpi/src/i915/xg_i915_flip.c
+@@ -133,6 +133,7 @@ xg_flip_unmap(unsigned int slot, unsigned long long surface_bytes)
+  */
+ static struct drm_mm_node gXgScanoutNode[XG_SCANOUT_GGTT_MAX];
+ static unsigned long long gXgScanoutBytes[XG_SCANOUT_GGTT_MAX];
++static unsigned long long gXgScanoutPa[XG_SCANOUT_GGTT_MAX];
+ static unsigned int gXgScanoutUsed;
+ 
+ /* reserve one slot, then fill its PTEs with the contiguous physical range; 0 or -errno */
+@@ -168,6 +169,7 @@ xg_scanout_ggtt_map(unsigned long long size, unsigned long long pa, unsigned lon
+ 	}
+ 	offset = gXgScanoutNode[slot].start;
+ 	gXgScanoutBytes[slot] = size;
++	gXgScanoutPa[slot] = pa;
+ 	gXgScanoutUsed |= 1U << slot;
+ 	mutex_unlock(&ggtt->vm.mutex);
+ 
+@@ -223,11 +225,48 @@ xg_scanout_ggtt_unmap(unsigned long long ggtt_offset, unsigned long long size)
+ 	mutex_lock(&ggtt->vm.mutex);
+ 	drm_mm_remove_node(&gXgScanoutNode[slot]);
+ 	gXgScanoutBytes[slot] = 0;
++	gXgScanoutPa[slot] = 0;
+ 	gXgScanoutUsed &= ~(1U << slot);
+ 	mutex_unlock(&ggtt->vm.mutex);
+ 	return (0);
+ }
+ 
++/* Re-populate GGTT PTEs for persistent scanout/cursor slots after i915_ggtt_resume_vm() clears GGTT */
++void
++xg_scanout_ggtt_rebind_all(void)
++{
++	struct i915_ggtt *ggtt;
++	struct drm_i915_private *i915;
++	unsigned int slot, i, npages, pat;
++	int rebound = 0;
++
++	if ((ggtt = xg_flip_ggtt(&i915)) == NULL || ggtt->gsm == NULL)
++		return;
++	pat = i915_gem_get_pat_index(i915, I915_CACHE_NONE);
++	mutex_lock(&ggtt->vm.mutex);
++	for (slot = 0; slot < XG_SCANOUT_GGTT_MAX; slot++) {
++		unsigned long long offset, bytes, pa;
++
++		if ((gXgScanoutUsed & (1U << slot)) == 0)
++			continue;
++		offset = gXgScanoutNode[slot].start;
++		bytes = gXgScanoutBytes[slot];
++		pa = gXgScanoutPa[slot];
++		if (bytes == 0 || pa == 0)
++			continue;
++		npages = (unsigned int)(bytes >> 12);
++		for (i = 0; i < npages; i++) {
++			u64 pte = ggtt->vm.pte_encode((dma_addr_t)(pa + ((unsigned long long)i << 12)), pat, 0);
++
++			writeq(pte, (u64 __iomem *)ggtt->gsm + (offset >> 12) + i);
++		}
++		rebound++;
++	}
++	mutex_unlock(&ggtt->vm.mutex);
++	if (rebound > 0)
++		ggtt->invalidate(ggtt);
++}
++
+ /* §37.15: where i915's MMIO window starts, so the irq-off watchdog can print a stuck read as a register offset */
+ unsigned long
+ xg_mmio_regs_base(void)
+diff --git a/kexts/NVRM/accel/iofam/IOAccelDisplayMachine.h b/kexts/NVRM/accel/iofam/IOAccelDisplayMachine.h
+index 164b939..442c77b 100644
+--- a/kexts/NVRM/accel/iofam/IOAccelDisplayMachine.h
++++ b/kexts/NVRM/accel/iofam/IOAccelDisplayMachine.h
+@@ -26,7 +26,7 @@ public:
+     virtual void _RESERVEDIOAccelDisplayMachine5();
+     virtual void framebuffer_will_power_off(unsigned int);
+     virtual void framebuffer_did_power_on(unsigned int);
+-    virtual void display_mode_will_change(unsigned int);
++    virtual bool display_mode_will_change(unsigned int);
+     virtual void display_mode_did_change(unsigned int);
+     virtual void found_framebuffer(IOFramebuffer *);
+ 
+diff --git a/kexts/NVRM/accel/iofam/IOAccelLegacyDisplayMachine.h b/kexts/NVRM/accel/iofam/IOAccelLegacyDisplayMachine.h
+index 916bf50..aafb948 100644
+--- a/kexts/NVRM/accel/iofam/IOAccelLegacyDisplayMachine.h
++++ b/kexts/NVRM/accel/iofam/IOAccelLegacyDisplayMachine.h
+@@ -15,7 +15,7 @@ public:
+     virtual void stop() APPLE_KEXT_OVERRIDE;
+     virtual void framebuffer_will_power_off(unsigned int) APPLE_KEXT_OVERRIDE;
+     virtual void framebuffer_did_power_on(unsigned int) APPLE_KEXT_OVERRIDE;
+-    virtual void display_mode_will_change(unsigned int) APPLE_KEXT_OVERRIDE;
++    virtual bool display_mode_will_change(unsigned int) APPLE_KEXT_OVERRIDE;
+     virtual void display_mode_did_change(unsigned int) APPLE_KEXT_OVERRIDE;
+     virtual void found_framebuffer(IOFramebuffer *) APPLE_KEXT_OVERRIDE;
+     virtual bool initScanoutResource(unsigned int, unsigned int, IOFramebuffer *, IOAccelResource2 *);
+diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
+index b8fb292..5849137 100644
+--- a/kexts/NVRM/accel/nvrm-accel.cpp
++++ b/kexts/NVRM/accel/nvrm-accel.cpp
+@@ -251,12 +251,15 @@ static int gNvAperture = 0;
+ static void nvXeJoinerRefresh(const char *why);   // J1, defined with the PLANE_SURF writers
+ static void nvXeTile4Reread(void);                 // §32.16, the same
+ static void nvXeE2Hold(unsigned ms, const char *why);   // §37.13, with the E2 state
++static SInt64 gCntDmWillChange = 0, gCntDmDidChange = 0, gCntDmDupSleepSkip = 0;
+ class NVDisplayMachine : public IOAccelLegacyDisplayMachine {
+     OSDeclareDefaultStructors(NVDisplayMachine)
+     NM_TAHOE_FWD(NVDisplayMachine)
+ public:
++    bool display_mode_will_change(unsigned int fbIndex) APPLE_KEXT_OVERRIDE;
+     bool displayModeWillChange() APPLE_KEXT_OVERRIDE { ALOG("DM displayModeWillChange"); nvXeE2Hold(10000, "mode change"); return true; }
+     bool displayModeDidChange() APPLE_KEXT_OVERRIDE {
++        OSAddAtomic64(1, &gCntDmDidChange);
+         ALOG("DM displayModeDidChange -> true");
+         nvXeE2Hold(10000, "mode changed");
+ #ifdef NMX_XEGFX
+@@ -1530,6 +1533,27 @@ public:
+ OSDefineMetaClassAndStructors(NVAccel, IOGraphicsAccelerator2)
+ NVAccel *NVAccel::gAccel = nullptr;
+ 
++bool NVDisplayMachine::display_mode_will_change(unsigned int fbIndex)
++{
++    OSAddAtomic64(1, &gCntDmWillChange);
++#ifdef NMX_XEGFX
++    const uint8_t *self = reinterpret_cast<const uint8_t *>(this);
++    void *const dmAccel = *reinterpret_cast<void *const volatile *>(self + 0x128);
++    const uint32_t mc = *reinterpret_cast<const volatile uint32_t *>(self + 0x10c);
++    if (dmAccel && dmAccel == static_cast<void *>(NVAccel::gAccel)) {
++        const uint32_t aflags = *reinterpret_cast<const volatile uint32_t *>(
++            reinterpret_cast<const uint8_t *>(dmAccel) + 0xc78);
++        if ((aflags & 0x1u) != 0u && mc > 0u) {
++            const SInt64 n = OSAddAtomic64(1, &gCntDmDupSleepSkip);
++            ALOG("DM display_mode_will_change(%u): already asleep (flags=0x%x, mc=%u) -- skipping duplicate WillSleep (#%lld)",
++                 fbIndex, aflags, mc, (long long)n);
++            return true;
++        }
++    }
++#endif
++    return IOAccelLegacyDisplayMachine::display_mode_will_change(fbIndex);
++}
++
+ #ifdef NMX_XEGFX
+ bool NVResource::init(IOGraphicsAccelerator2 *accel, IOAccelShared2 *shared, unsigned int flags)
+ {
+@@ -4431,6 +4455,9 @@ static void nvaccelInstallSysctl(void)
+           sysctl__debug_nvaccel_pipe_complete, sysctl__debug_nvaccel_pipe_perform;
+       sysctl_register_oid(&sysctl__debug_nvaccel_pipe_init);     sysctl_register_oid(&sysctl__debug_nvaccel_pipe_validate);
+       sysctl_register_oid(&sysctl__debug_nvaccel_pipe_complete); sysctl_register_oid(&sysctl__debug_nvaccel_pipe_perform); }
++    { extern struct sysctl_oid sysctl__debug_xegfxaccel_dm_dup_sleep_skip, sysctl__debug_xegfxaccel_dm_state;
++      sysctl_register_oid(&sysctl__debug_xegfxaccel_dm_dup_sleep_skip);
++      sysctl_register_oid(&sysctl__debug_xegfxaccel_dm_state); }
+     { extern struct sysctl_oid sysctl__debug_nvaccel_iop_copy_last_us, sysctl__debug_nvaccel_iop_copy_max_us,
+           sysctl__debug_nvaccel_iop_copy_sum_us, sysctl__debug_nvaccel_iop_txn_last_us, sysctl__debug_nvaccel_iop_txn_max_us,
+           sysctl__debug_nvaccel_iop_txn_sum_us, sysctl__debug_nvaccel_iop_gap_last_us, sysctl__debug_nvaccel_iop_gap_max_us,
+@@ -6133,6 +6160,24 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_pipe_init, CTLFLAG_RD | CTLFLAG_LOCKED, &g
+ SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_pipe_validate, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntPipeValidate, "validateTransaction calls");
+ SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_pipe_complete, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntPipeComplete, "isTransactionComplete calls");
+ SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_pipe_perform, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntPipePerform, "performTransaction calls");
++SYSCTL_QUAD(_debug, OID_AUTO, xegfxaccel_dm_dup_sleep_skip, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntDmDupSleepSkip, "duplicate display_mode_will_change skipped while asleep");
++static int xegfxaccel_dm_state_sysctl SYSCTL_HANDLER_ARGS
++{
++    char buf[128];
++    uint32_t mc = 0xffffffffu, aflags = 0u, fbc = 0xffffffffu;
++    if (NVAccel *a = NVAccel::gAccel) {
++        aflags = *reinterpret_cast<const volatile uint32_t *>(reinterpret_cast<const uint8_t *>(a) + 0xc78);
++        if (NVDisplayMachine *dm = a->fDM) {
++            fbc = *reinterpret_cast<const volatile uint32_t *>(reinterpret_cast<const uint8_t *>(dm) + 0x108);
++            mc  = *reinterpret_cast<const volatile uint32_t *>(reinterpret_cast<const uint8_t *>(dm) + 0x10c);
++        }
++    }
++    snprintf(buf, sizeof(buf), "fbc=%u mc=%u flags=0x%x will=%lld did=%lld dup_skip=%lld",
++             fbc, mc, aflags, (long long)gCntDmWillChange, (long long)gCntDmDidChange, (long long)gCntDmDupSleepSkip);
++    return sysctl_handle_string(oidp, buf, sizeof(buf), req);
++}
++SYSCTL_PROC(_debug, OID_AUTO, xegfxaccel_dm_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++            NULL, 0, xegfxaccel_dm_state_sysctl, "A", "DisplayMachine mode-change counter & accel flags");
+ #endif
+ #ifdef NMX_XEGFX
+ // Every 5 s the counters go to XeGfx's NVRAM trace (xegfx-accel) when they changed: N-258 and N-260 froze with the
+diff --git a/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp b/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp
+index c2ffce1..9897838 100644
+--- a/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp
++++ b/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp
+@@ -18,6 +18,8 @@
+ #include "XeGfxDisplay.h"
+ 
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOCommandGate.h>
++#include <IOKit/IONotifier.h>
+ #include <kern/clock.h>
+ #include <libkern/libkern.h>
+ #include <pexpert/pexpert.h>          /* PE_parse_boot_argn                */
+@@ -2138,6 +2140,84 @@ xgFindAccelService(bool wait)
+     return nullptr;
+ }
+ 
++/*
++ * Check whether XeGfxAccel (NMXAccel) has already called registerService()
++ * on GFX0.  Unlike xgAccelScanOnce() (which waits for XeGfxAccelPresent
++ * published after head pairing), this only checks for a registered NMXAccel
++ * owned by org.watchthelight.XeGfxAccel with NVAccelSurfaceWait set right
++ * before registerService().
++ *
++ * Calling xgWaitAccelRegistered() right before IOFramebuffer::start() removes
++ * the 70-210 ms boot race where XeGfxIntelKMSFramebuffer publishes first,
++ * WindowServer's GPUWrangler snapshots GFX0 with accel=0 (CoreDisplay sets
++ * isAcc=NO), and the first WindowServer aborts in CompositorSW ->
++ * CA::OGL::Context::push_surface().  Strictly acyclic: NMXAccel::start() only
++ * waits for nmxgpu-claimed from XeGfx.kext and calls registerService() before
++ * discovering any framebuffer.
++ */
++static bool
++xgAccelRegisteredOnce()
++{
++    OSDictionary *matching = IOService::serviceMatching("NMXAccel");
++    if (!matching)
++        return false;
++
++    bool found = false;
++    OSIterator *iter = IOService::getMatchingServices(matching);
++    if (iter) {
++        while (OSObject *obj = iter->getNextObject()) {
++            IOService *svc = OSDynamicCast(IOService, obj);
++            if (!svc)
++                continue;
++            OSString *ident = OSDynamicCast(OSString, svc->getProperty("CFBundleIdentifier"));
++            if (svc->metaCast("NMXAccel") && ident &&
++                ident->isEqualTo("org.watchthelight.XeGfxAccel") &&
++                svc->getProperty("NVAccelSurfaceWait") != nullptr) {
++                found = true;
++                break;
++            }
++        }
++        iter->release();
++    }
++    matching->release();
++    return found;
++}
++
++static void
++xgWaitAccelRegistered(uint32_t maxMs)
++{
++    if (xgBootArgEnabled("nvoff", false))
++        return;
++    if (!xgBootArgEnabled("xegfx.wait_accel", true))
++        return;
++    if (IORegistryEntry *opts = IORegistryEntry::fromPath("/options", gIODTPlane)) {
++        OSObject *rm = opts->copyProperty("nullmoth-remove");
++        opts->release();
++        if (rm) {
++            rm->release();
++            return;
++        }
++    }
++    if (xgAccelRegisteredOnce()) {
++        XLOG("S3: XeGfxAccel (NMXAccel) already registered before IOFramebuffer::start");
++        return;
++    }
++    const uint32_t stepMs = 20;
++    uint32_t waited = 0;
++    while (waited < maxMs) {
++        IOSleep(stepMs);
++        waited += stepMs;
++        if (xgAccelRegisteredOnce()) {
++            IOSleep(20);
++            XLOG("S3: XeGfxAccel (NMXAccel) registered after %u ms (+20 ms settle) before IOFramebuffer::start",
++                 waited);
++            return;
++        }
++    }
++    XLOG("S3: XeGfxAccel (NMXAccel) not registered within %u ms; continuing IOFramebuffer::start",
++         maxMs);
++}
++
+ bool
+ XeGfxFramebuffer::m3dGateEnabled() const
+ {
+@@ -2831,18 +2911,97 @@ XeGfxFramebuffer::setGammaTable(UInt32 channelCount, UInt32 dataCount,
+     return kIOReturnSuccess;
+ }
+ 
++static IOPMPowerState kXeFbPowerStates[2] = {
++    { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
++    { kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
++};
++
++static void xgBacklightSetBlank(XeGfxBacklightHandler *bl, bool blank);
++
+ IOReturn
+ XeGfxFramebuffer::setPowerState(unsigned long ordinal, IOService *device)
+ {
+     (void)device;
+-    if (fM3d && !fSysSlept) {
+-        fSysSlept = true;
+-        XLOG("M3d: power state %lu recorded (adapter never writes display MMIO)",
+-             ordinal);
++    if (!fS0ixPm) {
++        if (fM3d && !fSysSlept) {
++            fSysSlept = true;
++            XLOG("M3d: power state %lu recorded (adapter never writes display MMIO)",
++                 ordinal);
++        }
++        return kIOReturnSuccess;
++    }
++    XLOG("S0ixPM: setPowerState %lu (was power=%d slept=%d paging=%u)",
++         ordinal, fPowerOn ? 1 : 0, fSysSlept ? 1 : 0, (unsigned)pagingState);
++    if (ordinal) {
++        const bool wasOff = !fPowerOn;
++        fPowerOn = true;
++        if (wasOff && fBacklight)
++            xgBacklightSetBlank(fBacklight, false);
++        if (!pagingState && fSysSlept) {
++            fSysSlept = false;
++            familyDidWake();
++        } else {
++            handleEvent(kIOFBNotifyDidPowerOn);
++        }
++    } else {
++        handleEvent(kIOFBNotifyWillPowerOff);
++        fPowerOn = false;
++        if (fBacklight)
++            xgBacklightSetBlank(fBacklight, true);
++    }
++    return kIOPMAckImplied;
++}
++
++IOReturn
++XeGfxFramebuffer::sleepTap(OSObject *self, void *, IOFramebuffer *, IOIndex event, void *info)
++{
++    XeGfxFramebuffer *fb = OSDynamicCast(XeGfxFramebuffer, self);
++    if (!fb || info)
++        return kIOReturnSuccess;
++    if (event == kIOFBNotifyWillSleep) {
++        OSIncrementAtomic(&fb->fWillSleepOff);
++        fb->fSysSlept = true;
++    } else if (event == kIOFBNotifyDidWake && fb->fWillSleepOff > 0) {
++        OSDecrementAtomic(&fb->fWillSleepOff);
+     }
+     return kIOReturnSuccess;
+ }
+ 
++void
++XeGfxFramebuffer::familyDidWake()
++{
++    IOWorkLoop *wl = getWorkLoop();
++    if (!fWakeGate && wl) {
++        fWakeGate = IOCommandGate::commandGate(this);
++        if (fWakeGate && wl->addEventSource(fWakeGate) != kIOReturnSuccess)
++            OSSafeReleaseNULL(fWakeGate);
++    }
++    if (!fWakeGate) {
++        XLOG("S0ixPM: system wake: no command gate on framebuffer workloop");
++        return;
++    }
++    IOReturn r = fWakeGate->runAction(
++        OSMemberFunctionCast(IOCommandGate::Action, this, &XeGfxFramebuffer::familyDidWakeGated));
++    XLOG("S0ixPM: system wake: family wake work -> 0x%x", r);
++}
++
++IOReturn
++XeGfxFramebuffer::familyDidWakeGated(void *, void *, void *, void *)
++{
++    const SInt32 owed = fWillSleepOff;
++    IOReturn r1 = deliverFramebufferNotification(kIOFBNotifyDidWake, (void *)true);
++    IOReturn r2 = deliverFramebufferNotification(kIOFBNotifyDidWake, (void *)false);
++    for (SInt32 i = 1; i < owed; ++i)
++        r2 = deliverFramebufferNotification(kIOFBNotifyDidWake, (void *)false);
++    IOReturn r3 = deliverFramebufferNotification(kIOFBNotifyDidPowerOn, (void *)false);
++    pagingState = true;
++    fWakeGate->commandWakeup(&fServerConnect, false);
++    XLOG("S0ixPM: system wake: DidWake true + %d x false (0x%x/0x%x), DidPowerOn (0x%x), paging=1",
++         owed > 1 ? (int)owed : 1, r1, r2, r3);
++    fWillSleepOff = 0;
++    return kIOReturnSuccess;
++}
++
+ /* ======================================================================= */
+ /* attributes                                                              */
+ /* ======================================================================= */
+@@ -2879,6 +3038,26 @@ XeGfxFramebuffer::setAttribute(IOSelect attribute, uintptr_t value)
+         if (value)
+             setProperty("IOFBServerReady", kOSBooleanTrue);
+         break;
++    case kIOPowerAttribute:
++        if (fS0ixPm) {
++            XLOG("S0ixPM: setAttribute(kIOPowerAttribute, %lu)", (unsigned long)value);
++            if (value) {
++                const bool wasOff = !fPowerOn;
++                fPowerOn = true;
++                if (wasOff && fBacklight)
++                    xgBacklightSetBlank(fBacklight, false);
++                IOReturn r = IOFramebuffer::setAttribute(attribute, value);
++                handleEvent(kIOFBNotifyDidPowerOn);
++                return (r == kIOReturnUnsupported) ? kIOReturnSuccess : r;
++            }
++            handleEvent(kIOFBNotifyWillPowerOff);
++            fPowerOn = false;
++            if (fBacklight)
++                xgBacklightSetBlank(fBacklight, true);
++            IOReturn r = IOFramebuffer::setAttribute(attribute, value);
++            return (r == kIOReturnUnsupported) ? kIOReturnSuccess : r;
++        }
++        return IOFramebuffer::setAttribute(attribute, value);
+     default:
+         return IOFramebuffer::setAttribute(attribute, value);
+     }
+@@ -2990,12 +3169,16 @@ class XeGfxBacklightHandler : public IODisplayParameterHandler {
+     void *fCtx = nullptr;
+     thread_call_t fApply = nullptr;
+     volatile SInt32 fPending = -1;
++    volatile SInt32 fBlanked = 0;
+     SInt32 fLevel = 100;
++    SInt32 fSavedLevel = 100;
++    bool   fAllowZeroPm = false;
+     IODisplay *fDisplay = nullptr;  /* non-owning; updated by setDisplay() */
+     void syncParam(const OSSymbol *otherKey, SInt32 val);
+     static void applyFire(thread_call_param_t me, thread_call_param_t);
+ public:
+-    static XeGfxBacklightHandler *with(XeGfxKmsBacklightFn fn, void *ctx, uint32_t level);
++    static XeGfxBacklightHandler *with(XeGfxKmsBacklightFn fn, void *ctx, uint32_t level, bool allowZeroPm);
++    void setBlank(bool blank);
+     bool setDisplay(IODisplay *display) APPLE_KEXT_OVERRIDE;
+     bool doIntegerSet(OSDictionary *params, const OSSymbol *paramName, UInt32 value) APPLE_KEXT_OVERRIDE;
+     bool doDataSet(const OSSymbol *, OSData *) APPLE_KEXT_OVERRIDE { return false; }
+@@ -3005,7 +3188,7 @@ public:
+ OSDefineMetaClassAndStructors(XeGfxBacklightHandler, IODisplayParameterHandler)
+ 
+ XeGfxBacklightHandler *
+-XeGfxBacklightHandler::with(XeGfxKmsBacklightFn fn, void *ctx, uint32_t level)
++XeGfxBacklightHandler::with(XeGfxKmsBacklightFn fn, void *ctx, uint32_t level, bool allowZeroPm)
+ {
+     XeGfxBacklightHandler *h = OSTypeAlloc(XeGfxBacklightHandler);
+     if (!h || !h->init()) { OSSafeReleaseNULL(h); return nullptr; }
+@@ -3013,10 +3196,29 @@ XeGfxBacklightHandler::with(XeGfxKmsBacklightFn fn, void *ctx, uint32_t level)
+     h->fCtx = ctx;
+     h->fApply = thread_call_allocate(applyFire, h);
+     h->fLevel = level <= 100 ? (SInt32)level : 100;
++    h->fSavedLevel = h->fLevel >= kXeGfxMinBacklight ? h->fLevel : kXeGfxMinBacklight;
++    h->fAllowZeroPm = allowZeroPm;
+     if (!h->fApply) { h->release(); return nullptr; }
+     return h;
+ }
+ 
++void
++XeGfxBacklightHandler::setBlank(bool blank)
++{
++    __atomic_store_n(&fBlanked, blank ? 1 : 0, __ATOMIC_RELEASE);
++    SInt32 target = blank ? 0 : (fSavedLevel >= kXeGfxMinBacklight ? fSavedLevel : kXeGfxMinBacklight);
++    XLOG("S0ixPM: backlight setBlank(%d) -> %d%%", blank ? 1 : 0, (int)target);
++    fPending = target;
++    thread_call_enter(fApply);
++}
++
++static void
++xgBacklightSetBlank(XeGfxBacklightHandler *bl, bool blank)
++{
++    if (bl)
++        bl->setBlank(blank);
++}
++
+ void
+ XeGfxBacklightHandler::free()
+ {
+@@ -3108,6 +3310,10 @@ XeGfxBacklightHandler::doIntegerSet(OSDictionary *params, const OSSymbol *paramN
+         if (gIODisplayUsableLinearBrightnessKey)
+             syncParam(gIODisplayUsableLinearBrightnessKey, linearTarget);
+     }
++    if (isUserSet || clamped >= kXeGfxMinBacklight)
++        fSavedLevel = linearTarget;
++    if (fAllowZeroPm && __atomic_load_n(&fBlanked, __ATOMIC_ACQUIRE))
++        return true;
+     fPending = linearTarget;
+     thread_call_enter(fApply);
+     return true;
+@@ -3120,10 +3326,13 @@ XeGfxBacklightHandler::applyFire(thread_call_param_t p, thread_call_param_t)
+     SInt32 v;
+     do { v = me->fPending; } while (!OSCompareAndSwap((UInt32)v, (UInt32)-1, (volatile UInt32 *)&me->fPending));
+     if (v < 0) return;
+-    int32_t percent = v < kXeGfxMinBacklight ? kXeGfxMinBacklight : v;
++    int32_t percent = v > 100 ? 100 : v;
++    const bool allowZero = me->fAllowZeroPm && (__atomic_load_n(&me->fBlanked, __ATOMIC_ACQUIRE) != 0);
++    if (!allowZero && percent < kXeGfxMinBacklight)
++        percent = kXeGfxMinBacklight;
+     uint32_t now = 0;
+     uint32_t rc = me->fFn(me->fCtx, percent, &now);
+-    if (rc == XEGFX_OK) me->fLevel = v;
++    if (rc == XEGFX_OK) me->fLevel = percent;
+     else XLOG("B1: setting %d%% failed (0x%x)", (int)percent, rc);
+ }
+ 
+@@ -3171,7 +3380,7 @@ XeGfxFramebuffer::publishBacklight()
+             XLOG("B1: restore of user backlight %u%% failed, using panel initial %u%%", saved, bootLevel);
+         }
+     }
+-    fBacklight = XeGfxBacklightHandler::with(fn, fCtx, level);
++    fBacklight = XeGfxBacklightHandler::with(fn, fCtx, level, fS0ixPm);
+     if (!fBacklight) { XLOG("B1: backlight handler allocation failed"); return; }
+     fBacklight->setName("backlight");
+     if (!fBacklight->attach(this)) {
+@@ -3970,12 +4179,22 @@ XeGfxFramebuffer::startS3(IOService *provider)
+         setProperty("IOFBDependentID", 0x5845474600000001ull, 64);
+         setProperty("IOFBDependentIndex", (unsigned long long)fIndex, 32);
+     }
++    fS0ixPm = xgBootArgEnabled("xegfx.s0ix_pm", false);
++    if (fS0ixPm)
++        setProperty("XeGfxDisplayS0ixPM", kOSBooleanTrue);
+     publishBacklight();
+-    XLOG("S3: IOFramebuffer::start BEGIN (dependent identity configured)");
++    if (fM3d)
++        xgWaitAccelRegistered(4000);
++    XLOG("S3: IOFramebuffer::start BEGIN (dependent identity configured, s0ix_pm=%d)", fS0ixPm ? 1 : 0);
+     if (!IOFramebuffer::start(provider))
+         return false;
+     XLOG("S3: IOFramebuffer::start END");
+     fFbStarted = true;
++    if (fS0ixPm) {
++        fSleepTap = addFramebufferNotification(&XeGfxFramebuffer::sleepTap, this, nullptr);
++        if (!fSleepTap)
++            XLOG("S0ixPM: sleep/wake notification tap registration failed");
++    }
+     setProperty("XeGfxDisplayVersion",
+                 fM3d ? "0.5-m3d" : "0.5-s3");
+ 
+@@ -4032,6 +4251,10 @@ XeGfxFramebuffer::startS3(IOService *provider)
+     if (fS3Checks == XEGFX_S3_CHECKS_ALL) {
+         s3L0PublishArm();
+     }
++    if (fS0ixPm) {
++        registerPowerDriver(this, kXeFbPowerStates, 2);
++        XLOG("S0ixPM: registerPowerDriver(2 states) done");
++    }
+     // Publish registration only after scanout preparation and dependent ID.
+     setProperty("XeGfxFbRegistered", kOSBooleanTrue);
+     XLOG("S3: start complete (candidate=%d); delayed L0 gate permits accel pairing",
+@@ -4161,6 +4384,16 @@ XeGfxFramebuffer::stop(IOService *provider)
+ {
+     XLOG("stopping");
+ 
++    if (fSleepTap) {
++        fSleepTap->remove();
++        fSleepTap = nullptr;
++    }
++    if (fWakeGate) {
++        if (IOWorkLoop *wl = getWorkLoop())
++            wl->removeEventSource(fWakeGate);
++        OSSafeReleaseNULL(fWakeGate);
++    }
++
+     if (fBacklight) {
+         fBacklight->detach(this);
+         OSSafeReleaseNULL(fBacklight);
+diff --git a/kexts/XeGfxDisplay/src/XeGfxDisplay.h b/kexts/XeGfxDisplay/src/XeGfxDisplay.h
+index 49221e1..2f2c393 100644
+--- a/kexts/XeGfxDisplay/src/XeGfxDisplay.h
++++ b/kexts/XeGfxDisplay/src/XeGfxDisplay.h
+@@ -673,6 +673,14 @@ protected:
+     /* ---- power ------------------------------------------------------- */
+     bool fPowerOn  = true;
+     bool fSysSlept = false;
++    bool fS0ixPm   = false;
++    IONotifier    *fSleepTap     = nullptr;
++    IOCommandGate *fWakeGate     = nullptr;
++    volatile SInt32 fWillSleepOff = 0;
++    void     familyDidWake();
++    IOReturn familyDidWakeGated(void *, void *, void *, void *);
++    static IOReturn sleepTap(OSObject *self, void *ref, IOFramebuffer *fb,
++                             IOIndex event, void *info);
+ 
+     /* ---- graphics switches ------------------------------------------- */
+     bool fBootInDT     = false;   /* firmware raster taken over as mode 0?  */

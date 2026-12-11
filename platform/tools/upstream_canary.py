@@ -36,12 +36,14 @@ TARGETS = [
     {
         "name": "WTLNvidiaGfx",
         "upstream": "wtl_nvidia_gfx_core",
-        "groups": ["kms_core", "kms_bootguard"],
+        "groups": ["kms_core"],
+        "includes": ["gpu/**", "kexts/**", "tools/**", "flmh_board_mtl.h"],
     },
     {
         "name": "drm-kmod",
         "upstream": "drm_kmod",
         "groups": ["kms_drm"],
+        "includes": ["drivers/**"],
     },
     # Every kms_plugin patch modifies plugin/*, i.e. the WTLNvidiaGfx plugin tree (after the
     # ArrowWhatever port), not the ArrowWhatever repository itself.
@@ -49,6 +51,7 @@ TARGETS = [
         "name": "WTLNvidiaGfx-plugin",
         "upstream": "wtl_nvidia_gfx_plugin",
         "groups": ["kms_plugin"],
+        "includes": ["plugin/**"],
     },
     {
         "name": "S0ixStandby",
@@ -67,8 +70,11 @@ def load_targets(manifest: dict, targets: list[dict] = TARGETS) -> list[dict]:
         up = upstreams.get(t["upstream"]) or {}
         files = []
         for group in t["groups"]:
-            files.extend(patches.get(group, []))
-        out.append({"name": t["name"], "url": up.get("url"), "rev": up.get("rev"), "patches": files})
+            for rel in patches.get(group, []):
+                if rel not in files:   # one slice file can be routed to several trees
+                    files.append(rel)
+        out.append({"name": t["name"], "url": up.get("url"), "rev": up.get("rev"),
+                    "patches": files, "includes": list(t.get("includes", []))})
     return out
 
 
@@ -110,6 +116,7 @@ def _run(cmd: list[str], cwd: pathlib.Path | None = None) -> subprocess.Complete
 
 def run_target(t: dict, workdir: pathlib.Path, patch_root: pathlib.Path) -> dict:
     res = {"name": t["name"], "rev": t["rev"], "head": "", "patches": [], "error": None}
+    inc = [f"--include={i}" for i in t.get("includes", [])]
     if not t["url"]:
         res["error"] = "no upstream URL in manifest"
         return res
@@ -125,10 +132,10 @@ def run_target(t: dict, workdir: pathlib.Path, patch_root: pathlib.Path) -> dict
         if not patch.is_file():
             res["patches"].append({"patch": rel, "status": "missing", "detail": "patch file not in repo"})
             continue
-        check = _run(["git", "-C", str(dest), "apply", "--check", "--whitespace=nowarn", str(patch)])
+        check = _run(["git", "-C", str(dest), "apply", "--check", "--whitespace=nowarn", *inc, str(patch)])
         if check.returncode == 0:
             # apply it for real: the next patch in an ordered stack may depend on this hunk's context
-            applied = _run(["git", "-C", str(dest), "apply", "--whitespace=nowarn", str(patch)])
+            applied = _run(["git", "-C", str(dest), "apply", "--whitespace=nowarn", *inc, str(patch)])
             res["patches"].append(classify(rel, applied.returncode, applied.stderr))
         else:
             res["patches"].append(classify(rel, check.returncode, check.stderr))

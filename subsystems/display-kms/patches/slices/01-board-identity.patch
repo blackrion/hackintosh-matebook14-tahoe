@@ -1,6 +1,27 @@
+diff --git a/flmh_board_mtl.h b/flmh_board_mtl.h
+new file mode 100644
+index 0000000..c040281
+--- /dev/null
++++ b/flmh_board_mtl.h
+@@ -0,0 +1,15 @@
++/* FLMH-XX-PCB board parameters -- single source of truth: platform/board/flmh_board_mtl.json.
++ * Included by the XeGfx core/accel trees; values are validated by tests/test_board_config.py. */
++#ifndef FLMH_BOARD_MTL_H
++#define FLMH_BOARD_MTL_H
++#define FLMH_BOARD_VENDOR_ID        0x8086
++#define FLMH_BOARD_DEVICE_ID_MTL    0x7d55
++#define FLMH_BOARD_DEVICE_ID_MTL_67 0x7d67
++#define FLMH_BOARD_DEVICE_ID_MTL_ALT 0x7d51
++#define FLMH_BOARD_PANEL_WIDTH      2880
++#define FLMH_BOARD_PANEL_HEIGHT     1920
++#define FLMH_BOARD_PANEL_REFRESH_HZ 120
++#define FLMH_BOARD_BOOST_US         5800
++#define FLMH_BOARD_BACKLIGHT_MIN_PCT 5
++#define FLMH_BOARD_OLED_BLANK_PCT   0
++#endif
 diff --git a/gpu/xegfx/shim/include/xg_fbreloc.h b/gpu/xegfx/shim/include/xg_fbreloc.h
 new file mode 100644
-index 00000000..c3957f15
+index 0000000..c3957f1
 --- /dev/null
 +++ b/gpu/xegfx/shim/include/xg_fbreloc.h
 @@ -0,0 +1,232 @@
@@ -237,7 +258,7 @@ index 00000000..c3957f15
 +
 +#endif
 diff --git a/gpu/xegfx/shim/src/xnu/xg_kext.cpp b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
-index fa875c64..6e5511a4 100644
+index fa875c6..6e5511a 100644
 --- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
 +++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
 @@ -31,6 +31,7 @@
@@ -566,7 +587,7 @@ index fa875c64..6e5511a4 100644
  					strlcat(xg_env, kv, sizeof(xg_env));
  					IOLog("XeGfx: staged eDP takeover armed by NVRAM xegfx-disp-kms=%u (%s)\n", kms,
 diff --git a/gpu/xegfx/shim/src/xnu/xg_vm.cpp b/gpu/xegfx/shim/src/xnu/xg_vm.cpp
-index d90096c3..6566df1f 100644
+index d90096c..6566df1 100644
 --- a/gpu/xegfx/shim/src/xnu/xg_vm.cpp
 +++ b/gpu/xegfx/shim/src/xnu/xg_vm.cpp
 @@ -324,7 +324,18 @@ xg_vm_x_memsize(void)
@@ -589,7 +610,7 @@ index d90096c3..6566df1f 100644
  
  /* §37.17: IOSurface memory descriptors for an import by surface (xg_i915_map.c); see xg_vm_xnu.h */
 diff --git a/gpu/xegfx/tools/link.sh b/gpu/xegfx/tools/link.sh
-index 625abac5..3b7d706c 100755
+index 625abac..3b7d706 100755
 --- a/gpu/xegfx/tools/link.sh
 +++ b/gpu/xegfx/tools/link.sh
 @@ -19,7 +19,7 @@ for cpp in "$ROOT"/shim/src/xnu/*.cpp; do
@@ -616,7 +637,7 @@ index 625abac5..3b7d706c 100755
  codesign -s - -f "$ROOT/out/XeGfx.kext" >/dev/null 2>&1 || true
  echo "XeGfx.kext $(stat -f %z "$B/MacOS/XeGfx") B"
 diff --git a/gpu/xkpi/src/i915/xg_display_hook.c b/gpu/xkpi/src/i915/xg_display_hook.c
-index 40fc4b13..b3bcf33d 100644
+index 40fc4b1..b3bcf33 100644
 --- a/gpu/xkpi/src/i915/xg_display_hook.c
 +++ b/gpu/xkpi/src/i915/xg_display_hook.c
 @@ -1778,17 +1778,25 @@ xg_kms_set_mode(void *ctx, unsigned int fb_index, unsigned int mode_id)
@@ -706,7 +727,7 @@ index 40fc4b13..b3bcf33d 100644
  						if (bfb != fb) {
  							drm_framebuffer_put(fb);
 diff --git a/kexts/XeGfxDisplay/Info.plist b/kexts/XeGfxDisplay/Info.plist
-index 293ebf32..c1f2f5c1 100644
+index 293ebf3..c1f2f5c 100644
 --- a/kexts/XeGfxDisplay/Info.plist
 +++ b/kexts/XeGfxDisplay/Info.plist
 @@ -76,7 +76,7 @@
@@ -719,7 +740,7 @@ index 293ebf32..c1f2f5c1 100644
  			<key>IOMatchCategory</key><string>IOFramebuffer</string>
  		</dict>
 diff --git a/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp b/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp
-index 3a798eae..532d66be 100644
+index 3a798ea..b7670c8 100644
 --- a/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp
 +++ b/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp
 @@ -363,6 +363,10 @@ XeGfxFramebuffer::kapiInit()
@@ -892,7 +913,7 @@ index 3a798eae..532d66be 100644
      thread_call_enter(fApply);
      return true;
  }
-@@ -3032,6 +3133,20 @@ XeGfxBacklightHandler::applyFire(thread_call_param_t p, thread_call_param_t)
+@@ -3032,6 +3127,20 @@ XeGfxBacklightHandler::applyFire(thread_call_param_t p, thread_call_param_t)
      else XLOG("B1: setting %d%% failed (0x%x)", (int)percent, rc);
  }
  
@@ -947,7 +968,7 @@ index 3a798eae..532d66be 100644
           n, '@' + ((b[8] >> 2) & 0x1f), '@' + (((b[8] & 3) << 3) | (b[9] >> 5)), '@' + (b[9] & 0x1f),
           (unsigned)(b[10] | (b[11] << 8)), fConn.panelWidthMm, fConn.panelHeightMm);
 diff --git a/kexts/XeGfxDisplay/src/XeGfxDisplay.h b/kexts/XeGfxDisplay/src/XeGfxDisplay.h
-index a57734ef..bf42634b 100644
+index a57734e..bf42634 100644
 --- a/kexts/XeGfxDisplay/src/XeGfxDisplay.h
 +++ b/kexts/XeGfxDisplay/src/XeGfxDisplay.h
 @@ -394,6 +394,8 @@ public:
@@ -968,7 +989,7 @@ index a57734ef..bf42634b 100644
      uint32_t  fNDT = 0;
      IODetailedTimingInformationV2 fDT[XEGFX_A1_MAX_DT];
 diff --git a/kexts/XeGfxIntelFB/Info.plist b/kexts/XeGfxIntelFB/Info.plist
-index e57afc88..25aab4b3 100644
+index e57afc8..25aab4b 100644
 --- a/kexts/XeGfxIntelFB/Info.plist
 +++ b/kexts/XeGfxIntelFB/Info.plist
 @@ -14,7 +14,7 @@
@@ -980,3 +1001,39 @@ index e57afc88..25aab4b3 100644
        <!-- one above IONDRVFramebuffer's 20000 in the same category, below IGPUConsoleRange (65000) which must run first -->
        <key>IOProbeScore</key><integer>20001</integer>
        <key>IOMatchCategory</key><string>IOFramebuffer</string>
+diff --git a/plugin/flmh_board_mtl.h b/plugin/flmh_board_mtl.h
+new file mode 100644
+index 0000000..412d587
+--- /dev/null
++++ b/plugin/flmh_board_mtl.h
+@@ -0,0 +1,9 @@
++/* FLMH-XX-PCB board parameters -- single source of truth: platform/board/flmh_board_mtl.json. */
++#ifndef FLMH_BOARD_MTL_H
++#define FLMH_BOARD_MTL_H
++#define FLMH_BOARD_VENDOR_ID        0x8086
++#define FLMH_BOARD_DEVICE_ID_MTL    0x7d55
++#define FLMH_BOARD_DEVICE_ID_MTL_67 0x7d67
++#define FLMH_BOARD_DEVICE_ID_MTL_ALT 0x7d51
++#define FLMH_BOARD_BOOST_US         5800
++#endif
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 803206b..7650a51 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2026 NullMoth Systems.
+  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+  */
++#include "flmh_board_mtl.h"
+ 
+ #include <dlfcn.h>
+ #include <mach-o/loader.h>
+@@ -818,7 +819,7 @@ static int nvmtl_vk_initialize(void)
+     nvlog("vk: pdev %u physical device(s) through this ICD (VkResult %d)", n, (int)er);
+     VkPhysicalDevice pds[8]; if (n > 8) n = 8; pvkEnumeratePhysicalDevices(g_inst, &n, pds); g_pdev = pds[0];
+     VkPhysicalDeviceProperties pp; pvkGetPhysicalDeviceProperties(g_pdev, &pp);
+-    if (pp.vendorID != 0x8086 || pp.deviceID != 0x7d67) { nvlog("Intel ICD returned unexpected PCI ID %04x:%04x", pp.vendorID, pp.deviceID); return -1; }
++    if (pp.vendorID != 0x8086 || (pp.deviceID != FLMH_BOARD_DEVICE_ID_MTL_67 && pp.deviceID != FLMH_BOARD_DEVICE_ID_MTL && pp.deviceID != FLMH_BOARD_DEVICE_ID_MTL_ALT)) { nvlog("Intel ICD returned unexpected PCI ID %04x:%04x", pp.vendorID, pp.deviceID); return -1; }
+     snprintf(g_name, sizeof g_name, "%s", pp.deviceName);
+     g_lim = pp.limits;
+     { VkPhysicalDeviceShaderSMBuiltinsPropertiesNV sm = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV };

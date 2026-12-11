@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "board": "FLMH-XX-PCB",
+  "model": "HUAWEI MateBook 14 2024",
+  "vendor_id": "0x8086",
+  "device_ids": ["0x7d55", "0x7d67", "0x7d51"],
+  "primary_device_id": "0x7d55",
+  "panel": {
+    "name": "EDO142",
+    "width": 2880,
+    "height": 1920,
+    "refresh_hz": 120,
+    "hidpi_scale": 2,
+    "backlight_dpcd": "0x340"
+  },
+  "power": {
+    "late_frame_boost_us": 5800,
+    "backlight_min_percent": 5,
+    "oled_blank_percent": 0
+  },
+  "qos": {
+    "windowserver": "high",
+    "foreground": "medium",
+    "background": ["mediaanalysisd", "photoanalysisd", "photolibraryd", "mds", "mds_stores", "mdworker", "mdworker_shared", "backupd", "backupd-helper", "Spotlight", "cloudd", "bird", "fileproviderd"]
+  },
+  "shader_cache": {
+    "system_foz": "/Library/GPUBundles/xemtl/mesa-ro/shared.foz",
+    "system_foz_index": "/Library/GPUBundles/xemtl/mesa-ro/shared_idx.foz",
+    "first_open_budget_ms": 300
+  }
+}

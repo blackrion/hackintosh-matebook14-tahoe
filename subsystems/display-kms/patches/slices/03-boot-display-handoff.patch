@@ -1,7 +1,8 @@
-diff -ruN base/gpu/xegfx/shim/src/xnu/xg_kext.cpp new/gpu/xegfx/shim/src/xnu/xg_kext.cpp
---- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp	2026-12-09 13:45:30
-+++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp	2026-12-09 13:45:30
-@@ -49,6 +49,7 @@
+diff --git a/gpu/xegfx/shim/src/xnu/xg_kext.cpp b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+index eceee98..c296b74 100644
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+@@ -49,6 +49,7 @@ unsigned int xg_display_kms_kapi_version(void);
  void xg_display_set_measured_timing(const void *data, unsigned int len);
  void xg_display_set_boot_mode(unsigned int refresh_mhz, unsigned int width, unsigned int height);
  int xg_display_aux_probe(void);
@@ -9,10 +10,11 @@ diff -ruN base/gpu/xegfx/shim/src/xnu/xg_kext.cpp new/gpu/xegfx/shim/src/xnu/xg_
  unsigned int xg_display_edid_get(const void **data);
  unsigned int xg_display_dpcd_get(const void **data);
  kern_return_t _start(kmod_info_t *ki, void *d);
-@@ -77,6 +78,58 @@
+@@ -76,6 +77,58 @@ xg_p11_rpg_enabled(void)
+ 	return cached;
  }
  
- extern "C" int
++extern "C" int
 +xg_boot_fb_preserve_enabled(void)
 +{
 +	static int cached = -1;
@@ -64,11 +66,10 @@ diff -ruN base/gpu/xegfx/shim/src/xnu/xg_kext.cpp new/gpu/xegfx/shim/src/xnu/xg_
 +	return cached;
 +}
 +
-+extern "C" int
+ extern "C" int
  xg_p11_slpc_mtl_enabled(void)
  {
- 	static int cached = -1;
-@@ -185,6 +238,7 @@
+@@ -185,6 +238,7 @@ extern unsigned long long xg_spin_max_us;
  extern unsigned int xg_spin_long;
  /* the firmware's console image, when pipe A scans it out at probe; i915's stolen allocator starts after it */
  unsigned long long xg_boot_fb_phys, xg_boot_fb_size;
@@ -76,7 +77,7 @@ diff -ruN base/gpu/xegfx/shim/src/xnu/xg_kext.cpp new/gpu/xegfx/shim/src/xnu/xg_
  }
  
  class XeGfxResident : public IOService {
-@@ -369,6 +423,11 @@
+@@ -369,6 +423,11 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
  		    (unsigned int)(uintptr_t)p4);
  		return (err == 0 ? kIOReturnSuccess : err == -EAGAIN ? kIOReturnNotReady : kIOReturnError);
  	}
@@ -88,7 +89,7 @@ diff -ruN base/gpu/xegfx/shim/src/xnu/xg_kext.cpp new/gpu/xegfx/shim/src/xnu/xg_
  	/* "xgFlipQuery" (int *idle out): 1 when the GPU finished everything it was given (0 busy, -ENODEV only when
  	 * no i915 device is bound); the accelerator's deferred flip worker polls this before it arms a frame. */
  	if (name && name->isEqualTo("xgFlipQuery") && p1) {
-@@ -1097,8 +1156,15 @@
+@@ -1097,8 +1156,15 @@ xg_probe(void)
  				xg_put(d, "ggtt-pte-surf", gSurfPte, 64);
  				if (gPipeLit && (gSurfPte & 1)) {
  					/* linear stride is in 64-byte units; PLANE_SIZE holds height - 1 in bits 31:16 */
@@ -105,10 +106,11 @@ diff -ruN base/gpu/xegfx/shim/src/xnu/xg_kext.cpp new/gpu/xegfx/shim/src/xnu/xg_
  					xg_put(d, "boot-fb-size", xg_boot_fb_size, 64);
  				}
  			}
-diff -ruN base/gpu/xkpi/src/i915/i915_gem_stolen.c new/gpu/xkpi/src/i915/i915_gem_stolen.c
---- a/gpu/xkpi/src/i915/i915_gem_stolen.c	2026-12-09 13:45:30
-+++ b/gpu/xkpi/src/i915/i915_gem_stolen.c	2026-12-09 13:45:30
-@@ -196,11 +196,18 @@
+diff --git a/gpu/xkpi/src/i915/i915_gem_stolen.c b/gpu/xkpi/src/i915/i915_gem_stolen.c
+index e2fbb80..eac2015 100644
+--- a/gpu/xkpi/src/i915/i915_gem_stolen.c
++++ b/gpu/xkpi/src/i915/i915_gem_stolen.c
+@@ -196,11 +196,18 @@ static int request_smem_stolen(struct drm_i915_private *i915,
  	return 0;
  }
  
@@ -127,7 +129,7 @@ diff -ruN base/gpu/xkpi/src/i915/i915_gem_stolen.c new/gpu/xkpi/src/i915/i915_ge
  	drm_mm_takedown(&i915->mm.stolen);
  }
  
-@@ -589,9 +596,23 @@
+@@ -589,9 +596,23 @@ static int i915_gem_init_stolen(struct intel_memory_region *mem)
  	if (i915->dsm.usable_size == 0)
  		return -ENOSPC;
  
@@ -153,12 +155,10 @@ diff -ruN base/gpu/xkpi/src/i915/i915_gem_stolen.c new/gpu/xkpi/src/i915/i915_ge
  
  	/*
  	 * Access to stolen lmem beyond certain size for MTL A0 stepping
-@@ -832,6 +853,62 @@
- 			      resource_size_t size)
- {
+@@ -834,6 +855,62 @@ i915_gem_object_create_stolen(struct drm_i915_private *i915,
  	return i915_gem_object_create_region(i915->mm.stolen_region, size, 0, 0);
-+}
-+
+ }
+ 
 +/*
 + * Wrap the firmware's preallocated stolen boot framebuffer in a GPU-only GEM object (zero CPU reads of BAR2/stolen,
 + * honoring Wa_22018444074 on Meteor Lake).  Transfers the [0..start) reservation to the returned object's drm_mm_node.
@@ -213,13 +213,16 @@ diff -ruN base/gpu/xkpi/src/i915/i915_gem_stolen.c new/gpu/xkpi/src/i915/i915_ge
 +	i915_gem_object_set_cache_coherency(obj, HAS_WT(i915) ?
 +					    I915_CACHE_WT : I915_CACHE_NONE);
 +	return obj;
- }
- 
++}
++
  static int init_stolen_smem(struct intel_memory_region *mem)
-diff -ruN base/gpu/xkpi/src/i915/xg_display_hook.c new/gpu/xkpi/src/i915/xg_display_hook.c
---- a/gpu/xkpi/src/i915/xg_display_hook.c	2026-12-09 13:45:30
-+++ b/gpu/xkpi/src/i915/xg_display_hook.c	2026-12-09 13:45:30
-@@ -1382,6 +1382,10 @@
+ {
+ 	int err;
+diff --git a/gpu/xkpi/src/i915/xg_display_hook.c b/gpu/xkpi/src/i915/xg_display_hook.c
+index ea43c55..f4d48a7 100644
+--- a/gpu/xkpi/src/i915/xg_display_hook.c
++++ b/gpu/xkpi/src/i915/xg_display_hook.c
+@@ -1382,6 +1382,10 @@ static DEFINE_MUTEX(gXgKmsModeLock);
  /* K4: the mode to boot into, from NVRAM (xg_kext.cpp, before stage 4); 0 = the panel's preferred mode */
  static unsigned int		 gXgBootReqMHz, gXgBootReqW, gXgBootReqH;
  static int			 gXgBootSaved;	/* the boot commit ran the saved mode */
@@ -230,7 +233,7 @@ diff -ruN base/gpu/xkpi/src/i915/xg_display_hook.c new/gpu/xkpi/src/i915/xg_disp
  
  void xg_display_set_boot_mode(unsigned int refresh_mhz, unsigned int width, unsigned int height);
  void
-@@ -1776,6 +1780,7 @@
+@@ -1776,6 +1780,7 @@ xg_kms_set_mode(void *ctx, unsigned int fb_index, unsigned int mode_id)
  		return (XG_KMS_OK);
  	}
  	gXgKmsCommitted = 2;	/* set_mode in flight; the commit below sets it back to 1 */
@@ -238,7 +241,7 @@ diff -ruN base/gpu/xkpi/src/i915/xg_display_hook.c new/gpu/xkpi/src/i915/xg_disp
  	/* J1: join when this raster or the desktop on the plane is too much for one pipe (300 Hz, HiDPI at 240) */
  	gXgKmsEdp->force_joined_pipes = xg_kms_needs_joiner(m, gXgKmsFb->width, gXgKmsFb->height) ? 2 : 0;
  	{
-@@ -1839,9 +1844,18 @@
+@@ -1839,9 +1844,18 @@ xg_kms_backlight(void *ctx, int set_percent, unsigned int *percent_out)
  	if (percent_out != NULL)
  		*percent_out = xg_kms_backlight_pct(panel);
  	if (set_percent >= 0) {
@@ -260,7 +263,7 @@ diff -ruN base/gpu/xkpi/src/i915/xg_display_hook.c new/gpu/xkpi/src/i915/xg_disp
  	}
  	drm_modeset_unlock(&dev->mode_config.connection_mutex);
  	return (XG_KMS_OK);
-@@ -1882,9 +1896,9 @@
+@@ -1882,9 +1896,9 @@ xg_kms_wait_vblank(void *ctx, unsigned long long last, unsigned int timeout_us,
  	return (c != last ? XG_KMS_OK : XG_KMS_ERR_BUSY);
  }
  
@@ -272,7 +275,7 @@ diff -ruN base/gpu/xkpi/src/i915/xg_display_hook.c new/gpu/xkpi/src/i915/xg_disp
  {
  	struct intel_display *display = gXgKmsDisplay;
  	struct intel_crtc *crtc = gXgKmsCrtc;
-@@ -1917,7 +1931,9 @@
+@@ -1917,7 +1931,9 @@ retry:
  	ps->crtc_x = ps->crtc_y = 0;
  	ps->crtc_w = mode->hdisplay;
  	ps->crtc_h = mode->vdisplay;
@@ -282,7 +285,7 @@ diff -ruN base/gpu/xkpi/src/i915/xg_display_hook.c new/gpu/xkpi/src/i915/xg_disp
  out:
  	if (ret == -EDEADLK) {
  		drm_atomic_state_clear(state);
-@@ -1930,6 +1946,12 @@
+@@ -1930,6 +1946,12 @@ out:
  	return (ret);
  }
  
@@ -295,7 +298,7 @@ diff -ruN base/gpu/xkpi/src/i915/xg_display_hook.c new/gpu/xkpi/src/i915/xg_disp
  /*
   * A1: a scaled desktop.  The adapter's scanout and WindowServer's frames are width x height at `pitch`; the plane
   * reads them at that size (the accel still writes only PLANE_SURF, and refuses a frame whose pitch is not the plane's
-@@ -1954,9 +1976,38 @@
+@@ -1954,9 +1976,38 @@ xg_kms_set_plane(void *ctx, unsigned int width, unsigned int height, unsigned in
  	mutex_lock(&gXgKmsModeLock);
  	if (gXgKmsFb->width == width && gXgKmsFb->height == height && gXgKmsFb->pitches[0] == pitch &&
  	    gXgKmsFb->modifier == DRM_FORMAT_MOD_LINEAR) {
@@ -334,10 +337,11 @@ diff -ruN base/gpu/xkpi/src/i915/xg_display_hook.c new/gpu/xkpi/src/i915/xg_disp
  	cmd.width = width;
  	cmd.height = height;
  	cmd.pixel_format = DRM_FORMAT_XRGB8888;
-@@ -2129,6 +2180,171 @@
+@@ -2128,6 +2179,171 @@ xg_display_kms_plane_layout(int want, int *cur)
+ 	return (xg_display_kms_plane_layout2(want < 0 ? -1 : want != 0, cur, 0, 0));
  }
  
- /*
++/*
 + * Atomic zero-black-frame plane handoff ("xgPlaneConfig"): combines deferred A1 setPlane geometry
 + * updates and Tile4/linear/RC-CCS layout switches into a single vblank-atomic DRM commit whose
 + * PLANE_SURF_1_A write points directly at the caller's already-mapped real frame GGTT address.
@@ -502,11 +506,10 @@ diff -ruN base/gpu/xkpi/src/i915/xg_display_hook.c new/gpu/xkpi/src/i915/xg_disp
 +	return (ret);
 +}
 +
-+/*
+ /*
   * C1 hardware cursor (native-display docs/32-FRAME-RATE.md §32.18).  Without one WindowServer draws the pointer into
   * every 3840x2400 composite, so it moves only as often as a whole frame completes.  The cursor plane is i915's, but
-  * i915 moves it with a full atomic commit while the pipe is joined (intel_legacy_cursor_update has no joiner fast
-@@ -2575,6 +2791,310 @@
+@@ -2575,6 +2791,310 @@ xg_kms_diag(struct intel_display *display, struct intel_connector *conn)
  	xg_disp_line(display, line);
  }
  
@@ -817,7 +820,7 @@ diff -ruN base/gpu/xkpi/src/i915/xg_display_hook.c new/gpu/xkpi/src/i915/xg_disp
  void
  xg_display_kms_check(struct intel_display *display)
  {
-@@ -2632,15 +3152,48 @@
+@@ -2632,14 +3152,47 @@ xg_display_kms_check(struct intel_display *display)
  	if (IS_ERR(obj))
  		xg_disp_line(display, "kms: placeholder fb: shmem object failed; checking with the plane off");
  	else {
@@ -858,7 +861,7 @@ diff -ruN base/gpu/xkpi/src/i915/xg_display_hook.c new/gpu/xkpi/src/i915/xg_disp
 +			} else {
 +				xg_disp_line(display, "kms: boot fb stolen prealloc unavailable; falling back to zeroed placeholder");
 +			}
- 		}
++		}
 +		if (fb == NULL) {
 +			fb = intel_framebuffer_create(intel_bo_to_drm_bo(obj), &cmd);
 +			if (IS_ERR(fb)) {
@@ -870,11 +873,10 @@ diff -ruN base/gpu/xkpi/src/i915/xg_display_hook.c new/gpu/xkpi/src/i915/xg_disp
 +			} else if (xg_display_kms_level() < 3) {
 +				i915_gem_object_put(obj);
 +			}
-+		}
+ 		}
  	}
  
- 	/* drm.debug only for the K2a checks: at kms=3 its output made the boot commit take 12.7 s instead of 1 s */
-@@ -2697,6 +3250,28 @@
+@@ -2697,6 +3250,28 @@ xg_display_kms_check(struct intel_display *display)
  			 * 60 Hz commit, a refresh modeset and a joiner modeset after it.  The same rules as K3/J1 (8 bpc, DSC
  			 * above 60 Hz, PSR off).  A refused commit leaves the pipe as it was; the 60 Hz commit follows.
  			 */
@@ -903,7 +905,7 @@ diff -ruN base/gpu/xkpi/src/i915/xg_display_hook.c new/gpu/xkpi/src/i915/xg_disp
  			if (want != NULL && (want != m || bw != fb->width || bh != fb->height)) {
  				struct drm_mode_fb_cmd2 bcmd = {};
  				struct drm_framebuffer *bfb = fb;
-@@ -2736,9 +3311,27 @@
+@@ -2736,9 +3311,27 @@ xg_display_kms_check(struct intel_display *display)
  				}
  			}
  			if (booted == NULL) {
@@ -934,10 +936,19 @@ diff -ruN base/gpu/xkpi/src/i915/xg_display_hook.c new/gpu/xkpi/src/i915/xg_disp
  			}
  		}
  	}
-diff -ruN base/kexts/NVRM/accel/nvrm-accel.cpp new/kexts/NVRM/accel/nvrm-accel.cpp
---- a/kexts/NVRM/accel/nvrm-accel.cpp	2026-12-09 13:45:30
-+++ b/kexts/NVRM/accel/nvrm-accel.cpp	2026-12-09 13:45:30
-@@ -183,8 +183,9 @@
+diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
+index ae9c257..b8fb292 100644
+--- a/kexts/NVRM/accel/nvrm-accel.cpp
++++ b/kexts/NVRM/accel/nvrm-accel.cpp
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2026 NullMoth Systems.
+  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+  */
++#include "flmh_board_mtl.h"   /* FLMH-XX-PCB: 120 Hz late-frame boost default */
+ 
+ #include "../nvrm_off.h"
+ #ifdef NMX_ACCEL
+@@ -183,8 +184,9 @@ struct XeGfxPresent {                      // B: 80 bytes, version 1|2 (identica
  #define NVXE_PRESENT_WAIT_LATCH   0x1u     // (in) wait for the panel to latch; flags==0 also waits (default)
  #define NVXE_PRESENT_NO_WAIT      0x2u     // (in) write and return immediately (interrupt-safe, no IOSleep); for version-1 requests bit 0 also means no-wait (the adapter's spelling)
  #define NVXE_PRESENT_DONE         0x4u     // (out) PLANE_SURF_1_A now points at this frame
@@ -948,7 +959,7 @@ diff -ruN base/kexts/NVRM/accel/nvrm-accel.cpp new/kexts/NVRM/accel/nvrm-accel.c
  struct XeGfxPresentInfo {                  // B: 72 bytes, version 2 (diagnostics only)
      unsigned int version;
      unsigned int size;
-@@ -210,6 +211,7 @@
+@@ -210,6 +212,7 @@ struct XeGfxCursorImage {                  // B: 56 bytes, version 2 (skeleton:
      unsigned int reserved;
  };
  static int gXePresent = 1;                 // debug.xegfxaccel_present: master switch for the B direction
@@ -956,7 +967,16 @@ diff -ruN base/kexts/NVRM/accel/nvrm-accel.cpp new/kexts/NVRM/accel/nvrm-accel.c
  static bool nvXePublishPresentAPI(IOService *fb, const char *why, IOService *accel);
  static IOReturn nvXeKmsScanoutInfo(IOService *fb, struct NVRMVramRequest *r);
  #endif
-@@ -2132,9 +2134,30 @@
+@@ -2006,7 +2009,7 @@ static unsigned int gXeArmSeq;			// §37.30: the flip being armed waits only for
+    long stretches (§37.26).  The flip also waits up to mark_ms (was a fixed 100 ms) before it scans an unfinished
+    surface, which still holds the frame WindowServer drew into it two or three frames ago: the "animation plays again
+    from the middle" the user saw. */
+-static int gIopXeBoostUs = 3000;	// debug.xegfxaccel_iop_xe_boost_us: 0 = no boost
++static int gIopXeBoostUs = FLMH_BOARD_BOOST_US;	// debug.xegfxaccel_iop_xe_boost_us: 0 = no boost (5800 us at 120 Hz)
+ static int gIopXeBoostHoldMs = 150;	// debug.xegfxaccel_iop_xe_boost_hold_ms
+ static int gIopXeBoostMhz = 0;		// debug.xegfxaccel_iop_xe_boost_mhz: 0 = the maximum
+ static int gIopXeMarkMs = 200;		// debug.xegfxaccel_iop_xe_mark_ms: longest wait for the composite before arming anyway
+@@ -2132,9 +2135,30 @@ static inline void nvXeSurfWrite(uint32_t ggtt)
  // switches it at run time.
  static int gIopXeTile4 = 1;
  static int gXePlaneTile4 = -1;		// the plane's layout: -1 not read yet, 0 linear, 1 Tile4, 2 Tile4 + RC CCS (§37.14)
@@ -987,7 +1007,7 @@ diff -ruN base/kexts/NVRM/accel/nvrm-accel.cpp new/kexts/NVRM/accel/nvrm-accel.c
  // --- §37.14 phase 2: compressed scanout (native-display docs/37-RENDER-COMPRESSION.md).  The plugin draws a scanout
  // surface into a private MTL_RC_CCS image of its own (a GEM object in WindowServer's DRM file, pinned by the core's
  // BO_SCANOUT ioctl, which gives it a token) and registers it here with selector 9: (surface ID, token, main pitch, CCS
-@@ -2204,6 +2227,86 @@
+@@ -2204,6 +2228,86 @@ static int nvXePlaneLayoutEnsure(int want, unsigned int ccsOff = 0, unsigned int
          ALOG("iop: Tile4: plane now %s (%lld us, switch %lld)", cur == 2 ? "Tile4 + CCS" : cur ? "Tile4" : "linear", (long long)us, (long long)n + 1);
      return gXePlaneTile4;
  }
@@ -1074,7 +1094,7 @@ diff -ruN base/kexts/NVRM/accel/nvrm-accel.cpp new/kexts/NVRM/accel/nvrm-accel.c
  // A registered compressed image of this surface, marked busy for the caller's arm: 0 none (or switched off)
  static int nvXeCcsTake(unsigned int sid, NVXeCcsImg *out)
  {
-@@ -2328,8 +2431,8 @@
+@@ -2328,8 +2432,8 @@ static unsigned int nvXeTile4Reply(unsigned int id)
      return r;
  }
  static int nvSurfLayoutGet(unsigned int id);
@@ -1085,7 +1105,7 @@ diff -ruN base/kexts/NVRM/accel/nvrm-accel.cpp new/kexts/NVRM/accel/nvrm-accel.c
  static void nvAccelXeFlipDrop(IOSurface **s)
  {
      /* getMemoryDescriptor() returns an unretained descriptor: never release it.
-@@ -2467,26 +2570,43 @@
+@@ -2467,26 +2571,43 @@ static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitc
      if (useCcs && (ccs.mainPitch != pitch || (gXeFlipSlots && ccs.bytes > gXeFlipBytes) || ccs.bytes > NV_XE_FLIP_SLOT_BYTES)) {
          nvXeCcsGive(ccs.token); useCcs = false; OSAddAtomic64(1, &gCntXeCcsFail);
      }
@@ -1143,7 +1163,7 @@ diff -ruN base/kexts/NVRM/accel/nvrm-accel.cpp new/kexts/NVRM/accel/nvrm-accel.c
          const unsigned int strideBytes = (nvXeRd(NV_PLANE_STRIDE_A) & 0x3fffu) * (tile4 > 0 ? 128u : 64u);
          if (strideBytes && strideBytes != pitch) {
              const SInt64 n = OSAddAtomic64(1, &gCntXeFlipStride);
-@@ -2585,28 +2705,53 @@
+@@ -2585,27 +2706,52 @@ static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitc
          }
          gXeDeferIdleLastUs = idleUs; if (idleUs > gXeDeferIdleMaxUs) gXeDeferIdleMaxUs = idleUs;
      }
@@ -1175,6 +1195,17 @@ diff -ruN base/kexts/NVRM/accel/nvrm-accel.cpp new/kexts/NVRM/accel/nvrm-accel.c
 -    while (nvIopUsBetween(t0, mach_absolute_time()) < 25000) {
 -        if (nvXeRd(NV_DISP_FRAME_COUNTER) != f0) { latched = true; nvXeTlNote(&NVXeTl::latch); break; }
 -        IODelay(250);
+-    }
+-    if (!latched) {
+-        // The display may still be scanning the previous front. Preserve its
+-        // reference chain and restore the arming register before returning.
+-        nvXeSurfWrite(previousSurf);
+-        (void)nvXeRd(NV_PLANE_SURF_A);
+-        gXeFlipUncertain = s; ((OSObject *)s)->retain();
+-        gXeCcsUncertainTok = useCcs ? ccs.token : 0;	// §37.14: its object stays registered until home is confirmed
+-        gIopXeFlip = 0; gIopXeDefer = 0;
+-        OSAddAtomic64(1, &gCntXeFlipFail);
+-        return false;
 +    if (atomicLatched) {
 +        nvXeTlNote(&NVXeTl::arm);
 +        if (armed) armed(armedArg);
@@ -1203,21 +1234,9 @@ diff -ruN base/kexts/NVRM/accel/nvrm-accel.cpp new/kexts/NVRM/accel/nvrm-accel.c
 +            return false;
 +        }
      }
--    if (!latched) {
--        // The display may still be scanning the previous front. Preserve its
--        // reference chain and restore the arming register before returning.
--        nvXeSurfWrite(previousSurf);
--        (void)nvXeRd(NV_PLANE_SURF_A);
--        gXeFlipUncertain = s; ((OSObject *)s)->retain();
--        gXeCcsUncertainTok = useCcs ? ccs.token : 0;	// §37.14: its object stays registered until home is confirmed
--        gIopXeFlip = 0; gIopXeDefer = 0;
--        OSAddAtomic64(1, &gCntXeFlipFail);
--        return false;
--    }
      nvAccelXeFlipDrop(&gXeFlipPrev);
      gXeFlipPrev = gXeFlipFront;
-     gXeFlipFront = s; ((OSObject *)s)->retain();
-@@ -2956,20 +3101,44 @@
+@@ -2956,20 +3102,44 @@ static IOReturn nvXePresent(struct XeGfxPresent *p)
          return kIOReturnBusy;
      }
      IOReturn rc = kIOReturnSuccess;
@@ -1266,7 +1285,7 @@ diff -ruN base/kexts/NVRM/accel/nvrm-accel.cpp new/kexts/NVRM/accel/nvrm-accel.c
          } else if (p->phys) {
              if (p->phys >= 0x100000000ull || (p->phys & 0xfffull)) { rc = kIOReturnBadArgument; break; }
              if (!gXeFlipSlots) {
-@@ -3001,21 +3170,32 @@
+@@ -3001,21 +3171,32 @@ static IOReturn nvXePresent(struct XeGfxPresent *p)
                                                         (void *)(uintptr_t)npages, (void *)(uintptr_t)bytes);
              if (mapRc != kIOReturnSuccess) { rc = mapRc; break; }
              wroteGgtt = (unsigned int)gXeFlipGgtt[slot];
@@ -1303,7 +1322,7 @@ diff -ruN base/kexts/NVRM/accel/nvrm-accel.cpp new/kexts/NVRM/accel/nvrm-accel.c
              while (nvIopUsBetween((uint64_t)tStart, mach_absolute_time()) < 25000) {
                  if (nvXeRd(NV_DISP_FRAME_COUNTER) != f0) { latched = true; break; }
                  IOSleep(1);
-@@ -3047,8 +3227,9 @@
+@@ -3047,8 +3228,9 @@ static IOReturn nvXePresent(struct XeGfxPresent *p)
          gXePresentLastUs = us;
          if (us > gXePresentMaxUs) gXePresentMaxUs = us;
          if (gCntPresentOk == 1)
@@ -1315,7 +1334,69 @@ diff -ruN base/kexts/NVRM/accel/nvrm-accel.cpp new/kexts/NVRM/accel/nvrm-accel.c
      } while (0);
      if (gXeFlipLock) IOLockLock(gXeFlipLock);
      __atomic_store_n(&gXePresentActive, 0, __ATOMIC_RELEASE);
-@@ -4366,8 +4547,9 @@
+@@ -4055,14 +4237,30 @@ void NVAccel::bootArmRun(void)
+     char msg[224];
+     const uint64_t t0 = mach_absolute_time();
+     const int budget = gBootArmBudgetMs;
+-    ALOG("boot-armed: sequence starts (delay %d ms, budget %d s); the manual sysctls keep working", gBootArmDelayMs,
+-         budget / 1000);
+-    IOSleep(gBootArmDelayMs);   // AGDC and the display machine finish their own early MMIO work first
++    ALOG("boot-armed: sequence starts (event-driven delay cap %d ms, budget %d s); the manual sysctls keep working",
++         gBootArmDelayMs, budget / 1000);
++    // Issue #31: wait for the real early dependencies (display machine + open XeGfxL0Ready gate + no in-flight
++    // family pipe) instead of unconditionally sleeping 3000 ms past WindowServer's first open(). Keep gBootArmDelayMs
++    // as the upper cap and preserve a 150 ms floor so early MMIO / start() unwinding finishes cleanly.
++    const char *cls = nullptr, *gate = nullptr;
++    {
++        const unsigned cap_ms = gBootArmDelayMs > 0 ? (unsigned)gBootArmDelayMs : 0u;
++        const unsigned floor_ms = cap_ms < 150u ? cap_ms : 150u;
++        unsigned d = 0;
++        while (d < cap_ms) {
++            if (d >= floor_ms && fRegLock && fDM && bootHeadReady(&cls, &gate) && !familyPipeInFlight())
++                break;
++            unsigned step = (cap_ms - d) < 50u ? (cap_ms - d) : 50u;
++            IOSleep(step);
++            d += step;
++        }
++        ALOG("boot-armed: early gate check done after %u ms (cap %u ms, head_ready=%d)",
++             d, cap_ms, (cls && gate) ? 1 : 0);
++    }
+     if (!fRegLock || !fDM) { bootArmFinish(0, "no registration lock or no display machine"); return; }
+ 
+     // 1/6: a head must be published AND through its start gate.  Registering one earlier is what crashed
+     // IOFramebuffer::getAttributeExt, so this wait is the price of the whole path.
+-    const char *cls = nullptr, *gate = nullptr;
+     unsigned waited = 0;
+     while (!bootHeadReady(&cls, &gate)) {
+         if (waited >= (unsigned)gBootArmHeadWaitMs || nvBootMsSince(t0) >= (uint64_t)budget) {
+@@ -4070,7 +4268,7 @@ void NVAccel::bootArmRun(void)
+                      "display stack never came up this boot", waited, gNvHeadsPublished);
+             bootArmFinish(0, msg); return;
+         }
+-        IOSleep(250); waited += 250;
++        IOSleep(50); waited += 50;
+     }
+     ALOG("boot-armed: 1/6 head gate open after %u ms (%s, %s); published 0x%x registered 0x%x piped 0x%x", waited, cls,
+          gate, gNvHeadsPublished, gNvHeadsRegistered, gNvHeadsPiped);
+@@ -4095,7 +4293,7 @@ void NVAccel::bootArmRun(void)
+     gAccel->triggerFromSysctl(1);
+     waited = 0;
+     while (!(gNvHeadsRegistered & 0x10u) && waited < (unsigned)gBootArmHeadWaitMs && nvBootMsSince(t0) < (uint64_t)budget) {
+-        IOSleep(200); waited += 200;
++        IOSleep(50); waited += 50;
+     }
+     if (!(gNvHeadsRegistered & 0x10u)) {
+         snprintf(msg, sizeof msg, "fb=1 did not register head 4 within %u ms (published 0x%x registered 0x%x)",
+@@ -4109,7 +4307,7 @@ void NVAccel::bootArmRun(void)
+     gAccel->triggerFromSysctl(3);
+     waited = 0;
+     while (!(gNvHeadsPiped & 0x10u) && waited < (unsigned)gBootArmPipeWaitMs && nvBootMsSince(t0) < (uint64_t)budget) {
+-        IOSleep(250); waited += 250;
++        IOSleep(50); waited += 50;
+     }
+     if (!(gNvHeadsPiped & 0x10u)) {
+         snprintf(msg, sizeof msg, "fb=3 gave head 4 no display pipe within %u ms (registered 0x%x piped 0x%x)",
+@@ -4350,8 +4548,9 @@ static void nvaccelInstallSysctl(void)
      sysctl_register_oid(&sysctl__debug_nvaccel_boot_delay_ms);    sysctl_register_oid(&sysctl__debug_nvaccel_boot_head_wait_ms);
      sysctl_register_oid(&sysctl__debug_nvaccel_boot_pipe_wait_ms); sysctl_register_oid(&sysctl__debug_nvaccel_boot_budget_ms);
      // M3d: the adapter present path (docs/20-M3D-ACCEL.md)
@@ -1327,7 +1408,7 @@ diff -ruN base/kexts/NVRM/accel/nvrm-accel.cpp new/kexts/NVRM/accel/nvrm-accel.c
      { extern struct sysctl_oid sysctl__debug_nvaccel_present_ok, sysctl__debug_nvaccel_present_fail,
            sysctl__debug_nvaccel_present_busy, sysctl__debug_nvaccel_present_not_ready,
            sysctl__debug_nvaccel_present_badarg, sysctl__debug_nvaccel_present_latch_timeouts,
-@@ -5927,6 +6109,8 @@
+@@ -5911,6 +6110,8 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_iop_vblank_max_us, CTLFLAG_RD | CTLFLAG_LO
  // adapter's register writes off without touching anything else; the counters say what the adapter asked for.
  SYSCTL_INT(_debug, OID_AUTO, nvaccel_present, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXePresent, 0,
             "M3d: accept adapter xgFlipPresent calls (1) or leave the plane untouched (0)");
@@ -1336,10 +1417,11 @@ diff -ruN base/kexts/NVRM/accel/nvrm-accel.cpp new/kexts/NVRM/accel/nvrm-accel.c
  SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_present_ok, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntPresentOk, "adapter frames programmed on head 4");
  SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_present_fail, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntPresentFail, "adapter presents that failed (previous frame kept)");
  SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_present_busy, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntPresentBusy, "adapter presents refused because the K9b flip worker owns the plane");
-diff -ruN base/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp new/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp
---- a/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp	2026-12-09 13:45:30
-+++ b/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp	2026-12-09 13:45:30
-@@ -2544,7 +2544,7 @@
+diff --git a/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp b/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp
+index b7670c8..c2ffce1 100644
+--- a/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp
++++ b/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp
+@@ -2544,7 +2544,7 @@ XeGfxFramebuffer::m3dEnsurePresented()
      req.regionW   = fScanout[0].width;
      req.regionH   = fScanout[0].height;
      req.flipCount = ++fFlipCount;
@@ -1348,10 +1430,62 @@ diff -ruN base/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp new/kexts/XeGfxDisplay/sr
  
      fLastPresentRc = m3dPresent(&req);
      if (fLastPresentRc == kIOReturnSuccess) {
-diff -ruN base/kexts/XeGfxDisplay/src/XeGfxDisplay.h new/kexts/XeGfxDisplay/src/XeGfxDisplay.h
---- a/kexts/XeGfxDisplay/src/XeGfxDisplay.h	2026-12-09 13:45:30
-+++ b/kexts/XeGfxDisplay/src/XeGfxDisplay.h	2026-12-09 13:45:30
-@@ -238,8 +238,9 @@
+@@ -3850,8 +3850,9 @@ XeGfxFramebuffer::s3L0PublishArm()
+              "enableController on the M3d path");
+         return;
+     }
++    fL0Retries = 0;
+     uint64_t deadline = 0;
+-    clock_interval_to_deadline(3000, kMillisecondScale, &deadline);
++    clock_interval_to_deadline(150, kMillisecondScale, &deadline);
+     thread_call_enter_delayed(fL0Timer, deadline);
+ }
+ 
+@@ -3868,20 +3869,31 @@ XeGfxFramebuffer::s3L0PublishCall(thread_call_param_t p0,
+ void
+ XeGfxFramebuffer::s3L0PublishFire()
+ {
++    if (!fS3 || fInert) {
++        if (fL0Timer) { thread_call_free(fL0Timer); fL0Timer = nullptr; }
++        return;
++    }
++    if (!fFbStarted || (fM3d && (!fM3dCandidate || !fWorkLoop))) {
++        if (fL0Timer && fL0Retries < 30) {
++            fL0Retries++;
++            uint64_t deadline = 0;
++            clock_interval_to_deadline(100, kMillisecondScale, &deadline);
++            thread_call_enter_delayed(fL0Timer, deadline);
++            return;
++        }
++        if (fL0Timer) { thread_call_free(fL0Timer); fL0Timer = nullptr; }
++        XLOG("S3: L0 gate remains closed after %u retries (started=%d scanout/ctrl not ready)",
++             fL0Retries, fFbStarted ? 1 : 0);
++        return;
++    }
+     if (fL0Timer) {
+         thread_call_free(fL0Timer);
+         fL0Timer = nullptr;
+     }
+-    if (!fS3 || fInert)
+-        return;
+-    if (fM3d && (!fM3dCandidate || !fWorkLoop)) {
+-        XLOG("S3: L0 gate remains closed (scanout or controller not ready)");
+-        return;
+-    }
+     if (fS3Checks == XEGFX_S3_CHECKS_ALL) {
+         setProperty("XeGfxL0Ready", kOSBooleanTrue);
+-        XLOG("S3: XeGfxL0Ready=TRUE (delayed 3 s past start() return; accel/"
+-             "AGDC may pair head 4 now, m3d=%d)", fM3dCandidate ? 1 : 0);
++        XLOG("S3: XeGfxL0Ready=TRUE (event-ready after start() return, retries=%u; accel/"
++             "AGDC may pair head 4 now, m3d=%d)", fL0Retries, fM3dCandidate ? 1 : 0);
+     }
+ }
+ 
+diff --git a/kexts/XeGfxDisplay/src/XeGfxDisplay.h b/kexts/XeGfxDisplay/src/XeGfxDisplay.h
+index bf42634..49221e1 100644
+--- a/kexts/XeGfxDisplay/src/XeGfxDisplay.h
++++ b/kexts/XeGfxDisplay/src/XeGfxDisplay.h
+@@ -238,8 +238,9 @@ struct XeGfxScanoutInfo {
  #define XEGFX_M3D_PRESENT_VERSION        2u
  #define XEGFX_M3D_PRESENT_VERSION_LEGACY 1u  /* long-term accepted by accel */
  #define XEGFX_M3D_PRESENT_BYTES          80u
@@ -1363,3 +1497,579 @@ diff -ruN base/kexts/XeGfxDisplay/src/XeGfxDisplay.h new/kexts/XeGfxDisplay/src/
  
  struct XeGfxPresent {
      uint32_t version;          /*  0 = 2 (1 = legacy, accepted)         */
+@@ -636,6 +637,7 @@ protected:
+     bool      fPresentGaveUp   = false;
+     thread_call_t fPresentTimer = nullptr;
+     thread_call_t fL0Timer     = nullptr;
++    uint32_t  fL0Retries       = 0;
+     uint32_t  fVblSource       = 0;     /* 0 none, 1 timer, 2 accel        */
+     uint64_t  fVblCount        = 0;     /* 64-bit, survives 32-bit wrap    */
+     uint64_t  fVblNs           = 0;     /* floor ns of last vblank         */
+diff --git a/kexts/XeGfxIntelFB/intelfb.cpp b/kexts/XeGfxIntelFB/intelfb.cpp
+index 0c886dc..df143b5 100644
+--- a/kexts/XeGfxIntelFB/intelfb.cpp
++++ b/kexts/XeGfxIntelFB/intelfb.cpp
+@@ -49,7 +49,7 @@ static void xifbGuardCount()
+ }
+ static void xifbGuardClear()
+ {
+-    static bool done; if (done) return; done = true;
++    // every start arms its own clear: a once-per-boot clear left a second start of the same boot counted (upstream I-141)
+     IORegistryEntry *o = IORegistryEntry::fromPath("/options", gIODTPlane); if (!o) return;
+     // removeProperty did not reach NVRAM (N-283); a zero count does, the same way the count itself is written
+     unsigned char z = 0;
+diff --git a/drivers/gpu/drm/i915/display/skl_universal_plane.c b/drivers/gpu/drm/i915/display/skl_universal_plane.c
+index 80e5580..90f4874 100644
+--- a/drivers/gpu/drm/i915/display/skl_universal_plane.c
++++ b/drivers/gpu/drm/i915/display/skl_universal_plane.c
+@@ -1403,8 +1403,14 @@ skl_plane_update_arm(struct intel_dsb *dsb,
+ 	 */
+ 	intel_de_write_dsb(display, dsb, PLANE_CTL(pipe, plane_id),
+ 			   plane_ctl);
+-	intel_de_write_dsb(display, dsb, PLANE_SURF(pipe, plane_id),
+-			   skl_plane_surf(plane_state, 0));
++	{
++		extern unsigned int xg_kms_plane_surf_override;
++		u32 surf = skl_plane_surf(plane_state, 0);
++
++		if (pipe == PIPE_A && plane_id == PLANE_1 && xg_kms_plane_surf_override != 0)
++			surf = xg_kms_plane_surf_override;
++		intel_de_write_dsb(display, dsb, PLANE_SURF(pipe, plane_id), surf);
++	}
+ }
+ 
+ static void icl_plane_update_sel_fetch_noarm(struct intel_dsb *dsb,
+@@ -1586,8 +1592,15 @@ icl_plane_update_arm(struct intel_dsb *dsb,
+ 	 */
+ 	intel_de_write_dsb(display, dsb, PLANE_CTL(pipe, plane_id),
+ 			   plane_ctl);
+-	intel_de_write_dsb(display, dsb, PLANE_SURF(pipe, plane_id),
+-			   skl_plane_surf(plane_state, color_plane));
++	{
++		extern unsigned int xg_kms_plane_surf_override;
++		u32 surf = skl_plane_surf(plane_state, color_plane);
++
++		if (pipe == PIPE_A && plane_id == PLANE_1 && color_plane == 0 &&
++		    xg_kms_plane_surf_override != 0)
++			surf = xg_kms_plane_surf_override;
++		intel_de_write_dsb(display, dsb, PLANE_SURF(pipe, plane_id), surf);
++	}
+ }
+ 
+ static void
+--- a/tools/m4a2-bootguard.sh
++++ b/tools/m4a2-bootguard.sh
+@@ -59,7 +59,7 @@
+ PATH="/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
+ NVRAM=/usr/sbin/nvram
+ IOREG=/usr/sbin/ioreg
+-SYSCTL=/usr/sbin/sysctl
++SYSCTL="${M4A2_SYSCTL:-/usr/sbin/sysctl}"
+ PMSET=/usr/bin/pmset
+ DATE=/bin/date
+ SHUTDOWN=/sbin/shutdown
+@@ -110,6 +110,9 @@
+     DEADLINE_OPEN=${M4A2_DEADLINE_OPEN:-5}
+     DEADLINE_WS=${M4A2_DEADLINE_WS:-6}
+     POLL=${M4A2_POLL:-1}
++    STAGE_POLL=${M4A2_STAGE_POLL:-1}
++    HANDOFF_POLL=${M4A2_HANDOFF_POLL:-0.1}
++    HANDOFF_GRACE_TICKS=${M4A2_HANDOFF_GRACE_TICKS:-6}
+     # The settle window must span more than WS_MAX_CRASH poll ticks, otherwise
+     # the fail-ws-crash injection can never reach the crash limit before the
+     # window closes (WS_MAX_CRASH defaults to 3, POLL to 1 -> 4s window).
+@@ -121,6 +124,9 @@
+     DEADLINE_OPEN=${M4A2_DEADLINE_OPEN:-120}
+     DEADLINE_WS=${M4A2_DEADLINE_WS:-180}
+     POLL=${M4A2_POLL:-2}
++    STAGE_POLL=${M4A2_STAGE_POLL:-0.25}
++    HANDOFF_POLL=${M4A2_HANDOFF_POLL:-0.25}
++    HANDOFF_GRACE_TICKS=${M4A2_HANDOFF_GRACE_TICKS:-14}
+     WS_SETTLE=${M4A2_WS_SETTLE:-90}
+ fi
+ WS_MAX_CRASH=${M4A2_WS_MAX_CRASH:-3}
+@@ -163,21 +169,33 @@
+ log "boot=${BOOT_UUID} dry_run=${DRY_RUN} sim=${SIM} logdir=${LOG}"
+ log "deadlines core=${DEADLINE_CORE}s nub=${DEADLINE_NUB}s fb=${DEADLINE_FB}s open=${DEADLINE_OPEN}s ws=${DEADLINE_WS}s; claim_t_max=${CLAIM_T_MAX}; ws_settle=${WS_SETTLE}s max_crashes=${WS_MAX_CRASH}"
+ 
+-# Flush only our own file, with a deadline. Global sync can wait for unrelated
+-# APFS/mount work while driver matching is stalled and stop the watchdog itself.
++# Flush only our own file, with a single-process bounded deadline.
+ flush_file() {
+     [ "$DRY_RUN" = 1 ] && return 0
+-    /usr/bin/python3 "${M4A2_PROBE_HELPER:-/usr/local/xegfx/m3db-bounded-probe.py}" \
+-        5 "$LOG/file-flush-timeout" -- /usr/bin/python3 -c \
+-        'import os,sys; f=open(sys.argv[1], "rb"); os.fsync(f.fileno())' "$1"
++    /usr/bin/python3 -c '
++import os, signal, sys
++def _to(s, f):
++    try:
++        with open(sys.argv[2], "w") as tf:
++            tf.write("fsync timeout\n")
++    except Exception:
++        pass
++    os._exit(124)
++signal.signal(signal.SIGALRM, _to)
++signal.alarm(5)
++with open(sys.argv[1], "rb") as fh:
++    os.fsync(fh.fileno())
++' "$1" "$LOG/file-flush-timeout"
+ }
+ 
+ # boot-stage.log is the black-screen postmortem trail (docs/18 §2): append +
+-# flush every line.  Failure to write there is not fatal (diag copy has it).
++# flush critical lines; fast-path variant skips fsync on transient stage ticks.
+ boot_stage_log() {
+     printf '%s %s: %s\n' "$($DATE '+%F %T')" "$SELF" "$*" >>"$BOOTLOG" 2>/dev/null
+-    flush_file "$BOOTLOG" || log "boot-stage trail flush exceeded deadline"
+ }
++boot_stage_log_fast() {
++    printf '%s %s: %s\n' "$($DATE '+%F %T')" "$SELF" "$*" >>"$BOOTLOG" 2>/dev/null
++}
+ 
+ # ---------------------------------------------------------------------------
+ # 2. NVRAM gate helpers (4-byte LE, nvram(8))
+@@ -427,7 +445,13 @@
+     return 1
+ }
+ 
+-ws_pid() { pgrep -x WindowServer 2>/dev/null | head -1; }
++ws_pid() {
++    if [ -n "${M4A2_WS_PID_CMD:-}" ]; then
++        "$M4A2_WS_PID_CMD" 2>/dev/null | head -1
++        return
++    fi
++    pgrep -x WindowServer 2>/dev/null | head -1
++}
+ 
+ probe_ws_up() {
+     if [ "$SIM" = 1 ]; then sim_stage_reached 5; return $?; fi
+@@ -534,6 +558,7 @@
+ # 6. failure path (docs/19 §8.2/§8.3, docs/20 §3)
+ # ---------------------------------------------------------------------------
+ fail_run() { # reason [detail]
++    FAILING=1
+     _reason=$1
+     _detail=${2:-}
+     E=$(elapsed)
+@@ -620,6 +645,36 @@
+     finish "$_action"
+ }
+ 
++console_user() {
++    if [ -n "${M4A2_CONSOLE_USER:-}" ]; then
++        printf '%s\n' "$M4A2_CONSOLE_USER"
++    else
++        /usr/bin/stat -f '%Su' /dev/console 2>/dev/null || echo unknown
++    fi
++}
++
++WS_NOWAIT_FILE="${M4A2_WS_NOWAIT_FILE:-/private/tmp/xemtl-ws-nowait}"
++WS_NOWAIT_CLEANED_S=""
++WS_INITIAL_PID=""
++WS_HANDOFF_RESTARTS=0
++WS_HANDOFF_PIPE_PERFORM=0
++maybe_clean_ws_nowait() { # [context] [force]
++    _ctx=${1:-ws-handoff}
++    _force=${2:-0}
++    [ -e "$WS_NOWAIT_FILE" ] || return 0
++    _cp=$($SYSCTL -n debug.xegfxaccel_pipe_perform 2>/dev/null || echo 0)
++    _cs=$($SYSCTL -n debug.xegfxaccel_surface_gpu_on 2>/dev/null || echo 0)
++    if [ "$_force" = "1" ] || { [ "${_cp:-0}" -gt 0 ] 2>/dev/null && [ "${_cs:-0}" = "1" ]; }; then
++        WS_NOWAIT_CLEANED_S=$(elapsed)
++        if [ "$DRY_RUN" = 1 ] && [ "${M4A2_SIM_HANDOFF:-0}" != "1" ]; then
++            log "[DRY] ${_ctx}: rm -f $WS_NOWAIT_FILE (pipe_perform=${_cp:-0}, surface_gpu_on=${_cs:-0})"
++        else
++            /bin/rm -f "$WS_NOWAIT_FILE" 2>/dev/null || true
++            log "${_ctx}: cleaned $WS_NOWAIT_FILE (pipe_perform=${_cp:-0}, surface_gpu_on=${_cs:-0})"
++        fi
++    fi
++}
++
+ # ---------------------------------------------------------------------------
+ # 7. success path (docs/18 acceptance, docs/20 §4)
+ # ---------------------------------------------------------------------------
+@@ -630,6 +685,7 @@
+             "${M4A2_HEALTH_CHECK:-/usr/local/xegfx/m3db-health.py}" >"$LOG/claim-health.json" 2>&1 ||
+             fail_run health-check-failed "claim health probe failed or exceeded its 30s deadline"
+     fi
++    maybe_clean_ws_nowait success-run 1
+     # First-trial policy: success preserves this boot's live display, but the
+     # next boot falls back unless the operator deliberately arms another trial.
+     if [ "${M4A2_DISARM_ON_SUCCESS:-0}" = 1 ]; then
+@@ -641,7 +697,11 @@
+     fi
+     E=$(elapsed)
+     _okfile="$LOGBASE/m4a2-ok-$STAMP.log"
+-    _console=$(stat -f '%Su' /dev/console 2>/dev/null || echo unknown)
++    _console=$(console_user)
++    _init_alive=0
++    if [ -n "${WS_INITIAL_PID:-}" ] && [ "${WS_INITIAL_PID}" = "${WS_FINAL_PID:-}" ] && [ "${WS_HANDOFF_RESTARTS:-0}" = "0" ] && [ "${WS_RESTARTS:-0}" = "0" ]; then
++        _init_alive=1
++    fi
+     {
+         echo "result=ok"
+         echo "stamp=$STAMP"
+@@ -652,8 +712,14 @@
+         echo "stage_fb_s=${T_FB:-0}"
+         echo "stage_open_s=${T_OPEN:-0}"
+         echo "stage_ws_s=${T_WS:-0}"
++        echo "ws_initial_pid=${WS_INITIAL_PID:-?}"
+         echo "ws_pid=${WS_FINAL_PID:-?}"
+-        echo "ws_restarts=$WS_RESTARTS"
++        echo "ws_initial_alive=${_init_alive}"
++        echo "ws_handoff_restarts=${WS_HANDOFF_RESTARTS:-0}"
++        echo "ws_crash_restarts=${WS_RESTARTS:-0}"
++        echo "ws_restarts=${WS_RESTARTS:-0}"
++        echo "ws_handoff_pipe_perform=${WS_HANDOFF_PIPE_PERFORM:-0}"
++        echo "ws_nowait_cleaned_s=${WS_NOWAIT_CLEANED_S:-none}"
+         echo "ws_settle_s=$WS_SETTLE"
+         echo "claim_state=${CLAIM_STATE:-?}"
+         echo "claim_t=${CLAIM_T:-?}"
+@@ -662,8 +728,8 @@
+         echo "gates phase=${GATE_PHASE} trial=${GATE_TRIAL} starts=${GATE_STARTS} fail=${GATE_FAIL} bootarm=${GATE_BOOTARM}"
+         echo "timing_source=$(ioreg_bounded -l -w0 -r -c XeGfxDisplayNub 2>/dev/null | sed -n 's/.*"XeGfxTimingSource" = //p' | head -1 | tr -d '\"')"
+     } >"$_okfile" 2>/dev/null
+-    boot_stage_log "OK stages core=${T_CORE:-0}s nub=${T_NUB:-0}s fb=${T_FB:-0}s open=${T_OPEN:-0}s ws=${T_WS:-0}s ws_restarts=${WS_RESTARTS} claim_state=${CLAIM_STATE:-?} ok_file=$(basename "$_okfile")"
+-    log "SUCCESS: claim takeover is up; WindowServer stable for ${WS_SETTLE}s (${WS_RESTARTS} restart(s))"
++    boot_stage_log "OK stages core=${T_CORE:-0}s nub=${T_NUB:-0}s fb=${T_FB:-0}s open=${T_OPEN:-0}s ws=${T_WS:-0}s handoff_restarts=${WS_HANDOFF_RESTARTS:-0} ws_crash_restarts=${WS_RESTARTS:-0} ws_restarts=${WS_RESTARTS:-0} initial_ws_alive=${_init_alive} claim_state=${CLAIM_STATE:-?} ok_file=$(basename "$_okfile")"
++    log "SUCCESS: claim takeover is up; WindowServer stable for ${WS_SETTLE}s (handoff_restarts=${WS_HANDOFF_RESTARTS:-0}, crash_restarts=${WS_RESTARTS:-0}, initial_ws_alive=${_init_alive})"
+     log "ok artifact: $_okfile"
+     finish ok
+ }
+@@ -774,7 +840,15 @@
+ if [ -f "$TICKET" ]; then
+     _tk_boot=$(sed -n 's/^boot_uuid=//p' "$TICKET" 2>/dev/null | head -1)
+     _tk_stamp=$(sed -n 's/^stamp=//p' "$TICKET" 2>/dev/null | head -1)
+-    if [ -n "${_tk_boot:-}" ] && [ "$_tk_boot" != "$BOOT_UUID" ]; then
++    if [ -n "${_tk_boot:-}" ] && [ "$_tk_boot" != "$BOOT_UUID" ] \
++       && grep -qx 'ws_ok=1' "$TICKET" 2>/dev/null && grep -qx 'shutdown=clean' "$TICKET" 2>/dev/null; then
++        # FLMH: the user shut down or restarted inside the WS_SETTLE window after WindowServer was already
++        # presenting on the claim (launchd's SIGTERM marked the ticket): that boot worked, it just never reached 90 s.
++        mv "$TICKET" "$LOG/stale-ticket-clean.txt" 2>/dev/null || rm -f "$TICKET" 2>/dev/null
++        log "previous claim boot ${_tk_boot} (bootguard ${_tk_stamp:-?}) shut down cleanly during settle after WindowServer presented; not a failure"
++        boot_stage_log "previous claim boot ${_tk_boot} shut down cleanly during settle (WindowServer had presented); ticket archived, not counted as a failure"
++    fi
++    if [ -f "$TICKET" ] && [ -n "${_tk_boot:-}" ] && [ "$_tk_boot" != "$BOOT_UUID" ]; then
+         log "previous claim boot ${_tk_boot} (bootguard ${_tk_stamp:-?}) never settled: panic, hang or power loss"
+         cp "$TICKET" "$LOG/stale-ticket.txt" 2>/dev/null || true
+         { echo "boot_uuid=$BOOT_UUID"; echo "stamp=$STAMP"; } >"$TICKET" 2>/dev/null
+@@ -794,6 +868,19 @@
+     fail_run boot-ticket-flush-timeout "cannot durably record trial within the file deadline"
+ fi
+ log "boot ticket written ($TICKET)"
++# FLMH: launchd sends SIGTERM at shutdown/restart.  If WindowServer was already presenting on the claim and this run
++# has not failed, record a clean shutdown in the ticket so the next boot does not count this one as a hang.
++on_term() {
++    if [ "${FAILING:-0}" = 0 ] && [ "$TICKET_OWNED" = 1 ] && grep -qx 'ws_ok=1' "$TICKET" 2>/dev/null; then
++        echo "shutdown=clean" >>"$TICKET" 2>/dev/null && /bin/sync
++        log "SIGTERM during settle after WindowServer presented: ticket marked shutdown=clean"
++        boot_stage_log_fast "clean shutdown during settle (WindowServer had presented); ticket marked"
++    else
++        log "SIGTERM before a presenting WindowServer (or after a failure): ticket left as is"
++    fi
++    exit 0
++}
++trap on_term TERM
+ 
+ # ---------------------------------------------------------------------------
+ # 10. stage watchdog
+@@ -859,81 +946,234 @@
+         fail_run "stuck-${CLAIM_STATE:-unknown}" "claim t=${CLAIM_T}s exceeded ${CLAIM_T_MAX}s"
+     fi
+ 
+-    # --- stage transitions (each only after the previous one) --------------
+-    case "$STAGE" in
+-        0)
+-            _ok=0
+-            probe_core_loaded && _ok=1
+-            [ -n "${CLAIM_CORE:-}" ] && [ "$(as_bool "$CLAIM_CORE")" = 1 ] && _ok=1
+-            if [ "$_ok" = 1 ]; then
+-                T_CORE=$E; STAGE=1
+-                log "stage core: XeGfx core loaded (${E}s)"
+-                boot_stage_log "stage core-loaded at ${E}s"
+-            elif deadline_exceeded "$DEADLINE_CORE"; then
+-                fail_run core-not-loaded "core not loaded within ${DEADLINE_CORE}s"
+-            fi
+-            ;;
+-        1)
+-            _ok=0
+-            probe_nub_published && _ok=1
+-            [ -n "${CLAIM_NUB:-}" ] && [ "$(as_bool "$CLAIM_NUB")" = 1 ] && _ok=1
+-            if [ "$_ok" = 1 ]; then
+-                T_NUB=$E; STAGE=2
+-                log "stage nub: XeGfxDisplayNub published (${E}s)"
+-                boot_stage_log "stage nub-published at ${E}s"
+-            elif deadline_exceeded "$DEADLINE_NUB"; then
+-                fail_run nub-not-published "nub not published within ${DEADLINE_NUB}s"
+-            fi
+-            ;;
+-        2)
+-            _ok=0
+-            probe_fb_registered && _ok=1
+-            [ -n "${CLAIM_REG:-}" ] && [ "$(as_bool "$CLAIM_REG")" = 1 ] && _ok=1
+-            if [ "$_ok" = 1 ]; then
+-                T_FB=$E; STAGE=3
+-                log "stage fb: XeGfxFramebuffer registered (${E}s)"
+-                boot_stage_log "stage fb-registered at ${E}s"
+-            elif deadline_exceeded "$DEADLINE_FB"; then
+-                fail_run fb-not-registered "framebuffer not registered within ${DEADLINE_FB}s"
+-            fi
+-            ;;
+-        3)
+-            _ok=0
+-            probe_fb_opened && _ok=1
+-            [ -n "${CLAIM_STATE:-}" ] && [ "$CLAIM_STATE" = "ready" ] && _ok=1
+-            if [ "$_ok" = 1 ]; then
+-                T_OPEN=$E; STAGE=4
+-                log "stage open: IOFramebuffer opened by WindowServer (${E}s)"
+-                boot_stage_log "stage fb-opened at ${E}s"
+-            elif deadline_exceeded "$DEADLINE_OPEN"; then
+-                fail_run fb-not-opened "framebuffer not opened within ${DEADLINE_OPEN}s"
+-            fi
+-            ;;
+-        4)
+-            if probe_ws_up; then
+-                T_WS=$E
+-                log "stage ws: WindowServer is running (pid $(ws_pid), ${E}s)"
+-                boot_stage_log "stage ws-up at ${E}s pid=$(ws_pid)"
+-            elif deadline_exceeded "$DEADLINE_WS"; then
+-                fail_run ws-not-started "WindowServer not up within ${DEADLINE_WS}s"
+-            fi
+-            ;;
+-    esac
++    # --- stage transitions (advance all satisfied stages from one snapshot) ---
++    while [ -z "$T_WS" ]; do
++        _prev_stage=$STAGE
++        case "$STAGE" in
++            0)
++                _ok=0
++                if [ -n "${CLAIM_CORE:-}" ] && [ "$(as_bool "$CLAIM_CORE")" = 1 ]; then
++                    _ok=1
++                elif probe_core_loaded; then
++                    _ok=1
++                fi
++                if [ "$_ok" = 1 ]; then
++                    T_CORE=$E; STAGE=1
++                    log "stage core: XeGfx core loaded (${E}s)"
++                    boot_stage_log_fast "stage core-loaded at ${E}s"
++                elif deadline_exceeded "$DEADLINE_CORE"; then
++                    fail_run core-not-loaded "core not loaded within ${DEADLINE_CORE}s"
++                fi
++                ;;
++            1)
++                _ok=0
++                if [ -n "${CLAIM_NUB:-}" ] && [ "$(as_bool "$CLAIM_NUB")" = 1 ]; then
++                    _ok=1
++                elif probe_nub_published; then
++                    _ok=1
++                fi
++                if [ "$_ok" = 1 ]; then
++                    T_NUB=$E; STAGE=2
++                    log "stage nub: XeGfxDisplayNub published (${E}s)"
++                    boot_stage_log_fast "stage nub-published at ${E}s"
++                elif deadline_exceeded "$DEADLINE_NUB"; then
++                    fail_run nub-not-published "nub not published within ${DEADLINE_NUB}s"
++                fi
++                ;;
++            2)
++                _ok=0
++                if [ -n "${CLAIM_REG:-}" ] && [ "$(as_bool "$CLAIM_REG")" = 1 ]; then
++                    _ok=1
++                elif probe_fb_registered; then
++                    _ok=1
++                fi
++                if [ "$_ok" = 1 ]; then
++                    T_FB=$E; STAGE=3
++                    log "stage fb: XeGfxFramebuffer registered (${E}s)"
++                    boot_stage_log_fast "stage fb-registered at ${E}s"
++                elif deadline_exceeded "$DEADLINE_FB"; then
++                    fail_run fb-not-registered "framebuffer not registered within ${DEADLINE_FB}s"
++                fi
++                ;;
++            3)
++                _ok=0
++                if [ -n "${CLAIM_STATE:-}" ] && [ "$CLAIM_STATE" = "ready" ]; then
++                    _ok=1
++                elif [ -n "${CLAIM_OPENED:-}" ] && [ "$(as_bool "$CLAIM_OPENED")" = 1 ]; then
++                    _ok=1
++                elif probe_fb_opened; then
++                    _ok=1
++                fi
++                if [ "$_ok" = 1 ]; then
++                    T_OPEN=$E; STAGE=4
++                    log "stage open: IOFramebuffer opened by WindowServer (${E}s)"
++                    boot_stage_log_fast "stage fb-opened at ${E}s"
++                elif deadline_exceeded "$DEADLINE_OPEN"; then
++                    fail_run fb-not-opened "framebuffer not opened within ${DEADLINE_OPEN}s"
++                fi
++                ;;
++            4)
++                if probe_ws_up; then
++                    T_WS=$E
++                    log "stage ws: WindowServer is running (pid $(ws_pid), ${E}s)"
++                    boot_stage_log_fast "stage ws-up at ${E}s pid=$(ws_pid)"
++                elif deadline_exceeded "$DEADLINE_WS"; then
++                    fail_run ws-not-started "WindowServer not up within ${DEADLINE_WS}s"
++                fi
++                ;;
++        esac
++        [ -n "$T_WS" ] && break
++        [ "$STAGE" = "$_prev_stage" ] && break
++    done
+     [ -n "$T_WS" ] && break
+-    sleep "$POLL"
++    sleep "$STAGE_POLL"
+ done
+ 
+ # ---------------------------------------------------------------------------
+-# 11. WindowServer stability window, then success
++# 11. WindowServer handoff (if WS beat NMXAccel boot-armed) + stability window
+ # ---------------------------------------------------------------------------
+ SETTLE_START=$(elapsed)
+ WS_RESTARTS=0
++WS_HANDOFF_RESTARTS=0
+ WS_FINAL_PID=$(ws_pid)
++WS_INITIAL_PID="$WS_FINAL_PID"
+ _ws_last=$WS_FINAL_PID
+-log "WindowServer up (pid ${WS_FINAL_PID:-?}); settling for ${WS_SETTLE}s, tolerating $(( WS_MAX_CRASH - 1 )) restart(s)"
+ 
++if [ "$SIM" != 1 ] || [ "${M4A2_SIM_HANDOFF:-0}" = "1" ]; then
++    _ab=0 _aiop=0 _apiped=0 _afb=0 _ready=0 _i=0
++    _max_ready_ticks=${M4A2_READY_MAX_TICKS:-140}
++    while [ "$_i" -lt "$_max_ready_ticks" ]; do
++        _ab=$($SYSCTL -n debug.xegfxaccel_boot 2>/dev/null || echo 0)
++        _aiop=$($SYSCTL -n debug.xegfxaccel_iop 2>/dev/null || echo 0)
++        _apiped=$($SYSCTL -n debug.xegfxaccel_heads_piped 2>/dev/null || echo 0)
++        _afb=$($SYSCTL -n debug.xegfxaccelfb 2>/dev/null || echo 0)
++        if [ "${_ab:-0}" = "2" ] && [ "${_aiop:-0}" = "1" ] && [ "${_apiped:-0}" = "16" ] && [ "${_afb:-0}" -ge 1 ] 2>/dev/null; then
++            _ready=1
++            break
++        fi
++        sleep "$HANDOFF_POLL"
++        _i=$(( _i + 1 ))
++    done
++    log "ws-handoff check (${_i} ticks): boot=${_ab:-0} iop=${_aiop:-0} heads_piped=${_apiped:-0} fb=${_afb:-0} ready=${_ready}"
++    if [ "$_ready" = 1 ]; then
++        _aperf0=$($SYSCTL -n debug.xegfxaccel_pipe_perform 2>/dev/null || echo 0)
++        _aperf=${_aperf0:-0}
++        _gt=0
++        while [ "${_aperf:-0}" -le 0 ] 2>/dev/null && [ "$_gt" -lt "$HANDOFF_GRACE_TICKS" ]; do
++            sleep "$HANDOFF_POLL"
++            _gt=$(( _gt + 1 ))
++            _aperf=$($SYSCTL -n debug.xegfxaccel_pipe_perform 2>/dev/null || echo 0)
++            _cur_ws=$(ws_pid)
++            [ -n "${_cur_ws:-}" ] && WS_FINAL_PID="$_cur_ws" && _ws_last="$_cur_ws"
++        done
++        WS_HANDOFF_PIPE_PERFORM=${_aperf:-0}
++        log "ws-handoff probe: pipe_perform=${_aperf:-0} (baseline=${_aperf0:-0}, grace_ticks=${_gt}/${HANDOFF_GRACE_TICKS}) ws_pid=${WS_FINAL_PID:-?}"
++        if [ "${_aperf:-0}" -gt 0 ] 2>/dev/null; then
++            log "ws-handoff: first WindowServer presenting (pid=${WS_FINAL_PID:-?}, pipe_perform=${_aperf:-0}, grace_ticks=${_gt}); no rescue kill needed"
++            boot_stage_log_fast "ws-handoff: first WindowServer ok pid=${WS_FINAL_PID:-?} pipe_perform=${_aperf:-0}"
++            [ "${TICKET_OWNED:-0}" = 1 ] && echo "ws_ok=1" >>"$TICKET" 2>/dev/null || true
++            WS_OK_RECORDED=1
++        else
++            _old_pid=${WS_FINAL_PID:-}
++            _console_now=$(console_user)
++            if [ "$_console_now" != "root" ] && [ "$_console_now" != "_windowserver" ] && [ "$_console_now" != "unknown" ]; then
++                log "ws-handoff: skipped SIGKILL because user session (${_console_now}) is active (ws_pid=${_old_pid:-?}, pipe_perform=${_aperf:-0})"
++                boot_stage_log "ws-handoff: skipped rescue kill for active user session (${_console_now})"
++            elif [ "$DRY_RUN" = 1 ] && [ "${M4A2_SIM_HANDOFF:-0}" != "1" ]; then
++                log "[DRY] touch $WS_NOWAIT_FILE && clear loginwindow.didRunThisBoot (if console=root/_windowserver) && kill -9 ${_old_pid:-?} (+ loginwindow/SecurityAgent) / kickstart WindowServer"
++            else
++                : > "$WS_NOWAIT_FILE" 2>/dev/null || true
++                if [ "$(id -u)" -eq 0 ]; then
++                    /usr/sbin/chown root:wheel "$WS_NOWAIT_FILE" 2>/dev/null || true
++                    /bin/chmod 644 "$WS_NOWAIT_FILE" 2>/dev/null || true
++                fi
++                # Preserve macOS autoLoginUser across ws-handoff when no user has logged in yet:
++                # initial loginwindow creates /var/run/com.apple.loginwindow.didRunThisBoot on start,
++                # so without clearing it before respawn the replacement loginwindow sets FirstRunKey=0
++                # (gFirstRunAfterBoot=0) and stalls at the manual password prompt.
++                if [ "$SIM" != 1 ] && { [ "$_console_now" = "root" ] || [ "$_console_now" = "_windowserver" ]; }; then
++                    if [ -e /var/run/com.apple.loginwindow.didRunThisBoot ]; then
++                        /bin/rm -f /var/run/com.apple.loginwindow.didRunThisBoot 2>/dev/null || true
++                        log "ws-handoff: cleared /var/run/com.apple.loginwindow.didRunThisBoot (console=${_console_now}) to preserve autoLoginUser"
++                    fi
++                fi
++                if [ "${M4A2_SIM_HANDOFF:-0}" = "1" ]; then
++                    if [ -n "${M4A2_SIM_KILL_HOOK:-}" ]; then
++                        "$M4A2_SIM_KILL_HOOK" "${_old_pid:-none}" 2>/dev/null || true
++                    fi
++                    log "ws-handoff: SIGKILL stuck WindowServer=${_old_pid:-none} loginwindow=[sim] SecurityAgent=[none]"
++                else
++                    # Fast-path: stuck initial WindowServer ignores SIGTERM for ~24s under kickstart -k.
++                    # SIGKILL initial loginwindow + SecurityAgent in the same syscall batch as WindowServer:
++                    # with autoLoginUser enabled, leaving loginwindow alive while WindowServer dies causes
++                    # CGSSetLoginName() error 1010 -> sessionManagementStartFinalLogout -> duplicate launchd
++                    # loginwindow jobs looping XPC_EXIT_REASON_FAST_LOGOUT every 10s, which forces WindowServer
++                    # to exit(0) ("loginwindow connection closed; closing server.") and trip ws-crash-loop.
++                    _old_lw_pids=$(/usr/bin/pgrep -x loginwindow 2>/dev/null | /usr/bin/tr '\n' ' ' | /usr/bin/sed 's/[[:space:]]*$//')
++                    _old_sa_pids=$(/usr/bin/pgrep -x SecurityAgent 2>/dev/null | /usr/bin/tr '\n' ' ' | /usr/bin/sed 's/[[:space:]]*$//')
++                    _kill_list=''
++                    [ -n "${_old_lw_pids:-}" ] && _kill_list="$_kill_list $_old_lw_pids"
++                    [ -n "${_old_sa_pids:-}" ] && _kill_list="$_kill_list $_old_sa_pids"
++                    if [ -n "${_old_pid:-}" ] && kill -0 "$_old_pid" 2>/dev/null; then
++                        _kill_list="$_kill_list $_old_pid"
++                    fi
++                    if [ -n "${_kill_list:-}" ]; then
++                        /bin/kill -KILL $_kill_list 2>/dev/null || true
++                        log "ws-handoff: SIGKILL stuck WindowServer=${_old_pid:-none} loginwindow=[${_old_lw_pids:-none}] SecurityAgent=[${_old_sa_pids:-none}]"
++                    fi
++                fi
++                _new_pid=''
++                _w=0
++                while [ "$_w" -lt 15 ]; do
++                    sleep "$HANDOFF_POLL"
++                    _cand=$(ws_pid)
++                    if [ -n "$_cand" ] && [ "$_cand" != "${_old_pid:-}" ]; then
++                        _new_pid=$_cand
++                        break
++                    fi
++                    _w=$(( _w + 1 ))
++                done
++                if [ -z "$_new_pid" ] && [ "${M4A2_SIM_HANDOFF:-0}" != "1" ]; then
++                    _ks_out=$(/bin/launchctl kickstart -k -p system/com.apple.WindowServer 2>&1 || true)
++                    log "ws-handoff: fallback kickstart -k -p system/com.apple.WindowServer (old=${_old_pid:-?}) -> ${_ks_out:-ok}"
++                    _w=0
++                    while [ "$_w" -lt 30 ]; do
++                        sleep 0.5
++                        _cand=$(ws_pid)
++                        if [ -n "$_cand" ] && [ "$_cand" != "${_old_pid:-}" ]; then
++                            _new_pid=$_cand
++                            break
++                        fi
++                        _w=$(( _w + 1 ))
++                    done
++                fi
++                if [ -z "$_new_pid" ]; then
++                    _new_pid=$(ws_pid)
++                fi
++                sleep "$HANDOFF_POLL"
++                _aperf2=$($SYSCTL -n debug.xegfxaccel_pipe_perform 2>/dev/null || echo 0)
++                WS_HANDOFF_RESTARTS=$(( WS_HANDOFF_RESTARTS + 1 ))
++                WS_HANDOFF_PIPE_PERFORM=${_aperf2:-0}
++                log "ws-handoff: restarted WindowServer ${_old_pid:-?} -> ${_new_pid:-?} (pipe_perform=${_aperf2:-0}, handoff_restarts=${WS_HANDOFF_RESTARTS})"
++                boot_stage_log "ws-handoff: restarted WindowServer ${_old_pid:-?} -> ${_new_pid:-?} (pipe_perform=${_aperf2:-0}, handoff_restarts=${WS_HANDOFF_RESTARTS})"
++                WS_FINAL_PID="$_new_pid"
++                _ws_last="$_new_pid"
++                WS_RESTARTS=0
++                SETTLE_START=$(elapsed)
++            fi
++        fi
++    fi
++fi
++
++log "WindowServer up (pid ${WS_FINAL_PID:-?}); settling for ${WS_SETTLE}s, tolerating $(( WS_MAX_CRASH - 1 )) crash restart(s) (handoff_restarts=${WS_HANDOFF_RESTARTS})"
++
++SETTLE_POLL="$POLL"
++if [ -z "${M4A2_POLL:-}" ] && [ "$SIM" != 1 ] && { [ "${WS_OK_RECORDED:-0}" = 1 ] || grep -qx 'ws_ok=1' "$TICKET" 2>/dev/null; }; then
++    SETTLE_POLL=5
++fi
+ while [ "$(( $(elapsed) - SETTLE_START ))" -lt "$WS_SETTLE" ]; do
+-    sleep "$POLL"
++    sleep "$SETTLE_POLL"
++    maybe_clean_ws_nowait settle 0
+     claim_snapshot
+     if [ -f "$LOG/probe-timeout" ]; then
+         fail_run registry-probe-timeout "IORegistry query stalled during WS stability check"

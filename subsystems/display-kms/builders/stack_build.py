@@ -33,10 +33,16 @@ SCRIPTS = HERE / "scripts"
 
 # kms_drm patches target drivers/gpu/drm/i915/** and belong to the drm-kmod subtree, not the
 # WTLNvidiaGfx main tree; applying them to the wrong tree always fails.
-CORE_WTL_GROUPS = ["kms_core", "kms_bootguard"]
+CORE_WTL_GROUPS = ["kms_core"]
 DRM_GROUPS = ["kms_drm"]
 CORE_GROUPS = [*CORE_WTL_GROUPS, *DRM_GROUPS]  # everything build-core needs
 XEMTL_GROUPS = ["kms_plugin"]
+
+# A slice may carry paths for several trees (board identity: core+plugin; boot handoff: core+drm+bootguard).
+# `git apply --include` routes each tree without splitting the patch file again.
+CORE_INCLUDES = ("gpu/**", "kexts/**", "tools/**", "flmh_board_mtl.h")
+DRM_INCLUDES = ("drivers/**",)
+PLUGIN_INCLUDES = ("plugin/**",)
 
 # Vendored script -> path inside the core source tree (they resolve ../.. themselves).
 SCRIPT_INSTALL = {
@@ -87,6 +93,28 @@ def cmd_check(args) -> int:
             problems.append(str(e))
             continue
         print(f"  {len(patches)} patch(es) in {', '.join(groups)}")
+    slices = manifest.get("patch_slices", [])
+    if len(slices) != 9:
+        problems.append(f"manifest declares {len(slices)} patch slices, expected 9 orthogonal slices")
+    seen: set[str] = set()
+    for sl in slices:
+        sid = sl.get("id", "?")
+        files = sl.get("files", [])
+        if not files:
+            problems.append(f"slice {sid}: no files")
+        for rel in files:
+            if not (REPO / rel).is_file():
+                problems.append(f"slice {sid}: missing file {rel}")
+            if rel in seen:
+                problems.append(f"slice {sid}: duplicate file {rel}")
+            seen.add(rel)
+        for route in sl.get("routes", []):
+            if route not in manifest.get("patches", {}):
+                problems.append(f"slice {sid}: route {route!r} is not a manifest patch group")
+    declared = {p for files in manifest.get("patches", {}).values() for p in files}
+    if seen - declared:
+        problems.append("slice file(s) not routed to a patch group: " + ", ".join(sorted(seen - declared)))
+    print(f"  {len(slices)} orthogonal patch slice(s) cover {len(seen)} file(s)")
     problems.extend(script_check())
     for name in SCRIPT_INSTALL:
         if not (SCRIPTS / name).is_file():
@@ -116,13 +144,14 @@ def _install_scripts(src: pathlib.Path) -> None:
         dst.chmod(0o755)
 
 
-def _apply(src: pathlib.Path, patches: list[str]) -> None:
+def _apply(src: pathlib.Path, patches: list[str], includes: tuple[str, ...] = ()) -> None:
+    inc = [f"--include={i}" for i in includes]
     for rel in patches:
-        check = subprocess.run(["git", "-C", str(src), "apply", "--check", str(REPO / rel)],
+        check = subprocess.run(["git", "-C", str(src), "apply", "--check", *inc, str(REPO / rel)],
                                capture_output=True, text=True)
         if check.returncode != 0:
             raise SystemExit(f"patch does not apply: {rel}\n{check.stderr.strip()[:400]}")
-        subprocess.run(["git", "-C", str(src), "apply", str(REPO / rel)], check=True)
+        subprocess.run(["git", "-C", str(src), "apply", *inc, str(REPO / rel)], check=True)
         print(f"  applied {rel}")
 
 
@@ -138,8 +167,8 @@ def cmd_build_core(args) -> int:
         raise SystemExit("XEGFX_FW is mandatory for build-core (Issue #46)")
     subprocess.run([sys.executable, str(HERE / "xegfx_fw_gate.py"), "check-fw"], check=True)
     manifest = load_manifest()
-    _apply(src, patch_files(manifest, CORE_WTL_GROUPS))
-    _apply(drm, patch_files(manifest, DRM_GROUPS))
+    _apply(src, patch_files(manifest, CORE_WTL_GROUPS), CORE_INCLUDES)
+    _apply(drm, patch_files(manifest, DRM_GROUPS), DRM_INCLUDES)
     _install_scripts(src)
     out.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, "FLMH_REPO_ROOT": str(REPO), "OUTROOT": str(out)}
@@ -179,7 +208,7 @@ def cmd_build_xemtl(args) -> int:
     plugin = src / "plugin"
     if not (plugin / "XeMTLDevice.m").is_file():
         raise SystemExit(f"no plugin/XeMTLDevice.m in {src}")
-    _apply(src, patch_files(load_manifest(), XEMTL_GROUPS))
+    _apply(src, patch_files(load_manifest(), XEMTL_GROUPS), PLUGIN_INCLUDES)
     out.mkdir(parents=True, exist_ok=True)
     dest = out / "XeMTLDriver"
     inc = args.vulkan_headers or os.environ.get("XEGFX_VULKAN_HEADERS") or str(src / "deps/Vulkan-Headers/include")

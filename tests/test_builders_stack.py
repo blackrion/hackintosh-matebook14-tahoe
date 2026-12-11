@@ -29,13 +29,14 @@ def test_manifest_patch_groups_resolve() -> None:
     wtl = stack_build.patch_files(manifest, stack_build.CORE_WTL_GROUPS)
     drm = stack_build.patch_files(manifest, stack_build.DRM_GROUPS)
     assert wtl + drm == core
-    for p in drm:
-        assert "drm" in p
-    assert len(core) >= 10 and len(plugin) >= 5
+    assert any("03-boot-display-handoff.patch" in p for p in drm)
+    assert any("xegfx-drm-shmem-multipage.patch" in p for p in drm)
+    assert len(core) >= 7 and len(plugin) >= 5
+    assert any("/slices/" in p for p in core) and any("/slices/" in p for p in plugin)
     assert all((REPO / p).is_file() for p in core + plugin)
     # the Issue #46 fix lives in the core stack
-    assert "subsystems/display-kms/patches/xegfx-32-boot-fb-preserve.patch" in core
-    assert "subsystems/display-kms/patches/xemtl-self-sample-snapshot.patch" in plugin
+    assert "subsystems/display-kms/patches/slices/03-boot-display-handoff.patch" in core
+    assert "subsystems/display-kms/patches/slices/09-xemtl-render-correctness.patch" in plugin
 
 
 def test_missing_group_is_fatal() -> None:

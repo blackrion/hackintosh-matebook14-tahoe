@@ -79,7 +79,7 @@ def cached_compile_and_run(
 
 def test_kms_xemtl_opt() -> str:
     """KMS XeMTL opt-patch regressions: Issue #17 (IOSurface alias layout) + Issue #19 (fence retirement)."""
-    patch_file = REPO / "subsystems/display-kms/patches/xemtl-mem-and-cpu-opt.patch"
+    patch_file = REPO / "subsystems/display-kms/patches/slices/07-xemtl-cache-memory.patch"
     txt = patch_file.read_text(encoding="utf-8")
 
     # Issue #17 structural invariants on the active KMS XeMTL patch:
@@ -663,7 +663,7 @@ int main(void) {
     r19 = cached_compile_and_run("kms_19_fence", src_19, "c", flags, extra_hash="v1")
 
     # Issue #21 structural + behavioral ObjC ARC ASan/UBSan regression against actual fromnowon-14-flmh.patch code:
-    fn14 = (REPO / "subsystems/display-kms/patches/fromnowon-14-flmh.patch").read_text(encoding="utf-8")
+    fn14 = (REPO / "subsystems/display-kms/patches/slices/06-xemtl-buffer-pool.patch").read_text(encoding="utf-8")
     assert "NVMTL_FCWARM_JOIN_SEC 60" not in fn14, "Issue #21: 60s blocking join still present in fromnowon-14-flmh.patch"
     assert "NVMTL_FCWARM_MAX_INFLIGHT" in fn14 and "NVMTL_FCWARM_MAX_PER_KICK" in fn14, "Issue #21: missing bounded scheduling caps"
     assert "dispatch_group_enter(task->group);" in fn14, "Issue #21: missing enter-before-publish"
@@ -955,7 +955,7 @@ int main(void) {{
 
 def test_kms_xemtl_ccs_retry() -> str:
     """Issue #37: a transient second root / stale page-off deny must not latch CCS off for the whole session."""
-    txt = (REPO / "subsystems/display-kms/patches/xemtl-ccs-retry-promote.patch").read_text(encoding="utf-8")
+    txt = (REPO / "subsystems/display-kms/patches/slices/09-xemtl-render-correctness.patch").read_text(encoding="utf-8")
     added = "\n".join(l[1:] for l in txt.splitlines() if l.startswith("+") and not l.startswith("+++"))
     removed = "\n".join(l[1:] for l in txt.splitlines() if l.startswith("-") and not l.startswith("---"))
     latch = "if (!nvmtl_po_denied(r->_surf) && !nvmtl_roots_others(r->_surf, r)) nvmtl_ccs_promote(r); else r->_ccsTried = YES;"
@@ -1013,7 +1013,7 @@ int main(void) {
 
 def test_kms_xemtl_selfsnap() -> str:
     """Issue #38: _snap==nil nvmtl_snap_current retain, same-pass rebind, and _scUInit reset."""
-    txt = (REPO / "subsystems/display-kms/patches/xemtl-self-sample-snapshot.patch").read_text(encoding="utf-8")
+    txt = (REPO / "subsystems/display-kms/patches/slices/09-xemtl-render-correctness.patch").read_text(encoding="utf-8")
     added = "\n".join(l[1:] for l in txt.splitlines() if l.startswith("+") and not l.startswith("+++"))
     assert "if (_snap && !nt->_parent) {" in added, "#38: same-encoder subsequent bind must reuse _snap"
     assert "else if (snap && !nt->_parent && nvmtl_snap_current(root, snap)) {" in added, \
@@ -1024,6 +1024,13 @@ def test_kms_xemtl_selfsnap() -> str:
         "#38: bind replacement must guard _snap != nil"
     assert "if (!rc) { nvmtl_snap_note_synced(_target); _scUInit = 0; }" in added, \
         "#38: nvmtlBarrierRefreshSnap must reset _scUInit after partial copy"
+
+    assert "_snapPend = YES;" in added, "#38: first self-sampling bind must arm the deferred copy"
+    assert "- (void)nvmtlSnapCopyForDraw {" in added, "#38: missing deferred scissor copy method"
+    assert "[self nvmtlSnapCopyForDraw];" in added, "#38: every draw must flush the deferred snapshot copy"
+    assert "nvmtl_vk_cmd_copy_image(&_cb->_c, t, 0, 0, sn, 0, 0, t->w, t->h)" in added, \
+        "#38: the first snapshot copy must be full-surface so out-of-scissor samples never read dirty pixels"
+    assert "/private/tmp/xemtl-no-selfsnap" not in added, "#38/#43: the /tmp selfsnap sentinel must be gone"
 
     src_snap = r"""
 #include <assert.h>
@@ -1039,8 +1046,8 @@ typedef struct Tex {
 
 typedef struct Enc {
     Tex *target, *snap;
-    int drew, scUInit;
-    uint32_t scU[4];
+    int drew, scUInit, snapPend, hasSC, snapCopies, lastCopyFull;
+    uint32_t sc[4], scU[4];
 } Enc;
 
 static atomic_uint_fast64_t g_epoch = 0;
@@ -1058,7 +1065,21 @@ static int snap_current(Tex *r, Tex *s) {
     return r->snapValid && r->snapValid >= r->snapWr;
 }
 
-static Tex *bind_frag_tex(Enc *e, Tex *nt, Tex *table_snap, int *copied) {
+typedef struct { uint32_t x, y, w, h; } Box;
+
+/* The deferred first copy is always full-surface: a blur shader can sample outside its scissor. */
+static Box snap_copy_for_draw(Enc *e, uint32_t tw, uint32_t th) {
+    Box b = {0, 0, tw, th};
+    if (!e->snapPend || !e->snap) return b;
+    e->snapPend = 0;
+    e->snap->color = e->target->color;
+    note_synced(e->target);
+    e->snapCopies++;
+    e->lastCopyFull = 1;
+    return b;
+}
+
+static Tex *bind_frag_tex(Enc *e, Tex *nt, Tex *table_snap) {
     Tex *rt = nt;
     if (e->target && rt == (e->target->parent ? e->target->parent : e->target)) {
         Tex *root = e->target->parent ? e->target->parent : e->target;
@@ -1071,11 +1092,9 @@ static Tex *bind_frag_tex(Enc *e, Tex *nt, Tex *table_snap, int *copied) {
             snap->retained++;
             use = 1;
         } else if (snap && !nt->parent && !e->drew) {
-            snap->color = root->color;
-            note_synced(root);
             e->snap = snap;
+            e->snapPend = 1;          /* full copy taken at the first draw */
             snap->retained++;
-            *copied += 1;
             use = (e->snap != NULL);
         }
         if (use && e->snap && !nt->parent) { nt = e->snap; rt = e->snap; }
@@ -1084,6 +1103,7 @@ static Tex *bind_frag_tex(Enc *e, Tex *nt, Tex *table_snap, int *copied) {
 }
 
 static void record_draw(Enc *e, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+    (void)snap_copy_for_draw(e, 64, 64);
     e->drew = 1;
     note_write(e->target);
     if (!e->scUInit) { e->scU[0]=x0; e->scU[1]=y0; e->scU[2]=x1; e->scU[3]=y1; e->scUInit=1; }
@@ -1093,50 +1113,50 @@ static void record_draw(Enc *e, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t 
     }
 }
 
-static void barrier_refresh(Enc *e, Tex *table_snap, uint32_t out_box[4]) {
+/* Barrier refresh is the only scissor-local copy: it copies back regions this pass wrote. */
+static Box barrier_refresh(Enc *e, Tex *table_snap) {
+    Box b = {0, 0, 64, 64};
     assert(e->snap != NULL);
-    out_box[0]=e->scU[0]; out_box[1]=e->scU[1]; out_box[2]=e->scU[2]; out_box[3]=e->scU[3];
+    if (e->scUInit) { b.x=e->scU[0]; b.y=e->scU[1]; b.w=e->scU[2]-b.x; b.h=e->scU[3]-b.y; }
     table_snap->color = e->target->color;
     note_synced(e->target);
     e->scUInit = 0;
+    return b;
 }
 
 int main(void) {
     Tex rt = {0}, table_snap = {0};
     rt.color = 0xAA;
     note_write(&rt);
-    int copied = 0;
 
-    /* Pass 1: lazy copy on first bind, draw mutates rt, second bind in same pass keeps _snap */
-    Enc e1 = { .target = &rt };
-    Tex *b1 = bind_frag_tex(&e1, &rt, &table_snap, &copied);
-    assert(b1 == &table_snap && copied == 1 && e1.snap == &table_snap);
-    record_draw(&e1, 0, 0, 32, 32);
+    /* First self-sampling bind arms a copy; the first draw copies the WHOLE surface even with a small scissor. */
+    Enc e1 = { .target = &rt, .hasSC = 1, .sc = { 10, 20, 30, 40 } };
+    Tex *b1 = bind_frag_tex(&e1, &rt, &table_snap);
+    assert(b1 == &table_snap && e1.snap == &table_snap && e1.snapPend == 1 && e1.snapCopies == 0);
+    Box first = snap_copy_for_draw(&e1, 64, 64);
+    assert(e1.snapCopies == 1 && e1.snapPend == 0 && e1.lastCopyFull == 1);
+    assert(first.x == 0 && first.y == 0 && first.w == 64 && first.h == 64);
+    record_draw(&e1, 10, 20, 40, 60);
+
+    /* Same-pass rebind keeps _snap and does not copy again. */
     rt.color = 0xBB;
-    Tex *b2 = bind_frag_tex(&e1, &rt, &table_snap, &copied);
-    assert(b2 == &table_snap && b2->color == 0xAA); /* same-pass rebind did NOT lose _snap */
+    Tex *b2 = bind_frag_tex(&e1, &rt, &table_snap);
+    assert(b2 == &table_snap && b2->color == 0xAA && e1.snapCopies == 1);
 
-    /* Barrier 1 syncs [0,0,32,32] and resets _scUInit = 0 */
-    uint32_t box1[4] = {0};
-    barrier_refresh(&e1, &table_snap, box1);
-    assert(box1[0]==0 && box1[1]==0 && box1[2]==32 && box1[3]==32 && e1.scUInit == 0);
-    record_draw(&e1, 40, 40, 64, 64);
-    uint32_t box2[4] = {0};
-    barrier_refresh(&e1, &table_snap, box2);
-    assert(box2[0]==40 && box2[1]==40 && box2[2]==64 && box2[3]==64); /* only delta scissor */
+    /* Barrier refresh copies only the union of the draws (the pass's own writes). */
+    Box box1 = barrier_refresh(&e1, &table_snap);
+    assert(box1.x==10 && box1.y==20 && box1.w==30 && box1.h==40 && e1.scUInit == 0);
 
-    /* Two fresh encoders hitting nvmtl_snap_current: zero copy AND non-NULL _snap */
+    /* A fresh encoder with a current snapshot reuses it with no copy. */
     Enc e2 = { .target = &rt };
-    Tex *b3 = bind_frag_tex(&e2, &rt, &table_snap, &copied);
-    assert(b3 == &table_snap && e2.snap == &table_snap && copied == 1);
-    Enc e3 = { .target = &rt };
-    Tex *b4 = bind_frag_tex(&e3, &rt, &table_snap, &copied);
-    assert(b4 == &table_snap && e3.snap == &table_snap && copied == 1);
-    puts("PASS: KMS Issue #38 selfsnap _snap reuse across encoders, same-pass rebind, and _scUInit reset");
+    Tex *b3 = bind_frag_tex(&e2, &rt, &table_snap);
+    assert(b3 == &table_snap && e2.snap == &table_snap && e2.snapPend == 0 && e2.snapCopies == 0);
+
+    puts("PASS: KMS Issue #38 full first snapshot copy + scissor-local barrier refresh + epoch reuse");
     return 0;
 }
 """
-    return cached_compile_and_run("kms_selfsnap_reuse", src_snap, "c", ["-O2", "-Wall", "-Wextra", "-Werror"], extra_hash="v1")
+    return cached_compile_and_run("kms_selfsnap_full_first", src_snap, "c", ["-O2", "-Wall", "-Wextra", "-Werror"], extra_hash="v3")
 
 
 
@@ -1147,7 +1167,7 @@ def test_kms_xemtl_copy_from_buffer_snap_note() -> str:
     copyFromTexture already calls nvmtl_snap_note_write(d); copyFromBuffer:...toTexture: writes the
     target the same way and must do it too, or a later pass sampling that texture reads stale pixels.
     """
-    txt = (REPO / "subsystems/display-kms/patches/xemtl-self-sample-snapshot.patch").read_text(encoding="utf-8")
+    txt = (REPO / "subsystems/display-kms/patches/slices/09-xemtl-render-correctness.patch").read_text(encoding="utf-8")
     added = [l[1:] for l in txt.splitlines() if l.startswith("+") and not l.startswith("+++")]
     line = "    nvmtl_snap_note_write(t);   // FLMH (#38): a buffer-to-texture blit writes the target"
     assert line in added, "copyFromBuffer:toTexture: must call nvmtl_snap_note_write(t)"

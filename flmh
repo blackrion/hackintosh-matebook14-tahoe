@@ -5,6 +5,7 @@
   ./flmh build --src TREE --out OUT [--xemtl-src TREE] [--drm-src TREE]
   ./flmh deploy --slot daily-lts [--dry-run] [--yes]
   ./flmh usb --slot lab-graphics --target DIR [--esp DIR] [--dry-run]
+  ./flmh foz bake --cache DIR --out PACK | verify PACK | plan PACK
 
 Safety rules encoded here:
   * deploy always plans `tmutil localsnapshot` first and refuses to mix kernel-layer and
@@ -218,6 +219,18 @@ def cmd_usb(args) -> int:
     return 0
 
 
+def cmd_foz(args) -> int:
+    tool = ROOT / "subsystems" / "graphics-metal" / "foz_bake.py"
+    cmd = [sys.executable, str(tool)]
+    if args.foz_cmd == "bake":
+        cmd += ["bake", "--cache", args.cache, "--out", args.out]
+    elif args.foz_cmd == "verify":
+        cmd += ["verify", args.pack]
+    else:
+        cmd += ["plan", args.pack]
+    return _run(cmd)
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="flmh", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -238,6 +251,16 @@ def main(argv: list[str]) -> int:
     d.add_argument("--dry-run", action="store_true")
     d.add_argument("--yes", action="store_true")
 
+    f = sub.add_parser("foz")
+    fsub = f.add_subparsers(dest="foz_cmd", required=True)
+    fb = fsub.add_parser("bake")
+    fb.add_argument("--cache", required=True)
+    fb.add_argument("--out", required=True)
+    fv = fsub.add_parser("verify")
+    fv.add_argument("pack")
+    fp = fsub.add_parser("plan")
+    fp.add_argument("pack")
+
     u = sub.add_parser("usb")
     u.add_argument("--slot", default="lab-graphics")
     u.add_argument("--target", required=True)
@@ -255,6 +278,8 @@ def main(argv: list[str]) -> int:
             return cmd_build(args)
         if args.cmd == "deploy":
             return cmd_deploy(args)
+        if args.cmd == "foz":
+            return cmd_foz(args)
         return cmd_usb(args)
     except FlmhError as e:
         print(f"flmh: {e}", file=sys.stderr)
