@@ -1,0 +1,23 @@
+{
+  "name": "lab-security-tighten",
+  "layer": "kernel",
+  "inherit_smbios": true,
+  "marker": true,
+  "notes": "COMBINED three-variable slot for a final smoke test only; use lab-sec-csr, lab-sec-exitbs and lab-sec-advise one at a time for single-variable USB validation.",
+  "plist_overrides": [
+    {
+      "path": "Booter/Quirks/ForceExitBootServices",
+      "value": false
+    },
+    {
+      "path": "PlatformInfo/Generic/AdviseFeatures",
+      "value": true
+    },
+    {
+      "path": "NVRAM/Add/7C436110-AB2A-4BBB-A880-FE41995C9F82/csr-active-config",
+      "value": "43020000",
+      "encoding": "hex"
+    }
+  ],
+  "ops": []
+}

@@ -336,7 +336,18 @@
       "subsystems/display-kms/oled_guard.py",
       "subsystems/display-kms/edo142_icc.py",
       "subsystems/platform-ec/huawei_wmi.py",
-      "subsystems/platform-ec/dual_boot_sync.py"
+      "subsystems/platform-ec/dual_boot_sync.py",
+      "efi/slots/lab-x2apic-nmi.json",
+      "efi/slots/lab-security-tighten.json",
+      "efi/slots/lab-media-vt.json",
+      "efi/slots/lab-audio-sof.json",
+      "efi/slots/lab-awdl.json",
+      "efi/slots/lab-ridgekey.json",
+      "subsystems/acpi/x2apic_madt.py",
+      "subsystems/display-kms/irq_spin_audit.py",
+      "efi/slots/lab-sec-csr.json",
+      "efi/slots/lab-sec-exitbs.json",
+      "efi/slots/lab-sec-advise.json"
     ],
     "abi_baseline": {
       "script": "platform/tools/check_tahoe_abi.py",

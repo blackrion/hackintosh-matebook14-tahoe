@@ -10,5 +10,12 @@
   `-s0ixlpssd3` / `-s0ixecfilter` only to the staged target. Build/stage the kext first:
   `python3 subsystems/wireless/ci_wifi_repo/build_s0ixstandby_flmh.py --stage-dir subsystems/power-s0ix/dist`.
 - `slots/lab-mixed-refused.json` exists so the tests can prove a kernel+userland mixed plan is rejected.
+- `slots/lab-x2apic-nmi.json` replaces only the staged APIC table with native Type 9 x2APIC records minus
+  LP-E 64/66.
+- Security is split into three single-variable slots: `lab-sec-csr` (`csr-active-config=43020000`),
+  `lab-sec-exitbs` (`ForceExitBootServices=False`) and `lab-sec-advise` (`AdviseFeatures=True`).
+  `lab-security-tighten` is the combined smoke-test slot; use the single-variable slots for USB bisection.
+- `slots/lab-media-vt`, `lab-audio-sof`, `lab-awdl` and `lab-ridgekey` are isolated ecosystem/media experiments
+  (#29/#30/#28/RidgeKey); see the matching `subsystems/*/README.md` for the staging convention.
 - `reference/OC-GOLDEN/` is the rescue-slot template. `./flmh golden seal|verify|stage|picker` works on an
   external target only; the real `OpenCore.efi` is never committed and the reference `ShowPicker` stays unchanged.

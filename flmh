@@ -19,6 +19,7 @@ Safety rules encoded here:
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import pathlib
@@ -26,6 +27,7 @@ import plistlib
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent
 SLOTS = pathlib.Path(os.environ.get("FLMH_SLOTS_DIR", ROOT / "efi" / "slots"))
@@ -181,6 +183,73 @@ def _inherit_smbios(target_cfg: pathlib.Path, esp: pathlib.Path) -> list[str]:
 BOOT_GUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
 
 
+def _plist_set(cfg: dict, path: str, value, encoding: str | None = None) -> None:
+    parts = [p for p in path.split("/") if p]
+    if not parts:
+        raise FlmhError("empty plist override path")
+    cur = cfg
+    for key in parts[:-1]:
+        cur = cur.setdefault(key, {})
+        if not isinstance(cur, dict):
+            raise FlmhError(f"plist override path is not a dict at {key!r}: {path}")
+    if encoding == "hex":
+        value = bytes.fromhex(str(value).removeprefix("0x"))
+    elif encoding == "base64":
+        value = base64.b64decode(str(value))
+    elif encoding is not None:
+        raise FlmhError(f"unknown plist override encoding {encoding!r}")
+    cur[parts[-1]] = value
+
+
+def _plist_write(cfg_path: pathlib.Path, cfg: dict) -> None:
+    data = plistlib.dumps(cfg)
+    fd = tempfile.NamedTemporaryFile(prefix="." + cfg_path.name + ".", suffix=".tmp",
+                                     dir=str(cfg_path.parent), delete=False)
+    tmp = pathlib.Path(fd.name)
+    try:
+        with fd:
+            fd.write(data)
+            fd.flush()
+            os.fsync(fd.fileno())
+        os.replace(tmp, cfg_path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _plist_apply(cfg_path: pathlib.Path, overrides: list[dict]) -> None:
+    cfg = plistlib.loads(cfg_path.read_bytes())
+    for op in overrides:
+        _plist_set(cfg, op["path"], op.get("value"), op.get("encoding"))
+    _plist_write(cfg_path, cfg)
+
+
+def _kernel_apply(cfg: dict, add: list[dict], disable: list[str]) -> None:
+    kadd = cfg.setdefault("Kernel", {}).setdefault("Add", [])
+    by_path = {e.get("BundlePath"): e for e in kadd if isinstance(e, dict)}
+    for item in add:
+        bundle = item["bundle_path"]
+        entry = by_path.get(bundle)
+        if entry is None:
+            entry = {"Arch": "x86_64", "BundlePath": bundle, "Comment": item.get("comment", "FLMH lab slot"),
+                     "ExecutablePath": item.get("executable_path", f"Contents/MacOS/{bundle.removesuffix('.kext')}"),
+                     "MaxKernel": "", "MinKernel": "", "PlistPath": item.get("plist_path", "Contents/Info.plist")}
+            kadd.append(entry)
+            by_path[bundle] = entry
+        entry.update({"Enabled": True, "ExecutablePath": item.get("executable_path", entry["ExecutablePath"]),
+                      "PlistPath": item.get("plist_path", entry["PlistPath"]),
+                      "Comment": item.get("comment", entry.get("Comment", "FLMH lab slot"))})
+    for bundle in disable:
+        if bundle in by_path:
+            by_path[bundle]["Enabled"] = False
+
+
+def _plist_kernel_apply(cfg_path: pathlib.Path, add: list[dict], disable: list[str]) -> None:
+    cfg = plistlib.loads(cfg_path.read_bytes())
+    _kernel_apply(cfg, add, disable)
+    _plist_write(cfg_path, cfg)
+
+
 def _boot_args_edit(cfg: dict, add: list[str], remove: list[str]) -> list[str]:
     ba = cfg.setdefault("NVRAM", {}).setdefault("Add", {}).setdefault(BOOT_GUID, {})
     toks = str(ba.get("boot-args", "")).split()
@@ -230,6 +299,12 @@ def cmd_usb(args) -> int:
             print(f"DRY-RUN: inherit SMBIOS from {esp} (read-only, target only)")
         if slot.get("boot_args_add") or slot.get("boot_args_remove"):
             print(f"DRY-RUN: boot-args +{slot.get('boot_args_add', [])} -{slot.get('boot_args_remove', [])}")
+        for op in slot.get("plist_overrides", []):
+            print(f"DRY-RUN: plist {op['path']} = {op.get('value')} ({op.get('encoding', 'native')})")
+        for item in slot.get("kernel_add", []):
+            print(f"DRY-RUN: kernel add {item['bundle_path']} (enable)")
+        if slot.get("kernel_disable"):
+            print(f"DRY-RUN: kernel disable {slot['kernel_disable']}")
         print("PASS: usb plan")
         return 0
 
@@ -242,6 +317,12 @@ def cmd_usb(args) -> int:
     if slot.get("inherit_smbios") and not args.no_inherit:
         keys = _inherit_smbios(target / "EFI" / "OC" / "config.plist", esp)
         print(f"+ inherited SMBIOS keys: {', '.join(keys)}")
+    if slot.get("plist_overrides"):
+        _plist_apply(target / "EFI" / "OC" / "config.plist", slot["plist_overrides"])
+        print(f"+ plist overrides: {', '.join(o['path'] for o in slot['plist_overrides'])}")
+    if slot.get("kernel_add") or slot.get("kernel_disable"):
+        _plist_kernel_apply(target / "EFI" / "OC" / "config.plist", slot.get("kernel_add", []), slot.get("kernel_disable", []))
+        print(f"+ kernel registrations: add={[i['bundle_path'] for i in slot.get('kernel_add', [])]} disable={slot.get('kernel_disable', [])}")
     if slot.get("boot_args_add") or slot.get("boot_args_remove"):
         toks = _boot_args_write(target / "EFI" / "OC" / "config.plist", slot.get("boot_args_add", []), slot.get("boot_args_remove", []))
         print(f"+ boot-args: {' '.join(toks)}")

@@ -1,0 +1,27 @@
+{
+  "name": "lab-media-vt",
+  "inherit_smbios": true,
+  "marker": true,
+  "layer": "userland",
+  "notes": "SidecarFix-Xe wired 60 fps + KSLengYu/WTLIntelGfx GT_MEDIA XeDecVT/XeEncVT integration; userland-only USB experiment, USB-C DP probe reserved (#29).",
+  "ops": [
+    {
+      "kind": "tree",
+      "layer": "userland",
+      "source": "subsystems/media/dist/SidecarFix-Xe",
+      "dest": "EFI/OC/LAB/media/SidecarFix-Xe"
+    },
+    {
+      "kind": "tree",
+      "layer": "userland",
+      "source": "subsystems/media/dist/XeDecVT",
+      "dest": "EFI/OC/LAB/media/XeDecVT"
+    },
+    {
+      "kind": "tree",
+      "layer": "userland",
+      "source": "subsystems/media/dist/XeEncVT",
+      "dest": "EFI/OC/LAB/media/XeEncVT"
+    }
+  ]
+}
