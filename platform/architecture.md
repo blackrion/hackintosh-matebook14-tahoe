@@ -47,7 +47,7 @@ During Phase 1 -> Phase 3, the repository converges from `subsystems/display-kms
 
 - `platform/`: Hardware profile (`FLMH-XX-PCB`), ACPI tables/patches, board capability contracts.
 - `subsystems/`: Domain-isolated drivers, Thin-Hook patches, and unit tests:
-  - `acpi/`, `cpu-pm/`, `display-kms/`, `graphics-metal/`, `audio/`, `wireless/`, `input/`, `power-s0ix/`, `security/`.
+  - `acpi/`, `cpu-pm/`, `display-kms/`, `graphics-metal/`, `media/`, `audio/`, `wireless/`, `input/`, `power-s0ix/`, `security/`.
 - `efi/`: OpenCore reference config (`efi/reference/`), `OC-GOLDEN` rescue template, dual-boot layout.
 - `tests/` & `platform/tools/check_invariants.py`: Security red-line enforcement, patch integrity (`@@` hunk verification), offline unit/ABI checks.
 - `./flmh` CLI (Phase 3): Unified entrypoint for `daily-lts` and `lab-*` external USB workflows (inheriting host SMBIOS locally without leaking to Git).
@@ -66,9 +66,10 @@ During Phase 1 -> Phase 3, the repository converges from `subsystems/display-kms
    - Reorganize files into `platform/`, `subsystems/*`, `efi/`, `./flmh`, `tests/` with byte/tree-equivalence verification against Phase 1.
    - Extract `flmh_board_*` into `platform/board/flmh_board_mtl.json` and re-slice the 19 graphics patches into 9 orthogonal topic slices; remove the deprecated `/tmp` selfsnap sentinel and `com.flmh.gpu-boost.plist`.
    - Resolve `#38` self-sampling snapshot cost with lazy, scissor-local copies; implement 3-tier GPU priority isolation (`WindowServer` > foreground > background analysis); ship the offline Mesa FOZ bake/verify tool. Physical p50 `<= 5 ms` acceptance stays on the USB lab boot.
-4. **Phase 4 — Hardware Longevity, CPU 0 NMI Root Fix, Ecosystem & Rescue** (4A in review):
+4. **Phase 4 — Hardware Longevity, CPU 0 NMI Root Fix, Ecosystem & Rescue** (4A merged; 4B in review):
    - Hardware longevity: independent `displaysleep` -> `0%` DPCD OLED blanking under `disablesleep=1`, SDR burn-in brightness cap, fixed `hibernatemode 0`, calibrated `EDO142` ICC (`edo142_icc.py`), battery charge threshold + SMC telemetry (`subsystems/platform-ec/`), UTC clock & BT key sync (read-only plan).
    - S0ixStandby `0.9.1` (`e11ddbfb52`) with `-s0ixlpssd3` / `-s0ixecfilter` in the `lab-s0ix` USB slot; the internal OC_ESP remains untouched.
    - OC-GOLDEN rescue toolchain (`./flmh golden seal|verify|stage|picker`), reference config and `daily-lts` picker state unchanged.
-   - Kernel/APIC reliability: Type 9 `x2APIC` MADT preservation (strip LP-E 64/66 only) + eliminate `XeGfx` interrupt-off spinlocks to fix `CPU 0/1` NMI panics; single-variable USB validation of `csr-active-config` (`-0x0800`), `ForceExitBootServices=False`, `AdviseFeatures=True`.
-   - Ecosystem & Rescue: `S0ixStandby v0.8.3` `PC10`/`SLP_S0 > 0%`, `SidecarFix-Xe` wired 60 fps + USB-C DP (`#29`), SOF IPC4 `'imic'` Siri (`#30`), `AirportItlwm` MLD-AWDL (`#28`), `RidgeKey` slot, and `EFI/OC-GOLDEN/OpenCore.efi` with `ShowPicker=False`.
+   - CPU 0/1 NMI: `subsystems/acpi/x2apic_madt.py` preserves native Type 9 records, drops only LP-E APIC 64/66 and re-checksums (`lab-x2apic-nmi`); `irq_spin_audit.py` reports IRQ-off long-wait hotspots with `--strict` CI gating.
+   - Boot-security single-variable slot `lab-security-tighten` overrides only the staged plist (`csr-active-config=43020000`, `ForceExitBootServices=False`, `AdviseFeatures=True`); `daily-lts` and `efi/reference` stay safe.
+   - Ecosystem/media isolation: `lab-media-vt` (#29 + GT_MEDIA/XeDecVT/XeEncVT), `lab-audio-sof` (#30), `lab-awdl` (#28) and `lab-ridgekey`; all single-layer USB only.

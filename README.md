@@ -70,6 +70,7 @@ python3 platform/tools/upstream_watch.py                # 看各上游比锁定�
 | `subsystems/cpu-pm/` | CPUFriend/FLMHHybridPM 构建与 HWP 数学验证 |
 | `subsystems/display-kms/` | XeGfx 0.0.44 补丁（`patches/`）、四件套构建器（`builders/`）与 OLED 护屏/EDO142 ICC 工具 |
 | `subsystems/graphics-metal/` | XeMTLDriver 交换与直连测试（`xemtl-swap.sh`、`selfsnap_test.m`、`latency/`） |
+| `subsystems/media/` | SidecarFix-Xe / GT_MEDIA / XeDecVT/XeEncVT 用户态实验契约（#29） |
 | `subsystems/power-s0ix/` | S0ix 补丁与 U 盘分阶段脚本（S0ixStandby 0.9.1，`lab-s0ix` 槽位） |
 | `subsystems/platform-ec/` | 华为 WMI/EC 充电阈值、VirtualSMC 遥测映射与双系统 UTC/蓝牙同步（只读计划） |
 | `subsystems/security/` | NMTrust 同步/恢复与 GPU 插件白名单 |
@@ -88,6 +89,8 @@ python3 platform/tools/upstream_watch.py                # 看各上游比锁定�
 ./flmh usb --slot lab-graphics --target /Volumes/LAB --esp /Volumes/OC_ESP --dry-run
 ./flmh golden verify --target /Volumes/LAB
 ./flmh longevity plan
+./flmh usb --slot lab-x2apic-nmi --target /Volumes/LAB --dry-run
+./flmh usb --slot lab-security-tighten --target /Volumes/LAB --dry-run
 ```
 
 `deploy` 永远先规划 `tmutil localsnapshot`，并拒绝在同一次调用里混装内核层与用户态层；

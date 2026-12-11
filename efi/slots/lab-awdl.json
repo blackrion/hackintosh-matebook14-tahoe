@@ -1,0 +1,15 @@
+{
+  "name": "lab-awdl",
+  "inherit_smbios": true,
+  "marker": true,
+  "layer": "kernel",
+  "notes": "Eric-AirportItlwm / ForbiddenItlwm MLD-AWDL experiment (#28); keep isolated from S0ix Wi-Fi power measurements and daily-lts.",
+  "ops": [
+    {
+      "kind": "kext-dir",
+      "layer": "kernel",
+      "source": "subsystems/wireless/dist/AirportItlwm-AWDL.kext",
+      "dest": "EFI/OC/Kexts/AirportItlwm-AWDL.kext"
+    }
+  ]
+}

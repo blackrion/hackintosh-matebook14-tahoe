@@ -28,6 +28,9 @@ jobs:
           python3 tests/test_platform_ec.py
           python3 tests/test_dual_boot_sync.py
           python3 tests/test_flmh_golden.py
+          python3 tests/test_x2apic_madt.py
+          python3 tests/test_irq_spin_audit.py
+          python3 tests/test_lab_slots.py
           python3 tests/test_check_tahoe_abi.py
           python3 tests/test_builders_ci.py
           python3 tests/test_builders_stack.py

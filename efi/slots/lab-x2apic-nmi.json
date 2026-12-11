@@ -1,0 +1,10 @@
+{
+  "name": "lab-x2apic-nmi",
+  "layer": "kernel",
+  "inherit_smbios": true,
+  "marker": true,
+  "notes": "Single-variable USB slot: replaces only the APIC table with native Type 9 x2APIC records minus LP-E APIC 64/66. Validate CPU 0/1 NMI rendezvous recovery before any internal promotion.",
+  "ops": [
+    {"kind": "file", "layer": "kernel", "source": "subsystems/acpi/artifacts/APIC-x2APIC-NMI.aml", "dest": "EFI/OC/ACPI/APIC-FLMH-BSP0.aml"}
+  ]
+}

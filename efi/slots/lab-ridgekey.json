@@ -1,0 +1,15 @@
+{
+  "name": "lab-ridgekey",
+  "inherit_smbios": true,
+  "marker": true,
+  "layer": "kernel",
+  "notes": "RidgeKey biometric lock/unlock experiment; USB-only kernel slot, never touches the internal OC_ESP or T2/Secure Enclave state.",
+  "ops": [
+    {
+      "kind": "kext-dir",
+      "layer": "kernel",
+      "source": "subsystems/security/dist/RidgeKey.kext",
+      "dest": "EFI/OC/Kexts/RidgeKey.kext"
+    }
+  ]
+}
