@@ -7,9 +7,12 @@
 //        the binary), put the build under test in Contents/MacOS, then
 //        XEMTL_VERBOSE=1 ./selfsnap_test <bundle>/Contents/MacOS/XeMTLDriver [barrier=1]   (or "system" for the installed one)
 //        and read $TMPDIR/xemtl.log for "self-sampled target" / "texture barrier" lines.
+// Bench: SELFSNAP_BENCH=200 [SELFSNAP_BENCH_W=3072 SELFSNAP_BENCH_H=2048] ./selfsnap_test ... prints the GPU-time
+//        p50 of a self-sampling pass; SELFSNAP_STRICT=1 exits 5 when p50 > 5 ms (#38 acceptance).
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <dlfcn.h>
+#include <stdlib.h>
 #include <IOKit/IOKitLib.h>
 @interface MTLIOAccelDevice : NSObject
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port;
@@ -45,6 +48,42 @@ int main(int argc, char **argv) {
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     id<MTLRenderPipelineState> ps = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
     if (!ps) { fprintf(stderr, "pipeline: %s\n", err.description.UTF8String); return 3; }
+
+    // #38 acceptance benchmark: N self-sampling passes, report the p50 GPU time of one pass.
+    const char *bench_env = getenv("SELFSNAP_BENCH");
+    int bench = bench_env ? atoi(bench_env) : 0;
+    if (bench > 0) {
+        int bw = getenv("SELFSNAP_BENCH_W") ? atoi(getenv("SELFSNAP_BENCH_W")) : 3072;
+        int bh = getenv("SELFSNAP_BENCH_H") ? atoi(getenv("SELFSNAP_BENCH_H")) : 2048;
+        MTLTextureDescriptor *bd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:(NSUInteger)bw height:(NSUInteger)bh mipmapped:NO];
+        bd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; bd.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> brt = [dev newTextureWithDescriptor:bd];
+        if (!brt) { fprintf(stderr, "bench: cannot allocate %dx%d target\n", bw, bh); return 3; }
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        double *t = calloc((size_t)bench, sizeof(double));
+        MTLRenderPassDescriptor *bp = [MTLRenderPassDescriptor new];
+        bp.colorAttachments[0].texture = brt; bp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        bp.colorAttachments[0].clearColor = MTLClearColorMake(1, 0, 0, 1); bp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        for (int i = 0; i < bench; i++) {
+            @autoreleasepool {
+                id<MTLCommandBuffer> bcb = [q commandBuffer];
+                [[bcb renderCommandEncoderWithDescriptor:bp] endEncoding];
+                MTLRenderPassDescriptor *lp = [bp copy]; lp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                id<MTLRenderCommandEncoder> e = [bcb renderCommandEncoderWithDescriptor:lp];
+                [e setRenderPipelineState:ps]; [e setFragmentTexture:brt atIndex:0];
+                [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [e endEncoding]; [bcb commit]; [bcb waitUntilCompleted];
+                t[i] = (bcb.GPUEndTime - bcb.GPUStartTime) * 1000.0;
+            }
+        }
+        for (int i = 1; i < bench; i++) for (int j = i; j > 0 && t[j] < t[j-1]; j--) { double x = t[j]; t[j] = t[j-1]; t[j-1] = x; }
+        double p50 = t[bench / 2], p90 = t[(bench * 9) / 10];
+        printf("selfsnap bench: %d passes on %dx%d, GPU p50 %.2f ms, p90 %.2f ms%s\n", bench, bw, bh, p50, p90,
+               p50 <= 5.0 ? " -> PASS (#38 <= 5 ms)" : " -> SLOW (#38 target <= 5 ms)");
+        free(t);
+        return (getenv("SELFSNAP_STRICT") && p50 > 5.0) ? 5 : 0;
+    }
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:NO];
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; td.storageMode = MTLStorageModePrivate;
     id<MTLTexture> rt = [dev newTextureWithDescriptor:td];

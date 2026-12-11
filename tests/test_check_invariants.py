@@ -486,6 +486,13 @@ def main() -> int:
         shutil.copy(REPO / "subsystems/wireless/ci_wifi_repo/patches/xegfx-kms-shmem-multipage-and-lowmem.patch", m_repo / "subsystems/wireless/ci_wifi_repo/patches/xegfx-kms-shmem-multipage-and-lowmem.patch")
         for f in ("_lib.sh", "macos-dev.sh", "check_invariants.py"):
             shutil.copy(REPO / "platform/tools" / f, m_repo / "platform/tools" / f)
+        slices_dir = m_repo / "subsystems/display-kms/patches/slices"
+        slices_dir.mkdir(parents=True)
+        fixture_slices = []
+        for i in range(1, 10):
+            rel = f"subsystems/display-kms/patches/slices/{i:02d}-fixture.patch"
+            (m_repo / rel).write_text("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n", encoding="utf-8")
+            fixture_slices.append({"id": f"{i:02d}-fixture", "files": [rel], "routes": ["kms_core"]})
         m_base = json.loads((REPO / "platform/manifest.json").read_text(encoding="utf-8"))
         # Restrict fixture to a minimal valid v2 subset pointing at files copied into m_repo
         m_min = {
@@ -501,8 +508,10 @@ def main() -> int:
                 }
             },
             "patches": {
-                "kms_core": ["subsystems/wireless/ci_wifi_repo/patches/xegfx-kms-shmem-multipage-and-lowmem.patch"],
+                "kms_core": ["subsystems/wireless/ci_wifi_repo/patches/xegfx-kms-shmem-multipage-and-lowmem.patch"]
+                            + [s["files"][0] for s in fixture_slices],
             },
+            "patch_slices": fixture_slices,
             "components": {
                 "active_builders": {"libdrm": {"layer": "L2", "script": "subsystems/wireless/ci_wifi_repo/build_libdrm_flmh.py"}},
                 "legacy_rollback_builders": {},

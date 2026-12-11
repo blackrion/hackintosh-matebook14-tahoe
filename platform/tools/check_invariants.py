@@ -960,23 +960,59 @@ def check_manifest(repo_root: pathlib.Path) -> tuple[list[str], str]:
         if isinstance(rel, str) and not (repo_root / rel).is_file():
             errors.append(f"manifest: missing L4 {l4_key} file '{rel}'")
 
-    # 2. Patch chains exist, no duplicates, and zero orphan patches across active patch roots
+    # 2. Patch chains exist, no duplicates within a group, and zero orphan patches across active patch roots.
+    # A slice file may be routed to more than one tree (kms_core + kms_drm), so duplicates are only rejected
+    # inside the same group; the per-slice map below makes that routing explicit.
     declared_patches: set[str] = set()
     for group, items in data["patches"].items():
         if not isinstance(items, list) or not items:
             errors.append(f"manifest: patches.{group} must be a non-empty list")
             continue
+        group_seen: set[str] = set()
         for rel in items:
             if not isinstance(rel, str) or not rel.endswith(".patch"):
                 errors.append(f"manifest: patches.{group} contains non-patch entry {rel!r}")
                 continue
-            if rel in declared_patches:
-                errors.append(f"manifest: duplicate patch entry '{rel}'")
+            if rel in group_seen:
+                errors.append(f"manifest: duplicate patch entry '{rel}' in patches.{group}")
+            group_seen.add(rel)
             declared_patches.add(rel)
             if not (repo_root / rel).is_file():
                 errors.append(f"manifest: missing patch file '{rel}' (listed in patches.{group})")
+
+    slices = data.get("patch_slices")
+    if not isinstance(slices, list) or len(slices) != 9:
+        errors.append(f"manifest: patch_slices must contain exactly 9 orthogonal slices, got {len(slices) if isinstance(slices, list) else 'none'}")
+    else:
+        slice_ids: set[str] = set()
+        slice_files: set[str] = set()
+        for sl in slices:
+            if not isinstance(sl, dict) or not isinstance(sl.get("id"), str):
+                errors.append("manifest: every patch slice needs a string id")
+                continue
+            sid = sl["id"]
+            if sid in slice_ids:
+                errors.append(f"manifest: duplicate patch slice id '{sid}'")
+            slice_ids.add(sid)
+            files = sl.get("files")
+            if not isinstance(files, list) or not files:
+                errors.append(f"manifest: slice {sid} has no files")
+                continue
+            for rel in files:
+                if rel not in declared_patches:
+                    errors.append(f"manifest: slice {sid} file '{rel}' is not routed by any patches group")
+                if rel in slice_files:
+                    errors.append(f"manifest: slice {sid} file '{rel}' appears in more than one slice")
+                slice_files.add(rel)
+            for route in sl.get("routes", []):
+                if route not in data["patches"]:
+                    errors.append(f"manifest: slice {sid} route '{route}' is not a patch group")
+        display_slices = {r for r in declared_patches if "/slices/" in r}
+        if display_slices - slice_files:
+            errors.append("manifest: slice file(s) missing from patch_slices: " + ", ".join(sorted(display_slices - slice_files)))
+
     for p_root_rel, recursive in (
-        ("subsystems/display-kms/patches", False),
+        ("subsystems/display-kms/patches", True),
         ("subsystems/power-s0ix/patch", False),
         ("subsystems/wireless/ci_wifi_repo/patches", False),
         ("subsystems/input/touchpad", True),

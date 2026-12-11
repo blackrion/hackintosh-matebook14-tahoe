@@ -34,11 +34,14 @@ def test_load_targets_routes_drm_and_plugin_trees() -> None:
         },
     }
     targets = {t["name"]: t for t in canary.load_targets(manifest)}
-    assert targets["WTLNvidiaGfx"]["patches"] == ["subsystems/display-kms/patches/1.patch", "subsystems/display-kms/patches/2.patch", "subsystems/display-kms/patches/4.patch"]
+    assert targets["WTLNvidiaGfx"]["patches"] == ["subsystems/display-kms/patches/1.patch", "subsystems/display-kms/patches/2.patch"]
+    assert targets["WTLNvidiaGfx"]["includes"] == ["gpu/**", "kexts/**", "tools/**"]
     assert targets["drm-kmod"]["patches"] == ["subsystems/display-kms/patches/3.patch"]
     assert targets["drm-kmod"]["rev"] == "ddd"
+    assert targets["drm-kmod"]["includes"] == ["drivers/**"]
     assert targets["WTLNvidiaGfx-plugin"]["patches"] == ["subsystems/display-kms/patches/5.patch"]
     assert targets["WTLNvidiaGfx-plugin"]["rev"] == "ppp"
+    assert targets["WTLNvidiaGfx-plugin"]["includes"] == ["plugin/**"]
     assert targets["S0ixStandby"]["patches"] == ["subsystems/power-s0ix/patch/6.patch"]
     assert targets["WTLNvidiaGfx"]["rev"] == "aaa"
 

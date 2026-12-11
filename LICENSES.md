@@ -1,6 +1,6 @@
 # 许可证对照（License map）
 
-本仓库按目录分许可证：**自己写的部分用 [BSD-2-Clause](LICENSE)**；在上游代码上做的补丁，以及随仓库附带的第三方文件，**沿用上游自己的许可证**，见下表。一个文件头部有 `SPDX-License-Identifier` 时，以文件头为准。一个文件同时匹配多行时，以写得更具体的那一行为准（例如 `subsystems/display-kms/patches/xegfx-32-drm-plane-surf-override.patch` 归 drm-kmod 那行，不归 `subsystems/display-kms/patches/*.patch`）。
+本仓库按目录分许可证：**自己写的部分用 [BSD-2-Clause](LICENSE)**；在上游代码上做的补丁，以及随仓库附带的第三方文件，**沿用上游自己的许可证**，见下表。一个文件头部有 `SPDX-License-Identifier` 时，以文件头为准。一个文件同时匹配多行时，以写得更具体的那一行为准（例如 `subsystems/display-kms/patches/slices/03-boot-display-handoff.patch` 里的 `drivers/gpu/drm/i915/**` 部分归 drm-kmod 那行，其余部分归 XeGfx 那行）。
 
 This repository is licensed per directory. Original work is under [BSD-2-Clause](LICENSE). Patches against upstream code
 and bundled third-party files keep the upstream licence listed below; an `SPDX-License-Identifier` header in a file wins.
@@ -8,8 +8,8 @@ and bundled third-party files keep the upstream licence listed below; an `SPDX-L
 | 路径 | 内容 | 许可证 | 说明 |
 | --- | --- | --- | --- |
 | 下表没有列出的所有文件（`macos/` 脚本与测试、`tools/`、`workspace/`、`subsystems/wireless/ci_wifi_repo/*.py`、`subsystems/acpi/sources/`、`efi/reference/OC/config.plist`、`docs/` 下的文档、配置与 plist） | 本仓库原创 | **BSD-2-Clause** | 随便用、改、商用，保留版权声明即可 |
-| `subsystems/display-kms/patches/*.patch`（`m4a2-bootguard-fast.patch` 也在内）、`subsystems/wireless/ci_wifi_repo/patches/xegfx-*.patch` | XeGfx 内核驱动、XeGfxDisplay/Accel/AGDC/IntelFB、XeMTL/NVMTL Metal 插件补丁（基于 NullMoth 驱动，经 WTLNvidiaGfx / WTLIntelGfx / ArrowWhatever） | **PolyForm Noncommercial 1.0.0**（[全文](licenses/POLYFORM-NONCOMMERCIAL-1.0.0.txt)） | 只能非商业使用。Required Notice: Copyright (c) 2026 NullMoth Systems (<https://nullmothsystems.com>) |
-| `subsystems/wireless/ci_wifi_repo/patches/xegfx-drm-shmem-multipage.patch`、`subsystems/display-kms/patches/xegfx-32-drm-plane-surf-override.patch` | freebsd/drm-kmod（drm / i915）补丁 | 与被修改文件相同（drm/i915 为 MIT） | |
+| `subsystems/display-kms/patches/**/*.patch`（含 `slices/` 下的 9 个正交切片）、`subsystems/wireless/ci_wifi_repo/patches/xegfx-*.patch` | XeGfx 内核驱动、XeGfxDisplay/Accel/AGDC/IntelFB、XeMTL/NVMTL Metal 插件补丁（基于 NullMoth 驱动，经 WTLNvidiaGfx / WTLIntelGfx / ArrowWhatever） | **PolyForm Noncommercial 1.0.0**（[全文](licenses/POLYFORM-NONCOMMERCIAL-1.0.0.txt)） | 只能非商业使用。Required Notice: Copyright (c) 2026 NullMoth Systems (<https://nullmothsystems.com>) |
+| `subsystems/wireless/ci_wifi_repo/patches/xegfx-drm-shmem-multipage.patch`、`subsystems/display-kms/patches/slices/03-boot-display-handoff.patch` | freebsd/drm-kmod（drm / i915）补丁 | 与被修改文件相同（drm/i915 为 MIT） | |
 | `subsystems/wireless/ci_wifi_repo/patches/mesa-*.patch`、`hostptr-mesa.patch`、`aw-0033-*.patch`、`fn-0025-*.patch` | Mesa ANV 补丁 | **MIT** | |
 | `subsystems/wireless/ci_wifi_repo/patches/videotoolbox-*.patch` | yusufklncc/intel-gpu-macos-driver 的 VideoToolbox 解码器补丁 | **MIT** | |
 | `subsystems/wireless/ci_wifi_repo/patches/tahoe-ax201*.patch` | OpenIntelWireless/itlwm（AirportItlwm）补丁 | **GPL-2.0** | 改过再发布必须同样以 GPL-2.0 开源 |

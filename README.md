@@ -57,8 +57,8 @@ python3 platform/tools/upstream_watch.py                # 看各上游比锁定�
 
 - **想要更顺就用原生 2 倍分辨率**：`bash platform/tools/smooth.sh display 1440`，合成 GPU 耗时约少 40%（3.7 → 2.2 ms），界面会大约 7%。换回来用 `display 1536`。
 - **铺满屏幕的半透明窗口**一直重绘时，系统每帧要重新模糊整屏，大约占掉 5 ms。可以打开 系统设置 → 辅助功能 → 显示 → 降低透明度。
-- 插件里的自采样快照修复开着会让合成慢 4–7 倍，本机放了 `/Library/GPUBundles/.xemtl-no-selfsnap` 常关，详见 [#38](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/38)。
-- 还没兑现的收益：渲染压缩扫描（CCS）没生效 [#37](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/37)；GPU 被迟到帧阈值钉在最高频 [#39](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/39)。
+- 自采样快照在 Phase 3B 改成按需触发 + 按 scissor 局部拷贝，默认开启；`/Library/GPUBundles/.xemtl-no-selfsnap` 只留作临时 A/B 开关，`/tmp` 哨兵已删除。详见 [#38](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/38)。
+- CCS 瞬态锁死已在 [#37](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/37) 修复；120 Hz 迟到帧阈值默认 5800 us，不再靠开机 LaunchDaemon 改 sysctl。
 
 ## 目录说明
 

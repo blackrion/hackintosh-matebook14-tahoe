@@ -46,7 +46,12 @@ SMBIOS = {"PlatformInfo": {"Generic": {"SystemProductName": "MacBookPro16,1",
 
 def test_help() -> None:
     r = run(["--help"])
-    assert r.returncode == 0 and "deploy" in r.stdout and "usb" in r.stdout
+    assert r.returncode == 0 and "deploy" in r.stdout and "usb" in r.stdout and "foz" in r.stdout
+
+
+def test_foz_subcommands_are_reachable() -> None:
+    r = run(["foz", "--help"])
+    assert r.returncode == 0 and "bake" in r.stdout and "verify" in r.stdout and "plan" in r.stdout
 
 
 def test_deploy_dry_run_plans_snapshot_first() -> None:

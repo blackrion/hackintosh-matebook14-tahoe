@@ -1,0 +1,475 @@
+diff --git a/plugin/NVMTLForward.m b/plugin/NVMTLForward.m
+index fc40800..f8031c6 100644
+--- a/plugin/NVMTLForward.m
++++ b/plugin/NVMTLForward.m
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <unistd.h>
++#include <mach-o/dyld.h>
+ 
+ #import <objc/runtime.h>
+ #import <objc/message.h>
+@@ -21,7 +22,8 @@
+ 
+ static nvfwd_msfs_fn nvfwd_original_for(Class c)
+ {
+-    for (Class k = c; k; k = class_getSuperclass(k))
++    int depth = 0;
++    for (Class k = c; k && depth < 64; k = class_getSuperclass(k), depth++)
+         for (int i = 0; i < gNOrig; i++)
+             if (gOrig[i].cls == k) return gOrig[i].orig;
+     return NULL;
+@@ -53,13 +55,14 @@ static nvfwd_msfs_fn nvfwd_original_for(Class c)
+ 
+ static const char *nvfwd_counterpart_encoding(Class c, SEL sel)
+ {
++    if (!c || !sel) return NULL;
+     const char *cn = class_getName(c);
+     if (!cn) return NULL;
+     for (int i = 0; kNVCounterpart[i][0]; i++) {
+         if (strcmp(cn, kNVCounterpart[i][0])) continue;
+         const char *an = kNVCounterpart[i][1];
+-        Class ac = objc_getClass(an);
+-        if (ac) {
++        Class ac = objc_lookUpClass(an);
++        if (ac && !class_isMetaClass(ac)) {
+             Method m = class_getInstanceMethod(ac, sel);
+             if (m) return method_getTypeEncoding(m);
+         }
+@@ -79,10 +82,13 @@ static nvfwd_msfs_fn nvfwd_original_for(Class c)
+ 
+ static void nvfwd_index_class(Class c)
+ {
++    if (!c || class_isMetaClass(c) || !gEncCache) return;
+     unsigned mc = 0;
+     Method *ms = class_copyMethodList(c, &mc);
++    if (!ms) return;
+     for (unsigned j = 0; j < mc; j++) {
+-        const char *sn = sel_getName(method_getName(ms[j]));
++        SEL s = method_getName(ms[j]);
++        const char *sn = s ? sel_getName(s) : NULL;
+         const char *te = method_getTypeEncoding(ms[j]);
+         if (!sn || !te) continue;
+         CFStringRef k = CFStringCreateWithCString(NULL, sn, kCFStringEncodingUTF8);
+@@ -97,54 +103,111 @@ static void nvfwd_index_class(Class c)
+     free(ms);
+ }
+ 
++static int nvfwd_is_graphics_image(const char *path)
++{
++    if (!path) return 0;
++    return strstr(path, "/Metal.framework/") != NULL ||
++           strstr(path, "/QuartzCore.framework/") != NULL ||
++           strstr(path, "/IOAccelerator.framework/") != NULL ||
++           strstr(path, "/MetalPerformanceShaders") != NULL ||
++           strstr(path, "/CoreImage.framework/") != NULL ||
++           strstr(path, "/MetalKit.framework/") != NULL;
++}
++
++static int nvfwd_is_graphics_class_name(const char *cn)
++{
++    if (!cn) return 0;
++    return !strncmp(cn, "MTL", 3) || !strncmp(cn, "_MTL", 4) ||
++           !strncmp(cn, "AGX", 3) || !strncmp(cn, "AMD", 3) ||
++           !strncmp(cn, "IOAccel", 7) || !strncmp(cn, "CA", 2) ||
++           !strncmp(cn, "Apple", 5);
++}
++
++static const char *const kNVKnownBaseClasses[] = {
++    "_MTLDevice", "_MTLCommandQueue", "_MTLCommandBuffer", "_MTLBuffer", "_MTLTexture",
++    "_MTLLibrary", "_MTLFunction", "_MTLFunctionInternal",
++    "_MTLRenderPipelineState", "_MTLComputePipelineState",
++    "_MTLDepthStencilState", "_MTLSamplerState", "_MTLHeap", "_MTLFence",
++    "_MTLIndirectCommandBuffer", "_MTLParallelRenderCommandEncoder",
++    "_MTLAccelerationStructureCommandEncoder",
++    "MTLIOAccelDevice", "MTLIOAccelCommandQueue", "MTLIOAccelCommandBuffer",
++    "MTLIOAccelBuffer", "MTLIOAccelTexture", "MTLIOAccelHeap", "MTLIOAccelFence",
++    "MTLIOAccelRenderCommandEncoder", "MTLIOAccelBlitCommandEncoder",
++    "MTLIOAccelComputeCommandEncoder", "MTLIOAccelAccelerationStructure",
++    "MTLRenderPipelineDescriptor", "MTLComputePipelineDescriptor",
++    "MTLTextureDescriptor", "MTLSamplerDescriptor",
++    NULL
++};
++
+ static void nvfwd_build_index(void)
+ {
+-    if (gIndexBuilt) return;
++    if (gIndexBuilt || !gEncCache) return;
+     gIndexBuilt = 1;
+-    int nclass = 0, nproto = 0;
++    int nclass = 0, nproto = 0, nimg = 0;
+ 
+-    unsigned n = 0;
+-    Class *all = objc_copyClassList(&n);
+-    for (unsigned i = 0; i < n; i++) {
+-        const char *cn = class_getName(all[i]);
+-        if (!cn) continue;
+-        if (strncmp(cn, "MTL", 3) && strncmp(cn, "AGX", 3) && strncmp(cn, "AMD", 3) &&
+-            strncmp(cn, "IOAccel", 7) && strncmp(cn, "CA", 2) && strncmp(cn, "Apple", 5)) continue;
+-        nvfwd_index_class(all[i]);
+-        nclass++;
++    /* Index known Apple Metal / IOAccel base classes safely without enumerating
++     * every ObjC class in the host process (NullMoth #708: avoids Messages /
++     * heavy-ObjC app launch crashes from objc_copyClassList). */
++    for (int i = 0; kNVKnownBaseClasses[i]; i++) {
++        Class cls = objc_lookUpClass(kNVKnownBaseClasses[i]);
++        if (cls && !class_isMetaClass(cls)) {
++            nvfwd_index_class(cls);
++            nclass++;
++        }
++    }
++
++    uint32_t img_count = _dyld_image_count();
++    for (uint32_t img_i = 0; img_i < img_count; img_i++) {
++        const char *img_path = _dyld_get_image_name(img_i);
++        if (!nvfwd_is_graphics_image(img_path)) continue;
++        nimg++;
++        unsigned n = 0;
++        const char **names = objc_copyClassNamesForImage(img_path, &n);
++        if (!names) continue;
++        for (unsigned i = 0; i < n; i++) {
++            const char *cn = names[i];
++            if (!nvfwd_is_graphics_class_name(cn)) continue;
++            Class cls = objc_lookUpClass(cn);
++            if (!cls || class_isMetaClass(cls)) continue;
++            nvfwd_index_class(cls);
++            nclass++;
++        }
++        free(names);
+     }
+-    free(all);
+ 
+     unsigned np = 0;
+     Protocol *__unsafe_unretained *ps = objc_copyProtocolList(&np);
+-    for (unsigned i = 0; i < np; i++) {
+-        const char *pn = protocol_getName(ps[i]);
+-        if (!pn || strncmp(pn, "MTL", 3)) continue;
+-        nproto++;
+-        for (int req = 0; req < 2; req++) {
+-            unsigned dc = 0;
+-            struct objc_method_description *ds =
+-                protocol_copyMethodDescriptionList(ps[i], req == 0, YES, &dc);
+-            for (unsigned j = 0; j < dc; j++) {
+-                const char *sn = ds[j].name ? sel_getName(ds[j].name) : NULL;
+-                const char *te = ds[j].types;
+-                if (!sn || !te) continue;
+-                CFStringRef k = CFStringCreateWithCString(NULL, sn, kCFStringEncodingUTF8);
+-                if (k) {
+-                    if (!CFDictionaryContainsKey(gEncCache, k)) {
+-                        CFStringRef v = CFStringCreateWithCString(NULL, te, kCFStringEncodingUTF8);
+-                        if (v) { CFDictionarySetValue(gEncCache, k, v); CFRelease(v); }
++    if (ps) {
++        for (unsigned i = 0; i < np; i++) {
++            const char *pn = ps[i] ? protocol_getName(ps[i]) : NULL;
++            if (!pn || strncmp(pn, "MTL", 3)) continue;
++            nproto++;
++            for (int req = 0; req < 2; req++) {
++                unsigned dc = 0;
++                struct objc_method_description *ds =
++                    protocol_copyMethodDescriptionList(ps[i], req == 0, YES, &dc);
++                if (!ds) continue;
++                for (unsigned j = 0; j < dc; j++) {
++                    const char *sn = ds[j].name ? sel_getName(ds[j].name) : NULL;
++                    const char *te = ds[j].types;
++                    if (!sn || !te) continue;
++                    CFStringRef k = CFStringCreateWithCString(NULL, sn, kCFStringEncodingUTF8);
++                    if (k) {
++                        if (!CFDictionaryContainsKey(gEncCache, k)) {
++                            CFStringRef v = CFStringCreateWithCString(NULL, te, kCFStringEncodingUTF8);
++                            if (v) { CFDictionarySetValue(gEncCache, k, v); CFRelease(v); }
++                        }
++                        CFRelease(k);
+                     }
+-                    CFRelease(k);
+                 }
++                free(ds);
+             }
+-            free(ds);
+         }
++        free(ps);
+     }
+-    free(ps);
+ 
+-    nvlog("NVMTLForward: encoding index built from %d classes + %d protocols, %ld selectors",
+-          nclass, nproto, (long)CFDictionaryGetCount(gEncCache));
++    nvlog("NVMTLForward: encoding index built from %d classes (%d gfx images) + %d protocols, %ld selectors",
++          nclass, nimg, nproto, (long)CFDictionaryGetCount(gEncCache));
+ }
+ 
+ static NSMethodSignature *nvfwd_synthesize(SEL sel)
+@@ -164,13 +227,16 @@ static void nvfwd_build_index(void)
+ 
+ static NSMethodSignature *nvfwd_msfs(id self, SEL _cmd, SEL sel)
+ {
+-    nvfwd_msfs_fn orig = nvfwd_original_for(object_getClass(self));
++    Class selfCls = self ? object_getClass(self) : Nil;
++    if (!selfCls || !sel) return nil;
++
++    nvfwd_msfs_fn orig = nvfwd_original_for(selfCls);
+     if (orig) {
+         NSMethodSignature *s = orig(self, _cmd, sel);
+         if (s) return s;
+     }
+ 
+-    const char *cte = nvfwd_counterpart_encoding(object_getClass(self), sel);
++    const char *cte = nvfwd_counterpart_encoding(selfCls, sel);
+     if (cte) return [NSMethodSignature signatureWithObjCTypes:cte];
+ 
+     const char *sn = sel_getName(sel);
+@@ -194,8 +260,10 @@ static void nvfwd_build_index(void)
+ static void nvfwd_forward(id self, SEL _cmd, NSInvocation *inv)
+ {
+     SEL sel = [inv selector];
+-    const char *cn = class_getName(object_getClass(self));
+-    const char *sn = sel_getName(sel);
++    Class selfCls = self ? object_getClass(self) : Nil;
++    const char *cn = selfCls ? class_getName(selfCls) : NULL;
++    if (!cn) cn = "(null)";
++    const char *sn = sel ? sel_getName(sel) : "(null)";
+ 
+     char key[320];
+     snprintf(key, sizeof key, "%s %s", cn, sn);
+@@ -216,8 +284,8 @@ static void nvfwd_forward(id self, SEL _cmd, NSInvocation *inv)
+         static const char *const kApple_[] = { "_MTLFunctionInternal", "_MTLFunction", "_MTLLibrary",
+                                                "_MTLDevice", "_MTLCommandQueue", "_MTLCommandBuffer", NULL };
+         for (int ci_ = 0; kApple_[ci_]; ci_++) {
+-            Class ac_ = objc_getClass(kApple_[ci_]);
+-            Method am_ = ac_ ? class_getInstanceMethod(ac_, [inv selector]) : NULL;
++            Class ac_ = objc_lookUpClass(kApple_[ci_]);
++            Method am_ = (ac_ && !class_isMetaClass(ac_)) ? class_getInstanceMethod(ac_, [inv selector]) : NULL;
+             const char *te_ = am_ ? method_getTypeEncoding(am_) : NULL;
+             if (te_) { rt_ = te_; break; }
+         }
+@@ -253,8 +321,8 @@ + (void)load
+                                                    &kCFTypeDictionaryValueCallBacks);
+     int installed = 0;
+     for (int i = 0; kNVFwdClasses[i]; i++) {
+-        Class c = objc_getClass(kNVFwdClasses[i]);
+-        if (!c) { nvlog("NVMTLForward: class %s not found — NOT protected", kNVFwdClasses[i]); continue; }
++        Class c = objc_lookUpClass(kNVFwdClasses[i]);
++        if (!c || class_isMetaClass(c)) { nvlog("NVMTLForward: class %s not found — NOT protected", kNVFwdClasses[i]); continue; }
+ 
+         if (gNOrig < (int)(sizeof gOrig / sizeof gOrig[0])) {
+             nvfwd_msfs_fn prev = (nvfwd_msfs_fn)class_getMethodImplementation(
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 1ab1001..26793b4 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -6,6 +6,7 @@
+ 
+ #import <QuartzCore/QuartzCore.h>
+ #import <Foundation/Foundation.h>
++#import "NVMTLQoS.h"
+ #import <Metal/Metal.h>
+ #include <stdatomic.h>
+ #include <time.h>
+@@ -5902,6 +5903,7 @@ - (BOOL)commitAndWaitUntilSubmitted {
+     return self.status != MTLCommandBufferStatusError;
+ }
+ - (void)commit {
++    nvmtl_qos_commit_gate();   /* FLMH (#43): background analysis daemons are token-bucket limited */
+     const uint64_t _xd_t0 = __builtin_expect(nvmtl_prof_is_on(), 0) ? mach_absolute_time() : 0; nvmtl_xd_add(XD_SUBMIT, 1);
+     [self nvmtlSubmitWithEvents]; nvmtl_xd_time(XD_SUBMIT_US, _xd_t0);
+     // NVMTL_DEBUG_WAIT_EACH=1: every command buffer is waited for and its completion traced, so a GPU hang is pinned to
+diff --git a/plugin/NVMTLQoS.h b/plugin/NVMTLQoS.h
+new file mode 100644
+index 0000000..eb9fad5
+--- /dev/null
++++ b/plugin/NVMTLQoS.h
+@@ -0,0 +1,12 @@
++/* FLMH (#43): three-tier GPU QoS.  WindowServer > foreground app > background analysis daemon. */
++#ifndef NVMTL_QOS_H
++#define NVMTL_QOS_H
++#include <stdint.h>
++typedef enum { NVMTL_QOS_WS = 0, NVMTL_QOS_FOREGROUND = 1, NVMTL_QOS_BACKGROUND = 2 } nvmtl_qos_class;
++nvmtl_qos_class nvmtl_qos_classify(const char *name, int frontmost);
++int nvmtl_qos_is_frontmost(void);
++float nvmtl_qos_queue_priority(nvmtl_qos_class c);
++int nvmtl_qos_global_priority(nvmtl_qos_class c);   /* VK_QUEUE_GLOBAL_PRIORITY_* (0 when unknown) */
++int nvmtl_qos_should_throttle(nvmtl_qos_class c, uint64_t now_ns);
++void nvmtl_qos_commit_gate(void);
++#endif
+diff --git a/plugin/NVMTLQoS.m b/plugin/NVMTLQoS.m
+new file mode 100644
+index 0000000..bf1b628
+--- /dev/null
++++ b/plugin/NVMTLQoS.m
+@@ -0,0 +1,64 @@
++/* FLMH (#43): XeMTLDriver userland QoS shield.
++ *
++ * WindowServer keeps the high global queue priority and is never throttled.  A foreground app gets the medium
++ * priority and a generous submission budget.  Background analysis daemons (mediaanalysisd, photoanalysisd, mds,
++ * backupd, ...) get the low priority and a token bucket, so a large Photos/Spotlight batch cannot starve the
++ * compositor.  All classification is local: no sysctl, no boot-arg, no filesystem sentinel. */
++#import "NVMTLQoS.h"
++#include <string.h>
++#include <stdlib.h>
++#include <time.h>
++#include <unistd.h>
++
++static const char *const kBackgroundNames[] = {
++    "mediaanalysisd", "photoanalysisd", "photolibraryd", "mds", "mds_stores", "mdworker", "mdworker_shared",
++    "backupd", "backupd-helper", "Spotlight", "cloudd", "bird", "fileproviderd", NULL
++};
++
++nvmtl_qos_class nvmtl_qos_classify(const char *name, int frontmost) {
++    if (name && !strcmp(name, "WindowServer")) return NVMTL_QOS_WS;
++    if (name) for (int i = 0; kBackgroundNames[i]; i++) if (!strcmp(name, kBackgroundNames[i])) return NVMTL_QOS_BACKGROUND;
++    (void)frontmost;
++    return NVMTL_QOS_FOREGROUND;
++}
++
++int nvmtl_qos_is_frontmost(void) {
++    /* No AppKit dependency in the driver: a process that is not a known background analysis daemon is treated as
++     * a foreground/interactive app.  WindowServer is recognised by name above. */
++    return 0;
++}
++
++float nvmtl_qos_queue_priority(nvmtl_qos_class c) {
++    switch (c) { case NVMTL_QOS_WS: return 1.0f; case NVMTL_QOS_FOREGROUND: return 0.75f; default: return 0.25f; }
++}
++
++int nvmtl_qos_global_priority(nvmtl_qos_class c) {
++    /* Keep the Vulkan enum numeric values out of this file: nvmtl_vk.c maps 2/1/0 to HIGH/MEDIUM/LOW. */
++    switch (c) { case NVMTL_QOS_WS: return 2; case NVMTL_QOS_FOREGROUND: return 1; default: return 0; }
++}
++
++typedef struct { uint64_t tokens_q16; uint64_t last_ns; } nvmtl_qos_bucket;
++static nvmtl_qos_bucket g_bucket[3];
++
++int nvmtl_qos_should_throttle(nvmtl_qos_class c, uint64_t now_ns) {
++    if (c != NVMTL_QOS_BACKGROUND) return 0;   /* WindowServer and foreground apps are never throttled */
++    nvmtl_qos_bucket *b = &g_bucket[c];
++    const uint64_t cap = 4ull << 16, rate_per_ms = (60ull << 16) / 1000ull;   /* 4 bursts, 60 submits/s */
++    if (!b->last_ns) { b->tokens_q16 = cap; b->last_ns = now_ns; }
++    uint64_t dt_ms = (now_ns - b->last_ns) / 1000000ull;
++    if (dt_ms) {
++        uint64_t add = dt_ms * rate_per_ms;
++        b->tokens_q16 = (b->tokens_q16 + add > cap) ? cap : b->tokens_q16 + add;
++        b->last_ns += dt_ms * 1000000ull;
++    }
++    if (b->tokens_q16 >= (1ull << 16)) { b->tokens_q16 -= 1ull << 16; return 0; }
++    return 1;
++}
++
++void nvmtl_qos_commit_gate(void) {
++    static nvmtl_qos_class cls = (nvmtl_qos_class)-1;
++    if ((int)cls < 0) cls = nvmtl_qos_classify(getprogname(), nvmtl_qos_is_frontmost());
++    if (cls != NVMTL_QOS_BACKGROUND) return;
++    /* At most one 1 ms sleep per commit: the token bucket, not a blocking wait, is the limit. */
++    if (nvmtl_qos_should_throttle(cls, clock_gettime_nsec_np(CLOCK_UPTIME_RAW))) usleep(1000);
++}
+diff --git a/plugin/XeMTLDevice.m b/plugin/XeMTLDevice.m
+index 3218bcf..929dd5e 100644
+--- a/plugin/XeMTLDevice.m
++++ b/plugin/XeMTLDevice.m
+@@ -574,11 +574,60 @@ static void xemtl_intelxe_dec_register(void)
+     });
+ }
+ 
++static void xemtl_intelxe_enc_register(void)
++{
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        const char *me = getprogname();
++        if (!me || !strcmp(me, "WindowServer")) return;
++        if (getenv("XEMTL_NO_VIDEOENC")) {
++            nvlog("intelxe-venc: XEMTL_NO_VIDEOENC set - not registering in %s", me);
++            return;
++        }
++        if (!dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo")) {
++            nvlog("intelxe-venc: VideoToolbox encoder API not loaded in %s - not registering", me);
++            return;
++        }
++        if (!xemtl_intelxe_media_gt_ready()) {
++            nvlog("intelxe-venc: XeGfxGt media GT not ready - not registering in %s", me);
++            return;
++        }
++        static const char *const kLib = "/Library/GPUBundles/xemtl/libintelxevenc.dylib";
++        if (!nvmtl_loadable_root_only(kLib)) {
++            nvlog("intelxe-venc: %s absent or not root-owned - skipped in %s", kLib, me);
++            return;
++        }
++        void *h = dlopen(kLib, RTLD_NOW | RTLD_LOCAL);
++        if (!h) {
++            nvlog("intelxe-venc: dlopen %s FAILED in %s: %s", kLib, me, dlerror());
++            return;
++        }
++        int (*reg_all)(void) = (int (*)(void))dlsym(h, "IntelXeVEnc_Register");
++        if (!reg_all) {
++            nvlog("intelxe-venc: missing IntelXeVEnc_Register in %s", kLib);
++            return;
++        }
++        /* Default to verified 0-error HEVC (8/10-bit + B-frames); callers may opt into h264/av1 via INTELXEVENC_CODECS. */
++        setenv("INTELXEVENC_CODECS", "hevc", 0);
++        int ok = reg_all();
++        nvlog("intelxe-venc: registered %d encoder(s) in %s (%s)", ok, me, kLib);
++    });
++}
++
+ static void nvmtl_nvdec_hevc_register(void);
+ __attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
+ {
+     const char *me = getprogname();
+-    if (!me || strcmp(me, "VTDecoderXPCService")) return;
++    if (!me) return;
++    if (!strcmp(me, "VTEncoderXPCService")) {
++        if (!getenv("XEMTL_NO_VIDEOENC")) {
++            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
++                xemtl_intelxe_enc_register();
++            });
++        }
++        return;
++    }
++    if (strcmp(me, "VTDecoderXPCService")) return;
+     if (!getenv("XEMTL_NO_VIDEODEC")) {
+         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+             xemtl_intelxe_dec_register();
+@@ -811,6 +860,7 @@ - (instancetype)initWithAcceleratorPort:(mach_port_t)port {
+         nvmtl_nvencvt_register();   // last, so an opt-in external encoder registers above ours
+     } else if (nvmtl_vk_vendor() == 0x8086) {
+         xemtl_intelxe_dec_register();
++        xemtl_intelxe_enc_register();
+     }
+     SEL il = sel_registerName("initLimits");
+     if ([self respondsToSelector:il]) {
+@@ -2604,6 +2654,7 @@ - (NSUInteger)gpuCoreCount { uint32_t sm = 0; nvmtl_vk_limits(NULL, NULL, NULL,
+ #import "NVMTLVendorCompiler.m"
+ #include "nvmtl_vk.c"
+ #import "NVMTLSass.m"
++#import "NVMTLQoS.m"
+ 
+ #pragma mark - opt3 process hygiene
+ /* The per-ioctl userptr tracing in libdrm writes one syslog line per import (~100/s from WindowServer)
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 3457d89..ea71cd4 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+  */
+ #include "flmh_board_mtl.h"
++#include "NVMTLQoS.h"
+ 
+ #include <dlfcn.h>
+ #include <mach-o/loader.h>
+@@ -1179,10 +1180,16 @@ static int nvmtl_vk_initialize(void)
+     VkDeviceQueueGlobalPriorityCreateInfoKHR qprio = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR, NULL,
+                                                        VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR };
+     const char *me = getprogname(); int made = 0;
+-    if (have[16] && me && !strcmp(me, "WindowServer") && !getenv("XEMTL_NO_PRIORITY")) {
++    const nvmtl_qos_class qc = nvmtl_qos_classify(me, nvmtl_qos_is_frontmost());
++    const int qp = nvmtl_qos_global_priority(qc);
++    qprio.globalPriority = qp == 2 ? VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR
++                        : qp == 1 ? VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR : VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR;
++    prio = nvmtl_qos_queue_priority(qc);
++    if (have[16] && !getenv("XEMTL_NO_PRIORITY")) {
+         qci.pNext = &qprio;
+         const VkResult pr = pvkCreateDevice(g_pdev, &dci, NULL, &g_dev);
+-        nvlog("vk: WindowServer queue at HIGH GPU priority: %s (VkResult %d)", pr == VK_SUCCESS ? "yes" : "refused, default priority", (int)pr);
++        nvlog("vk: %s queue at %s GPU priority: %s (VkResult %d)", me ?: "?", qp == 2 ? "HIGH" : qp == 1 ? "MEDIUM" : "LOW",
++              pr == VK_SUCCESS ? "yes" : "refused, default priority", (int)pr);
+         made = pr == VK_SUCCESS;
+         qci.pNext = NULL;
+     }
