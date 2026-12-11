@@ -33,8 +33,8 @@ from _ci_lib import (
 )
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-REPO_ROOT = SCRIPT_DIR.parent
-PATCH_DIR = REPO_ROOT / "macos" / "modules" / "touchpad"
+REPO_ROOT = SCRIPT_DIR.parents[2]
+PATCH_DIR = REPO_ROOT / "subsystems" / "input" / "touchpad"
 MTL_GPIO_DIR = PATCH_DIR / "voodoogpio-mtl"
 MTL_GPIO_BUILDER = MTL_GPIO_DIR / "build_voodoogpio_mtl.py"
 WORK = SCRIPT_DIR / "build_voodooi2c"

@@ -42,6 +42,10 @@ def _run(cmd: list[str], dry: bool = False) -> int:
 def cmd_check(args) -> int:
     abi = ["python3", str(ROOT / "platform/tools/check_tahoe_abi.py")]
     abi.append("--skip-plugin" if args.skip_plugin or not _plugin_installed() else "")
+    if not pathlib.Path("/Library/Extensions/XeGfxDisplay.kext").is_dir():
+        abi.append("--skip-iokit")
+    if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+        abi.append("--skip-iokit")
     abi = [a for a in abi if a]
     steps = [
         ["python3", str(ROOT / "platform/tools/check_invariants.py"), "repo", str(ROOT)],

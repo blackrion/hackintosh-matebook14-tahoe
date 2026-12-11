@@ -16,7 +16,7 @@ import pathlib
 import subprocess
 import sys
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 ISSUE_TITLE = "[bot] 上游更新巡检（upstream watch）"
 ISSUE_LABEL = "upstream-watch"
 

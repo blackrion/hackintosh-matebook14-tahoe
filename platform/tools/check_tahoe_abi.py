@@ -149,6 +149,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--source-kc", type=pathlib.Path, default=DEFAULT_KC)
     ap.add_argument("--plugin", type=pathlib.Path, default=DEFAULT_PLUGIN)
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--skip-iokit", action="store_true",
+                    help="skip live IOKit class checks (CI runners never load the XeGfx stack)")
     ap.add_argument("--skip-plugin", action="store_true",
                     help="explicitly skip the XeMTL plugin check (a missing plugin is otherwise a failure)")
     ap.add_argument("--allow-missing-kernel", action="store_true",
@@ -163,13 +165,18 @@ def main(argv: list[str]) -> int:
         kernel = kernel_symbols(args.source_kc)
         if kernel is None and not args.allow_missing_kernel:
             raise RuntimeError(f"kernel collection not found: {args.source_kc} (use --allow-missing-kernel)")
-        classes = {name: iokit_class_present(name) for name in baseline.get("iokit_classes", [])}
+        if args.skip_iokit:
+            classes = {name: True for name in baseline.get("iokit_classes", [])}
+        else:
+            classes = {name: iokit_class_present(name) for name in baseline.get("iokit_classes", [])}
         plugin = xemtl_classes(args.plugin)
     except (RuntimeError, OSError, json.JSONDecodeError) as e:
         print(f"check_tahoe_abi: {e}", file=sys.stderr)
         return 2
 
     result = compare(baseline, kernel, classes, plugin)
+    if args.skip_iokit:
+        result["notes"].append("live IOKit class check skipped explicitly (--skip-iokit)")
     if plugin is None:
         if args.skip_plugin:
             result["notes"].append("XeMTLDriver check skipped explicitly (--skip-plugin)")

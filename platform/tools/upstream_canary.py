@@ -26,8 +26,8 @@ import subprocess
 import sys
 import tempfile
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
-MANIFEST = REPO_ROOT / "docs" / "manifest.json"
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+MANIFEST = REPO_ROOT / "platform" / "manifest.json"
 
 # Which manifest patch groups belong to which upstream tree.  Keep this explicit: guessing by
 # filename hides a mis-routed patch instead of reporting it.

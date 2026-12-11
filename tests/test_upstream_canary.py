@@ -135,8 +135,8 @@ def test_main_writes_summary() -> None:
         _git(["-c", "user.email=a@b", "-c", "user.name=t", "commit", "-qm", "b"], src)
         p = root / "p.patch"
         p.write_text("diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1,2 @@\n x\n+y\n", encoding="utf-8")
-        (root / "docs").mkdir()
-        manifest = root / "docs" / "manifest.json"
+        (root / "platform").mkdir()
+        manifest = root / "platform" / "manifest.json"
         manifest.write_text(json.dumps({
             "upstreams": {"wtl_nvidia_gfx_core": {"url": str(src), "rev": "b"},
                           "arrow_whatever": {"url": str(src), "rev": "b"},

@@ -1,0 +1,12 @@
+{
+  "runId": 47138698665,
+  "headSha": "afb9f461d7f381f99ae90315f6314811c65b6d8b",
+  "workflowName": "Build",
+  "artifactName": "AirportItlwm-Tahoe-FLMH-AX201",
+  "revision": "0.1.5-flmh-ax201-tahoe",
+  "binaryUUID": "8A22235E-5639-346B-A4A1-5659FF969F11",
+  "binarySHA256": "00169097fc70f99c62926e1f2561c7cad315ab76c337cc634b1a960978020f22",
+  "zipSHA256": "b254429a9596c54e661c733488e936563e82b9a34607e1a87b6a4e1e6dbcfd1b",
+  "verificationStatus": "experimental-unverified",
+  "fetchedAt": "2026-12-11T01:11:42Z"
+}

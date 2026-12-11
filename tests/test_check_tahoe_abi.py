@@ -99,6 +99,18 @@ def test_cli_missing_plugin_is_failure_without_skip() -> None:
     assert rc == 1
 
 
+def test_cli_skip_iokit_on_foreign_host() -> None:
+    baseline = {"schema": 1, "os_build": "25G342", "kernel_kpi": [], "iokit_classes": ["XeGfxDisplayNub"],
+                "xemtl_classes": []}
+    with tempfile.TemporaryDirectory() as td:
+        b = pathlib.Path(td) / "b.json"
+        b.write_text(json.dumps(baseline), encoding="utf-8")
+        rc = abi.main(["--baseline", str(b), "--source-kc", str(pathlib.Path(td) / "nope.kc"),
+                       "--plugin", str(pathlib.Path(td) / "missing"),
+                       "--allow-missing-kernel", "--skip-iokit", "--skip-plugin"])
+    assert rc == 0
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:
