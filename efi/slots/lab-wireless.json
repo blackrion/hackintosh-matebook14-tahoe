@@ -1,0 +1,9 @@
+{
+  "name": "lab-wireless",
+  "layer": "kernel",
+  "inherit_smbios": true,
+  "marker": true,
+  "ops": [
+    {"kind": "kext-dir", "layer": "kernel", "source": "subsystems/wireless/ci_wifi_repo/dist", "dest": "EFI/OC/Kexts"}
+  ]
+}

@@ -3,18 +3,18 @@ name: Build FLMH Wi-Fi (AirportItlwm-Tahoe AX201)
 on:
   push:
     paths:
-      - "docs/manifest.json"
-      - "ci_wifi_repo/_ci_lib.py"
-      - "ci_wifi_repo/patch_and_build_tahoe_ax201.py"
-      - "ci_wifi_repo/baseline_undef_symbols.json"
-      - "ci_wifi_repo/firmware/**"
-      - "ci_wifi_repo/patches/tahoe-ax201*.patch"
+      - "platform/manifest.json"
+      - "subsystems/wireless/ci_wifi_repo/_ci_lib.py"
+      - "subsystems/wireless/ci_wifi_repo/patch_and_build_tahoe_ax201.py"
+      - "subsystems/wireless/ci_wifi_repo/baseline_undef_symbols.json"
+      - "subsystems/wireless/ci_wifi_repo/firmware/**"
+      - "subsystems/wireless/ci_wifi_repo/patches/tahoe-ax201*.patch"
       - ".github/workflows/build-wifi.yml"
   workflow_dispatch:
 
 defaults:
   run:
-    working-directory: ci_wifi_repo
+    working-directory: subsystems/wireless/ci_wifi_repo
 
 jobs:
   build-tahoe-ax201:
@@ -30,6 +30,6 @@ jobs:
         with:
           name: AirportItlwm-Tahoe-FLMH-AX201
           path: |
-            ci_wifi_repo/dist/AirportItlwm-Tahoe-FLMH-AX201.zip
-            ci_wifi_repo/dist/BUILD-REPORT.json
+            subsystems/wireless/ci_wifi_repo/dist/AirportItlwm-Tahoe-FLMH-AX201.zip
+            subsystems/wireless/ci_wifi_repo/dist/BUILD-REPORT.json
           if-no-files-found: error

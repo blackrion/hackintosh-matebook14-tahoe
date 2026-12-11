@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Offline tests for the ./flmh CLI (dry-run, mixed-layer refusal, snapshot order, USB SMBIOS isolation)."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import pathlib
+import plistlib
+import stat
+import subprocess
+import sys
+import tempfile
+
+HERE = pathlib.Path(__file__).resolve().parent
+REPO = HERE.parent
+FLMH = REPO / "flmh"
+
+
+def run(args: list[str], env: dict | None = None) -> subprocess.CompletedProcess:
+    e = {**os.environ, **(env or {})}
+    return subprocess.run([sys.executable, str(FLMH), *args], capture_output=True, text=True, env=e, cwd=str(REPO))
+
+
+def write_slot(dirpath: pathlib.Path, name: str, data: dict) -> pathlib.Path:
+    dirpath.mkdir(parents=True, exist_ok=True)
+    p = dirpath / f"{name}.json"
+    p.write_text(json.dumps(data), encoding="utf-8")
+    return p
+
+
+def make_esp(root: pathlib.Path, cfg: dict, under_efi: bool) -> pathlib.Path:
+    esp = root / "OC_ESP"
+    d = esp / "EFI" / "OC" if under_efi else esp / "OC"
+    d.mkdir(parents=True)
+    (d / "config.plist").write_bytes(plistlib.dumps(cfg))
+    return esp
+
+
+SMBIOS = {"PlatformInfo": {"Generic": {"SystemProductName": "MacBookPro16,1",
+                                        "SystemSerialNumber": "C02TEST0001",
+                                        "MLB": "MLBTEST0001",
+                                        "SystemUUID": "11111111-2222-3333-4444-555555555555",
+                                        "ROM": b"\x01\x02\x03\x04\x05\x06"}}}
+
+
+def test_help() -> None:
+    r = run(["--help"])
+    assert r.returncode == 0 and "deploy" in r.stdout and "usb" in r.stdout
+
+
+def test_deploy_dry_run_plans_snapshot_first() -> None:
+    r = run(["deploy", "--slot", "daily-lts", "--dry-run"], env={"FLMH_SNAPSHOT_CMD": "echo SNAPSHOT"})
+    assert r.returncode == 0, r.stderr
+    lines = r.stdout.splitlines()
+    snap = next(i for i, l in enumerate(lines) if "SNAPSHOT" in l)
+    op = next(i for i, l in enumerate(lines) if "DRY-RUN:" in l and "snapshot" not in l)
+    assert snap < op, r.stdout
+    assert lines[snap].startswith("DRY-RUN: snapshot")
+
+
+def test_deploy_refuses_mixed_layer_slot() -> None:
+    r = run(["deploy", "--slot", "lab-mixed-refused", "--dry-run"], env={"FLMH_SNAPSHOT_CMD": "true"})
+    assert r.returncode == 2 and "mixed" in r.stderr.lower(), r.stdout + r.stderr
+
+
+def test_deploy_refuses_layer_mismatch() -> None:
+    r = run(["deploy", "--slot", "daily-lts", "--layer", "userland", "--dry-run"],
+            env={"FLMH_SNAPSHOT_CMD": "true"})
+    assert r.returncode == 2 and "refusing" in r.stderr.lower()
+
+
+def test_deploy_without_yes_does_not_run_snapshot() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        marker = root / "snapshot-ran"
+        snap = root / "snap.sh"
+        snap.write_text(f"#!/bin/sh\ntouch {marker}\n", encoding="utf-8")
+        snap.chmod(snap.stat().st_mode | stat.S_IEXEC)
+        r = run(["deploy", "--slot", "daily-lts"], env={"FLMH_SNAPSHOT_CMD": str(snap)})
+        assert r.returncode == 2 and "--yes" in r.stderr
+        assert not marker.exists(), "snapshot must not run when --yes is missing"
+
+
+def test_deploy_snapshot_failure_aborts_before_ops() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        slots = root / "slots"
+        src = root / "srcfile"
+        src.write_text("x", encoding="utf-8")
+        write_slot(slots, "lab-test", {"name": "lab-test", "layer": "kernel", "ops": [
+            {"kind": "file", "layer": "kernel", "source": str(src), "dest": "OUT/copied"}]})
+        fail = root / "fail.sh"
+        fail.write_text("#!/bin/sh\nexit 3\n", encoding="utf-8")
+        fail.chmod(fail.stat().st_mode | stat.S_IEXEC)
+        r = run(["deploy", "--slot", "lab-test", "--yes"],
+                env={"FLMH_SLOTS_DIR": str(slots), "FLMH_DEPLOY_ROOT": str(root), "FLMH_SNAPSHOT_CMD": str(fail)})
+        assert r.returncode == 2 and "snapshot failed" in r.stderr
+        assert not (root / "OUT" / "copied").exists(), "no op may run after a failed snapshot"
+
+
+def test_deploy_executes_ops_with_yes() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        slots = root / "slots"
+        srcdir = root / "src" / "Kext"
+        srcdir.mkdir(parents=True)
+        (srcdir / "Info.plist").write_text("x", encoding="utf-8")
+        write_slot(slots, "lab-test", {"name": "lab-test", "layer": "kernel", "ops": [
+            {"kind": "kext-dir", "layer": "kernel", "source": str(root / "src" / "Kext"), "dest": "OUT/Kext"}]})
+        snap = root / "snap.sh"
+        snap.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        snap.chmod(snap.stat().st_mode | stat.S_IEXEC)
+        r = run(["deploy", "--slot", "lab-test", "--yes"],
+                env={"FLMH_SLOTS_DIR": str(slots), "FLMH_DEPLOY_ROOT": str(root), "FLMH_SNAPSHOT_CMD": str(snap)})
+        assert r.returncode == 0, r.stderr
+        assert (root / "OUT" / "Kext" / "Info.plist").is_file()
+        assert "PASS: deploy completed" in r.stdout
+
+
+def test_usb_inherits_smbios_from_efi_oc_layout() -> None:
+    repo_cfg = REPO / "efi" / "reference" / "OC" / "config.plist"
+    before = hashlib.sha256(repo_cfg.read_bytes()).hexdigest()
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        slots = root / "slots"
+        write_slot(slots, "lab-inherit", {"name": "lab-inherit", "layer": "kernel",
+                                          "inherit_smbios": True, "ops": []})
+        esp = make_esp(root, SMBIOS, under_efi=True)
+        target = root / "LABUSB"
+        r = run(["usb", "--slot", "lab-inherit", "--target", str(target), "--esp", str(esp)],
+                env={"FLMH_SLOTS_DIR": str(slots)})
+        assert r.returncode == 0, r.stderr
+        out = plistlib.loads((target / "EFI" / "OC" / "config.plist").read_bytes())
+        assert out["PlatformInfo"]["Generic"]["SystemSerialNumber"] == "C02TEST0001"
+        assert out["PlatformInfo"]["Generic"]["MLB"] == "MLBTEST0001"
+    assert hashlib.sha256(repo_cfg.read_bytes()).hexdigest() == before, "repository config must stay untouched"
+
+
+def test_usb_inherits_smbios_from_oc_layout() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        slots = root / "slots"
+        write_slot(slots, "lab-inherit", {"name": "lab-inherit", "layer": "kernel",
+                                          "inherit_smbios": True, "ops": []})
+        esp = make_esp(root, SMBIOS, under_efi=False)  # --esp points at volume root with OC/ directly
+        target = root / "LABUSB"
+        r = run(["usb", "--slot", "lab-inherit", "--target", str(target), "--esp", str(esp)],
+                env={"FLMH_SLOTS_DIR": str(slots)})
+        assert r.returncode == 0, r.stderr
+        out = plistlib.loads((target / "EFI" / "OC" / "config.plist").read_bytes())
+        assert out["PlatformInfo"]["Generic"]["SystemSerialNumber"] == "C02TEST0001"
+
+
+def test_usb_applies_slot_ops_and_marker() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        slots = root / "slots"
+        src = root / "payload" / "Fake.kext"
+        src.mkdir(parents=True)
+        (src / "Contents").mkdir()
+        (src / "Contents" / "Info.plist").write_text("payload", encoding="utf-8")
+        write_slot(slots, "lab-ops", {"name": "lab-ops", "layer": "kernel", "marker": True,
+                                      "ops": [{"kind": "kext-dir", "layer": "kernel",
+                                               "source": str(src), "dest": "EFI/OC/Kexts/Fake.kext"}]})
+        target = root / "LABUSB"
+        r = run(["usb", "--slot", "lab-ops", "--target", str(target), "--no-inherit"],
+                env={"FLMH_SLOTS_DIR": str(slots)})
+        assert r.returncode == 0, r.stderr
+        assert (target / "EFI" / "OC" / "Kexts" / "Fake.kext" / "Contents" / "Info.plist").read_text() == "payload"
+        assert (target / "FLMH-SLOT").read_text().strip() == "lab-ops"
+        assert "PASS: usb slot staged" in r.stdout
+
+
+def test_usb_missing_op_source_fails_without_pass() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        slots = root / "slots"
+        write_slot(slots, "lab-bad", {"name": "lab-bad", "layer": "kernel", "ops": [
+            {"kind": "kext-dir", "layer": "kernel", "source": str(root / "nope"), "dest": "EFI/OC/Kexts/Nope.kext"}]})
+        target = root / "LABUSB"
+        r = run(["usb", "--slot", "lab-bad", "--target", str(target), "--no-inherit"],
+                env={"FLMH_SLOTS_DIR": str(slots)})
+        assert r.returncode == 2 and "source missing" in r.stderr
+        assert "PASS: usb slot staged" not in r.stdout
+
+
+def test_usb_dry_run_writes_nothing() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        target = pathlib.Path(td) / "LABUSB"
+        r = run(["usb", "--slot", "lab-wireless", "--target", str(target), "--dry-run"])
+        assert r.returncode == 0, r.stderr
+        assert not target.exists()
+
+
+def test_usb_refuses_target_inside_repo() -> None:
+    r = run(["usb", "--slot", "lab-graphics", "--target", str(REPO / "efi" / "lab-tmp"), "--dry-run"])
+    assert r.returncode == 2 and "inside the repository" in r.stderr
+
+
+def test_usb_refuses_target_inside_internal_oc_esp() -> None:
+    r = run(["usb", "--slot", "lab-graphics", "--target", "/Volumes/OC_ESP/EFI/OC/LAB", "--dry-run"])
+    assert r.returncode == 2 and "OC_ESP" in r.stderr
+
+
+def test_usb_refuses_esp_target_overlap() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        esp = make_esp(root, SMBIOS, under_efi=True)
+        target = esp / "EFI" / "OC" / "LAB"
+        r = run(["usb", "--slot", "lab-graphics", "--target", str(target), "--esp", str(esp), "--dry-run"])
+        assert r.returncode == 2 and ("overlap" in r.stderr or "OC_ESP" in r.stderr)
+
+
+def test_slot_file_is_valid_and_single_layer() -> None:
+    for p in sorted((REPO / "efi" / "slots").glob("*.json")):
+        data = json.loads(p.read_text())
+        layers = {op.get("layer", data["layer"]) for op in data.get("ops", [])}
+        if p.name == "lab-mixed-refused.json":
+            assert len(layers) == 2
+        else:
+            assert len(layers) <= 1, p
+
+
+if __name__ == "__main__":
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
+    for t in tests:
+        t()
+        print(f"PASS: {t.__name__}")
+    print(f"PASS: flmh ({len(tests)} tests)")

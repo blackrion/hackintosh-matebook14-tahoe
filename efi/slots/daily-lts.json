@@ -1,0 +1,9 @@
+{
+  "name": "daily-lts",
+  "layer": "kernel",
+  "inherit_smbios": false,
+  "ops": [
+    {"kind": "kext-dir", "layer": "kernel", "source": "Library/Extensions", "dest": "OC_ESP/EFI/OC/Kexts"},
+    {"kind": "auxkc", "layer": "kernel", "source": "AuxiliaryKernelExtensions.kc", "dest": "/Library/KernelCollections"}
+  ]
+}

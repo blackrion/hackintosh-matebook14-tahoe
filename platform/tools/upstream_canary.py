@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""upstream_canary: apply our patch stack to the *current upstream HEAD* and report conflicts.
+
+The weekly `Upstream Watch` job in .github/workflows/upstream-watch.yml already reports how far the
+pins in platform/manifest.json have drifted.  This canary goes one step further: it shallow-clones the
+head of the three core upstreams (WTLNvidiaGfx, ArrowWhatever, S0ixStandby) and runs
+`git apply --check` with every patch the manifest routes at them, so drift shows up as "patch N now
+conflicts" instead of a surprise at the next manual rebase.
+
+It is read-only towards the repo and the upstreams, never touches the manifest, and never fails the
+weekly run by default: conflicts are reported in the Job Summary (use --strict to exit non-zero).
+
+  python3 platform/tools/upstream_canary.py                       # report to stdout
+  python3 platform/tools/upstream_canary.py --summary "$GITHUB_STEP_SUMMARY"
+  python3 platform/tools/upstream_canary.py --json                # machine-readable
+  python3 platform/tools/upstream_canary.py --strict              # exit 1 when any patch conflicts
+  python3 platform/tools/upstream_canary.py --workdir /tmp/canary # keep clones here (default: temp dir)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+MANIFEST = REPO_ROOT / "platform" / "manifest.json"
+
+# Which manifest patch groups belong to which upstream tree.  Keep this explicit: guessing by
+# filename hides a mis-routed patch instead of reporting it.
+TARGETS = [
+    # kms_drm patches touch drivers/gpu/drm/i915/** and only apply to the drm-kmod subtree.
+    {
+        "name": "WTLNvidiaGfx",
+        "upstream": "wtl_nvidia_gfx_core",
+        "groups": ["kms_core", "kms_bootguard"],
+    },
+    {
+        "name": "drm-kmod",
+        "upstream": "drm_kmod",
+        "groups": ["kms_drm"],
+    },
+    # Every kms_plugin patch modifies plugin/*, i.e. the WTLNvidiaGfx plugin tree (after the
+    # ArrowWhatever port), not the ArrowWhatever repository itself.
+    {
+        "name": "WTLNvidiaGfx-plugin",
+        "upstream": "wtl_nvidia_gfx_plugin",
+        "groups": ["kms_plugin"],
+    },
+    {
+        "name": "S0ixStandby",
+        "upstream": "s0ixstandby",
+        "groups": ["s0ix"],
+    },
+]
+
+
+def load_targets(manifest: dict, targets: list[dict] = TARGETS) -> list[dict]:
+    """Resolve each target to its url/rev and the ordered list of patch files (pure)."""
+    out = []
+    patches = manifest.get("patches", {})
+    upstreams = manifest.get("upstreams", {})
+    for t in targets:
+        up = upstreams.get(t["upstream"]) or {}
+        files = []
+        for group in t["groups"]:
+            files.extend(patches.get(group, []))
+        out.append({"name": t["name"], "url": up.get("url"), "rev": up.get("rev"), "patches": files})
+    return out
+
+
+def classify(patch: str, returncode: int, stderr: str) -> dict:
+    if returncode == 0:
+        return {"patch": patch, "status": "ok", "detail": ""}
+    if "No such file" in stderr or "does not exist" in stderr:
+        return {"patch": patch, "status": "missing", "detail": stderr.strip().splitlines()[0][:200]}
+    return {"patch": patch, "status": "conflict", "detail": (stderr.strip().splitlines() or [""])[0][:200]}
+
+
+def render(results: list[dict]) -> str:
+    lines = ["## Upstream canary (patch stack vs upstream HEAD)", ""]
+    for r in results:
+        if r["error"]:
+            lines.append(f"### {r['name']}: clone failed")
+            lines.append(f"`{r['error']}`")
+            lines.append("")
+            continue
+        ok = sum(1 for p in r["patches"] if p["status"] == "ok")
+        bad = [p for p in r["patches"] if p["status"] != "ok"]
+        mark = "✅" if not bad else "⚠️"
+        lines.append(f"### {mark} {r['name']} @ {r['head'][:12]}")
+        lines.append(f"pinned `{r['rev']}`, applied {ok}/{len(r['patches'])} patch(es)")
+        if bad:
+            lines.append("")
+            lines.append("| patch | status | detail |")
+            lines.append("|---|---|---|")
+            for p in bad:
+                detail = p["detail"].replace("|", "\\|")
+                lines.append(f"| `{p['patch']}` | {p['status']} | {detail} |")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _run(cmd: list[str], cwd: pathlib.Path | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=str(cwd) if cwd else None, capture_output=True, text=True, check=False)
+
+
+def run_target(t: dict, workdir: pathlib.Path, patch_root: pathlib.Path) -> dict:
+    res = {"name": t["name"], "rev": t["rev"], "head": "", "patches": [], "error": None}
+    if not t["url"]:
+        res["error"] = "no upstream URL in manifest"
+        return res
+    dest = workdir / t["name"]
+    shutil.rmtree(dest, ignore_errors=True)
+    clone = _run(["git", "clone", "--depth", "1", "--quiet", t["url"], str(dest)])
+    if clone.returncode != 0:
+        res["error"] = (clone.stderr.strip().splitlines() or ["git clone failed"])[-1][:300]
+        return res
+    res["head"] = _run(["git", "-C", str(dest), "rev-parse", "HEAD"]).stdout.strip()
+    for rel in t["patches"]:
+        patch = (patch_root / rel).resolve()
+        if not patch.is_file():
+            res["patches"].append({"patch": rel, "status": "missing", "detail": "patch file not in repo"})
+            continue
+        check = _run(["git", "-C", str(dest), "apply", "--check", "--whitespace=nowarn", str(patch)])
+        if check.returncode == 0:
+            # apply it for real: the next patch in an ordered stack may depend on this hunk's context
+            applied = _run(["git", "-C", str(dest), "apply", "--whitespace=nowarn", str(patch)])
+            res["patches"].append(classify(rel, applied.returncode, applied.stderr))
+        else:
+            res["patches"].append(classify(rel, check.returncode, check.stderr))
+    return res
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--manifest", type=pathlib.Path, default=MANIFEST)
+    ap.add_argument("--summary", type=pathlib.Path, help="append the Markdown report to this file (GitHub Job Summary)")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--strict", action="store_true", help="exit 1 when any patch is missing or conflicts")
+    ap.add_argument("--workdir", type=pathlib.Path, help="clone into this directory (kept if given)")
+    args = ap.parse_args(argv)
+
+    manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+    targets = load_targets(manifest)
+    tmp = None
+    if args.workdir:
+        workdir = args.workdir
+        workdir.mkdir(parents=True, exist_ok=True)
+    else:
+        tmp = tempfile.TemporaryDirectory(prefix="upstream-canary-")
+        workdir = pathlib.Path(tmp.name)
+
+    try:
+        results = [run_target(t, workdir, args.manifest.parent.parent) for t in targets]
+    finally:
+        if tmp is not None:
+            tmp.cleanup()
+
+    report = render(results)
+    if args.summary:
+        with args.summary.open("a", encoding="utf-8") as fh:
+            fh.write(report + "\n")
+    if args.json:
+        print(json.dumps(results, indent=2, sort_keys=True))
+    else:
+        print(report)
+
+    if args.strict and any(r["error"] or any(p["status"] != "ok" for p in r["patches"]) for r in results):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
