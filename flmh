@@ -276,6 +276,8 @@ def cmd_golden(args) -> int:
     cmd = [sys.executable, str(tool), args.golden_cmd]
     if args.golden_cmd in ("verify", "seal"):
         cmd += ["--target", args.target]
+        if args.golden_cmd == "seal" and getattr(args, "dry_run", False):
+            cmd.append("--dry-run")
     elif args.golden_cmd == "stage":
         cmd += ["--source", args.source, "--target", args.target]
         if args.dry_run:
@@ -327,7 +329,7 @@ def main(argv: list[str]) -> int:
     g = sub.add_parser("golden")
     gsub = g.add_subparsers(dest="golden_cmd", required=True)
     gv = gsub.add_parser("verify"); gv.add_argument("--target", required=True)
-    gs = gsub.add_parser("seal"); gs.add_argument("--target", required=True)
+    gs = gsub.add_parser("seal"); gs.add_argument("--target", required=True); gs.add_argument("--dry-run", action="store_true")
     gt = gsub.add_parser("stage"); gt.add_argument("--source", required=True); gt.add_argument("--target", required=True); gt.add_argument("--dry-run", action="store_true")
     gp = gsub.add_parser("picker"); gp.add_argument("--config", required=True); gp.add_argument("--show-picker", choices=("true", "false"), required=True); gp.add_argument("--timeout", type=int); gp.add_argument("--dry-run", action="store_true")
 

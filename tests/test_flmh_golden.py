@@ -118,6 +118,9 @@ def test_flmh_cli() -> str:
         ver = subprocess.run([sys.executable, str(REPO / "flmh"), "golden", "verify", "--target", td],
                              capture_output=True, text=True)
         assert ver.returncode == 0 and "PASS: golden tree verified" in ver.stdout
+        dry = subprocess.run([sys.executable, str(REPO / "flmh"), "golden", "seal", "--target", td, "--dry-run"],
+                             capture_output=True, text=True)
+        assert dry.returncode == 0 and "DRY-RUN" in dry.stdout and "would seal" in dry.stdout
     return "PASS: ./flmh golden seal/verify works end to end"
 
 
