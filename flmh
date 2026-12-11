@@ -89,33 +89,78 @@ def load_slot(name: str) -> dict:
     return data
 
 
+def _inside(child: pathlib.Path, parent: pathlib.Path) -> bool:
+    return child == parent or parent in child.parents
+
+
+def _op_paths(op: dict, base_dir: pathlib.Path, check: bool = True) -> tuple[pathlib.Path, pathlib.Path]:
+    src = pathlib.Path(op["source"])
+    dst = pathlib.Path(op["dest"])
+    if not src.is_absolute():
+        src = ROOT / src
+    if not dst.is_absolute():
+        dst = base_dir / dst
+    if check and not src.exists():
+        raise FlmhError(f"slot op source missing: {src}")
+    return src, dst
+
+
+def _apply_op(op: dict, base_dir: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    kind = op["kind"]
+    src, dst = _op_paths(op, base_dir)
+    if kind in ("kext-dir", "acpi", "tree"):
+        shutil.copytree(src, dst, dirs_exist_ok=True)
+    elif kind in ("file", "auxkc", "dylib"):
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    else:
+        raise FlmhError(f"unknown slot op kind {kind!r}")
+    return src, dst
+
+
 def cmd_deploy(args) -> int:
     slot = load_slot(args.slot)
     if args.layer and args.layer != slot["layer"]:
         raise FlmhError(f"slot {args.slot} is {slot['layer']}-layer, refusing --layer {args.layer}")
-    snapshot = os.environ.get("FLMH_SNAPSHOT_CMD", "tmutil localsnapshot /")
-    plan = []
-    plan.append(("snapshot", snapshot.split()))
-    for op in slot.get("ops", []):
+    ops = slot.get("ops", [])
+    for op in ops:
         if op.get("layer", slot["layer"]) != slot["layer"]:
             raise FlmhError("mixed-layer operation in one deploy call")
-        plan.append((op["kind"], [op.get("source", ""), op.get("dest", "")]))
-    print(f"deploy slot={args.slot} layer={slot['layer']}")
-    for kind, cmd in plan:
-        if kind == "snapshot":
-            _run(cmd, args.dry_run)
-        else:
-            print(("DRY-RUN: " if args.dry_run else "will ") + f"{kind} {cmd[0]} -> {cmd[1]}")
+
+    snapshot = os.environ.get("FLMH_SNAPSHOT_CMD", "tmutil localsnapshot /")
+    deploy_root = pathlib.Path(os.environ.get("FLMH_DEPLOY_ROOT", "/Volumes"))
+
+    # P1: refuse to plan or run a real write without explicit --yes BEFORE the snapshot runs.
     if not args.dry_run and not args.yes:
-        raise FlmhError("refusing to write without --yes (plan shown above)")
+        raise FlmhError("refusing to write without --yes (nothing was executed)")
+
+    print(f"deploy slot={args.slot} layer={slot['layer']}")
+    if args.dry_run:
+        print(f"DRY-RUN: snapshot {snapshot}")
+    else:
+        cp = subprocess.run(snapshot.split(), cwd=str(ROOT))
+        if cp.returncode != 0:
+            raise FlmhError(f"snapshot failed (rc={cp.returncode}); deploy aborted before any write")
+
+    for op in ops:
+        src, dst = _op_paths(op, deploy_root, check=not args.dry_run)
+        if args.dry_run:
+            print(f"DRY-RUN: {op['kind']} {src} -> {dst}")
+            continue
+        _apply_op(op, deploy_root)
+        print(f"+ {op['kind']} {src} -> {dst}")
+
     print("PASS: deploy plan" if args.dry_run else "PASS: deploy completed")
     return 0
 
 
 def _inherit_smbios(target_cfg: pathlib.Path, esp: pathlib.Path) -> list[str]:
-    src_cfg = esp / "OC" / "config.plist"
-    if not src_cfg.is_file():
-        raise FlmhError(f"OC_ESP config.plist not found: {src_cfg} (pass --esp or --no-inherit)")
+    # Accept both --esp /Volumes/OC_ESP and --esp /Volumes/OC_ESP/EFI.
+    for src_cfg in (esp / "EFI" / "OC" / "config.plist", esp / "OC" / "config.plist"):
+        if src_cfg.is_file():
+            break
+    else:
+        raise FlmhError(f"OC_ESP config.plist not found under {esp} (pass --esp or --no-inherit)")
     src = plistlib.loads(src_cfg.read_bytes())
     dst = plistlib.loads(target_cfg.read_bytes()) if target_cfg.is_file() else {}
     s_generic = src.get("PlatformInfo", {}).get("Generic", {})
@@ -132,26 +177,44 @@ def _inherit_smbios(target_cfg: pathlib.Path, esp: pathlib.Path) -> list[str]:
 def cmd_usb(args) -> int:
     slot = load_slot(args.slot)
     target = pathlib.Path(args.target).resolve()
+    esp = pathlib.Path(args.esp or "/Volumes/OC_ESP").resolve()
+    oc_esp = pathlib.Path("/Volumes/OC_ESP").resolve()
+
     if target == ROOT or ROOT in target.parents:
         raise FlmhError("refusing to write a USB slot inside the repository")
+    # P1: never target or overlap the internal steady-state ESP.
+    if _inside(target, oc_esp):
+        raise FlmhError(f"refusing to write inside the internal OC_ESP ({oc_esp})")
+    if _inside(target, esp) or _inside(esp, target):
+        raise FlmhError(f"--target {target} and --esp {esp} overlap; use a separate USB target")
+
     base = ROOT / "efi" / "reference" / "OC"
     if not base.is_dir():
         raise FlmhError(f"missing EFI template: {base}")
     print(f"usb slot={args.slot} layer={slot['layer']} target={target}")
-    print(("DRY-RUN: " if args.dry_run else "+ ") + f"copy {base} -> {target / 'EFI/OC'}")
-    if not args.dry_run:
-        shutil.copytree(base, target / "EFI" / "OC", dirs_exist_ok=True)
-    cfg = target / "EFI" / "OC" / "config.plist"
+    ops = slot.get("ops", [])
+    if args.dry_run:
+        print(f"DRY-RUN: copy {base} -> {target / 'EFI/OC'}")
+        for op in ops:
+            src, dst = _op_paths(op, target, check=False)
+            print(f"DRY-RUN: {op['kind']} {src} -> {dst}")
+        if slot.get("inherit_smbios") and not args.no_inherit:
+            print(f"DRY-RUN: inherit SMBIOS from {esp} (read-only, target only)")
+        print("PASS: usb plan")
+        return 0
+
+    shutil.copytree(base, target / "EFI" / "OC", dirs_exist_ok=True)
+    print(f"+ copy {base} -> {target / 'EFI/OC'}")
+    # P2: apply the slot's ops (kext/ACPI/file overlays); a missing source aborts.
+    for op in ops:
+        src, dst = _apply_op(op, target)
+        print(f"+ {op['kind']} {src} -> {dst}")
     if slot.get("inherit_smbios") and not args.no_inherit:
-        esp = pathlib.Path(args.esp or "/Volumes/OC_ESP")
-        if args.dry_run:
-            print(f"DRY-RUN: inherit SMBIOS from {esp}/OC/config.plist (read-only, target only)")
-        else:
-            keys = _inherit_smbios(cfg, esp)
-            print(f"+ inherited SMBIOS keys: {', '.join(keys)}")
+        keys = _inherit_smbios(target / "EFI" / "OC" / "config.plist", esp)
+        print(f"+ inherited SMBIOS keys: {', '.join(keys)}")
     if slot.get("marker"):
-        (target / "FLMH-SLOT").write_text(args.slot + "\n", encoding="utf-8") if not args.dry_run else None
-    print("PASS: usb slot staged" if not args.dry_run else "PASS: usb plan")
+        (target / "FLMH-SLOT").write_text(args.slot + "\n", encoding="utf-8")
+    print("PASS: usb slot staged")
     return 0
 
 
