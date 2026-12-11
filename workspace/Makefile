@@ -8,13 +8,12 @@ SHELL := /bin/bash
 REPO := $(abspath $(dir $(realpath $(lastword $(MAKEFILE_LIST))))/..)
 ROOT ?= $(abspath $(REPO)/..)
 WS_SCRIPTS := $(REPO)/workspace/scripts
-NVMTL_DIR := $(REPO)/macos/modules/metal-renderfix
 
 SECONDS_ARG ?= 15
 LABEL ?= snapshot
 FULL ?=
 
-.PHONY: help check test manifest doctor build-nvmtl test-nvmtl status verify-esp perf-kpi seal-golden smooth
+.PHONY: help check test manifest doctor status verify-esp perf-kpi seal-golden smooth
 
 help:
 	@printf "FLMH-XX-PCB Hackintosh Workspace (4-Layer Manifest-Driven Architecture)\n"
@@ -27,8 +26,7 @@ help:
 	@printf "  make smooth       Live desktop frame-pacing KPI + advice (no sudo)\n"
 	@printf "  make perf-kpi     Capture sudo KPI snapshot (SECONDS_ARG=%s LABEL=%s)\n" "$(SECONDS_ARG)" "$(LABEL)"
 	@printf "  make seal-golden  Seal verified OC_ESP + AuxKC + XeMTL + NMTrust + Bootguard (rolling KEEP=2)\n"
-	@printf "  make build-nvmtl  [Legacy Track-1] Build NVMTLDriver.bundle -> build/xegfx/stage-nvmtl-0021\n"
-	@printf "  make test-nvmtl   [Regression] Run parallel XeMTL/NVMTL regression suite\n"
+	@printf "  make builders     Validate the manifest-driven XeGfx/XeMTL builders\n"
 
 check:
 	@bash "$(WS_SCRIPTS)/check-workspace.sh"$(if $(filter 1 true yes,$(FULL)), --full)
@@ -42,11 +40,8 @@ manifest:
 doctor:
 	@bash "$(REPO)/macos/macos-dev.sh" doctor
 
-build-nvmtl:
-	@HACKINTOSH_ROOT="$(ROOT)" bash "$(NVMTL_DIR)/build_nvmtl_bundle.sh" "$(ROOT)/build/xegfx/stage-nvmtl-0021"
-
-test-nvmtl:
-	@HACKINTOSH_ROOT="$(ROOT)" python3 "$(NVMTL_DIR)/test_nvmtl.py"
+builders:
+	@python3 "$(REPO)/builders/stack_build.py" check
 
 seal-golden:
 	@bash "$(WS_SCRIPTS)/seal-golden.sh"

@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # _lib.sh -- Shared runtime primitives for FLMH-XX-PCB macOS 26 Tahoe ops scripts.
-# Sourced by macos-dev.sh, nmtrust-ctl.sh, nmtrust-recover.sh, setup-all.sh,
-# activate-gpu-desktop.sh, and rollback-auxkc.sh. Pure helper functions; zero
+# Sourced by macos-dev.sh, nmtrust-ctl.sh and nmtrust-recover.sh. Pure helper functions; zero
 # side effects when sourced.
 
 sha256_of() {
@@ -51,20 +50,6 @@ cfg = plistlib.loads(pathlib.Path(sys.argv[1]).read_bytes())
 ba = str(cfg.get("NVRAM", {}).get("Add", {}).get("7C436110-AB2A-4BBB-A880-FE41995C9F82", {}).get("boot-args", ""))
 raise SystemExit(0 if "-xedisp=1" in ba.split() else 1)
 PY
-}
-
-# Refuse legacy Track-1 pre-KMS mutation while active i915 KMS is running.
-# Usage: flmh_guard_legacy_prekms <caller> <detail> [force_flag]
-flmh_guard_legacy_prekms() {
-  local caller="${1:-legacy-op}" detail="${2:-targets legacy Track-1 pre-KMS stack}" force="${3:-${FORCE_LEGACY_PREKMS:-0}}"
-  [ "$force" = "1" ] && return 0
-  if kms_stack_active; then
-    echo "REFUSED ($caller): Active KMS display stack detected (-xedisp=1 in kern.bootargs or XeGfxDisplay loaded)." >&2
-    echo "  $caller $detail." >&2
-    echo "  Re-run with --force-legacy-prekms only if you intentionally reverted to the pre-KMS stack." >&2
-    return 1
-  fi
-  return 0
 }
 
 # Triple safety guard for OpenCore ESP mount (VolumeName == OC_ESP, FAT32, >= 450 MB).

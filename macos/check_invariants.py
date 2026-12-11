@@ -322,10 +322,12 @@ def check_plist(
     acpi_dir: pathlib.Path | None = None,
     kext_dir: pathlib.Path | None = None,
     max_kexts: int = 28,
-    allow_quarantined: bool = False,
-    allow_legacy_golden: bool = False,
     allow_missing_kext_dir: bool = False,
 ) -> tuple[list[str], str]:
+    # Phase 2 (Issue #42): the pre-KMS quarantine / legacy-golden escape hatches are gone.  The
+    # checks they used to bypass stay on unconditionally.
+    allow_quarantined = False
+    allow_legacy_golden = False
     errors: list[str] = []
     if not cfg_path.is_file():
         return [f"Missing config.plist: {cfg_path}"], ""
@@ -1225,7 +1227,6 @@ def main(argv: list[str] | None = None) -> int:
     p_plist.add_argument("--acpi-dir", type=pathlib.Path, default=None)
     p_plist.add_argument("--kext-dir", type=pathlib.Path, default=None)
     p_plist.add_argument("--max-kexts", type=int, default=int(os.environ.get("MAX_ENABLED_KEXTS", "28")))
-    p_plist.add_argument("--allow-quarantined", action="store_true", default=os.environ.get("ALLOW_QUARANTINED_KEXT", "0") == "1")
     p_plist.add_argument("--allow-missing-kext-dir", action="store_true", default=False)
 
     p_allow = sub.add_parser("nvmtl-allow")
@@ -1259,7 +1260,6 @@ def main(argv: list[str] | None = None) -> int:
                 args.acpi_dir,
                 args.kext_dir,
                 args.max_kexts,
-                args.allow_quarantined,
                 allow_missing_kext_dir=args.allow_missing_kext_dir,
             ),
             "plist",

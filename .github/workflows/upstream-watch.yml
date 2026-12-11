@@ -18,7 +18,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Offline self-test
-        run: python3 tools/test_upstream_watch.py
+        run: |
+          python3 tools/test_upstream_watch.py
+          python3 tools/test_upstream_canary.py
+      # Canary: clone the three core upstreams at their current HEAD and run `git apply --check` with
+      # every patch the manifest routes at them.  Purely informational — conflicts land in the Job
+      # Summary and never fail the weekly run or (this workflow has no PR trigger) any PR.
+      - name: Canary preflight (patch stack vs upstream HEAD)
+        continue-on-error: true
+        run: python3 tools/upstream_canary.py --summary "$GITHUB_STEP_SUMMARY"
       - name: Refresh the tracking issue
         env:
           GH_TOKEN: ${{ github.token }}

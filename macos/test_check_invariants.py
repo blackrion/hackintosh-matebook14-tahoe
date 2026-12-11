@@ -89,9 +89,7 @@ def main() -> int:
         c["NVRAM"]["Add"][ci.NVRAM_APPLE_UI_GUID]["UIScale"] = b"\x01"
         p_uiscale = _write_plist(tmp / "uiscale.plist", c)
         _expect_fail(ci.check_plist(p_uiscale)[0], "UIScale", "wrong UIScale")
-        assert not ci.check_plist(
-            p_uiscale, acpi_dir=acpi_dir, kext_dir=kdir, allow_legacy_golden=True
-        )[0], "allow_legacy_golden should tolerate legacy NVRAM"
+        # Phase 2: there is no legacy-golden bypass any more; the UIScale rule applies to every config.
 
         c = copy.deepcopy(base_cfg)
         c["NVRAM"]["Delete"][ci.NVRAM_APPLE_UI_GUID].remove("UIScale")
@@ -322,20 +320,19 @@ def main() -> int:
             c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] = " ".join(t for t in ba.split() if t != req_arg)
             p_missing = _write_plist(tmp / f"no-{req_arg.replace('=', '_')}.plist", c)
             _expect_fail(ci.check_plist(p_missing)[0], req_arg, f"missing {req_arg}")
-            _expect_fail(ci.check_plist(p_missing, allow_legacy_golden=True)[0], req_arg, f"legacy golden missing {req_arg}")
 
         c = copy.deepcopy(base_cfg)
         c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] = " ".join(t for t in ba.split() if t != "-xedisp=1")
         p_noxedisp = _write_plist(tmp / "no-xedisp.plist", c)
         _expect_fail(ci.check_plist(p_noxedisp, acpi_dir=acpi_dir, kext_dir=kdir)[0], "-xedisp=1", "missing -xedisp=1 boot-arg")
-        assert not ci.check_plist(p_noxedisp, acpi_dir=acpi_dir, kext_dir=kdir, allow_legacy_golden=True)[0], "legacy golden should exempt -xedisp=1"
+        _expect_fail(ci.check_plist(p_noxedisp, acpi_dir=acpi_dir, kext_dir=kdir)[0], "-xedisp=1", "no legacy-golden exemption")
 
         for dead_tok in ("xegfxagdc_fbcapex=1", "xegfxaccel_gpufb=1", "xegfx_gt_min=1200", "vi2c-idle-ms=100"):
             c = copy.deepcopy(base_cfg)
             c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] = ba + f" {dead_tok}"
             p_dead = _write_plist(tmp / f"dead-{dead_tok.replace('=', '_')}.plist", c)
             _expect_fail(ci.check_plist(p_dead, acpi_dir=acpi_dir, kext_dir=kdir)[0], dead_tok, f"dead boot-arg {dead_tok}")
-            assert not ci.check_plist(p_dead, acpi_dir=acpi_dir, kext_dir=kdir, allow_legacy_golden=True)[0], f"legacy golden should exempt {dead_tok}"
+            _expect_fail(ci.check_plist(p_dead, acpi_dir=acpi_dir, kext_dir=kdir)[0], dead_tok, "no legacy-golden exemption")
 
         scaler_patch = tmp / "diy-scaler.patch"
         scaler_patch.write_text(

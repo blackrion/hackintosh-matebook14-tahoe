@@ -7,7 +7,8 @@ on:
 
 jobs:
   invariants-and-tests:
-    runs-on: macos-15
+    # x86_64 host: matches the kext arch and avoids the starved macos-15 arm64 pool
+    runs-on: macos-15-intel
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
@@ -17,19 +18,20 @@ jobs:
           python3 macos/test_check_invariants.py
           python3 macos/test_nmtrust.py
           python3 macos/test_bug_properties.py
+          python3 macos/test_kms_xemtl.py
+          python3 macos/test_check_tahoe_abi.py
           python3 ci_wifi_repo/test_builders.py
+          python3 builders/test_builders.py
           python3 tools/test_upstream_watch.py
+          python3 tools/test_upstream_canary.py
           python3 macos/modules/power/hybridpm/test_hybridpm.py
-          python3 macos/modules/metal-renderfix/test_nvmtl.py --ci
-          bash macos/test_gpu_boot_fuse.sh
+          python3 builders/stack_build.py check
           bash macos/test_macos_dev_deploy.sh
-          bash macos/test_setup_all.sh
           bash macos/test_perf_kpi.sh
           bash macos/test_smooth.sh
           bash macos/test_xemtl_swap.sh
           bash macos/test_m4a2_bootguard.sh
           bash macos/test_stage_s0ix_usb.sh
-          bash macos/test_clamshell_sleepd.sh
           bash macos/modules/touchpad/test_ptp_30b_layout.sh
           python3 macos/modules/touchpad/voodoogpio-mtl/test_voodoogpio_mtl.py --ssdt efi_reference/OC/ACPI/SSDT-TPDX.aml
           python3 macos/modules/power/test_cpufriend_flmh.py

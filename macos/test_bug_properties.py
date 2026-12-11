@@ -378,57 +378,6 @@ def prop_boot_args_and_fsm() -> None:
         want_fb = "0" if fb_raw == "0" else "1"
         cases.append((s, want_gt, want_fb))
 
-    bash_script = [f"source {str(HERE / 'activate-gpu-desktop.sh')!r}"]
-    for i, (ba, wgt, wfb) in enumerate(cases):
-        bash_script.append(
-            f'sysctl() {{ [ "$2" = "kern.bootargs" ] && printf "%s\\n" {ba!r}; }}; '
-            f'g="$(desired_gt_min)"; f="$(desired_fbcapex)"; '
-            f'[ "$g" = {wgt!r} ] && [ "$f" = {wfb!r} ] || {{ echo "CASE {i}: ba={ba} got ($g,$f) want ({wgt},{wfb})" >&2; exit 1; }}'
-        )
-    subprocess.run(["bash", "-euo", "pipefail", "-c", "\n".join(bash_script)], check=True)
-
-    # Exhaustive finite-state reachability proof of boot-fuse state machine
-    for fb_mode in ("intel", "intel-nodisplay", "legacy", "none"):
-        for autostart_off in (False, True):
-            for boot_pending in (0, 1):
-                for user_logged_in in (False, True):
-                    for ws_crashes in (0, 3):
-                        for h4_arrival in (1, 85, 999):
-                            # Model exact cmd_autostart + cmd_guard invariants
-                            display0_ready = fb_mode == "intel"
-                            stage7_ran = False
-                            fb_cleared = False
-                            disarmed = False
-                            if autostart_off:
-                                fb_cleared = display0_ready
-                            elif boot_pending == 1:
-                                fb_cleared = display0_ready
-                                disarmed = True
-                            elif fb_mode == "legacy" or not display0_ready or user_logged_in:
-                                pass
-                            else:
-                                stage7_ran = True
-                                fb_cleared = True
-                                if ws_crashes > 2:
-                                    disarmed = True
-                                elif h4_arrival > 90:
-                                    disarmed = True
-                                else:
-                                    # h4 arrives at tick <= 90, needs 10 ticks -> confirms by tick h4_arrival+9 <= 99 <= 100!
-                                    disarmed = False
-                            # Formal invariants:
-                            assert not (stage7_ran and not display0_ready), "Stage 7 ran before display0!"
-                            assert not (fb_cleared and not display0_ready), "xeintelfb-starts cleared without IntelFB!"
-                            if stage7_ran and ws_crashes > 2:
-                                assert disarmed, "Crash loop failed to disarm!"
-                            if stage7_ran and ws_crashes == 0 and h4_arrival == 85:
-                                assert not disarmed, "Healthy late-stabilizing desktop falsely disarmed at 90s!"
-
-    # Static verification of launchd foreground guard (08fe032), NMXAccel wait (9637de4), surface_gpu_on=0 (b7b6b6e)
-    act_src = (HERE / "activate-gpu-desktop.sh").read_text(encoding="utf-8")
-    assert 'if [ "$autostart" -eq 1 ]; then\n    cmd_guard "$R/guard.log" 1' in act_src
-    assert "NMXAccel did not attach after stage 7" in act_src
-    assert "debug.nvaccel_surface_gpu_on=0" in act_src and "debug.nvaccel_surface_gpu_on=1" not in act_src
 
 
 # ---------------------------------------------------------------------------
@@ -478,7 +427,7 @@ def prop_ci_and_rollback() -> None:
             properties={"pkg_config_libdir": "'/tmp/pc'"},
         ).read_text(encoding="utf-8")
         assert "pkg-config = '/usr/bin/pkg-config'" in ini and "pkg_config_libdir = '/tmp/pc'" in ini
-    xegfx_src = (CI_DIR / "build_xegfx_xenext_flmh.py").read_text(encoding="utf-8")
+    xegfx_src = (HERE.parent / "builders/scripts/link.sh").read_text(encoding="utf-8")
     assert "/LICENSE.i915" in xegfx_src and "LICENSES/LICENSE.i915" not in xegfx_src
     v2c_src = (CI_DIR / "build_voodooi2c_flmh.py").read_text(encoding="utf-8")
     v2c_patch = (HERE / "modules/touchpad/VoodooI2CHID-glitch-guard.patch").read_text(encoding="utf-8")
@@ -515,21 +464,6 @@ def prop_ci_and_rollback() -> None:
 
     forall("unified_diff_post_image", ("b47f6d3",), gen_ab, check_diff_reconstruct)
 
-    # (11d94d2) rollback-auxkc.sh verify_kc_contents exact version & XeGfx-ban property
-    rb_src = (HERE / "rollback-auxkc.sh").read_text(encoding="utf-8")
-    m_fn = re.search(r"verify_kc_contents\(\) \{.*?\n\}", rb_src, re.S)
-    assert m_fn
-    rb_cases = [
-        ("org.watchthelight.XeGfxAccel\t0.9.7\norg.watchthelight.XeGfxIntelFB\t0.10.9\norg.watchthelight.XeGfxAGDC\t0.1.1\n", 0),
-        ("org.watchthelight.XeGfxAccel\t0.9.7\norg.watchthelight.XeGfxIntelFB\t0.10.9-flmh\norg.watchthelight.XeGfxAGDC\t0.1.1\n", 0),
-        ("org.watchthelight.XeGfxAccel\t0.9.7\norg.watchthelight.XeGfxIntelFB\t0.10.90\norg.watchthelight.XeGfxAGDC\t0.1.1\n", 1),
-        ("org.watchthelight.XeGfxAccel\t0.9.7\norg.watchthelight.XeGfxIntelFB\t0.10.9\norg.watchthelight.XeGfxAGDC\t0.1.1\norg.watchthelight.XeGfx\t0.0.48\n", 1),
-        ("org.watchthelight.XeGfxAccel\t0.9.7\norg.watchthelight.XeGfxIntelFB\t0.10.9\n", 1),
-    ]
-    script = [m_fn.group(0)]
-    for i, (ins, want_rc) in enumerate(rb_cases):
-        script.append(f"rc=0; verify_kc_contents ${ins!r} case{i} >/dev/null 2>&1 || rc=$?; [ \"$rc\" -eq {want_rc} ] || {{ echo 'rollback case {i} got '$rc >&2; exit 1; }}")
-    subprocess.run(["bash", "-euo", "pipefail", "-c", "\n".join(script)], check=True)
 
 
 # ---------------------------------------------------------------------------
