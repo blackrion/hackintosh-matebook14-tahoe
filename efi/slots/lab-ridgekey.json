@@ -11,5 +11,13 @@
       "source": "subsystems/security/dist/RidgeKey.kext",
       "dest": "EFI/OC/Kexts/RidgeKey.kext"
     }
+  ],
+  "kernel_add": [
+    {
+      "bundle_path": "RidgeKey.kext",
+      "executable_path": "Contents/MacOS/RidgeKey",
+      "plist_path": "Contents/Info.plist",
+      "comment": "RidgeKey biometric experiment"
+    }
   ]
 }

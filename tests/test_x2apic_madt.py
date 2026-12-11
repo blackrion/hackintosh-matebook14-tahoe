@@ -52,8 +52,12 @@ def test_native_rewrite() -> str:
     assert val["x2apic"] == info["x2apic"] - 2
     assert 64 not in val["processor_ids"] and 66 not in val["processor_ids"]
     assert val["processor_ids"] == sorted(val["processor_ids"])
+    assert val["bsp_uid"] == 0, "BSP APIC 32 must keep ACPI Processor UID 0 (CP00)"
+    parsed = x2apic_madt.parse_madt(out)
+    by_apic = {e["apic_id"]: e["acpi_uid"] for e in parsed["entries"] if e["type"] == 9}
+    assert by_apic[32] == 0 and by_apic[0] == 1 and by_apic[41] == 15
     assert x2apic_madt.validate(ARTIFACT.read_bytes())["x2apic"] == val["x2apic"]
-    return "PASS: native APIC -> x2APIC rewrite drops 64/66, preserves Type 9 and re-checksums"
+    return "PASS: native APIC -> x2APIC rewrite drops 64/66, keeps BSP APIC32/UID0 and re-checksums"
 
 
 def test_type9_not_converted_and_type0_preserved() -> str:
@@ -63,8 +67,45 @@ def test_type9_not_converted_and_type0_preserved() -> str:
     assert parsed["x2apic"] == 2 and parsed["local_apic"] == 1
     assert [e["apic_id"] for e in parsed["entries"] if e["type"] == 9] == [0, 9]
     assert [e["apic_id"] for e in parsed["entries"] if e["type"] == 0] == [32]
+    assert {e["apic_id"]: e["acpi_uid"] for e in parsed["entries"] if e["type"] == 9}[0] == 1
+    assert {e["apic_id"]: e["acpi_uid"] for e in parsed["entries"] if e["type"] == 0}[32] == 0
     assert sum(out) & 0xFF == 0
-    return "PASS: rewrite keeps Type 9 records as Type 9, preserves a native Type 0 record and sorts by APIC ID"
+    return "PASS: rewrite keeps Type 9 as Type 9, remaps Type 0/9 UIDs and sorts processor records"
+
+
+def test_strict_lengths_duplicates_and_no_sort() -> str:
+    bad0 = _table([struct.pack("<BBBB", 0, 9, 0, 32) + b"\0" * 5])
+    try:
+        x2apic_madt.parse_madt(bad0)
+    except x2apic_madt.MadtError as exc:
+        assert "Type 0 entry length 9" in str(exc)
+    else:
+        raise AssertionError("Type 0 length != 8 must be rejected")
+    bad9 = _table([struct.pack("<BBHII", 9, 15, 0, 32, 1) + b"\0" * 5])
+    try:
+        x2apic_madt.parse_madt(bad9)
+    except x2apic_madt.MadtError as exc:
+        assert "Type 9 entry length 15" in str(exc)
+    else:
+        raise AssertionError("Type 9 length != 16 must be rejected")
+    dup = _table([_x2(5, 0), _x2(5, 1)])
+    try:
+        x2apic_madt.parse_madt(dup)
+    except x2apic_madt.MadtError as exc:
+        assert "duplicate processor APIC ID 5" in str(exc)
+    else:
+        raise AssertionError("duplicate APIC IDs must be rejected")
+    placeholder = _table([_x2(0xFFFFFFFF, 18), _x2(0xFFFFFFFF, 19)])
+    x2apic_madt.parse_madt(placeholder)   # disabled placeholders may repeat
+    unsorted = x2apic_madt.rewrite(_table([_x2(9, 1), _x2(0, 0)]), sort=False)
+    x2apic_madt.validate(unsorted, require_sorted=False)
+    try:
+        x2apic_madt.validate(unsorted)
+    except x2apic_madt.MadtError as exc:
+        assert "ascending order" in str(exc)
+    else:
+        raise AssertionError("default validate must require sorted APIC IDs")
+    return "PASS: exact Type 0/9 lengths, duplicate rejection and --no-sort validation are enforced"
 
 
 def test_cli_and_checksum_reject() -> str:
@@ -76,6 +117,14 @@ def test_cli_and_checksum_reject() -> str:
         v = subprocess.run([sys.executable, str(REPO / "subsystems/acpi/x2apic_madt.py"), "validate",
                             "--input", str(out)], capture_output=True, text=True)
         assert v.returncode == 0 and "Type 9" in v.stdout
+        assert not list(out.parent.glob(".out.aml.*.tmp"))
+        unsorted = pathlib.Path(td) / "unsorted.aml"
+        r2 = subprocess.run([sys.executable, str(REPO / "subsystems/acpi/x2apic_madt.py"), "rewrite",
+                             "--input", str(NATIVE), "--output", str(unsorted), "--no-sort"], capture_output=True, text=True)
+        assert r2.returncode == 0
+        v2 = subprocess.run([sys.executable, str(REPO / "subsystems/acpi/x2apic_madt.py"), "validate",
+                             "--input", str(unsorted), "--no-sort"], capture_output=True, text=True)
+        assert v2.returncode == 0
         bad = bytearray(out.read_bytes()); bad[9] ^= 0xFF
         try:
             x2apic_madt.validate(bytes(bad))
@@ -89,6 +138,7 @@ def test_cli_and_checksum_reject() -> str:
 def main() -> int:
     print(test_native_rewrite())
     print(test_type9_not_converted_and_type0_preserved())
+    print(test_strict_lengths_duplicates_and_no_sort())
     print(test_cli_and_checksum_reject())
     return 0
 

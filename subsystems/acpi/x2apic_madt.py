@@ -13,15 +13,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import struct
 import sys
+import tempfile
 
 HEADER = 36
 MADT_FIXED = 8
 ENTRY_OFF = HEADER + MADT_FIXED
 TYPE_LOCAL_APIC = 0
 TYPE_X2APIC = 9
+# SSDT-PLUG-ALT CP00..CP15 order: BSP APIC 32 must stay ACPI Processor UID 0.
+BSP_UID_ORDER = (32, 0, 2, 4, 6, 8, 10, 12, 14, 16, 17, 24, 25, 33, 40, 41)
 
 
 class MadtError(RuntimeError):
@@ -53,18 +57,28 @@ def parse_madt(data: bytes) -> dict:
         raw = data[off:off + elen]
         entry = {"type": etype, "length": elen, "offset": off, "raw": raw}
         if etype == TYPE_LOCAL_APIC:
-            if elen < 8:
-                raise MadtError(f"Type 0 entry too short at {off}")
+            if elen != 8:
+                raise MadtError(f"Type 0 entry length {elen} != 8 at {off}")
             entry.update({"apic_id": raw[3], "acpi_uid": raw[2], "kind": "local-apic"})
         elif etype == TYPE_X2APIC:
-            if elen < 16:
-                raise MadtError(f"Type 9 entry too short at {off}")
+            if elen != 16:
+                raise MadtError(f"Type 9 entry length {elen} != 16 at {off}")
             entry.update({"apic_id": struct.unpack_from("<I", raw, 4)[0],
                           "acpi_uid": struct.unpack_from("<I", raw, 12)[0], "kind": "x2apic"})
         else:
             entry["kind"] = "other"
         entries.append(entry)
         off += elen
+    seen = set()
+    for e in entries:
+        if e["type"] not in (TYPE_LOCAL_APIC, TYPE_X2APIC):
+            continue
+        apic = e["apic_id"]
+        if apic == 0xFFFFFFFF:
+            continue   # disabled placeholder records repeat by design
+        if apic in seen:
+            raise MadtError(f"duplicate processor APIC ID {apic}")
+        seen.add(apic)
     return {"length": length, "oem_id": data[10:16].decode("ascii", "replace"),
             "oem_table_id": data[16:24].decode("ascii", "replace"),
             "entries": entries,
@@ -75,11 +89,19 @@ def parse_madt(data: bytes) -> dict:
 def rewrite(data: bytes, drop: tuple[int, ...] = (64, 66), sort: bool = True) -> bytes:
     parsed = parse_madt(data)
     processors, others = [], []
+    uid_by_apic = {apic: uid for uid, apic in enumerate(BSP_UID_ORDER)}
     for e in parsed["entries"]:
         if e["type"] in (TYPE_LOCAL_APIC, TYPE_X2APIC):
             if e.get("apic_id") in drop:
                 continue
-            processors.append(e)
+            raw = bytearray(e["raw"])
+            apic = e.get("apic_id")
+            if apic in uid_by_apic:
+                if e["type"] == TYPE_LOCAL_APIC:
+                    raw[2] = uid_by_apic[apic] & 0xFF
+                else:
+                    struct.pack_into("<I", raw, 12, uid_by_apic[apic])
+            processors.append({**e, "raw": bytes(raw), "acpi_uid": uid_by_apic.get(apic, e.get("acpi_uid"))})
         else:
             others.append(e)
     if sort:
@@ -93,7 +115,8 @@ def rewrite(data: bytes, drop: tuple[int, ...] = (64, 66), sort: bool = True) ->
     return bytes(out)
 
 
-def validate(data: bytes, drop: tuple[int, ...] = (64, 66), require_type9: bool = True) -> dict:
+def validate(data: bytes, drop: tuple[int, ...] = (64, 66), require_type9: bool = True,
+             require_sorted: bool = True) -> dict:
     parsed = parse_madt(data)
     if require_type9 and parsed["x2apic"] == 0:
         raise MadtError("MADT has no native Type 9 x2APIC record")
@@ -101,10 +124,17 @@ def validate(data: bytes, drop: tuple[int, ...] = (64, 66), require_type9: bool 
     bad = sorted(set(ids) & set(drop))
     if bad:
         raise MadtError("dropped LP-E APIC ID(s) still present: " + ", ".join(map(str, bad)))
-    if ids != sorted(ids):
+    if require_sorted and ids != sorted(ids):
         raise MadtError("processor APIC IDs are not in ascending order")
+    by_apic = {e["apic_id"]: e for e in parsed["entries"] if e["type"] in (TYPE_LOCAL_APIC, TYPE_X2APIC)
+               and e["apic_id"] != 0xFFFFFFFF}
+    if 32 in by_apic and by_apic[32]["acpi_uid"] != 0:
+        raise MadtError(f"BSP APIC 32 must keep ACPI Processor UID 0 (got {by_apic[32]['acpi_uid']})")
+    mapped_uids = [by_apic[a]["acpi_uid"] for a in BSP_UID_ORDER if a in by_apic]
+    if len(mapped_uids) != len(set(mapped_uids)):
+        raise MadtError("ACPI Processor UID collision in the BSP mapping")
     return {"length": len(data), "x2apic": parsed["x2apic"], "local_apic": parsed["local_apic"],
-            "processor_ids": ids, "oem_table_id": parsed["oem_table_id"]}
+            "processor_ids": ids, "bsp_uid": by_apic.get(32, {}).get("acpi_uid"), "oem_table_id": parsed["oem_table_id"]}
 
 
 def main(argv: list[str]) -> int:
@@ -119,6 +149,7 @@ def main(argv: list[str]) -> int:
             p.add_argument("--no-sort", action="store_true")
         if name == "validate":
             p.add_argument("--allow-type0", action="store_true")
+            p.add_argument("--no-sort", action="store_true")
     args = ap.parse_args(argv)
     try:
         data = args.input.read_bytes()
@@ -130,14 +161,23 @@ def main(argv: list[str]) -> int:
                     print(f"  {e['kind']:10s} apic={e.get('apic_id'):>10} uid={e.get('acpi_uid')}")
             return 0
         if args.cmd == "validate":
-            info = validate(data, require_type9=not args.allow_type0)
+            info = validate(data, require_type9=not args.allow_type0, require_sorted=not args.no_sort)
             print(f"PASS: {args.input} ({info['x2apic']} Type 9, {info['local_apic']} Type 0, checksum OK)")
             return 0
         drop = tuple(int(x) for x in args.drop.split(",") if x.strip())
         out = rewrite(data, drop=drop, sort=not args.no_sort)
-        validate(out, drop=drop)
+        validate(out, drop=drop, require_sorted=not args.no_sort)
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_bytes(out)
+        fd, tmp = tempfile.mkstemp(prefix="." + args.output.name + ".", suffix=".tmp", dir=str(args.output.parent))
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(out)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, args.output)
+        except BaseException:
+            pathlib.Path(tmp).unlink(missing_ok=True)
+            raise
         print(f"PASS: wrote {args.output} ({len(out)} bytes, checksum 0x{out[9]:02x})")
         return 0
     except (MadtError, OSError, ValueError) as exc:

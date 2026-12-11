@@ -1,0 +1,14 @@
+{
+  "name": "lab-sec-exitbs",
+  "inherit_smbios": true,
+  "marker": true,
+  "layer": "kernel",
+  "ops": [],
+  "notes": "Single-variable USB slot: only Booter/Quirks/ForceExitBootServices changes true -> false.",
+  "plist_overrides": [
+    {
+      "path": "Booter/Quirks/ForceExitBootServices",
+      "value": false
+    }
+  ]
+}

@@ -344,7 +344,10 @@
       "efi/slots/lab-awdl.json",
       "efi/slots/lab-ridgekey.json",
       "subsystems/acpi/x2apic_madt.py",
-      "subsystems/display-kms/irq_spin_audit.py"
+      "subsystems/display-kms/irq_spin_audit.py",
+      "efi/slots/lab-sec-csr.json",
+      "efi/slots/lab-sec-exitbs.json",
+      "efi/slots/lab-sec-advise.json"
     ],
     "abi_baseline": {
       "script": "platform/tools/check_tahoe_abi.py",

@@ -11,5 +11,13 @@
       "source": "subsystems/audio/dist/SOF-IMIC.kext",
       "dest": "EFI/OC/Kexts/SOF-IMIC.kext"
     }
+  ],
+  "kernel_add": [
+    {
+      "bundle_path": "SOF-IMIC.kext",
+      "executable_path": "Contents/MacOS/SOF-IMIC",
+      "plist_path": "Contents/Info.plist",
+      "comment": "SOF IPC4 imic experiment (#30)"
+    }
   ]
 }

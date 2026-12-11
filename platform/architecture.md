@@ -71,5 +71,5 @@ During Phase 1 -> Phase 3, the repository converges from `subsystems/display-kms
    - S0ixStandby `0.9.1` (`e11ddbfb52`) with `-s0ixlpssd3` / `-s0ixecfilter` in the `lab-s0ix` USB slot; the internal OC_ESP remains untouched.
    - OC-GOLDEN rescue toolchain (`./flmh golden seal|verify|stage|picker`), reference config and `daily-lts` picker state unchanged.
    - CPU 0/1 NMI: `subsystems/acpi/x2apic_madt.py` preserves native Type 9 records, drops only LP-E APIC 64/66 and re-checksums (`lab-x2apic-nmi`); `irq_spin_audit.py` reports IRQ-off long-wait hotspots with `--strict` CI gating.
-   - Boot-security single-variable slot `lab-security-tighten` overrides only the staged plist (`csr-active-config=43020000`, `ForceExitBootServices=False`, `AdviseFeatures=True`); `daily-lts` and `efi/reference` stay safe.
+   - Boot-security single-variable slots `lab-sec-csr`, `lab-sec-exitbs`, `lab-sec-advise` (plus combined `lab-security-tighten` smoke test) override only the staged plist; `daily-lts` and `efi/reference` stay safe.
    - Ecosystem/media isolation: `lab-media-vt` (#29 + GT_MEDIA/XeDecVT/XeEncVT), `lab-audio-sof` (#30), `lab-awdl` (#28) and `lab-ridgekey`; all single-layer USB only.

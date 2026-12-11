@@ -1,0 +1,14 @@
+{
+  "name": "lab-sec-advise",
+  "inherit_smbios": true,
+  "marker": true,
+  "layer": "kernel",
+  "ops": [],
+  "notes": "Single-variable USB slot: only PlatformInfo/Generic/AdviseFeatures changes false -> true.",
+  "plist_overrides": [
+    {
+      "path": "PlatformInfo/Generic/AdviseFeatures",
+      "value": true
+    }
+  ]
+}

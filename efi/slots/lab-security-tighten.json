@@ -3,7 +3,7 @@
   "layer": "kernel",
   "inherit_smbios": true,
   "marker": true,
-  "notes": "Single-variable USB slot for boot-security tightening. It never changes efi/reference/OC/config.plist or daily-lts: only the staged target plist is overridden.",
+  "notes": "COMBINED three-variable slot for a final smoke test only; use lab-sec-csr, lab-sec-exitbs and lab-sec-advise one at a time for single-variable USB validation.",
   "plist_overrides": [
     {
       "path": "Booter/Quirks/ForceExitBootServices",

@@ -11,5 +11,16 @@
       "source": "subsystems/wireless/dist/AirportItlwm-AWDL.kext",
       "dest": "EFI/OC/Kexts/AirportItlwm-AWDL.kext"
     }
+  ],
+  "kernel_add": [
+    {
+      "bundle_path": "AirportItlwm-AWDL.kext",
+      "executable_path": "Contents/MacOS/AirportItlwm",
+      "plist_path": "Contents/Info.plist",
+      "comment": "MLD-AWDL experiment (#28)"
+    }
+  ],
+  "kernel_disable": [
+    "AirportItlwm-Tahoe.kext"
   ]
 }

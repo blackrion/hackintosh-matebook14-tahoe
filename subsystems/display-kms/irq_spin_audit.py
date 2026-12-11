@@ -26,8 +26,11 @@ PATTERNS = (
     (re.compile(r"\blocal_irq_disable\b"), "local-irq-disable", "high"),
     (re.compile(r"\budelay\s*\("), "udelay", "medium"),
     (re.compile(r"\bmdelay\s*\("), "mdelay", "medium"),
+    (re.compile(r"\bcpu_relax\s*\("), "cpu-relax", "medium"),
 )
-WAIT = re.compile(r"\b(udelay|mdelay|msleep|schedule_timeout)\s*\(")
+WAIT = re.compile(r"\b(udelay|mdelay|msleep|schedule_timeout|cpu_relax)\s*\(")
+POLL = re.compile(r"\bwhile\s*\(")
+UNLOCK = re.compile(r"\b(spin_unlock_irqrestore|local_irq_restore|local_irq_enable)\b")
 
 
 class AuditError(RuntimeError):
@@ -53,17 +56,36 @@ def scan_file(path: pathlib.Path) -> list[dict]:
     lines = _lines(path)
     findings = []
     for n, line in lines:
-        for rx, category, risk in PATTERNS:
-            if rx.search(line):
-                long_wait = False
-                if risk == "high":
-                    for n2, line2 in lines:
-                        if 0 <= n2 - n <= 30 and WAIT.search(line2):
+        is_lock = any(rx.search(line) and risk == "high" for rx, _cat, risk in PATTERNS)
+        long_wait = False
+        if is_lock:
+            for n2, line2 in lines:
+                if n2 < n:
+                    continue
+                if n2 - n > 30 or UNLOCK.search(line2):
+                    break
+                if WAIT.search(line2):
+                    long_wait = True
+                elif POLL.search(line2):
+                    # A while loop is a wait loop only when the loop body actually polls/relaxes/delays.
+                    for n3, line3 in lines:
+                        if n3 <= n2:
+                            continue
+                        if n3 - n2 > 10 or UNLOCK.search(line3):
+                            break
+                        if WAIT.search(line3):
                             long_wait = True
                             break
+        for rx, category, risk in PATTERNS:
+            if rx.search(line):
                 findings.append({"file": str(path), "line": n, "category": category,
-                                 "risk": "critical" if long_wait else risk,
-                                 "long_wait": long_wait, "text": line.strip()[:240]})
+                                 "risk": "critical" if (risk == "high" and long_wait) or
+                                         (category == "cpu-relax" and long_wait) else risk,
+                                 "long_wait": long_wait and (risk == "high" or category == "cpu-relax"),
+                                 "text": line.strip()[:240]})
+        if is_lock and long_wait and not any(f["line"] == n and f["category"].endswith("lock") for f in findings):
+            findings.append({"file": str(path), "line": n, "category": "irq-off-wait",
+                             "risk": "critical", "long_wait": True, "text": line.strip()[:240]})
     return findings
 
 

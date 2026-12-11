@@ -1,0 +1,15 @@
+{
+  "name": "lab-sec-csr",
+  "inherit_smbios": true,
+  "marker": true,
+  "layer": "kernel",
+  "ops": [],
+  "notes": "Single-variable USB slot: only csr-active-config changes from 430a0000 to 43020000 (drop 0x0800).",
+  "plist_overrides": [
+    {
+      "path": "NVRAM/Add/7C436110-AB2A-4BBB-A880-FE41995C9F82/csr-active-config",
+      "value": "43020000",
+      "encoding": "hex"
+    }
+  ]
+}
