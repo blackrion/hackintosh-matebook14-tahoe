@@ -3,16 +3,16 @@ name: Build FLMH Touchpad (VoodooI2C + VoodooI2CHID + VoodooGPIO-MTL)
 on:
   push:
     paths:
-      - "docs/manifest.json"
-      - "ci_wifi_repo/_ci_lib.py"
-      - "ci_wifi_repo/build_voodooi2c_flmh.py"
-      - "macos/modules/touchpad/**"
+      - "platform/manifest.json"
+      - "subsystems/wireless/ci_wifi_repo/_ci_lib.py"
+      - "subsystems/wireless/ci_wifi_repo/build_voodooi2c_flmh.py"
+      - "subsystems/input/touchpad/**"
       - ".github/workflows/build-touchpad.yml"
   workflow_dispatch:
 
 defaults:
   run:
-    working-directory: ci_wifi_repo
+    working-directory: subsystems/wireless/ci_wifi_repo
 
 jobs:
   build-tahoe-voodooi2c:
@@ -28,7 +28,7 @@ jobs:
         with:
           name: VoodooI2C-FLMH-Tahoe
           path: |
-            ci_wifi_repo/dist/VoodooI2C-FLMH-Tahoe.zip
-            ci_wifi_repo/dist/VOODOOI2C-REPORT.json
-            ci_wifi_repo/dist/VOODOOGPIO-MTL-REPORT.json
+            subsystems/wireless/ci_wifi_repo/dist/VoodooI2C-FLMH-Tahoe.zip
+            subsystems/wireless/ci_wifi_repo/dist/VOODOOI2C-REPORT.json
+            subsystems/wireless/ci_wifi_repo/dist/VOODOOGPIO-MTL-REPORT.json
           if-no-files-found: error

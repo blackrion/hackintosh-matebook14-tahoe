@@ -1,0 +1,10 @@
+{
+  "name": "lab-graphics",
+  "layer": "kernel",
+  "inherit_smbios": true,
+  "marker": true,
+  "ops": [
+    {"kind": "kext-dir", "layer": "kernel", "source": "subsystems/display-kms/builders/out", "dest": "EFI/OC/Kexts"},
+    {"kind": "acpi", "layer": "kernel", "source": "subsystems/acpi/sources", "dest": "EFI/OC/ACPI"}
+  ]
+}

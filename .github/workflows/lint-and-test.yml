@@ -14,24 +14,26 @@ jobs:
       - uses: actions/checkout@v7
       - name: Run repo invariant gate, unit tests & 37-bug property proofs
         run: |
-          python3 macos/check_invariants.py repo .
-          python3 macos/test_check_invariants.py
-          python3 macos/test_nmtrust.py
-          python3 macos/test_bug_properties.py
-          python3 macos/test_kms_xemtl.py
-          python3 macos/test_check_tahoe_abi.py
-          python3 ci_wifi_repo/test_builders.py
-          python3 builders/test_builders.py
-          python3 tools/test_upstream_watch.py
-          python3 tools/test_upstream_canary.py
-          python3 macos/modules/power/hybridpm/test_hybridpm.py
-          python3 builders/stack_build.py check
-          bash macos/test_macos_dev_deploy.sh
-          bash macos/test_perf_kpi.sh
-          bash macos/test_smooth.sh
-          bash macos/test_xemtl_swap.sh
-          bash macos/test_m4a2_bootguard.sh
-          bash macos/test_stage_s0ix_usb.sh
-          bash macos/modules/touchpad/test_ptp_30b_layout.sh
-          python3 macos/modules/touchpad/voodoogpio-mtl/test_voodoogpio_mtl.py --ssdt efi_reference/OC/ACPI/SSDT-TPDX.aml
-          python3 macos/modules/power/test_cpufriend_flmh.py
+          python3 platform/tools/check_invariants.py repo .
+          python3 tests/test_check_invariants.py
+          python3 tests/test_nmtrust.py
+          python3 tests/test_bug_properties.py
+          python3 tests/test_kms_xemtl.py
+          python3 tests/test_check_tahoe_abi.py
+          python3 tests/test_builders_ci.py
+          python3 tests/test_builders_stack.py
+          python3 tests/test_upstream_watch.py
+          python3 tests/test_upstream_canary.py
+          python3 tests/test_flmh.py
+          python3 tests/test_hybridpm.py
+          python3 subsystems/display-kms/builders/stack_build.py check
+          bash tests/test_macos_dev_deploy.sh
+          bash tests/test_perf_kpi.sh
+          bash tests/test_smooth.sh
+          bash tests/test_xemtl_swap.sh
+          bash tests/test_m4a2_bootguard.sh
+          bash tests/test_stage_s0ix_usb.sh
+          bash tests/test_ptp_30b_layout.sh
+          python3 tests/test_voodoogpio_mtl.py --ssdt efi/reference/OC/ACPI/SSDT-TPDX.aml
+          python3 tests/test_cpufriend_flmh.py
+          ./flmh check --skip-plugin

@@ -6,23 +6,23 @@ downloads/
 macos_agent_forensics/
 
 # Intermediate ACPI work artifacts & Windows iasl binary
-acpi/out/work/
-acpi/out/tools/
+subsystems/acpi/artifacts/work/
+subsystems/acpi/artifacts/tools/
 
-# Local kext build trees & artifacts (reproducible via ci_wifi_repo/*.py or GitHub Actions)
-ci_wifi_repo/upstream/
-ci_wifi_repo/build_obj/
-ci_wifi_repo/build_xegfx/
-ci_wifi_repo/build_xegfx_core/
-ci_wifi_repo/build_xegfxaccel/
-ci_wifi_repo/build_libdrm/
-ci_wifi_repo/build_voodooi2c/
-ci_wifi_repo/build_mesa_anv/
-ci_wifi_repo/build_videotoolbox/
-ci_wifi_repo/build_nmtrust/
-ci_wifi_repo/build_s0ixstandby/
-ci_wifi_repo/dist/
-macos/modules/power/dist/
+# Local kext build trees & artifacts (reproducible via subsystems/wireless/ci_wifi_repo/*.py or GitHub Actions)
+subsystems/wireless/ci_wifi_repo/upstream/
+subsystems/wireless/ci_wifi_repo/build_obj/
+subsystems/wireless/ci_wifi_repo/build_xegfx/
+subsystems/wireless/ci_wifi_repo/build_xegfx_core/
+subsystems/wireless/ci_wifi_repo/build_xegfxaccel/
+subsystems/wireless/ci_wifi_repo/build_libdrm/
+subsystems/wireless/ci_wifi_repo/build_voodooi2c/
+subsystems/wireless/ci_wifi_repo/build_mesa_anv/
+subsystems/wireless/ci_wifi_repo/build_videotoolbox/
+subsystems/wireless/ci_wifi_repo/build_nmtrust/
+subsystems/wireless/ci_wifi_repo/build_s0ixstandby/
+subsystems/wireless/ci_wifi_repo/dist/
+subsystems/cpu-pm/dist/
 
 # Python / OS / Windows script logs
 __pycache__/

@@ -1,0 +1,8 @@
+{
+  "name": "lab-mixed-refused",
+  "layer": "kernel",
+  "ops": [
+    {"kind": "kext-dir", "layer": "kernel", "source": "a", "dest": "b"},
+    {"kind": "dylib", "layer": "userland", "source": "c", "dest": "d"}
+  ]
+}

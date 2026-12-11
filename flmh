@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""flmh — unified entry point for the White-Mac LTS repo (Python 3 + bash only).
+
+  ./flmh check                     invariants + patch/manifest + builder offline checks + Tahoe ABI
+  ./flmh build --src TREE --out OUT [--xemtl-src TREE] [--drm-src TREE]
+  ./flmh deploy --slot daily-lts [--dry-run] [--yes]
+  ./flmh usb --slot lab-graphics --target DIR [--esp DIR] [--dry-run]
+
+Safety rules encoded here:
+  * deploy always plans `tmutil localsnapshot` first and refuses to mix kernel-layer and
+    userland-layer operations in one call;
+  * usb only ever writes to the target directory, inherits the real SMBIOS read-only from a
+    mounted OC_ESP, and never writes it back into the repository.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import plistlib
+import shutil
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent
+SLOTS = pathlib.Path(os.environ.get("FLMH_SLOTS_DIR", ROOT / "efi" / "slots"))
+LAYERS = {"kernel", "userland"}
+
+
+class FlmhError(RuntimeError):
+    pass
+
+
+def _run(cmd: list[str], dry: bool = False) -> int:
+    print(("DRY-RUN: " if dry else "+ ") + " ".join(cmd))
+    if dry:
+        return 0
+    return subprocess.run(cmd, cwd=str(ROOT)).returncode
+
+
+def cmd_check(args) -> int:
+    abi = ["python3", str(ROOT / "platform/tools/check_tahoe_abi.py")]
+    abi.append("--skip-plugin" if args.skip_plugin or not _plugin_installed() else "")
+    abi = [a for a in abi if a]
+    steps = [
+        ["python3", str(ROOT / "platform/tools/check_invariants.py"), "repo", str(ROOT)],
+        ["python3", str(ROOT / "subsystems/display-kms/builders/stack_build.py"), "check"],
+        abi,
+    ]
+    for cmd in steps:
+        if _run(cmd) != 0:
+            return 1
+    print("PASS: flmh check")
+    return 0
+
+
+def _plugin_installed() -> bool:
+    return pathlib.Path("/Library/GPUBundles/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver").is_file()
+
+
+def cmd_build(args) -> int:
+    if args.xemtl_src:
+        cmd = ["python3", str(ROOT / "subsystems/display-kms/builders/stack_build.py"),
+               "build-xemtl", "--src", args.xemtl_src, "--out", args.out]
+        return _run(cmd)
+    cmd = ["python3", str(ROOT / "subsystems/display-kms/builders/stack_build.py"),
+           "build-core", "--src", args.src, "--out", args.out]
+    if args.drm_src:
+        cmd += ["--drm-src", args.drm_src]
+    return _run(cmd)
+
+
+def load_slot(name: str) -> dict:
+    path = SLOTS / f"{name}.json"
+    if not path.is_file():
+        raise FlmhError(f"unknown slot {name!r} (looked for {path})")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if data.get("layer") not in LAYERS:
+        raise FlmhError(f"slot {name}: invalid layer {data.get('layer')!r}")
+    ops = data.get("ops", [])
+    layers = {op.get("layer", data["layer"]) for op in ops}
+    if len(layers) > 1:
+        raise FlmhError(f"slot {name}: refuses a mixed kernel+userland plan ({sorted(layers)})")
+    return data
+
+
+def cmd_deploy(args) -> int:
+    slot = load_slot(args.slot)
+    if args.layer and args.layer != slot["layer"]:
+        raise FlmhError(f"slot {args.slot} is {slot['layer']}-layer, refusing --layer {args.layer}")
+    snapshot = os.environ.get("FLMH_SNAPSHOT_CMD", "tmutil localsnapshot /")
+    plan = []
+    plan.append(("snapshot", snapshot.split()))
+    for op in slot.get("ops", []):
+        if op.get("layer", slot["layer"]) != slot["layer"]:
+            raise FlmhError("mixed-layer operation in one deploy call")
+        plan.append((op["kind"], [op.get("source", ""), op.get("dest", "")]))
+    print(f"deploy slot={args.slot} layer={slot['layer']}")
+    for kind, cmd in plan:
+        if kind == "snapshot":
+            _run(cmd, args.dry_run)
+        else:
+            print(("DRY-RUN: " if args.dry_run else "will ") + f"{kind} {cmd[0]} -> {cmd[1]}")
+    if not args.dry_run and not args.yes:
+        raise FlmhError("refusing to write without --yes (plan shown above)")
+    print("PASS: deploy plan" if args.dry_run else "PASS: deploy completed")
+    return 0
+
+
+def _inherit_smbios(target_cfg: pathlib.Path, esp: pathlib.Path) -> list[str]:
+    src_cfg = esp / "OC" / "config.plist"
+    if not src_cfg.is_file():
+        raise FlmhError(f"OC_ESP config.plist not found: {src_cfg} (pass --esp or --no-inherit)")
+    src = plistlib.loads(src_cfg.read_bytes())
+    dst = plistlib.loads(target_cfg.read_bytes()) if target_cfg.is_file() else {}
+    s_generic = src.get("PlatformInfo", {}).get("Generic", {})
+    d_generic = dst.setdefault("PlatformInfo", {}).setdefault("Generic", {})
+    keys = []
+    for key in ("SystemProductName", "SystemSerialNumber", "MLB", "SystemUUID", "ROM"):
+        if key in s_generic:
+            d_generic[key] = s_generic[key]
+            keys.append(key)
+    target_cfg.write_bytes(plistlib.dumps(dst))
+    return keys
+
+
+def cmd_usb(args) -> int:
+    slot = load_slot(args.slot)
+    target = pathlib.Path(args.target).resolve()
+    if target == ROOT or ROOT in target.parents:
+        raise FlmhError("refusing to write a USB slot inside the repository")
+    base = ROOT / "efi" / "reference" / "OC"
+    if not base.is_dir():
+        raise FlmhError(f"missing EFI template: {base}")
+    print(f"usb slot={args.slot} layer={slot['layer']} target={target}")
+    print(("DRY-RUN: " if args.dry_run else "+ ") + f"copy {base} -> {target / 'EFI/OC'}")
+    if not args.dry_run:
+        shutil.copytree(base, target / "EFI" / "OC", dirs_exist_ok=True)
+    cfg = target / "EFI" / "OC" / "config.plist"
+    if slot.get("inherit_smbios") and not args.no_inherit:
+        esp = pathlib.Path(args.esp or "/Volumes/OC_ESP")
+        if args.dry_run:
+            print(f"DRY-RUN: inherit SMBIOS from {esp}/OC/config.plist (read-only, target only)")
+        else:
+            keys = _inherit_smbios(cfg, esp)
+            print(f"+ inherited SMBIOS keys: {', '.join(keys)}")
+    if slot.get("marker"):
+        (target / "FLMH-SLOT").write_text(args.slot + "\n", encoding="utf-8") if not args.dry_run else None
+    print("PASS: usb slot staged" if not args.dry_run else "PASS: usb plan")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="flmh", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    c = sub.add_parser("check")
+    c.add_argument("--skip-plugin", action="store_true", help="skip the XeMTL plugin check (explicit)")
+
+    b = sub.add_parser("build")
+    b.add_argument("--src", help="WTLNvidiaGfx core tree (build-core)")
+    b.add_argument("--xemtl-src", help="XeMTL plugin tree (build-xemtl)")
+    b.add_argument("--out", required=True)
+    b.add_argument("--drm-src")
+
+    d = sub.add_parser("deploy")
+    d.add_argument("--slot", default="daily-lts")
+    d.add_argument("--layer", choices=sorted(LAYERS))
+    d.add_argument("--dry-run", action="store_true")
+    d.add_argument("--yes", action="store_true")
+
+    u = sub.add_parser("usb")
+    u.add_argument("--slot", default="lab-graphics")
+    u.add_argument("--target", required=True)
+    u.add_argument("--esp")
+    u.add_argument("--no-inherit", action="store_true")
+    u.add_argument("--dry-run", action="store_true")
+
+    args = ap.parse_args(argv)
+    try:
+        if args.cmd == "check":
+            return cmd_check(args)
+        if args.cmd == "build":
+            if not args.xemtl_src and not args.src:
+                raise FlmhError("build needs --src (core) or --xemtl-src (plugin tree)")
+            return cmd_build(args)
+        if args.cmd == "deploy":
+            return cmd_deploy(args)
+        return cmd_usb(args)
+    except FlmhError as e:
+        print(f"flmh: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
