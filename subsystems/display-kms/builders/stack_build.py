@@ -218,9 +218,11 @@ def cmd_build_xemtl(args) -> int:
            "-framework", "Foundation", "-framework", "Metal", "-framework", "IOSurface",
            "-framework", "IOKit", "-framework", "CoreFoundation"]
     subprocess.run(cmd, cwd=str(plugin), check=True)
-    strings = subprocess.run(["strings", "-a", str(dest)], capture_output=True, text=True, check=True).stdout
+    # Search the raw Mach-O bytes: /usr/bin/strings on Tahoe skips the LINKEDIT symbol table, where these
+    # names live, so its output is toolchain-dependent. A byte search is the same check on every machine.
+    blob = dest.read_bytes()
     for needle in ("XeMTLDevice", "nvmtl_snap"):
-        if needle not in strings:
+        if needle.encode() not in blob:
             raise SystemExit(f"XeMTLDriver verification failed: {needle} not found")
     print(f"PASS: XeMTLDriver built at {dest}")
     return 0

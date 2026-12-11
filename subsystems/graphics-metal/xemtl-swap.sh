@@ -32,7 +32,7 @@ check_binary() {
 
 sync_trust() {
   if [ "${XEMTL_SWAP_NO_SYNC:-0}" = 1 ]; then echo "  (NMTrust sync skipped: XEMTL_SWAP_NO_SYNC=1)"; return 0; fi
-  bash "$SCRIPT_DIR/nmtrust-sync.sh" || die "nmtrust-sync failed -- run 'sudo bash subsystems/graphics-metal/xemtl-swap.sh rollback' before restarting"
+  bash "$SCRIPT_DIR/../security/nmtrust-sync.sh" || die "nmtrust-sync failed -- run 'sudo bash subsystems/graphics-metal/xemtl-swap.sh rollback' before restarting"
 }
 
 install_atomic() {  # src -> live, same directory rename so a reader never sees half a file
