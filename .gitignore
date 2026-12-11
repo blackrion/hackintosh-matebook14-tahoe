@@ -33,3 +33,7 @@ diskpart_*.txt
 
 # Blinded ablation eval workspace (transient)
 eval/
+
+# test scratch dirs
+tests/.macos-dev-deploy-test.*/
+tests/.perf-kpi-test.*/
