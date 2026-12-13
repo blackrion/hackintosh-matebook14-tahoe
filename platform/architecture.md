@@ -24,7 +24,7 @@ This document defines the target **White-Mac LTS** engineering architecture for 
 |     GOP 2880x1920 fastset -> 3072x2048 3:2 HiDPI atomic plane handoff  |
 +------------------------------------------------------------------------+
 | L2  Platform Power, Audio, Input & Connectivity                        |
-|     FLMHHybridPM + IntelHybridCores 0.4.2 (4P+8E 16T, LP-E 64/66 off)  |
+|     FLMHHybridPM + IntelHybridCores 0.5.0 (4P+8E 16T, LP-E 64/66 off)  |
 |     SimpleHDA 1.0.3 (ALC256 layout-id=95), INTC1083 GPIO 0x0049 TP     |
 |     S0ixStandby (~1.25s wake), Intel AX201 CNVi (8086:7E40 MA-B0 API83)|
 +------------------------------------------------------------------------+

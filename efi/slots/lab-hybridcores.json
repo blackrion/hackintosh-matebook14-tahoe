@@ -4,7 +4,7 @@
   "inherit_smbios": true,
   "marker": true,
   "boot_args_add": [],
-  "notes": "IntelHybridCores v0.5.0 single-variable USB lab slot: instruction-signature kernel offset resolution (debug.hc_selftest) + runtime-toggleable mode 4 starvation guard (sysctl debug.hc_boost). Daily OC_ESP keeps 0.4.2 until USB verified.",
+  "notes": "IntelHybridCores v0.5.0 single-variable USB lab slot: instruction-signature kernel offset resolution (debug.hc_selftest) + runtime-toggleable mode 4 starvation guard (sysctl debug.hc_boost). Verified on USB 2026-12-13 and promoted to daily OC_ESP.",
   "ops": [
     {
       "kind": "kext-dir",
