@@ -1,6 +1,6 @@
 # FLMH-XX-PCB S0ix 实验性 ACPI 表（仅限独立 U 盘测试）
 
-本目录保存按华为 MateBook 14 2024（`FLMH-XX-PCB`）原厂 [DSDT.aml](../../out/dump/DSDT.aml) 与实时 `IOACPIPlane` 精确核对后的 S0ix ACPI 源码。**不放入日常 `efi/reference/OC/config.plist`**，在 KMS 显示唤醒与完整 S0ix 实机闭环前，日常系统继续保持 `pmset sleep 0 disablesleep 1`。
+本目录保存按华为 MateBook 14 2024（`FLMH-XX-PCB`）原厂 [DSDT.aml](../../artifacts/dump/DSDT.aml) 与实时 `IOACPIPlane` 精确核对后的 S0ix ACPI 源码。日常系统在 `PC10 / SLP_S0 > 0%` 达成前继续保持 `pmset sleep 0 disablesleep 1`。
 
 ## 实机核对结果（2026-12-09）
 
@@ -22,11 +22,11 @@
 # 阶段 1：仅验证无 ECEnabler + 8-bit NoLock SSDT-BAT0
 bash platform/tools/macos-dev.sh stage-s0ix-usb --stage 1 --out /Volumes/<USB_EFI>
 
-# 阶段 2：加入 flmh-exact/SSDT-DEEPIDLE + S0ixStandby v0.8.2 + -s0ixpwrbtnwake
+# 阶段 2：加入 flmh-exact/SSDT-DEEPIDLE + S0ixStandby v0.10.0 + -s0ixpwrbtnwake
 bash platform/tools/macos-dev.sh stage-s0ix-usb --stage 2 --out /Volumes/<USB_EFI>
 
-# 阶段 3：完整 S0ix 合盖休眠 + 纯开盖唤醒（加入 SSDT-LIDWAKE + SSDT-LID-PRW0 + SSDT-PWRB-PRW0，启用 xegfx.s0ix_pm=1 并自动禁用 UEFIGraphicsFB.kext）
-bash platform/tools/macos-dev.sh stage-s0ix-usb --stage 3 --xegfx-s0ix-pm --s0ix-deep-pm --out /Volumes/<USB_EFI>
+# 阶段 3：完整 S0ix 合盖休眠 + 纯开盖唤醒（加入 SSDT-LIDWAKE + SSDT-LID-PRW0 + SSDT-PWRB-PRW0，启用 xegfx.s0ix_pm=1 并自动禁用 UEFIGraphicsFB.kext；可叠加 --s0ix-flmh-pc10 --s0ix-lpssd3 --s0ix-ecfilter --s0ix-tpmidle）
+bash platform/tools/macos-dev.sh stage-s0ix-usb --stage 3 --xegfx-s0ix-pm --s0ix-deep-pm --s0ix-flmh-pc10 --s0ix-lpssd3 --s0ix-ecfilter --s0ix-tpmidle --out /Volumes/<USB_EFI>
 ```
 
 ## 实机里程碑（2026-12-09 U 盘 Stage 3 验证通过）
@@ -37,7 +37,7 @@ bash platform/tools/macos-dev.sh stage-s0ix-usb --stage 3 --xegfx-s0ix-pm --s0ix
 - **下一阶段（L3 深度省电）**：当前 CPU 核心 `CC7=99%`，GPU/Wi-Fi/HDA 均已入 `D3`，下一步针对 PMC 报出的阻塞项（`DSP0/DSP1/HDA4-6/CNVI/NPK_VNN` 及 NVMe `CLKREQ#/L1.2`）推进 `PC10 > 0% / SLP_S0 > 0%`。
 
 进入 U 盘引导系统后依次运行（工具已随脚本拷贝至 U 盘 `S0ixTools/`）：
-1. `./s0ix-status.sh` 与 `./s0ix-suggest.sh`（确认 `S0ixStandby v0.8.2`、`IOPMDeepIdleSupported = Yes`、`Lid device: _PRW GPE 0x6e` 及 `PC10 / SLP_S0` 阻塞诊断建议）；
+1. `./s0ix-status.sh` 与 `./s0ix-suggest.sh`（确认 `S0ixStandby v0.10.0`、`IOPMDeepIdleSupported = Yes`、`TPM CRB` locality 释放、`Lid device: _PRW GPE 0x6e` 及 `PC10 / SLP_S0` 阻塞诊断建议）；
 2. 解锁测试时需先停 `com.flmh.disablesleep` 再设 `sudo pmset -a disablesleep 0`，测完立刻恢复 `sudo pmset -a disablesleep 1` 并拉回守护进程；
 3. 若开盖未唤醒，运行 `./wake-ssdt-gen.sh` 核验 EC GPE `0x6E` 锁存与 `Wake GPEs armed during halt`；
 4. 拔掉 U 盘重启即 100% 退回内置稳定基线（切回后确认 `SleepDisabled = 1`）。

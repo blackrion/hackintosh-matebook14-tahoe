@@ -2,14 +2,14 @@
 
 These are the scripts that built the running kexts, checked into the repo so a build no longer
 depends on an undocumented workspace. Pins, patch groups and order all come from
-[`platform/manifest.json`](../platform/manifest.json); nothing here hard-codes a revision.
+[`platform/manifest.json`](../../../platform/manifest.json); nothing here hard-codes a revision.
 
 | file | role |
 |---|---|
 | `stack_build.py` | driver: `check`, `build-core`, `build-xemtl`, `verify-kext` |
 | `xegfx_fw_gate.py` | Issue #46 hard gate: `XEGFX_FW` explicit + 4 MFT blobs embedded + `__DATA/__const > 2 MB` |
 | `scripts/` | vendored upstream build scripts (`build_xegfx.sh`, gated `link.sh`, display/accel/AGDC/IntelFB builders) |
-| `test_builders.py` | hermetic tests (no clang, no network) |
+| `tests/test_builders_stack.py` | hermetic tests (no clang, no network) |
 
 ## Usage
 

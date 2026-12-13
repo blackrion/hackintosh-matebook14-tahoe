@@ -3,7 +3,7 @@
 set -euo pipefail
 export LC_ALL=C
 
-# Lives in <repo>/workspace/scripts (the workspace links to it); resolve symlinks to find the repo.
+# Lives in <repo>/platform/tools (workspace/scripts links here); resolve symlinks to find the repo.
 _SELF="$(/usr/bin/python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}")"
 REPO="$(cd "$(dirname "$_SELF")/../.." && pwd)"
 ROOT="${HACKINTOSH_ROOT:-$(cd "$REPO/.." && pwd)}"
@@ -72,7 +72,7 @@ check_ocvalidate() {
 }
 
 check_upstream() {
-  local issues=() mirrors=(upstream/WTLIntelGfx upstream/samwu07 upstream/deps/Vulkan-Headers) pids=() idx=0 m dir
+  local issues=() mirrors=(upstream/WTLIntelGfx upstream/samwu07 upstream/IntelHybridCores upstream/deps/Vulkan-Headers) pids=() idx=0 m dir
   for m in "${mirrors[@]}"; do
     idx=$((idx + 1))
     dir="$ROOT/$m"
@@ -97,7 +97,7 @@ check_upstream() {
       issues+=("$err")
     fi
   done
-  emit 4 "4/6 Upstream clean mirrors" "3/3 clean" ${issues[@]+"${issues[@]}"}
+  emit 4 "4/6 Upstream clean mirrors" "${#mirrors[@]}/${#mirrors[@]} clean" ${issues[@]+"${issues[@]}"}
 }
 
 # Single shared Python process executes 3/6 (golden seals), 5/6 (hygiene + vendor), and 6/6 (broken symlinks) in parallel.

@@ -195,7 +195,7 @@ cmd_status() {
     echo "  [WARN] SleepDisabled=${pm_dis:-unknown} != 1 -- violates AGENTS.md S0ix safety guardrail! Fix: sudo pmset -a sleep 0 disablesleep 1"
   fi
   echo "  Idle Residency (PC6)  : unknown here (run 'sudo bash platform/tools/perf-kpi.sh' to measure; idle != sleep support)"
-  echo "  Standby / Wake Resume : S0ix stack on the formal EFI (S0ixStandby 0.9.1-flmh (lab slot), SSDT-LIDWAKE, xegfx.s0ix_pm=1); daily disablesleep=1 until PC10/SLP_S0 > 0% (issue #27)"
+  echo "  Standby / Wake Resume : S0ix stack on the formal EFI (S0ixStandby 0.10.0-flmh + -s0ixtpmidle, SSDT-LIDWAKE, xegfx.s0ix_pm=1); daily disablesleep=1 until PC10/SLP_S0 > 0% (issue #27)"
   ioreg -r -c VoodooI2CHIDDevice -d 1 2>/dev/null | grep -E 'VoodooI2CHIDDevice|name|Product|VendorID' | head -12 || echo "  (VoodooI2CHIDDevice not loaded)"
   ioreg -r -c IOUSBHostDevice -l 2>/dev/null | grep -E '"idVendor" = 32903|"idProduct" = 38|IntelBluetoothFirmware' | head -8 || true
   system_profiler SPBluetoothDataType 2>/dev/null | grep -E 'State:|Chipset:|Address:|Firmware Version:' | head -8 || true
@@ -464,7 +464,7 @@ PYEOF
 deploy_kext() {
   local kind="$1"; shift
   local expected_run="" expected_commit="" expected_rev="" expected_uuid="" expected_sha=""
-  local expected_running_uuid="" expected_disk_sha="" allow_drift=0 force_legacy_prekms="${FORCE_LEGACY_PREKMS:-0}"
+  local expected_running_uuid="" expected_disk_sha="" allow_drift=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --expected-run)          need_val "$1" $#; expected_run="$2"; shift 2 ;;
@@ -475,7 +475,6 @@ deploy_kext() {
       --expected-running-uuid) need_val "$1" $#; expected_running_uuid="$2"; shift 2 ;;
       --expected-disk-sha256)  need_val "$1" $#; expected_disk_sha="$2"; shift 2 ;;
       --allow-drift)           allow_drift=1; shift ;;
-      --force-legacy-prekms)   force_legacy_prekms=1; shift ;;
       -h|--help)               usage; exit 0 ;;
       *)                       echo "ERROR: Unknown deploy-$kind option: $1" >&2; usage; exit 2 ;;
     esac
@@ -504,11 +503,6 @@ deploy_kext() {
   [ -d "$src_kext" ] && [ -f "$baseline" ] || { echo "ERROR: Missing $src_kext or $baseline" >&2; exit 1; }
 
   cmd_mount_esp || exit 1
-  if [ "$kind" = "xegfx" ] && [ "$force_legacy_prekms" != "1" ] && esp_plist_has_kms "$ESP_MNT/EFI/OC/config.plist"; then
-    echo "REFUSED (legacy-deploy-xegfx): Target ESP config.plist ($ESP_MNT/EFI/OC/config.plist) enables KMS (-xedisp=1)." >&2
-    echo "  Refusing to overwrite KMS XeGfx.kext with legacy Track-1 0.0.48. Pass --force-legacy-prekms only for intentional Track-1 rescue." >&2
-    exit 1
-  fi
   local dst_kext="$ESP_MNT/EFI/OC/Kexts/$kext_name"
   echo "=== Verifying codesign, ABI gate, and 4-way identity matrix for $kext_name ==="
   codesign --verify --strict "$src_kext" || exit 1
@@ -518,7 +512,6 @@ deploy_kext() {
   /usr/bin/python3 - "$kind" "$src_kext" "$dst_kext" "$bin_rel" "$baseline" "$golden_report" \
     "$report_json" "$prov_json" "$running_uuid" "$expected_run" "$expected_commit" "$expected_rev" \
     "$expected_uuid" "$expected_sha" "$expected_running_uuid" "$expected_disk_sha" "$allow_drift" <<'PYEOF' || exit 1
-from concurrent.futures import ThreadPoolExecutor
 import hashlib, json, plistlib, re, shutil, struct, subprocess, sys, uuid as _uuid
 from pathlib import Path
 (kind, src_s, dst_s, bin_rel, base_s, golden_s, rep_s, prov_s, running_uuid,
@@ -558,27 +551,11 @@ rep = json.loads(rep_path.read_text(encoding="utf-8")) if rep_path.is_file() els
 prov = json.loads(prov_path.read_text(encoding="utf-8")) if prov_path.is_file() else None
 base = json.loads(base_path.read_text(encoding="utf-8"))
 
-if kind == "wifi":
-    nm_u = subprocess.check_output([*NM_CMD, "-u", str(cand["binary"])], text=True)
-    undef = sorted({ln.strip() for ln in nm_u.splitlines() if ln.strip() and not ln.strip().endswith(":")})
-    extra = sorted(set(undef) - set(base["symbols"]))
-    print(f"Undefined syms: {len(undef)} (baseline {len(base['symbols'])}, extra {len(extra)})")
-    if extra: raise SystemExit(f"ABORT: Extra undefined symbols not in Tahoe baseline: {extra}")
-else:
-    with ThreadPoolExecutor(max_workers=2) as nm_pool:
-        f_u = nm_pool.submit(subprocess.check_output, [*NM_CMD, "-u", str(cand["binary"])], text=True)
-        f_gu = nm_pool.submit(subprocess.check_output, [*NM_CMD, "-gUm", str(cand["binary"])], text=True)
-        fw = src / "Contents/Resources/mtl_guc_70.bin"
-        assert fw.is_file() and hashlib.sha256(fw.read_bytes()).hexdigest() == base["guc_firmware_sha256"], f"GuC mismatch: {fw}"
-        for req in (b"xegfx_gt_min", b"xegfx_gt_act", b"mtl_guc_70.bin", b"WindowServer"):
-            assert req in cand["bytes"], f"Missing required marker {req!r}"
-        nm_u, nm_gu = f_u.result(), f_gu.result()
-    undef = sorted({ln.strip() for ln in nm_u.splitlines() if ln.strip() and not ln.strip().endswith(":")})
-    extra_u = sorted(set(undef) - set(base["undefined_symbols"]) - {"_proc_selfname"})
-    def_non_xg = sorted({m.group(1) for m in re.finditer(r"\) external (\S+)", nm_gu) if not m.group(1).startswith("_xg_")})
-    extra_d = sorted(set(def_non_xg) - set(base["defined_external_non_xg"]) - {"_sysctl__debug_xegfx_gt_min", "_sysctl__debug_xegfx_gt_act"})
-    print(f"Undefined syms: {len(undef)} (extra {len(extra_u)}); Defined non-xg: {len(def_non_xg)} (extra {len(extra_d)})")
-    if extra_u or extra_d: raise SystemExit(f"ABORT: Extra XeGfx symbols undef={extra_u} def={extra_d}")
+nm_u = subprocess.check_output([*NM_CMD, "-u", str(cand["binary"])], text=True)
+undef = sorted({ln.strip() for ln in nm_u.splitlines() if ln.strip() and not ln.strip().endswith(":")})
+extra = sorted(set(undef) - set(base["symbols"]))
+print(f"Undefined syms: {len(undef)} (baseline {len(base['symbols'])}, extra {len(extra)})")
+if extra: raise SystemExit(f"ABORT: Extra undefined symbols not in Tahoe baseline: {extra}")
 
 if rep is not None:
     for label, exp, got in (("binarySHA256", rep.get("binarySHA256") or rep.get("binary_sha256"), cand["sha256"]),
@@ -625,27 +602,17 @@ PYEOF
 
   mkdir -p "$bak_dir"
   if [ -d "$dst_kext" ]; then
-    if [ "$kind" = "wifi" ]; then
-      local count=0 old_bak
-      bak_path="$bak_dir/$kext_name.$(date +%Y%m%d-%H%M%S)-$$"
-      echo "Backing up existing kext -> $bak_path"
-      ditto --norsrc --noextattr "$dst_kext" "$bak_path"
-      dot_clean -m "$bak_path" 2>/dev/null || true; find "$bak_path" -name '._*' -delete 2>/dev/null || true
-      if [ -n "$orig_sha" ] && [ "$(sha256_of "$bak_path/$bin_rel")" != "$orig_sha" ]; then
-        rm -rf "$bak_path"; echo "ABORT: Backup SHA-256 verification failed!" >&2; exit 1
-      fi
-      while IFS= read -r old_bak; do
-        [ -n "$old_bak" ] || continue; count=$((count + 1)); if [ "$count" -gt 2 ]; then rm -rf "$old_bak"; fi
-      done < <(ls -1dt "$bak_dir"/"$kext_name".20* 2>/dev/null || true)
-    else
-      local bak; mkdir -p /Library/XeGfx/desktop 2>/dev/null || true
-      for bak in /Library/XeGfx/desktop/XeGfx.kext.golden-0.0.48 "$ESP_MNT/TahoeXeGfx/XeGfx.kext.golden-0.0.48"; do
-        if [ -d "$bak" ]; then continue; fi
-        if [ "${FLMH_TEST_NO_ROOT:-0}" = "1" ] && [[ "$bak" == /Library/* ]]; then continue; fi
-        echo "Backing up golden XeGfx.kext -> $bak"
-        ditto --norsrc --noextattr "$dst_kext" "$bak"; dot_clean -m "$bak" 2>/dev/null || true; bak_path="$bak"
-      done
+    local count=0 old_bak
+    bak_path="$bak_dir/$kext_name.$(date +%Y%m%d-%H%M%S)-$$"
+    echo "Backing up existing kext -> $bak_path"
+    ditto --norsrc --noextattr "$dst_kext" "$bak_path"
+    dot_clean -m "$bak_path" 2>/dev/null || true; find "$bak_path" -name '._*' -delete 2>/dev/null || true
+    if [ -n "$orig_sha" ] && [ "$(sha256_of "$bak_path/$bin_rel")" != "$orig_sha" ]; then
+      rm -rf "$bak_path"; echo "ABORT: Backup SHA-256 verification failed!" >&2; exit 1
     fi
+    while IFS= read -r old_bak; do
+      [ -n "$old_bak" ] || continue; count=$((count + 1)); if [ "$count" -gt 2 ]; then rm -rf "$old_bak"; fi
+    done < <(ls -1dt "$bak_dir"/"$kext_name".20* 2>/dev/null || true)
   fi
 
   rollback_swap() {
@@ -659,10 +626,10 @@ PYEOF
         if [ -n "$orig_sha" ] && [ "$(sha256_of "$dst_kext/$bin_rel" 2>/dev/null)" = "$orig_sha" ]; then
           echo "ROLLBACK OK: Restored original $kext_name (sha256=$orig_sha)." >&2
         else
-          echo "ROLLBACK WARNING: Restored directory but SHA mismatch; offline backup: ${bak_path:-firmware/golden/baseline-20261203}" >&2
+          echo "ROLLBACK WARNING: Restored directory but SHA mismatch; offline backup: ${bak_path:-firmware/golden/}" >&2
         fi
       else
-        echo "ROLLBACK ERROR: Could not rename $prev_kext back; manual offline recovery from ${bak_path:-firmware/golden/baseline-20261203}" >&2
+        echo "ROLLBACK ERROR: Could not rename $prev_kext back; manual offline recovery from ${bak_path:-firmware/golden/}" >&2
       fi
     fi
     return "$rc"

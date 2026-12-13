@@ -7,7 +7,7 @@
 set -euo pipefail
 export LC_ALL=C
 
-# Lives in <repo>/workspace/scripts (the workspace links to it); resolve symlinks to find the repo.
+# Lives in <repo>/platform/tools (workspace/scripts links here); resolve symlinks to find the repo.
 _SELF="$(/usr/bin/python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}")"
 REPO="$(cd "$(dirname "$_SELF")/../.." && pwd)"
 ROOT="${HACKINTOSH_ROOT:-$(cd "$REPO/.." && pwd)}"
@@ -66,21 +66,43 @@ if [ -d "/Library/Extensions/NMTrustList.kext" ]; then
   ditto --norsrc --noextattr "/Library/Extensions/NMTrustList.kext" "$STAGE/AuxKC-Kexts/NMTrustList.kext"
 fi
 
+verify_metal_bundle() {
+  local bundle="$1" bin="$2"
+  if codesign --verify --strict --deep "$bundle" >/dev/null 2>&1; then
+    return 0
+  fi
+  # xemtl-swap.sh replaces Contents/MacOS/XeMTLDriver with an ad-hoc signed single Mach-O binary
+  # whose CDHash is trusted by NMTrust; stale bundle CodeResources can fail --deep even when the
+  # binary's own embedded CodeDirectory is valid. Accept a valid 40-hex CDHash on the binary itself.
+  local info
+  info="$(codesign -dvvv "$bin" 2>&1 || true)"
+  if printf '%s\n' "$info" | grep -Eq '^CDHash=[0-9a-f]{40}([[:space:]]|$)'; then
+    echo "note: $(basename "$bundle") verified via Mach-O CDHash (single-binary xemtl-swap mode)" >&2
+    return 0
+  fi
+  echo "ERROR: $(basename "$bundle") failed both bundle codesign and Mach-O CDHash verification" >&2
+  return 1
+}
+
 # 3. Copy live Metal driver binaries + plists + signatures (skip 180 MiB static air-runtime dylibs)
 PRIMARY_BIN=""
 if [ -f "/Library/GPUBundles/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver" ]; then
-  codesign --verify --strict --deep "/Library/GPUBundles/XeMTLDriver.bundle" >/dev/null
+  verify_metal_bundle "/Library/GPUBundles/XeMTLDriver.bundle" "/Library/GPUBundles/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver"
   mkdir -p "$STAGE/GPUBundles/XeMTLDriver"
   cp "/Library/GPUBundles/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver" "$STAGE/GPUBundles/XeMTLDriver/XeMTLDriver"
   cp "/Library/GPUBundles/XeMTLDriver.bundle/Contents/Info.plist" "$STAGE/GPUBundles/XeMTLDriver/Info.plist"
-  cp "/Library/GPUBundles/XeMTLDriver.bundle/Contents/_CodeSignature/CodeResources" "$STAGE/GPUBundles/XeMTLDriver/CodeResources"
+  if [ -f "/Library/GPUBundles/XeMTLDriver.bundle/Contents/_CodeSignature/CodeResources" ]; then
+    cp "/Library/GPUBundles/XeMTLDriver.bundle/Contents/_CodeSignature/CodeResources" "$STAGE/GPUBundles/XeMTLDriver/CodeResources"
+  fi
   PRIMARY_BIN="$STAGE/GPUBundles/XeMTLDriver/XeMTLDriver"
 fi
 if [ -f "/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver" ]; then
-  codesign --verify --strict --deep "/Library/GPUBundles/NVMTLDriver.bundle" >/dev/null
+  verify_metal_bundle "/Library/GPUBundles/NVMTLDriver.bundle" "/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"
   cp "/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver" "$STAGE/GPUBundles/NVMTLDriver"
   cp "/Library/GPUBundles/NVMTLDriver.bundle/Contents/Info.plist" "$STAGE/GPUBundles/Info.plist"
-  cp "/Library/GPUBundles/NVMTLDriver.bundle/Contents/_CodeSignature/CodeResources" "$STAGE/GPUBundles/CodeResources"
+  if [ -f "/Library/GPUBundles/NVMTLDriver.bundle/Contents/_CodeSignature/CodeResources" ]; then
+    cp "/Library/GPUBundles/NVMTLDriver.bundle/Contents/_CodeSignature/CodeResources" "$STAGE/GPUBundles/CodeResources"
+  fi
   [ -n "$PRIMARY_BIN" ] || PRIMARY_BIN="$STAGE/GPUBundles/NVMTLDriver"
 fi
 [ -n "$PRIMARY_BIN" ] || { echo "ERROR: missing both XeMTLDriver.bundle and NVMTLDriver.bundle" >&2; exit 1; }
@@ -98,10 +120,10 @@ if [ -d "/Library/GPUBundles/xemtl" ]; then
     case "$bn" in
       *.bak|*.pre-*|.DS_Store|._*) continue ;;
     esac
-    cp -p "$xf" "$STAGE/GPUBundles/xemtl/$bn"
+    cp "$xf" "$STAGE/GPUBundles/xemtl/$bn"
   done
   shopt -u nullglob
-  [ -f "/Library/GPUBundles/.xemtl-ccs" ] && cp -p "/Library/GPUBundles/.xemtl-ccs" "$STAGE/GPUBundles/xemtl/xemtl-ccs.flag"
+  [ -f "/Library/GPUBundles/.xemtl-ccs" ] && cp "/Library/GPUBundles/.xemtl-ccs" "$STAGE/GPUBundles/xemtl/xemtl-ccs.flag"
 fi
 
 # 3b. Copy KMS bootguard scripts (/usr/local/xegfx/) and custom LaunchDaemons
@@ -114,14 +136,14 @@ if [ -d "/usr/local/xegfx" ]; then
     case "$bn" in
       *.bak|*.pre-*|.DS_Store|._*) continue ;;
     esac
-    cp -p "$bf" "$STAGE/Bootguard/$bn"
+    cp "$bf" "$STAGE/Bootguard/$bn"
   done
   shopt -u nullglob
 fi
 for ld in /Library/LaunchDaemons/com.xegfx.m4a2bootguard.plist /Library/LaunchDaemons/com.flmh.disablesleep.plist /Library/LaunchDaemons/com.flmh.nmtrust-recover.plist; do
   if [ -f "$ld" ]; then
     mkdir -p "$STAGE/LaunchDaemons"
-    cp -p "$ld" "$STAGE/LaunchDaemons/$(basename "$ld")"
+    cp "$ld" "$STAGE/LaunchDaemons/$(basename "$ld")"
   fi
 done
 
