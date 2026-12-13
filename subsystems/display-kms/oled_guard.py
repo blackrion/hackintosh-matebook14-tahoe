@@ -37,12 +37,14 @@ def load_policy(path: pathlib.Path = POLICY) -> dict:
 
 
 def parse_pmset(text: str) -> dict[str, dict[str, int]]:
-    """Parse `pmset -g custom` into separate Battery Power / AC Power sections.
+    """Parse `pmset -g custom` (optionally prefixed with `pmset -g` system-wide lines).
 
     `SleepDisabled` and `disablesleep` are the same setting under different macOS versions; both are normalised
-    to `disablesleep`, but a value in one section never overwrites the other section.
+    to `disablesleep`. System-wide keys that appear before the first power-source section apply as defaults to
+    every section without ever allowing one section to overwrite another.
     """
     sections: dict[str, dict[str, int]] = {}
+    global_vals: dict[str, int] = {}
     current: str | None = None
     for line in text.splitlines():
         sm = _SECTION_RE.match(line)
@@ -51,18 +53,19 @@ def parse_pmset(text: str) -> dict[str, dict[str, int]]:
             sections.setdefault(current, {})
             continue
         m = _PMSET_RE.match(line)
-        if m and current:
+        if m:
             key = "disablesleep" if m.group(1) == "SleepDisabled" else m.group(1)
-            sections[current][key] = int(m.group(2))
-    if not sections:
-        # Accept a bare snapshot for backwards-compatible callers, but never merge two real sections.
-        flat = {}
-        for line in text.splitlines():
-            m = _PMSET_RE.match(line)
-            if m:
-                key = "disablesleep" if m.group(1) == "SleepDisabled" else m.group(1)
-                flat[key] = int(m.group(2))
-        sections["AC Power"] = flat
+            val = int(m.group(2))
+            if current:
+                sections[current][key] = val
+            else:
+                global_vals[key] = val
+    if sections:
+        for values in sections.values():
+            for k, v in global_vals.items():
+                values.setdefault(k, v)
+    else:
+        sections["AC Power"] = global_vals
     return sections
 
 

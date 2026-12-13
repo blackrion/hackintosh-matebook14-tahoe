@@ -124,12 +124,30 @@ def test_flmh_cli() -> str:
     return "PASS: ./flmh golden seal/verify works end to end"
 
 
+def test_uefi_pe32_and_sealed_efi_source() -> str:
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        sealed_oc = root / "sealed" / "EFI" / "OC"
+        sealed_oc.mkdir(parents=True)
+        (sealed_oc / "OpenCore.efi").write_bytes(b"MZ\x90\x00" + b"UEFI-PE32-OPENCORE" * 8)
+        (sealed_oc / "config.plist").write_bytes(plistlib.dumps({"Misc": {"Boot": {"ShowPicker": True, "Timeout": 5}}}))
+        (sealed_oc / "config.plist.old.bak").write_bytes(b"ignored")
+        target = root / "USB"
+        oc_golden.stage(root / "sealed" / "EFI", target, dry=False)
+        assert not (target / "EFI/OC-GOLDEN/OC/config.plist.old.bak").exists()
+        oc_golden.seal(target, dry=False)
+        info = oc_golden.verify(target)
+        assert info["files"] == 3 and info["show_picker"] is True
+    return "PASS: real PE32+ MZ OpenCore.efi and sealed EFI/OC source stage, seal and verify cleanly"
+
+
 def main() -> int:
     print(test_seal_verify_and_tamper())
     print(test_stage_source_variants_guard_and_dry_run())
     print(test_seal_dry_run_and_atomic_temp())
     print(test_picker_dry_run_and_reference_guard())
     print(test_flmh_cli())
+    print(test_uefi_pe32_and_sealed_efi_source())
     return 0
 
 

@@ -388,13 +388,56 @@ index 0000000..ec40097
 +    (void)nvmtl_qos_acquire(cls);   /* background blocks until its 60/s token is available */
 +}
 diff --git a/plugin/XeMTLDevice.m b/plugin/XeMTLDevice.m
-index 3218bcf..929dd5e 100644
+index 3218bcf..1486590 100644
 --- a/plugin/XeMTLDevice.m
 +++ b/plugin/XeMTLDevice.m
-@@ -574,11 +574,60 @@ static void xemtl_intelxe_dec_register(void)
-     });
+@@ -514,6 +514,17 @@ static bool xemtl_intelxe_media_gt_ready(void)
+     return ready;
  }
  
++static uint64_t xemtl_accel_registry_id(void)
++{
++    uint64_t rid = 0;
++    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
++    if (svc) {
++        (void)IORegistryEntryGetRegistryEntryID(svc, &rid);
++        IOObjectRelease(svc);
++    }
++    return rid;
++}
++
+ static void xemtl_intelxe_dec_register(void)
+ {
+     static dispatch_once_t once;
+@@ -554,6 +565,7 @@ static void xemtl_intelxe_dec_register(void)
+             { 'hev1', "IntelXeHEVCDec_CreateInstance", @"io.github.yusufklncc.intelxe.videodecoder.hevc", "HEV1" },
+             { 'vp09', "IntelXeVP9Dec_CreateInstance",  @"io.github.yusufklncc.intelxe.videodecoder.vp9",  "VP9"  },
+         };
++        uint64_t gpu_rid = xemtl_accel_registry_id();
+         int ok = 0;
+         for (size_t i = 0; i < sizeof(codecs) / sizeof(codecs[0]); i++) {
+             void *fac = dlsym(h, codecs[i].sym);
+@@ -561,16 +573,57 @@ static void xemtl_intelxe_dec_register(void)
+                 nvlog("intelxe-vt: missing %s in %s", codecs[i].sym, kLib);
+                 continue;
+             }
+-            NSDictionary *info = @{
++            NSMutableDictionary *info = [@{
+                 @"CMClassImplementationID": codecs[i].cid,
+                 @"VTRating": @1000,
+                 @"VTIsHardwareAccelerated": @YES,
+-            };
++            } mutableCopy];
++            if (gpu_rid) info[@"VTDecoderMetalRegistryID"] = @(gpu_rid);
+             int32_t st = reg(codecs[i].fourcc, (__bridge CFDictionaryRef)info, fac);
+             if (st == 0) ok++;
+             else nvlog("intelxe-vt: register %s in %s -> %d", codecs[i].name, me, (int)st);
+         }
+-        nvlog("intelxe-vt: registered %d/5 codecs in %s (%s)", ok, me, kLib);
++        nvlog("intelxe-vt: registered %d/5 codecs in %s (%s, gpu_rid=0x%llx)", ok, me, kLib, (unsigned long long)gpu_rid);
++    });
++}
++
 +static void xemtl_intelxe_enc_register(void)
 +{
 +    static dispatch_once_t once;
@@ -432,10 +475,10 @@ index 3218bcf..929dd5e 100644
 +        setenv("INTELXEVENC_CODECS", "hevc", 0);
 +        int ok = reg_all();
 +        nvlog("intelxe-venc: registered %d encoder(s) in %s (%s)", ok, me, kLib);
-+    });
-+}
-+
- static void nvmtl_nvdec_hevc_register(void);
+     });
+ }
+ 
+@@ -578,11 +631,28 @@ static void xemtl_intelxe_dec_register(void)
  __attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
  {
      const char *me = getprogname();
@@ -443,17 +486,31 @@ index 3218bcf..929dd5e 100644
 +    if (!me) return;
 +    if (!strcmp(me, "VTEncoderXPCService")) {
 +        if (!getenv("XEMTL_NO_VIDEOENC")) {
-+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
++            if (dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo")) {
 +                xemtl_intelxe_enc_register();
-+            });
++            } else {
++                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
++                    xemtl_intelxe_enc_register();
++                });
++            }
 +        }
 +        return;
 +    }
 +    if (strcmp(me, "VTDecoderXPCService")) return;
      if (!getenv("XEMTL_NO_VIDEODEC")) {
-         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
++        if (dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo")) {
              xemtl_intelxe_dec_register();
-@@ -811,6 +860,7 @@ - (instancetype)initWithAcceleratorPort:(mach_port_t)port {
+-        });
++        } else {
++            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
++                xemtl_intelxe_dec_register();
++            });
++        }
+     }
+     if (getenv("XEMTL_NO_NVDEC")) return;
+     // off the loader's thread: the registration dlopens the decoder library
+@@ -811,6 +881,7 @@ - (instancetype)initWithAcceleratorPort:(mach_port_t)port {
          nvmtl_nvencvt_register();   // last, so an opt-in external encoder registers above ours
      } else if (nvmtl_vk_vendor() == 0x8086) {
          xemtl_intelxe_dec_register();
@@ -461,7 +518,7 @@ index 3218bcf..929dd5e 100644
      }
      SEL il = sel_registerName("initLimits");
      if ([self respondsToSelector:il]) {
-@@ -2604,6 +2654,7 @@ - (NSUInteger)gpuCoreCount { uint32_t sm = 0; nvmtl_vk_limits(NULL, NULL, NULL,
+@@ -2604,6 +2675,7 @@ - (NSUInteger)gpuCoreCount { uint32_t sm = 0; nvmtl_vk_limits(NULL, NULL, NULL,
  #import "NVMTLVendorCompiler.m"
  #include "nvmtl_vk.c"
  #import "NVMTLSass.m"
@@ -470,7 +527,7 @@ index 3218bcf..929dd5e 100644
  #pragma mark - opt3 process hygiene
  /* The per-ioctl userptr tracing in libdrm writes one syslog line per import (~100/s from WindowServer)
 diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
-index 3457d89..ea71cd4 100644
+index 6e19035..75ea103 100644
 --- a/plugin/nvmtl_vk.c
 +++ b/plugin/nvmtl_vk.c
 @@ -4,6 +4,7 @@

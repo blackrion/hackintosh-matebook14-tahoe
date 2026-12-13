@@ -21,6 +21,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 GOLDEN = "EFI/OC-GOLDEN"
 REFERENCE_CONFIG = ROOT / "efi" / "reference" / "OC" / "config.plist"
 MACHO_MAGICS = (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
+UEFI_PE_MAGIC = b"MZ"
 FORBIDDEN_TARGETS = ("/Volumes/OC_ESP", "/System", "/Library", "/usr", "/bin", "/sbin", "/etc", str(ROOT))
 
 
@@ -91,8 +92,9 @@ def verify(target: pathlib.Path) -> dict:
     for name in ("OpenCore.efi", "OC/config.plist", "SHA256SUMS"):
         if not (root / name).is_file():
             raise GoldenError(f"golden tree lacks {name}: {root}")
-    if (root / "OpenCore.efi").read_bytes()[:4] not in MACHO_MAGICS:
-        raise GoldenError("OpenCore.efi is not a Mach-O/FAT binary")
+    hdr = (root / "OpenCore.efi").read_bytes()[:4]
+    if hdr[:2] != UEFI_PE_MAGIC and hdr not in MACHO_MAGICS:
+        raise GoldenError("OpenCore.efi is not a PE32+ UEFI or Mach-O/FAT binary")
     try:
         cfg = plistlib.loads((root / "OC" / "config.plist").read_bytes())
     except (plistlib.InvalidFileException, ValueError) as exc:
@@ -128,22 +130,38 @@ def _show_picker(cfg: dict) -> bool | None:
     return cfg.get("Misc", {}).get("Boot", {}).get("ShowPicker")
 
 
-def _golden_source(source: pathlib.Path) -> pathlib.Path:
+def _golden_source(source: pathlib.Path) -> tuple[pathlib.Path, bool]:
+    """Locate a golden tree (`OpenCore.efi` + `OC/config.plist`) or sealed `EFI/OC` tree."""
     src = source.resolve()
     for candidate in (src, src / "OC-GOLDEN", src / "EFI" / "OC-GOLDEN"):
         if (candidate / "OpenCore.efi").is_file() and (candidate / "OC" / "config.plist").is_file():
-            return candidate
+            return candidate, False
+    for candidate in (src, src / "EFI"):
+        oc = candidate / "OC"
+        if (oc / "OpenCore.efi").is_file() and (oc / "config.plist").is_file():
+            return oc, True
     raise GoldenError(f"source has no OpenCore.efi + OC/config.plist: {src}")
 
 
+def _ignore_golden_backups(_dir: str, names: list[str]) -> set[str]:
+    return {n for n in names if n.endswith(".bak") or n.endswith("-backup") or n == "Kexts-backup" or n.startswith("._")}
+
+
 def stage(source: pathlib.Path, target: pathlib.Path, dry: bool = False) -> pathlib.Path:
-    src = _golden_source(source)
+    src, is_oc_dir = _golden_source(source)
     dst = _guard_target(target) / GOLDEN
     if dry:
         print(f"DRY-RUN: copy {src} -> {dst}")
         return dst
+    if dst.exists():
+        shutil.rmtree(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(src, dst, dirs_exist_ok=True)
+    if is_oc_dir:
+        (dst / "OC").parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src, dst / "OC", ignore=_ignore_golden_backups, dirs_exist_ok=True)
+        shutil.copyfile(src / "OpenCore.efi", dst / "OpenCore.efi")
+    else:
+        shutil.copytree(src, dst, ignore=_ignore_golden_backups, dirs_exist_ok=True)
     return dst
 
 

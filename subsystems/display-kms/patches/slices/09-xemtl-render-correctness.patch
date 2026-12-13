@@ -114,6 +114,57 @@ index 0c27d6f..f252fa4 100644
          } else if ([wants[i] intValue] == -2) {   // <wtl> §36.12 + v14 fast lazy promote
              XeMTLTexture *r = roots[i]; const uint32_t sid = IOSurfaceGetID(r->_surf);
              const uint32_t rrow = (uint32_t)IOSurfaceGetBytesPerRow(r->_surf);
+diff --git a/plugin/NVMTLGL.m b/plugin/NVMTLGL.m
+index fd9a59e..843b978 100644
+--- a/plugin/NVMTLGL.m
++++ b/plugin/NVMTLGL.m
+@@ -204,7 +204,9 @@ - (void)setProvokingVertexMode:(NSUInteger)mode {
+ #include <mach/mach.h>
+ static const char kGLRendererSuffix[] = "/AppleMetalOpenGLRenderer.bundle/Contents/MacOS/AppleMetalOpenGLRenderer";
+ static const char kGLNvidiaCaps[] = "__ZZN12GLDDeviceRec19initWithDisplayMaskEjE6nvidia";
++static const char kGLIntelCaps[]  = "__ZZN12GLDDeviceRec19initWithDisplayMaskEjE5intel";
+ static const uint8_t kGLNvidiaCaps1581[20] = { 0x40, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x42, 0, 0, 0x80, 0x41, 0, 0, 0, 0 };
++static const uint8_t kGLIntelCaps1581[20]  = { 0x44, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x42, 0, 0, 0x80, 0x41, 0, 0, 0, 0 };
+ enum { NVMTL_GL_CAP_PROVOKING_VERTEX = 0x08 };
+ 
+ static uint8_t *nvmtl_gl_local_symbol(const struct mach_header_64 *mh, const char *name) {
+@@ -227,22 +229,27 @@ - (void)setProvokingVertexMode:(NSUInteger)mode {
+             return (uint8_t *)(sym[i].n_value + slide);
+     return NULL;
+ }
+-static void nvmtl_gl_caps_patch(const struct mach_header *mh) {
+-    Dl_info info; const char *path = dladdr(mh, &info) ? info.dli_fname : NULL;
+-    size_t n = path ? strlen(path) : 0, k = sizeof kGLRendererSuffix - 1;
+-    if (n < k || strcmp(path + n - k, kGLRendererSuffix) || mh->magic != MH_MAGIC_64) return;
+-    uint8_t *caps = nvmtl_gl_local_symbol((const struct mach_header_64 *)mh, kGLNvidiaCaps);
+-    if (!caps) { nvlog("GL: renderer has no %s - provoking vertex left to its index rewrite", kGLNvidiaCaps); return; }
++static void nvmtl_gl_caps_patch_one(const struct mach_header_64 *mh, const char *sym, const uint8_t *expected, const char *label) {
++    uint8_t *caps = nvmtl_gl_local_symbol(mh, sym);
++    if (!caps) { nvlog("GL: renderer has no %s - %s provoking vertex left to index rewrite", sym, label); return; }
+     if (caps[0] & NVMTL_GL_CAP_PROVOKING_VERTEX) return;
+-    if (memcmp(caps, kGLNvidiaCaps1581, sizeof kGLNvidiaCaps1581)) {
+-        nvlog("GL: the renderer's NVIDIA profile is not the macOS 15.8.1 one - provoking vertex left to its index rewrite"); return;
++    if (memcmp(caps, expected, 20)) {
++        nvlog("GL: the renderer's %s profile does not match expected bytes - provoking vertex left to index rewrite", label); return;
+     }
+     const vm_address_t page = (vm_address_t)caps & ~(vm_address_t)(vm_page_size - 1);
+     kern_return_t kr = vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+-    if (kr != KERN_SUCCESS) { nvlog("GL: profile page not writable (%d) - provoking vertex left to its index rewrite", kr); return; }
++    if (kr != KERN_SUCCESS) { nvlog("GL: %s profile page not writable (%d) - provoking vertex left to index rewrite", label, kr); return; }
+     caps[0] |= NVMTL_GL_CAP_PROVOKING_VERTEX;
+     vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ);   // data only on this page (__TEXT,__const)
+ }
++static void nvmtl_gl_caps_patch(const struct mach_header *mh) {
++    Dl_info info; const char *path = dladdr(mh, &info) ? info.dli_fname : NULL;
++    size_t n = path ? strlen(path) : 0, k = sizeof kGLRendererSuffix - 1;
++    if (n < k || strcmp(path + n - k, kGLRendererSuffix) || mh->magic != MH_MAGIC_64) return;
++    const struct mach_header_64 *mh64 = (const struct mach_header_64 *)mh;
++    nvmtl_gl_caps_patch_one(mh64, kGLNvidiaCaps, kGLNvidiaCaps1581, "NVIDIA");
++    nvmtl_gl_caps_patch_one(mh64, kGLIntelCaps, kGLIntelCaps1581, "Intel");
++}
+ static void nvmtl_gl_image_added(const struct mach_header *mh, intptr_t slide) { (void)slide; nvmtl_gl_caps_patch(mh); }
+ void nvmtl_gl_caps_enable(void) {
+     if (!nvmtl_vk_have_provoking_last()) return;
 diff --git a/plugin/NVMTLObjects.h b/plugin/NVMTLObjects.h
 index 04ccd7e..fea1b57 100644
 --- a/plugin/NVMTLObjects.h
@@ -137,7 +188,7 @@ index 04ccd7e..fea1b57 100644
  @interface XeMTLComputeCommandEncoder () { @public NSString *_label; } @end
  @interface XeMTLBlitCommandEncoder () { @public NSString *_label; } @end
 diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
-index 26793b4..d64c394 100644
+index 26793b4..aa06990 100644
 --- a/plugin/NVMTLObjects.m
 +++ b/plugin/NVMTLObjects.m
 @@ -27,6 +27,47 @@ static int nvmtl_ws_no_wait(void) {
@@ -188,6 +239,15 @@ index 26793b4..d64c394 100644
  // <wtl> cw census extras: draws/host transfers from the Vulkan layer and the encoder-78 set counters
  void nvmtl_vk_frame_counts(uint64_t out[4]);
  static void nvmtl_census_extra(char *out, size_t n);
+@@ -1611,7 +1652,7 @@ static int nvmtl_host_off_sentinel(void) {
+ // Intel/AMD: the GPU copies straight between the image and the surface's own pages (imported once per texture);
+ // -1 falls back to the staged copy. Called with the surface locked.
+ static int nvmtl_surface_host_xfer(XeMTLTexture *r, size_t row, int to_image) {
+-    if (r->_hostState < 0 || nvmtl_host_off_sentinel() || !nvmtl_vk_surface_host_on() || IOSurfaceGetPlaneCount(r->_surf) > 1) return -1;
++    if (r->_hostState < 0 || nvmtl_host_off_sentinel() || !nvmtl_vk_surface_host_on()) return -1;
+     void *b0 = IOSurfaceGetBaseAddress(r->_surf);
+     if (!r->_hostState) {
+         if (nvmtl_vk_surface_host_get(r->_surf, &r->_hostBuf)) {
 @@ -1733,8 +1774,8 @@ int nvmtl_roots_has_tile4(IOSurfaceRef s)
  // A surface whose private copy went within 2 s of being made, or was never drawn (WindowServer wraps some surfaces
  // it only samples in short-lived render-target textures: each one would be a new 36 MB copy and a full upload), is
@@ -210,7 +270,41 @@ index 26793b4..d64c394 100644
  }
  static struct { uint32_t sid; const void *surf; } g_po_deny[64], g_po_no_eager[64];
  // v15: 16-slot MRU strong pin pool for WindowServer page-off roots drawn >= 2 times.
-@@ -3554,6 +3599,20 @@ - (BOOL)nvmtlBindSamplerPipeline {
+@@ -1890,7 +1935,32 @@ void nvmtl_po_register(XeMTLTexture *t)
+ - (void)nvmtlSurfaceIn {
+     XeMTLTexture *r = _parent ? _parent : self;
+     if (!r->_surf) return;
+-    if (r->_hostImg) { r->_surfSeed = IOSurfaceGetSeed(r->_surf); r->_surfSynced = YES; return; }   // CPU writes are already in the image
++    if (r->_hostImg) {
++        if (IOSurfaceGetPlaneCount(r->_surf) > 1) {
++            uint32_t seed = 0;
++            if (IOSurfaceLock(r->_surf, kIOSurfaceLockReadOnly, &seed) == kIOReturnSuccess) {
++                if (!r->_surfSynced || seed != r->_surfSeed) {
++                    void *bp = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
++                    size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
++                    size_t hp = IOSurfaceGetHeightOfPlane(r->_surf, (uint32_t)r->_plane);
++                    if (bp && row && hp) {
++                        const uint8_t *p = (const uint8_t *)((uintptr_t)bp & ~(uintptr_t)63);
++                        const uint8_t *end = (const uint8_t *)bp + row * hp;
++                        __asm__ volatile("mfence" ::: "memory");
++                        while (p < end) { __asm__ volatile("clflushopt (%0)" :: "r"(p) : "memory"); p += 64; }
++                        __asm__ volatile("mfence" ::: "memory");
++                    }
++                    r->_surfSeed = seed;
++                    r->_surfSynced = YES;
++                }
++                IOSurfaceUnlock(r->_surf, kIOSurfaceLockReadOnly, NULL);
++            }
++        } else {
++            r->_surfSeed = IOSurfaceGetSeed(r->_surf);
++            r->_surfSynced = YES;
++        }
++        return;
++    }   // CPU writes are already in the image
+     // <wtl> §36.12: the copy is behind only when the CPU wrote the pages since (a write unlock moves the seed); the
+     // seed moved by our own device cache is recorded with it (nvmtlSurfaceOutDirtied:), under the same sync
+     if (r->_po && r->_surfSynced && IOSurfaceGetSeed(r->_surf) == r->_surfSeed) return;
+@@ -3554,6 +3624,20 @@ - (BOOL)nvmtlBindSamplerPipeline {
      if (__builtin_expect(_ps->_descFrag && !(_ps->_descFrag->_embeddedPlanState == 1 && _ps->_descFrag->_staticSamplersState == 1), 0))
          nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, _ps->_descFrag, _fbufAt, _fbufOff);
      nvmtl_vk_cmd_bind_set(&_cb->_c,&selected->_p);
@@ -231,7 +325,7 @@ index 26793b4..d64c394 100644
      return YES;
  }
  - (BOOL)nvmtlSamplePositionError:(NSString *)message {
-@@ -3902,6 +3961,36 @@ - (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
+@@ -3902,6 +3986,36 @@ - (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
      }
      nvtrace("FTEX[%lu] %ux%u surf %u view %d", (unsigned long)i, [nt nvi]->w, [nt nvi]->h,
          rt->_surf ? (unsigned)IOSurfaceGetID(rt->_surf) : 0u, nt->_parent != nil);
@@ -268,7 +362,7 @@ index 26793b4..d64c394 100644
      if (__builtin_expect(_cb->_c.pt_open && _cb->_c.pt_pool, 0)) {
          extern void nvmtl_vk_dt_tex(nvk_cmdbuf *c, uint32_t i, const nvk_image *im);
          nvmtl_vk_dt_tex(&_cb->_c, (uint32_t)i, [rt nvi]);
-@@ -4297,10 +4386,61 @@ - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUI
+@@ -4297,10 +4411,61 @@ - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUI
  - (void)useHeap:(id<MTLHeap>)h {}
  - (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)st {}
  - (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { nvmtl_sample_counter(_cb, sb, i, self, b); }
@@ -332,7 +426,7 @@ index 26793b4..d64c394 100644
  - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b { nvmtl_vk_cmd_barrier(&_cb->_c); }
  - (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off {
      XeMTLBuffer *nb = (XeMTLBuffer *)buf;
-@@ -5320,6 +5460,9 @@ - (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
+@@ -5320,6 +5485,9 @@ - (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
      nvmtl_zprobe_record(nt, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, (unsigned)i, nt->_stex ? 1u : 0u);
      nvmtl_retain_resource(_cb, nt);
      nvmtl_surface_in_for_cb(_cb, nt); if (nt->_stex) nvmtl_surf_dirty(_cb, nt);
@@ -342,7 +436,7 @@ index 26793b4..d64c394 100644
      if (nt->_tbView) nvmtl_vk_bind_texel_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, nt->_tbView, nt->_tbStorage);
      else {
      if (nvmtl_vk_cmd_prepare_sampled_image(&_cb->_c, [nt nvi], nt->_stex)) { nvlog("compute setTexture: image layout preparation refused"); return; }
-@@ -5533,6 +5676,7 @@ - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLev
+@@ -5533,6 +5701,7 @@ - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLev
          && nvmtl_surface_full_overwrite(d, (MTLRegion){dof, size}, dl, ds);
      if (!overwrite) nvmtl_surface_in_for_cb(_cb, d);
      nvmtl_surf_dirty(_cb, d);
@@ -350,7 +444,7 @@ index 26793b4..d64c394 100644
      if (nvmtl_vk_cmd_copy_image_sub3(&_cb->_c, [s nvi], (uint32_t)sl + s->_baseLevel, (uint32_t)ss + s->_baseSlice, (uint32_t)so.x, (uint32_t)so.y, (uint32_t)so.z,
                                  [d nvi], (uint32_t)dl + d->_baseLevel, (uint32_t)ds + d->_baseSlice, (uint32_t)dof.x, (uint32_t)dof.y, (uint32_t)dof.z,
                                  (uint32_t)size.width, (uint32_t)size.height, (uint32_t)(size.depth ? size.depth : 1)))
-@@ -5563,6 +5707,7 @@ - (void)generateMipmapsForTexture:(id<MTLTexture>)tex {
+@@ -5563,6 +5732,7 @@ - (void)generateMipmapsForTexture:(id<MTLTexture>)tex {
      { int was = nvtrace_scope([t nvi]->w, [t nvi]->h); nvtrace("MIPS tex %ux%u surf %u", [t nvi]->w, [t nvi]->h, nvmtl_surf_id(t)); g_trace_mute = was; }
      (t->_parent ?: t)->_mipsWritten = YES;
      nvmtl_surface_in_for_cb(_cb, t); nvmtl_surf_dirty(_cb, t);
@@ -358,7 +452,7 @@ index 26793b4..d64c394 100644
      if (nvmtl_vk_cmd_image_gen_mipmaps(&_cb->_c, [t nvi])) nvlog("generateMipmapsForTexture: FAILED");
  }
  - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl toTexture:(id<MTLTexture>)dst
-@@ -5626,6 +5771,7 @@ - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceByte
+@@ -5626,6 +5796,7 @@ - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceByte
      const BOOL overwrite = nvmtl_surface_full_overwrite(t, (MTLRegion){dof, size}, dl, ds);
      if (!overwrite) nvmtl_surface_in_for_cb(_cb, t);
      nvmtl_surf_dirty(_cb, t);
@@ -366,7 +460,7 @@ index 26793b4..d64c394 100644
      { BOOL vol = [t nvi]->mtl_type == 7; NSUInteger nz = vol ? (size.depth ? size.depth : 1) : 1; NSUInteger per = img ? img : row * size.height; int rc = 0;
        for (NSUInteger zi = 0; zi < nz && !rc; zi++)
            rc = nvmtl_vk_cmd_copy_buffer_to_image_level_layer(&_cb->_c, &b->_b, so + zi * per, (uint32_t)row, [t nvi],
-@@ -5814,6 +5960,13 @@ - (NSMutableDictionary *)userDictionary {
+@@ -5814,6 +5985,13 @@ - (NSMutableDictionary *)userDictionary {
      nvmtl_vk_cmd_set_provoking_last(&_c, 0);
      (void)nvmtl_vk_cmd_set_depth_clip(&_c, 1);
      e->_visBuf = (XeMTLBuffer *)visBuf;
@@ -380,7 +474,7 @@ index 26793b4..d64c394 100644
      BOOL ca8 = t0 && t0->_fmt == MTLPixelFormatA8Unorm;   // alpha lives in the red lane
      e->_clear[0] = ca8 ? (float)cc.alpha : (float)cc.red; e->_clear[1] = (float)cc.green; e->_clear[2] = (float)cc.blue; e->_clear[3] = (float)cc.alpha;
      if (![e nvmtlBuildPass:d]) e->_refused = YES;
-@@ -6578,3 +6731,20 @@ static void nvmtl_buffer_sync_out(XeMTLBuffer *b)
+@@ -6578,3 +6756,20 @@ static void nvmtl_buffer_sync_out(XeMTLBuffer *b)
      memcpy(b->_hostPtr, b->_b.map, b->_hostLen);
      nvmtl_perf_note(NVP_SYNCOUT, t0, b->_hostLen);
  }
@@ -402,10 +496,10 @@ index 26793b4..d64c394 100644
 +    return snap;
 +}
 diff --git a/plugin/XeMTLDevice.m b/plugin/XeMTLDevice.m
-index 929dd5e..6c8ec21 100644
+index 1486590..187d026 100644
 --- a/plugin/XeMTLDevice.m
 +++ b/plugin/XeMTLDevice.m
-@@ -1221,7 +1221,7 @@ static int nvmtl_surface_image_create(XeMTLTexture *t, IOSurfaceRef surf, NSUInt
+@@ -1242,7 +1242,7 @@ static int nvmtl_surface_image_create(XeMTLTexture *t, IOSurfaceRef surf, NSUInt
      }
      // <wtl> §37.14: a compressed scanout image the display scans itself (nvmtl_ccs_promote asks for it)
      if (t->_ccsWant) {
@@ -414,8 +508,116 @@ index 929dd5e..6c8ec21 100644
          const int rc = nvmtl_vk_image_create_ccs((uint32_t)IOSurfaceGetID(surf), w, h, vkf, bpp, stex, &t->_i);
          if (!rc) nvmtl_vk_tc_made(&t->_i, NVMTL_TC_CCS);
          return rc;
+@@ -1251,48 +1251,67 @@ static int nvmtl_surface_image_create(XeMTLTexture *t, IOSurfaceRef surf, NSUInt
+     // <wtl>
+     // Intel/AMD: the image is laid over the surface's own pages (explicit linear layout, the surface's bytesPerRow), so
+     // what the GPU draws is in the surface when the command buffer completes, and CPU writes need no upload (I-108).
+-    if (surf && plane == 0 && IOSurfaceGetPlaneCount(surf) <= 1 && nvmtl_vk_surface_host_on() && !t->_poWant) {
+-        size_t row = IOSurfaceGetBytesPerRow(surf), sh = IOSurfaceGetHeight(surf);
+-        if ((size_t)w * (bpp ? bpp : 4) <= row && h <= sh && row % 32 == 0
+-            && !nvmtl_vk_surface_host_get(surf, &t->_hostBuf)) {
+-            // §32.16: a scanout surface is drawn Tile4 (t->_tile4 asks for it; the caller reads back what it got)
+-            nvmtl_hc_img_key hck;
+-            memset(&hck, 0, sizeof hck);
+-            hck.w = w; hck.h = h; hck.vkfmt = vkf; hck.bpp = bpp ? bpp : 4;
+-            hck.row_pitch = (uint32_t)row; hck.plane = (uint32_t)plane;
+-            hck.a8 = (uint8_t)(a8 != 0); hck.storage = (uint8_t)(stex != 0); hck.render = 1; hck.offset = 0;
+-            int got_img = 0;
+-            if (t->_tile4) {
+-                hck.tile4 = 1;
+-                if (nvmtl_vk_surface_img_take(&t->_hostBuf, &hck, &t->_i) == 0) got_img = 1;
+-                else if (nvmtl_vk_image_create_buffer_alias_tile4(w, h, vkf, bpp, a8, stex, 1, &t->_hostBuf, 0, row, &t->_i) == 0) got_img = 1;
+-                else t->_tile4 = NO;
+-            }
+-            if (!got_img) {
+-                hck.tile4 = 0;
+-                if (nvmtl_vk_surface_img_take(&t->_hostBuf, &hck, &t->_i) == 0) got_img = 1;
+-                else if (nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &t->_hostBuf, 0, row, &t->_i) == 0) got_img = 1;
++    // Multi-plane IOSurfaces (NV12 / P010 video frames) share the single imported host buffer at per-plane byte offset.
++    if (surf && nvmtl_vk_surface_host_on() && !t->_poWant) {
++        const size_t nplanes = IOSurfaceGetPlaneCount(surf);
++        const BOOL lockMulti = (nplanes > 1);
++        if (!lockMulti || IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
++            size_t row = nplanes > 0 ? IOSurfaceGetBytesPerRowOfPlane(surf, (uint32_t)plane) : IOSurfaceGetBytesPerRow(surf);
++            size_t sh = nplanes > 0 ? IOSurfaceGetHeightOfPlane(surf, (uint32_t)plane) : IOSurfaceGetHeight(surf);
++            void *b0 = IOSurfaceGetBaseAddress(surf);
++            void *bp = nplanes > 0 ? IOSurfaceGetBaseAddressOfPlane(surf, (uint32_t)plane) : b0;
++            const size_t alloc = IOSurfaceGetAllocSize(surf);
++            const size_t off = (b0 && bp >= b0) ? (size_t)((uintptr_t)bp - (uintptr_t)b0) : 0;
++            int imported = 0;
++            if (b0 && bp >= b0 && off <= alloc && (size_t)w * (bpp ? bpp : 4) <= row && h <= sh && row % 32 == 0
++                && !nvmtl_vk_surface_host_get(surf, &t->_hostBuf)) {
++                imported = 1;
+             }
+-            if (got_img) {
+-                t->_hcImgKey = hck; t->_hcImgParkable = YES;
+-                t->_hostState = 1; t->_hostImg = YES; t->_surfSeed = IOSurfaceGetSeed(surf); t->_surfSynced = YES;
+-                { extern XeMTLTexture *nvmtl_po_root(uint32_t sid);   // §37.14 diagnosis: an image over the pages of a surface with a private copy
+-                  XeMTLTexture *po = nvmtl_po_root((uint32_t)IOSurfaceGetID(surf)); static _Atomic unsigned nh;
+-                  if (po && po->_po && atomic_fetch_add(&nh, 1) < 16) {
+-                      nvlog("roots: surface %u: texture %p gets an image over its pages while %p holds its private copy%s; made by:",
+-                            (unsigned)IOSurfaceGetID(surf), (__bridge void *)t, (__bridge void *)po, po->_ccs ? " (ccs)" : "");
+-                      NSArray *st = [NSThread callStackSymbols];
+-                      for (NSUInteger i = 1; i < st.count && i < 9; i++) nvlog("roots:   %s", [st[i] UTF8String]);
+-                  } }
+-                nvmtl_vk_tc_made(&t->_i, t->_tile4 ? NVMTL_TC_PAGES_T4 : NVMTL_TC_PAGES);   // <wtl> §37.11
+-                nvmtl_xd_add(XD_SURF_IMPORT, 1);
+-                static unsigned n;
+-                if (n++ < 8 || n % 2000 == 0)
+-                    nvlog("surface %u %ux%u pitch %zu -> an image in the surface's own pages (no copies)", (unsigned)IOSurfaceGetID(surf), w, h, row);
+-                return 0;
++            if (lockMulti) IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
++            if (imported) {
++                if (lockMulti) t->_tile4 = NO;
++                // §32.16: a scanout surface is drawn Tile4 (t->_tile4 asks for it; the caller reads back what it got)
++                nvmtl_hc_img_key hck;
++                memset(&hck, 0, sizeof hck);
++                hck.w = w; hck.h = h; hck.vkfmt = vkf; hck.bpp = bpp ? bpp : 4;
++                hck.row_pitch = (uint32_t)row; hck.plane = (uint32_t)plane;
++                hck.a8 = (uint8_t)(a8 != 0); hck.storage = (uint8_t)(stex != 0); hck.render = 1; hck.offset = (uint64_t)off;
++                int got_img = 0;
++                if (t->_tile4) {
++                    hck.tile4 = 1;
++                    if (nvmtl_vk_surface_img_take(&t->_hostBuf, &hck, &t->_i) == 0) got_img = 1;
++                    else if (nvmtl_vk_image_create_buffer_alias_tile4(w, h, vkf, bpp, a8, stex, 1, &t->_hostBuf, off, row, &t->_i) == 0) got_img = 1;
++                    else t->_tile4 = NO;
++                }
++                if (!got_img) {
++                    hck.tile4 = 0;
++                    if (nvmtl_vk_surface_img_take(&t->_hostBuf, &hck, &t->_i) == 0) got_img = 1;
++                    else if (nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &t->_hostBuf, off, row, &t->_i) == 0) got_img = 1;
++                }
++                if (got_img) {
++                    t->_hcImgKey = hck; t->_hcImgParkable = YES;
++                    t->_hostState = 1; t->_hostImg = YES;
++                    t->_surfSeed = IOSurfaceGetSeed(surf);
++                    t->_surfSynced = lockMulti ? NO : YES;
++                    { extern XeMTLTexture *nvmtl_po_root(uint32_t sid);   // §37.14 diagnosis: an image over the pages of a surface with a private copy
++                      XeMTLTexture *po = nvmtl_po_root((uint32_t)IOSurfaceGetID(surf)); static _Atomic unsigned nh;
++                      if (po && po->_po && atomic_fetch_add(&nh, 1) < 16) {
++                          nvlog("roots: surface %u: texture %p gets an image over its pages while %p holds its private copy%s; made by:",
++                                (unsigned)IOSurfaceGetID(surf), (__bridge void *)t, (__bridge void *)po, po->_ccs ? " (ccs)" : "");
++                          NSArray *st = [NSThread callStackSymbols];
++                          for (NSUInteger i = 1; i < st.count && i < 9; i++) nvlog("roots:   %s", [st[i] UTF8String]);
++                      } }
++                    nvmtl_vk_tc_made(&t->_i, t->_tile4 ? NVMTL_TC_PAGES_T4 : NVMTL_TC_PAGES);   // <wtl> §37.11
++                    nvmtl_xd_add(XD_SURF_IMPORT, 1);
++                    static unsigned n;
++                    if (n++ < 8 || n % 2000 == 0)
++                        nvlog("surface %u plane %lu %ux%u off %zu pitch %zu -> an image in the surface's own pages (no copies)",
++                              (unsigned)IOSurfaceGetID(surf), (unsigned long)plane, w, h, off, row);
++                    return 0;
++                }
++                if (!nvmtl_vk_surface_host_put(&t->_hostBuf)) nvmtl_vk_buffer_destroy(&t->_hostBuf);
++                t->_hostState = 0;
+             }
+-            if (!nvmtl_vk_surface_host_put(&t->_hostBuf)) nvmtl_vk_buffer_destroy(&t->_hostBuf);
+-            t->_hostState = 0;
+         }
+     }
+     // </wtl>
 diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
-index ea71cd4..2c37eb9 100644
+index 75ea103..b5ddd2b 100644
 --- a/plugin/nvmtl_vk.c
 +++ b/plugin/nvmtl_vk.c
 @@ -3037,7 +3037,10 @@ int nvmtl_vk_image_create_ccs(uint32_t sid, uint32_t w, uint32_t h, uint32_t vkf

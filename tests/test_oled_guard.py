@@ -73,10 +73,31 @@ def test_missing_sleep_fails_closed() -> str:
     return "PASS: a pmset snapshot without an explicit sleep field fails closed"
 
 
+def test_system_wide_sleepdisabled_propagates() -> str:
+    policy = oled_guard.load_policy()
+    live_shape = """System-wide power settings:
+ SleepDisabled\t\t1
+Battery Power:
+ hibernatemode        0
+ displaysleep         2
+ sleep                0
+AC Power:
+ hibernatemode        0
+ displaysleep         10
+ sleep                0
+"""
+    parsed = oled_guard.parse_pmset(live_shape)
+    assert parsed["Battery Power"]["disablesleep"] == 1
+    assert parsed["AC Power"]["disablesleep"] == 1
+    assert oled_guard.validate(policy, parsed) == []
+    return "PASS: system-wide SleepDisabled applies cleanly to both Battery and AC sections"
+
+
 def main() -> int:
     print(test_policy_and_plan())
     print(test_validate_good_and_bad())
     print(test_missing_sleep_fails_closed())
+    print(test_system_wide_sleepdisabled_propagates())
     return 0
 
 

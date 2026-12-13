@@ -69,10 +69,12 @@ def test_slice_markers() -> str:
     for needle in ("tools/m4a2-bootguard.sh", "drivers/gpu/drm/i915", "FLMH_BOARD_BOOST_US", "shutdown=clean"):
         assert needle in s3, f"slice 03 missing {needle}"
     for needle in ("NVMTLQoS.h", "NVMTLQoS.m", "nvmtl_qos_classify", "nvmtl_qos_commit_gate",
-                   "VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR", "VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR"):
+                   "VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR", "VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR",
+                   "xemtl_accel_registry_id", "VTDecoderMetalRegistryID"):
         assert needle in s8, f"slice 08 missing {needle}"
     for needle in ("nvmtlSnapCopyForDraw", "_snapPend", "nvmtl_vk_cmd_copy_image(&_cb->_c, t, cx, cy, sn, cx, cy, cw, ch)",
-                   "_ccsDefer", "texture barrier: self-read snapshot refreshed"):
+                   "_ccsDefer", "texture barrier: self-read snapshot refreshed",
+                   "kGLIntelCaps", "IOSurfaceGetBaseAddressOfPlane", "clflushopt"):
         assert needle in s9, f"slice 09 missing {needle}"
     assert "/private/tmp/xemtl-no-selfsnap" not in s9, "selfsnap /tmp sentinel must stay removed"
     return "PASS: board, boot/boost, QoS and selfsnap/CCS slice markers are present"
