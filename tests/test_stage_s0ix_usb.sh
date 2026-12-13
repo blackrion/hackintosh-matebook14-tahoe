@@ -119,9 +119,13 @@ expect_fail bash "$STAGE_SH" --stage 3 --xegfx-s0ix-pm --s0ix-deep-pm --s0ix-flm
 
 mkdir -p "$TMP/s0ix-flmh/S0ixStandby.kext/Contents/MacOS"
 cp "$S0IX_SRC/unpacked-0.8.2/S0ixStandby.kext/Contents/Info.plist" "$TMP/s0ix-flmh/S0ixStandby.kext/Contents/Info.plist"
-printf 'const char *s0ix_flmh_marker(void) { return "-s0ixl12noclkpm"; }\n' > "$TMP/stub_flmh.c"
+printf 'const char *s0ix_flmh_marker(void) { return "-s0ixl12noclkpm -s0ixtpmidle"; }\n' > "$TMP/stub_flmh.c"
 xcrun clang -arch x86_64 -dynamiclib "$TMP/stub_flmh.c" -o "$TMP/s0ix-flmh/S0ixStandby.kext/Contents/MacOS/S0ixStandby"
-bash "$STAGE_SH" --stage 3 --xegfx-s0ix-pm --s0ix-deep-pm --s0ix-flmh-pc10 \
+# --s0ix-tpmidle must reject a kext without the 0.10.0 s0ixtpmidle marker
+expect_fail bash "$STAGE_SH" --stage 3 --s0ix-tpmidle \
+  --s0ix-kext "$S0IX_SRC/unpacked-0.8.2/S0ixStandby.kext" \
+  --base-efi "$REPO_ROOT/efi/reference" --s0ix-src "$S0IX_SRC" --out "$TMP/stage3-tpm-reject"
+bash "$STAGE_SH" --stage 3 --xegfx-s0ix-pm --s0ix-deep-pm --s0ix-flmh-pc10 --s0ix-tpmidle \
   --s0ix-kext "$TMP/s0ix-flmh/S0ixStandby.kext" \
   --base-efi "$REPO_ROOT/efi/reference" --s0ix-src "$S0IX_SRC" --out "$TMP/stage3-flmh" >/dev/null
 
@@ -131,7 +135,7 @@ tmp = pathlib.Path(sys.argv[1])
 GUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
 c = plistlib.loads((tmp / "stage3-flmh/EFI/OC/config.plist").read_bytes())
 ba = c["NVRAM"]["Add"][GUID]["boot-args"].split()
-assert "-s0ixd3" in ba and "-s0ixl12noclkpm" in ba and "-s0ixl12" in ba and "-s0ixhdapm" in ba
+assert "-s0ixd3" in ba and "-s0ixl12noclkpm" in ba and "-s0ixl12" in ba and "-s0ixhdapm" in ba and "-s0ixtpmidle" in ba
 PYEOF
 
-echo "PASS: stage-s0ix-usb.sh safety guards + Stage 1/2/3 + cpu-aa + xegfx.s0ix_pm + flmh-pc10 validation (11 scenarios)"
+echo "PASS: stage-s0ix-usb.sh safety guards + Stage 1/2/3 + cpu-aa + xegfx.s0ix_pm + flmh-pc10 + tpmidle validation (12 scenarios)"

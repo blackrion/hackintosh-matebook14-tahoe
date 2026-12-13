@@ -1,0 +1,16 @@
+{
+  "name": "lab-hybridcores",
+  "layer": "kernel",
+  "inherit_smbios": true,
+  "marker": true,
+  "boot_args_add": [],
+  "notes": "IntelHybridCores v0.5.0 single-variable USB lab slot: instruction-signature kernel offset resolution (debug.hc_selftest) + runtime-toggleable mode 4 starvation guard (sysctl debug.hc_boost). Daily OC_ESP keeps 0.4.2 until USB verified.",
+  "ops": [
+    {
+      "kind": "kext-dir",
+      "layer": "kernel",
+      "source": "subsystems/cpu-pm/dist/IntelHybridCores.kext",
+      "dest": "EFI/OC/Kexts/IntelHybridCores.kext"
+    }
+  ]
+}

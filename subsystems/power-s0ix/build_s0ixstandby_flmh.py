@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Build the FLMH-patched S0ixStandby.kext (0.9.1-flmh) reproducibly for HUAWEI MateBook 14 2024
+Build the FLMH-patched S0ixStandby.kext (0.10.0-flmh) reproducibly for HUAWEI MateBook 14 2024
 (FLMH-XX-PCB, Core Ultra 5 125H / Meteor Lake 0xAA, macOS 26 Tahoe).
 
 Upstream license: BSD-3-Clause (labrouss/S0ixStandby).
 
 Inputs (all pinned by exact commit SHA in platform/manifest.json):
-- labrouss/S0ixStandby @ upstreams.s0ixstandby (v0.9.1)
+- labrouss/S0ixStandby @ upstreams.s0ixstandby (v0.10.0, adds -s0ixtpmidle firmware TPM CRB idle)
 - acidanthera/MacKernelSDK @ upstreams.mackernelsdk_s0ix
 - patches.s0ix (subsystems/power-s0ix/patch/s0ix-mtl-flmh.patch: SimpleHDA D3 guard, -s0ixl12noclkpm, MTL PMC LTR map)
 
@@ -48,9 +48,10 @@ DIST = SCRIPT_DIR / "dist"
 S0IX_REPO, S0IX_COMMIT = manifest_upstream("s0ixstandby")
 MACKERNELSDK_REPO, MACKERNELSDK_COMMIT = manifest_upstream("mackernelsdk_s0ix")
 S0IX_PATCHES = manifest_patches("s0ix")
-S0IX_VER = "0.9.1"
+S0IX_VER = "0.10.0"
 BUNDLE_ID = "com.labrouss.S0ixStandby"
 FLMH_MARKER = b"s0ixl12noclkpm"
+TPM_MARKER = b"s0ixtpmidle"
 
 
 def verify_s0ix_kext(kext_path: Path) -> dict:
@@ -72,8 +73,11 @@ def verify_s0ix_kext(kext_path: Path) -> dict:
     hv = subprocess.check_output(["otool", "-hv", str(bin_path)], text=True)
     if "X86_64" not in hv or "KEXTBUNDLE" not in hv:
         raise RuntimeError(f"Unexpected Mach-O header for S0ixStandby:\n{hv}")
-    if FLMH_MARKER not in bin_path.read_bytes():
+    raw = bin_path.read_bytes()
+    if FLMH_MARKER not in raw:
         raise RuntimeError(f"Built binary lacks the FLMH marker {FLMH_MARKER!r}: patch not applied?")
+    if TPM_MARKER not in raw:
+        raise RuntimeError(f"Built binary lacks the 0.10.0 TPM marker {TPM_MARKER!r}: wrong upstream version?")
     defined_out = subprocess.check_output(["xcrun", "nm", "-g", "-U", str(bin_path)], text=True)
     if "_kmod_info" not in defined_out:
         raise RuntimeError("S0ixStandby binary missing defined _kmod_info symbol")

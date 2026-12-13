@@ -6,9 +6,12 @@
 - `slots/lab-*.json` are external USB experiments: `./flmh usb --slot lab-graphics --target /Volumes/LAB`.
   They inherit the real SMBIOS **read-only** from a mounted `OC_ESP` into the target only — the
   repository is never written with machine identifiers.
-- `slots/lab-s0ix.json` is the S0ixStandby 0.9.1 USB lab slot (single kernel layer) and adds
-  `-s0ixlpssd3` / `-s0ixecfilter` only to the staged target. Build/stage the kext first:
+- `slots/lab-s0ix.json` is the S0ixStandby 0.10.0 USB lab slot (single kernel layer) and adds
+  `-s0ixlpssd3` / `-s0ixecfilter` / `-s0ixtpmidle` only to the staged target. Build/stage the kext first:
   `python3 subsystems/power-s0ix/build_s0ixstandby_flmh.py --stage-dir subsystems/power-s0ix/dist`.
+- `slots/lab-hybridcores.json` is the IntelHybridCores 0.5.0 USB lab slot (single kernel layer; instruction-signature
+  offset resolver + `debug.hc_selftest` + runtime-toggleable `debug.hc_boost`). Stage the verified bundle first:
+  `python3 subsystems/cpu-pm/stage_hybridcores.py`.
 - `slots/lab-mixed-refused.json` exists so the tests can prove a kernel+userland mixed plan is rejected.
 - `slots/lab-x2apic-nmi.json` replaces only the staged APIC table with native Type 9 x2APIC records minus
   LP-E 64/66.

@@ -62,17 +62,26 @@ def _load_flmh():
 def test_lab_s0ix_slot_boot_args() -> None:
     slot = json.loads((REPO / "efi/slots/lab-s0ix.json").read_text(encoding="utf-8"))
     assert slot["layer"] == "kernel"
-    assert slot["boot_args_add"] == ["-s0ixlpssd3", "-s0ixecfilter"]
+    assert slot["boot_args_add"] == ["-s0ixlpssd3", "-s0ixecfilter", "-s0ixtpmidle"]
     mod = _load_flmh()
     cfg = {}
     toks = mod._boot_args_edit(cfg, slot["boot_args_add"], [])
-    assert "-s0ixlpssd3" in toks and "-s0ixecfilter" in toks
+    assert "-s0ixlpssd3" in toks and "-s0ixecfilter" in toks and "-s0ixtpmidle" in toks
     assert cfg["NVRAM"]["Add"][mod.BOOT_GUID]["boot-args"].count("-s0ixlpssd3") == 1
     mod._boot_args_edit(cfg, ["-s0ixecfilter"], ["-s0ixlpssd3"])
     ba = cfg["NVRAM"]["Add"][mod.BOOT_GUID]["boot-args"]
-    assert "-s0ixlpssd3" not in ba and "-s0ixecfilter" in ba
+    assert "-s0ixlpssd3" not in ba and "-s0ixecfilter" in ba and "-s0ixtpmidle" in ba
     r = run(["usb", "--slot", "lab-s0ix", "--target", "/tmp/flmh-lab-s0ix-test", "--no-inherit", "--dry-run"])
-    assert r.returncode == 0 and "-s0ixlpssd3" in r.stdout and "-s0ixecfilter" in r.stdout
+    assert r.returncode == 0 and "-s0ixlpssd3" in r.stdout and "-s0ixecfilter" in r.stdout and "-s0ixtpmidle" in r.stdout
+
+
+def test_lab_hybridcores_slot_dry_run() -> None:
+    slot = json.loads((REPO / "efi/slots/lab-hybridcores.json").read_text(encoding="utf-8"))
+    assert slot["layer"] == "kernel" and slot["inherit_smbios"] is True
+    assert slot["boot_args_add"] == []
+    assert slot["ops"][0]["dest"] == "EFI/OC/Kexts/IntelHybridCores.kext"
+    r = run(["usb", "--slot", "lab-hybridcores", "--target", "/tmp/flmh-lab-ihc-test", "--no-inherit", "--dry-run"])
+    assert r.returncode == 0 and "IntelHybridCores.kext" in r.stdout
 
 
 def test_foz_subcommands_are_reachable() -> None:

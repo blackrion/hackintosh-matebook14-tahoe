@@ -33,7 +33,7 @@
       "display_kms": "active",
       "touchpad_gpio_irq": "active",
       "wifi_continuity": "baseline-airportitlwm-cnvi-pm-verified",
-      "s0ix_standby": "active-0.9.1-flmh-lab-s0ix-lidwake-nvme-l12-d3",
+      "s0ix_standby": "active-0.10.0-flmh-lab-s0ix-lidwake-nvme-l12-d3-tpmidle",
       "cpu_hybrid_pm": "active-flmhhybridpm-0.1.0-pcore-hwp-rescale-epp0"
     },
     "L4_source_of_truth_gates": {
@@ -158,14 +158,14 @@
     "s0ixstandby": {
       "repo": "labrouss/S0ixStandby",
       "url": "https://github.com/labrouss/S0ixStandby.git",
-      "rev": "e11ddbfb52fbb0f19ed23828957a240731175b63",
+      "rev": "a6ce3edb41720cbc324f0c08cc4a2602e8d834e1",
       "builder_pins": [
         {
           "file": "subsystems/power-s0ix/build_s0ixstandby_flmh.py",
           "var": "S0IX_COMMIT"
         }
       ],
-      "tag": "v0.9.1"
+      "tag": "v0.10.0"
     },
     "mackernelsdk_s0ix": {
       "repo": "acidanthera/MacKernelSDK",
@@ -348,7 +348,9 @@
       "subsystems/display-kms/irq_spin_audit.py",
       "efi/slots/lab-sec-csr.json",
       "efi/slots/lab-sec-exitbs.json",
-      "efi/slots/lab-sec-advise.json"
+      "efi/slots/lab-sec-advise.json",
+      "efi/slots/lab-hybridcores.json",
+      "subsystems/cpu-pm/stage_hybridcores.py"
     ],
     "abi_baseline": {
       "script": "platform/tools/check_tahoe_abi.py",
