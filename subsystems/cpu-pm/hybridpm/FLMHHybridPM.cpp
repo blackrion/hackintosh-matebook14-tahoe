@@ -498,16 +498,13 @@ static int sysctlFanRpm SYSCTL_HANDLER_ARGS
     if (wmi->validateObject("WMAA") != kIOReturnSuccess) { wmi->release(); return ENODEV; }
     uint8_t out[32] = {0}; size_t olen = sizeof(out);
     int rc = 0;
-    if (v == 0) {
-        rc = evalHuaweiWmiCmd(wmi, "WMAA", 0x000000001102ULL, out, &olen, gWmiLast, sizeof(gWmiLast));
+    const uint64_t mode = (v == 0) ? 0ULL : 1ULL;
+    const uint64_t rpm  = (v == 0) ? 0ULL : (uint64_t)(uint16_t)v;
+    for (uint64_t fan = 0; fan < 2 && rc == 0; fan++) {
+        const uint64_t cmd = (rpm << 32) | (mode << 24) | (fan << 16) | 0x1102ULL;
+        olen = sizeof(out);
+        rc = evalHuaweiWmiCmd(wmi, "WMAA", cmd, out, &olen, gWmiLast, sizeof(gWmiLast));
         if (rc == 0 && (olen < 1 || out[0] != 0)) rc = -1;
-    } else {
-        for (uint64_t fan = 0; fan < 2 && rc == 0; fan++) {
-            const uint64_t cmd = ((uint64_t)(uint16_t)v << 32) | (1ULL << 24) | (fan << 16) | 0x1102ULL;
-            olen = sizeof(out);
-            rc = evalHuaweiWmiCmd(wmi, "WMAA", cmd, out, &olen, gWmiLast, sizeof(gWmiLast));
-            if (rc == 0 && (olen < 1 || out[0] != 0)) rc = -1;
-        }
     }
     wmi->release();
     if (rc == 0) gFanManualRpm = v;
