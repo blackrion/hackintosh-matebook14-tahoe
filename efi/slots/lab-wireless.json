@@ -4,6 +4,6 @@
   "inherit_smbios": true,
   "marker": true,
   "ops": [
-    {"kind": "kext-dir", "layer": "kernel", "source": "subsystems/wireless/ci_wifi_repo/dist", "dest": "EFI/OC/Kexts"}
+    {"kind": "kext-dir", "layer": "kernel", "source": "subsystems/wireless/dist", "dest": "EFI/OC/Kexts"}
   ]
 }

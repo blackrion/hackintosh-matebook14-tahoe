@@ -19,7 +19,12 @@ import argparse
 import plistlib
 import shutil
 import subprocess
+import sys
 from pathlib import Path
+
+_TOOLS_DIR = str(Path(__file__).resolve().parents[2] / "platform" / "tools")
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
 
 from _ci_lib import (
     apply_patch_series,

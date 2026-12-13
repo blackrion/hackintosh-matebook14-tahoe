@@ -10,6 +10,11 @@ fd entries in new_efd() when XNU reuses a closed pipe's fd and VM_KERNEL_ADDRHAS
 from pathlib import Path
 import hashlib
 import shutil
+import sys
+
+_TOOLS_DIR = str(Path(__file__).resolve().parents[2] / "platform" / "tools")
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
 
 from _ci_lib import (
     build_libdrm_meson,

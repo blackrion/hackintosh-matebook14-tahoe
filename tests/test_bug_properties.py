@@ -28,12 +28,8 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
-CI_DIR = REPO / "subsystems/wireless/ci_wifi_repo"
 sys.path.insert(0, str(HERE))
 import _paths  # noqa: F401,E402
-sys.path.insert(0, str(CI_DIR))
-sys.path.insert(0, str(REPO / "subsystems/acpi/sources"))
-sys.path.insert(0, str(REPO / "subsystems/cpu-pm"))
 
 import build_cpufriend_flmh as cpufriend
 import build_mesa_anv_flmh as mesa_mod
@@ -417,7 +413,7 @@ def prop_ci_and_rollback() -> None:
 
     # (7e4919d, 5b24114, 65ba503, 77a7d88, 9220026, 2a6f6d8) CI recipe contract checks
     import _ci_lib
-    mesa_src = (CI_DIR / "build_mesa_anv_flmh.py").read_text(encoding="utf-8")
+    mesa_src = (REPO / "subsystems/graphics-metal/build_mesa_anv_flmh.py").read_text(encoding="utf-8")
     assert '"pkg-config"' in mesa_src and '"pkg_config_libdir"' in mesa_src
     with tempfile.TemporaryDirectory(prefix="pbt-ini-") as td:
         ini = _ci_lib.write_x86_64_cross_ini(
@@ -430,7 +426,7 @@ def prop_ci_and_rollback() -> None:
         assert "pkg-config = '/usr/bin/pkg-config'" in ini and "pkg_config_libdir = '/tmp/pc'" in ini
     xegfx_src = (HERE.parent / "subsystems/display-kms/builders/scripts/link.sh").read_text(encoding="utf-8")
     assert "/LICENSE.i915" in xegfx_src and "LICENSES/LICENSE.i915" not in xegfx_src
-    v2c_src = (CI_DIR / "build_voodooi2c_flmh.py").read_text(encoding="utf-8")
+    v2c_src = (REPO / "subsystems/input/touchpad/build_voodooi2c_flmh.py").read_text(encoding="utf-8")
     v2c_patch = (REPO / "subsystems/input/touchpad/VoodooI2CHID-glitch-guard.patch").read_text(encoding="utf-8")
     for s in re.findall(r'b"([^"]+)"', v2c_src):
         if "vi2c" in s:

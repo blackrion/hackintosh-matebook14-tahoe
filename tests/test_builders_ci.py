@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified fast parallel regression suite for all ci_wifi_repo builders & patches (10 suites).
+"""Unified fast parallel regression suite for all subsystem builders & patches (10 suites).
 
 Consolidates the 9 legacy shell harnesses + test_mesa_anv_zero_weak.py with 100% of assertions,
 structural checks, and C/C++ ASan/UBSan tests preserved, plus content-addressed compile caching
@@ -18,9 +18,7 @@ import subprocess
 import sys
 import tempfile
 
-HERE = Path(__file__).resolve().parents[1] / "subsystems/wireless/ci_wifi_repo"
-REPO = HERE.parents[2]
-sys.path.insert(0, str(HERE))
+REPO = Path(__file__).resolve().parents[1]
 import _paths  # noqa: F401,E402
 import build_libdrm_flmh as libdrm_mod
 import build_mesa_anv_flmh as mesa_mod
@@ -88,7 +86,7 @@ def _mock_xg_stage_cpp() -> str:
 
 
 def test_wifi_p15() -> str:
-    patch = (HERE / "patches/tahoe-ax201.patch").read_text(encoding="utf-8")
+    patch = (REPO / "subsystems/wireless/patches/tahoe-ax201.patch").read_text(encoding="utf-8")
     assert "\r\n" not in patch
     lines = patch.splitlines()
     added = [l[1:] for l in lines if l.startswith("+") and not l.startswith("+++")]
@@ -141,7 +139,7 @@ int main() {{
     assert(!AirportWCL::shouldPublishAssociatedBeacon(true, true, 15, 16u) && AirportWCL::shouldPublishAssociatedBeacon(true, true, 16, 16u));
     std::puts("PASS: P1.5 Wi-Fi ScanResult throttle"); return 0;
 }}"""
-    he_patch = HERE / "patches" / "tahoe-ax201-he-and-cmd-safety.patch"
+    he_patch = REPO / "subsystems/wireless/patches/tahoe-ax201-he-and-cmd-safety.patch"
     assert he_patch.is_file(), f"Missing {he_patch}"
     he_txt = he_patch.read_text(encoding="utf-8")
     for needle in (
@@ -295,9 +293,9 @@ def test_mesa_zero_weak() -> str:
         mesa_mod.strip_darwin_b_lundef_override(mf)
         assert "b_lundef" not in mf.read_text(encoding="utf-8")
     # Also verify Mesa ANV AW 0033 + FN 0025 + FN 0027 (offscreen fast-clear) invariants
-    aw0033_patch = (HERE / "patches/aw-0033-mesa-anv-xemtl-residency-pointer-push.patch").read_text(encoding="utf-8")
-    fn0025_patch = (HERE / "patches/fn-0025-mesa-anv-dyn-ssbo-push-and-bulk-desc-copy.patch").read_text(encoding="utf-8")
-    perf_patch = (HERE / "patches/mesa-anv-perf-fastpath.patch").read_text(encoding="utf-8")
+    aw0033_patch = (REPO / "subsystems/graphics-metal/patches/aw-0033-mesa-anv-xemtl-residency-pointer-push.patch").read_text(encoding="utf-8")
+    fn0025_patch = (REPO / "subsystems/graphics-metal/patches/fn-0025-mesa-anv-dyn-ssbo-push-and-bulk-desc-copy.patch").read_text(encoding="utf-8")
+    perf_patch = (REPO / "subsystems/graphics-metal/patches/mesa-anv-perf-fastpath.patch").read_text(encoding="utf-8")
     for sym in ("_anv_xemtl_cmd_exclusive", "_anv_xemtl_cmd_use_memory", "_anv_xemtl_memory_explicit", "_anv_xemtl_stats"):
         assert sym in mesa_mod.REQUIRED_EXPORTS, f"Missing AW 0033 required export: {sym}"
         assert sym.lstrip("_") in aw0033_patch, f"Missing AW 0033 symbol in patch: {sym}"
@@ -311,7 +309,7 @@ def test_mesa_zero_weak() -> str:
         "VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT",
     ):
         assert needle in perf_patch, f"Missing Mesa ANV offscreen fast-clear needle: {needle}"
-    bopool_patch = (HERE / "patches/mesa-anv-bo-pool-cap.patch").read_text(encoding="utf-8")
+    bopool_patch = (REPO / "subsystems/graphics-metal/patches/mesa-anv-bo-pool-cap.patch").read_text(encoding="utf-8")
     assert b"ANV_BO_POOL_BUCKET_MAX" in mesa_mod.REQUIRED_STRINGS
     for needle in ("free_count[16]", "anv_bo_pool_bucket_limit", "anv_device_release_bo(pool->device, bo);"):
         assert needle in bopool_patch, f"Missing Mesa ANV bo_pool cap needle: {needle}"
@@ -366,7 +364,7 @@ def test_mesa_video_decode_and_vt_builder() -> str:
 def test_wifi_quiet_lqm() -> str:
     import patch_and_build_tahoe_ax201 as wifi_mod
 
-    patch_path = HERE / "patches/tahoe-ax201-quiet-lqm.patch"
+    patch_path = REPO / "subsystems/wireless/patches/tahoe-ax201-quiet-lqm.patch"
     assert patch_path.is_file(), f"Missing {patch_path}"
     patch = patch_path.read_text(encoding="utf-8")
     assert "\r\n" not in patch, "tahoe-ax201-quiet-lqm.patch must use LF line endings"
@@ -465,7 +463,7 @@ int main() {{
 
 
 def test_xegfx_kms_pg_and_mediagt() -> str:
-    patch_path = HERE / "patches/xegfx-kms-mtl-pg-and-mediagt.patch"
+    patch_path = REPO / "subsystems/display-kms/patches/kernel/xegfx-kms-mtl-pg-and-mediagt.patch"
     assert patch_path.is_file(), f"Missing {patch_path}"
     patch = patch_path.read_text(encoding="utf-8")
     assert "\r\n" not in patch, "xegfx-kms-mtl-pg-and-mediagt.patch must use LF line endings"

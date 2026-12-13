@@ -115,10 +115,15 @@ def main(argv: list[str]) -> int:
     for d in (
         REPO / "tests",
         REPO / "platform/tools",
-        REPO / "subsystems/wireless/ci_wifi_repo",
+        REPO / "subsystems/wireless",
+        REPO / "subsystems/graphics-metal",
+        REPO / "subsystems/media",
+        REPO / "subsystems/power-s0ix",
+        REPO / "subsystems/security",
         REPO / "subsystems/acpi/sources",
         REPO / "subsystems/cpu-pm",
         REPO / "subsystems/display-kms/builders",
+        REPO / "subsystems/input/touchpad",
         REPO / "subsystems/input/touchpad/voodoogpio-mtl",
     ):
         s = str(d)

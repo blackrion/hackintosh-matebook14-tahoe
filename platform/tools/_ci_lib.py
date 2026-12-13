@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared build, codesign, symbol-inspection, and packaging helpers for ci_wifi_repo builders."""
+"""Shared build, codesign, symbol-inspection, and packaging helpers for FLMH subsystem builders."""
 from __future__ import annotations
 import os
 from pathlib import Path
@@ -10,8 +10,8 @@ import re
 import shutil
 import subprocess
 
-CI_DIR = Path(__file__).resolve().parent
-REPO_ROOT = CI_DIR.parents[2]
+TOOLS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TOOLS_DIR.parents[1]
 MANIFEST_PATH = REPO_ROOT / "platform" / "manifest.json"
 
 

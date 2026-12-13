@@ -69,12 +69,12 @@ python3 platform/tools/upstream_watch.py                # 看各上游比锁定�
 | `subsystems/acpi/` | 自写 Darwin SSDT 源码（`sources/`）与原厂 ACPI dump（`artifacts/dump/`） |
 | `subsystems/cpu-pm/` | CPUFriend/FLMHHybridPM 构建与 HWP 数学验证 |
 | `subsystems/display-kms/` | XeGfx 0.0.44 补丁（`patches/`）、四件套构建器（`builders/`）与 OLED 护屏/EDO142 ICC 工具 |
-| `subsystems/graphics-metal/` | XeMTLDriver 交换与直连测试（`xemtl-swap.sh`、`selfsnap_test.m`、`latency/`） |
-| `subsystems/media/` | SidecarFix-Xe / GT_MEDIA / XeDecVT/XeEncVT 用户态实验契约（#29） |
-| `subsystems/power-s0ix/` | S0ix 补丁与 U 盘分阶段脚本（S0ixStandby 0.9.1，`lab-s0ix` 槽位） |
+| `subsystems/graphics-metal/` | Mesa ANV / libdrm 构建与补丁（`patches/`）、XeMTLDriver 交换与直连测试（`xemtl-swap.sh`、`foz_bake.py`、`selfsnap_test.m`、`latency/`） |
+| `subsystems/media/` | IntelXe VideoToolbox 编解码构建与补丁（`patches/`）、SidecarFix-Xe / GT_MEDIA 实验契约（#29） |
+| `subsystems/power-s0ix/` | S0ixStandby 构建器、补丁与 U 盘分阶段脚本（S0ixStandby 0.9.1，`lab-s0ix` 槽位） |
 | `subsystems/platform-ec/` | 华为 WMI/EC 充电阈值、VirtualSMC 遥测映射与双系统 UTC/蓝牙同步（只读计划） |
-| `subsystems/security/` | NMTrust 同步/恢复与 GPU 插件白名单 |
-| `subsystems/wireless/` | Wi-Fi/蓝牙构建配方与补丁（`ci_wifi_repo/`）、设计文档（`docs/`） |
+| `subsystems/security/` | NMTrust 构建、同步/恢复与 GPU 插件白名单 |
+| `subsystems/wireless/` | AirportItlwm AX201 构建器、固件、补丁（`patches/`）与设计文档（`docs/`） |
 | `subsystems/input/` | VoodooI2C/VoodooGPIO 触控板补丁与构建 |
 | `efi/` | 脱敏 OpenCore 模板（`reference/`）、`OC-GOLDEN` 救生舱模板与 `daily-lts` / `lab-*` 槽位 |
 | `tests/` | 全部单元测试（Python 与 shell），`python3 tests/…` 直接运行 |

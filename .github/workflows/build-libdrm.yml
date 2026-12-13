@@ -4,14 +4,14 @@ on:
   push:
     paths:
       - "platform/manifest.json"
-      - "subsystems/wireless/ci_wifi_repo/_ci_lib.py"
-      - "subsystems/wireless/ci_wifi_repo/build_libdrm_flmh.py"
+      - "platform/tools/_ci_lib.py"
+      - "subsystems/graphics-metal/build_libdrm_flmh.py"
       - ".github/workflows/build-libdrm.yml"
   workflow_dispatch:
 
 defaults:
   run:
-    working-directory: subsystems/wireless/ci_wifi_repo
+    working-directory: subsystems/graphics-metal
 
 jobs:
   build-tahoe-libdrm:
@@ -29,6 +29,6 @@ jobs:
         with:
           name: libdrm-FLMH-XGDR
           path: |
-            subsystems/wireless/ci_wifi_repo/dist/libdrm-flmh-xgdr.zip
-            subsystems/wireless/ci_wifi_repo/dist/LIBDRM-REPORT.json
+            subsystems/graphics-metal/dist/libdrm-flmh-xgdr.zip
+            subsystems/graphics-metal/dist/LIBDRM-REPORT.json
           if-no-files-found: error

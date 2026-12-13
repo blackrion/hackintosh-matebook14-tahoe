@@ -7,16 +7,16 @@ and bundled third-party files keep the upstream licence listed below; an `SPDX-L
 
 | 路径 | 内容 | 许可证 | 说明 |
 | --- | --- | --- | --- |
-| 下表没有列出的所有文件（`platform/` 脚本与文档、`subsystems/` 原创脚本与测试、`tests/`、`flmh`、`workspace/`、`subsystems/wireless/ci_wifi_repo/*.py`、`subsystems/acpi/sources/`、`efi/reference/OC/config.plist`） | 本仓库原创 | **BSD-2-Clause** | 随便用、改、商用，保留版权声明即可 |
-| `subsystems/display-kms/patches/**/*.patch`（含 `slices/` 下的 9 个正交切片）、`subsystems/wireless/ci_wifi_repo/patches/xegfx-*.patch` | XeGfx 内核驱动、XeGfxDisplay/Accel/AGDC/IntelFB、XeMTL/NVMTL Metal 插件补丁（基于 NullMoth 驱动，经 WTLNvidiaGfx / WTLIntelGfx / ArrowWhatever） | **PolyForm Noncommercial 1.0.0**（[全文](licenses/POLYFORM-NONCOMMERCIAL-1.0.0.txt)） | 只能非商业使用。Required Notice: Copyright (c) 2026 NullMoth Systems (<https://nullmothsystems.com>) |
-| `subsystems/wireless/ci_wifi_repo/patches/xegfx-drm-shmem-multipage.patch`、`subsystems/display-kms/patches/slices/03-boot-display-handoff.patch` | freebsd/drm-kmod（drm / i915）补丁 | 与被修改文件相同（drm/i915 为 MIT） | |
-| `subsystems/wireless/ci_wifi_repo/patches/mesa-*.patch`、`hostptr-mesa.patch`、`aw-0033-*.patch`、`fn-0025-*.patch` | Mesa ANV 补丁 | **MIT** | |
-| `subsystems/wireless/ci_wifi_repo/patches/videotoolbox-*.patch` | yusufklncc/intel-gpu-macos-driver 的 VideoToolbox 解码器补丁 | **MIT** | |
-| `subsystems/wireless/ci_wifi_repo/patches/tahoe-ax201*.patch` | OpenIntelWireless/itlwm（AirportItlwm）补丁 | **GPL-2.0** | 改过再发布必须同样以 GPL-2.0 开源 |
+| 下表没有列出的所有文件（`platform/` 脚本与文档、`subsystems/` 原创构建器/脚本与测试、`tests/`、`flmh`、`workspace/`、`subsystems/acpi/sources/`、`efi/reference/OC/config.plist`） | 本仓库原创 | **BSD-2-Clause** | 随便用、改、商用，保留版权声明即可 |
+| `subsystems/display-kms/patches/**/*.patch`（含 `slices/` 下的 9 个正交切片与 `kernel/xegfx-*.patch`） | XeGfx 内核驱动、XeGfxDisplay/Accel/AGDC/IntelFB、XeMTL/NVMTL Metal 插件补丁（基于 NullMoth 驱动，经 WTLNvidiaGfx / WTLIntelGfx / ArrowWhatever） | **PolyForm Noncommercial 1.0.0**（[全文](licenses/POLYFORM-NONCOMMERCIAL-1.0.0.txt)） | 只能非商业使用。Required Notice: Copyright (c) 2026 NullMoth Systems (<https://nullmothsystems.com>) |
+| `subsystems/display-kms/patches/kernel/xegfx-drm-shmem-multipage.patch`、`subsystems/display-kms/patches/slices/03-boot-display-handoff.patch` | freebsd/drm-kmod（drm / i915）补丁 | 与被修改文件相同（drm/i915 为 MIT） | |
+| `subsystems/graphics-metal/patches/*.patch` | Mesa ANV 补丁 | **MIT** | |
+| `subsystems/media/patches/videotoolbox-*.patch` | yusufklncc/intel-gpu-macos-driver 的 VideoToolbox 编解码器补丁 | **MIT** | |
+| `subsystems/wireless/patches/tahoe-ax201*.patch` | OpenIntelWireless/itlwm（AirportItlwm）补丁 | **GPL-2.0** | 改过再发布必须同样以 GPL-2.0 开源 |
 | `subsystems/input/touchpad/*.patch` | VoodooI2C / VoodooI2CHID 补丁 | **GPL-3.0**（同 VoodooI2C） | 同上 |
 | `subsystems/input/touchpad/voodoogpio-mtl/` | VoodooGPIO Meteor Lake 插件（参照 Linux pinctrl-intel） | **GPL-2.0**（见文件头） | |
 | `subsystems/power-s0ix/patch/s0ix-mtl-flmh.patch` | labrouss/S0ixStandby 补丁 | **BSD-3-Clause** | |
-| `subsystems/wireless/ci_wifi_repo/firmware/iwlwifi-ma-b0-hr-b0-83.ucode` | Intel Wi-Fi 固件（来自 linux-firmware） | Intel 固件许可（[全文](licenses/LICENCE.iwlwifi_firmware)） | 只允许原样再分发，不得修改或逆向 |
+| `subsystems/wireless/firmware/iwlwifi-ma-b0-hr-b0-83.ucode` | Intel Wi-Fi 固件（来自 linux-firmware） | Intel 固件许可（[全文](licenses/LICENCE.iwlwifi_firmware)） | 只允许原样再分发，不得修改或逆向 |
 | `subsystems/acpi/artifacts/dump/*.aml` | 本机 BIOS 导出的原厂 ACPI 表 | 华为原厂固件数据，**不在本仓库许可范围内** | 仅为兼容性参考 |
 | `platform/reports/` | 本仓库原创报告 | BSD-2-Clause | |
 | 上游构建：`rodgod-rr/IntelHybridCores`（仅在 `platform/manifest.json` 锁定 SHA，不随仓分发源码/二进制） | Intel 大小核 QoS 调度与 `hw.perflevel` Lilu 插件 | **MIT** | 按 `platform/manifest.json` 锁定基点从上游构建 |

@@ -4,20 +4,20 @@ on:
   push:
     paths:
       - "platform/manifest.json"
-      - "subsystems/wireless/ci_wifi_repo/_ci_lib.py"
-      - "subsystems/wireless/ci_wifi_repo/build_mesa_anv_flmh.py"
-      - "subsystems/wireless/ci_wifi_repo/patches/aw-0033-mesa-anv-xemtl-residency-pointer-push.patch"
-      - "subsystems/wireless/ci_wifi_repo/patches/fn-0025-mesa-anv-dyn-ssbo-push-and-bulk-desc-copy.patch"
-      - "subsystems/wireless/ci_wifi_repo/patches/hostptr-mesa.patch"
-      - "subsystems/wireless/ci_wifi_repo/patches/mesa-anv-bo-pool-cap.patch"
-      - "subsystems/wireless/ci_wifi_repo/patches/mesa-anv-perf-fastpath.patch"
-      - "subsystems/wireless/ci_wifi_repo/patches/mesa-anv-video-decode.patch"
+      - "platform/tools/_ci_lib.py"
+      - "subsystems/graphics-metal/build_mesa_anv_flmh.py"
+      - "subsystems/graphics-metal/patches/aw-0033-mesa-anv-xemtl-residency-pointer-push.patch"
+      - "subsystems/graphics-metal/patches/fn-0025-mesa-anv-dyn-ssbo-push-and-bulk-desc-copy.patch"
+      - "subsystems/graphics-metal/patches/hostptr-mesa.patch"
+      - "subsystems/graphics-metal/patches/mesa-anv-bo-pool-cap.patch"
+      - "subsystems/graphics-metal/patches/mesa-anv-perf-fastpath.patch"
+      - "subsystems/graphics-metal/patches/mesa-anv-video-decode.patch"
       - ".github/workflows/build-mesa-anv.yml"
   workflow_dispatch:
 
 defaults:
   run:
-    working-directory: subsystems/wireless/ci_wifi_repo
+    working-directory: subsystems/graphics-metal
 
 jobs:
   build-tahoe-mesa-anv:
@@ -40,6 +40,6 @@ jobs:
         with:
           name: Mesa-ANV-FLMH-ZeroWeak
           path: |
-            subsystems/wireless/ci_wifi_repo/dist/libvulkan_intel-flmh-zero-weak.zip
-            subsystems/wireless/ci_wifi_repo/dist/MESA-ANV-REPORT.json
+            subsystems/graphics-metal/dist/libvulkan_intel-flmh-zero-weak.zip
+            subsystems/graphics-metal/dist/MESA-ANV-REPORT.json
           if-no-files-found: error

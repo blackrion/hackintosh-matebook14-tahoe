@@ -8,7 +8,7 @@ Source-of-truth patch on top of [`labrouss/S0ixStandby` `v0.9.1`](https://github
 - Daily policy stays `pmset sleep 0 disablesleep 1` until long sleeps are stable and package `PC10 / SLP_S0` leaves `0%` (issue #27).
 - The earlier commit `34fddeb` (2026-12-09) forbade `-s0ixd3` for stock `v0.6.29`, which put `GFX0@2` into `D3hot`. `v0.9.1`'s `scanUnbound()` skips display class `0x03`, and this patch also skips audio `0x04`, so that rule no longer applies.
 - Live `D3 devices` on the daily boot: `00:04.0` DPTF, `00:0a.0` PMT, `00:0b.0` NPU, `00:15.1` LPSS I2C1, `00:16.0` MEI, `00:1e.0` LPSS UART0, `00:1e.2` LPSS SPI. `00:02.0` (GPU) and `00:1f.3` (HDA) stay in `D0`.
-- Upstream is pinned by commit in `platform/manifest.json` (`upstreams.s0ixstandby` = `e11ddbfb52`, tag `v0.9.1`; MacKernelSDK `upstreams.mackernelsdk_s0ix`), patch chain `patches.s0ix`, builder `subsystems/wireless/ci_wifi_repo/build_s0ixstandby_flmh.py` (#40). 0.9.1 adds `-s0ixlpssd3` (LPSS D3hot during Deep Idle for VoodooI2C/INTC1083) and `-s0ixecfilter` (consume EC dark-wake events); both are opt-in and shipped only in the `lab-s0ix` USB slot until the physical run proves PC10/SLP_S0.
+- Upstream is pinned by commit in `platform/manifest.json` (`upstreams.s0ixstandby` = `e11ddbfb52`, tag `v0.9.1`; MacKernelSDK `upstreams.mackernelsdk_s0ix`), patch chain `patches.s0ix`, builder `subsystems/power-s0ix/build_s0ixstandby_flmh.py` (#40). 0.9.1 adds `-s0ixlpssd3` (LPSS D3hot during Deep Idle for VoodooI2C/INTC1083) and `-s0ixecfilter` (consume EC dark-wake events); both are opt-in and shipped only in the `lab-s0ix` USB slot until the physical run proves PC10/SLP_S0.
 
 ## Why These 3 Changes Are Needed
 
@@ -26,8 +26,8 @@ Source-of-truth patch on top of [`labrouss/S0ixStandby` `v0.9.1`](https://github
 ## Reproducible Build
 
 ```bash
-python3 subsystems/wireless/ci_wifi_repo/build_s0ixstandby_flmh.py                      # -> subsystems/wireless/ci_wifi_repo/dist/S0ixStandby-0.9.1-flmh.zip + S0IXSTANDBY-REPORT.json
-python3 subsystems/wireless/ci_wifi_repo/build_s0ixstandby_flmh.py --stage-dir /tmp/s0ix # also copy the signed kext there
+python3 subsystems/power-s0ix/build_s0ixstandby_flmh.py                      # -> subsystems/power-s0ix/dist/S0ixStandby-0.9.1-flmh.zip + S0IXSTANDBY-REPORT.json
+python3 subsystems/power-s0ix/build_s0ixstandby_flmh.py --stage-dir /tmp/s0ix # also copy the signed kext there
 ```
 
 The builder clones both upstreams at the SHAs in `platform/manifest.json`, applies `patches.s0ix` with `git apply --check`, runs the upstream `Makefile`, and refuses a binary without the `s0ixl12noclkpm` marker (stock has the same `CFBundleVersion`).
@@ -37,7 +37,7 @@ The builder clones both upstreams at the SHAs in `platform/manifest.json`, appli
 For further experiments (new flags, a newer upstream), stage onto an external USB test EFI first. The `lab-s0ix` slot expects the built kext at `subsystems/power-s0ix/dist/S0ixStandby.kext`:
 
 ```bash
-python3 subsystems/wireless/ci_wifi_repo/build_s0ixstandby_flmh.py --stage-dir subsystems/power-s0ix/dist
+python3 subsystems/power-s0ix/build_s0ixstandby_flmh.py --stage-dir subsystems/power-s0ix/dist
 ./flmh usb --slot lab-s0ix --target /Volumes/TAHOE_OC --esp /Volumes/OC_ESP --dry-run
 ./flmh usb --slot lab-s0ix --target /Volumes/TAHOE_OC --esp /Volumes/OC_ESP
 ```

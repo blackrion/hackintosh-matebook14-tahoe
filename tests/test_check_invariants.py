@@ -295,8 +295,8 @@ def main() -> int:
             "#!/bin/bash\n# comment about disk0s1 and spindump is fine\ndiskutil mount disk0s1\nspindump 1\necho /Us" + "ers/alice\n",
             encoding="utf-8",
         )
-        (fake_repo / "subsystems/wireless/ci_wifi_repo/patches").mkdir(parents=True)
-        (fake_repo / "subsystems/wireless/ci_wifi_repo/patches/tahoe-ax201.patch").write_text(
+        (fake_repo / "subsystems/wireless/patches").mkdir(parents=True)
+        (fake_repo / "subsystems/wireless/patches/tahoe-ax201.patch").write_text(
             "+int getTxQueueSize() { return 256; }\n+idx = ring->cur % ring_count;\n",
             encoding="utf-8",
         )
@@ -380,8 +380,8 @@ def main() -> int:
         (leak_repo / "subsystems/security").mkdir(parents=True)
         shutil.copy(REPO / "subsystems/security/nvmtl-allow.txt", leak_repo / "subsystems/security/nvmtl-allow.txt")
         shutil.copy(REPO / "AGENTS.md", leak_repo / "AGENTS.md")
-        (leak_repo / "subsystems/wireless/ci_wifi_repo/patches").mkdir(parents=True)
-        shutil.copy(REPO / "subsystems/wireless/ci_wifi_repo/patches/tahoe-ax201.patch", leak_repo / "subsystems/wireless/ci_wifi_repo/patches/tahoe-ax201.patch")
+        (leak_repo / "subsystems/wireless/patches").mkdir(parents=True)
+        shutil.copy(REPO / "subsystems/wireless/patches/tahoe-ax201.patch", leak_repo / "subsystems/wireless/patches/tahoe-ax201.patch")
         (leak_repo / "notes.md").write_text(
             "tok=" + "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2\n"
             + "-----BEG" + "IN OPENSSH PRIVATE KEY-----\n"
@@ -474,17 +474,17 @@ def main() -> int:
         assert "v2:" in man_sum and "manifest-driven" in man_sum, f"Unexpected manifest summary: {man_sum}"
 
         m_repo = tmp / "manifest_repo"
-        (m_repo / "subsystems/display-kms/patches").mkdir(parents=True)
+        (m_repo / "subsystems/display-kms/patches/kernel").mkdir(parents=True)
+        (m_repo / "subsystems/graphics-metal/patches").mkdir(parents=True)
+        (m_repo / "subsystems/wireless/patches").mkdir(parents=True)
         (m_repo / "efi/reference/OC").mkdir(parents=True)
-        (m_repo / "subsystems/wireless/ci_wifi_repo/patches").mkdir(parents=True)
         (m_repo / "platform").mkdir(parents=True)
         (m_repo / "platform/tools").mkdir(parents=True)
         shutil.copy(REPO / "platform/architecture.md", m_repo / "platform/architecture.md")
         shutil.copy(REPO / "efi/reference/OC/config.plist", m_repo / "efi/reference/OC/config.plist")
-        shutil.copy(REPO / "subsystems/wireless/ci_wifi_repo/build_libdrm_flmh.py", m_repo / "subsystems/wireless/ci_wifi_repo/build_libdrm_flmh.py")
-        shutil.copy(REPO / "subsystems/wireless/ci_wifi_repo/_ci_lib.py", m_repo / "subsystems/wireless/ci_wifi_repo/_ci_lib.py")
-        shutil.copy(REPO / "subsystems/wireless/ci_wifi_repo/patches/xegfx-kms-shmem-multipage-and-lowmem.patch", m_repo / "subsystems/wireless/ci_wifi_repo/patches/xegfx-kms-shmem-multipage-and-lowmem.patch")
-        for f in ("_lib.sh", "macos-dev.sh", "check_invariants.py"):
+        shutil.copy(REPO / "subsystems/graphics-metal/build_libdrm_flmh.py", m_repo / "subsystems/graphics-metal/build_libdrm_flmh.py")
+        shutil.copy(REPO / "subsystems/display-kms/patches/kernel/xegfx-kms-shmem-multipage-and-lowmem.patch", m_repo / "subsystems/display-kms/patches/kernel/xegfx-kms-shmem-multipage-and-lowmem.patch")
+        for f in ("_lib.sh", "_ci_lib.py", "macos-dev.sh", "check_invariants.py"):
             shutil.copy(REPO / "platform/tools" / f, m_repo / "platform/tools" / f)
         slices_dir = m_repo / "subsystems/display-kms/patches/slices"
         slices_dir.mkdir(parents=True)
@@ -504,16 +504,16 @@ def main() -> int:
                     "repo": "mesa/drm",
                     "url": "https://gitlab.freedesktop.org/mesa/libdrm.git",
                     "rev": m_base["upstreams"]["libdrm"]["rev"],
-                    "builder_pins": [{"file": "subsystems/wireless/ci_wifi_repo/build_libdrm_flmh.py", "var": "DRM_REV"}],
+                    "builder_pins": [{"file": "subsystems/graphics-metal/build_libdrm_flmh.py", "var": "DRM_REV"}],
                 }
             },
             "patches": {
-                "kms_core": ["subsystems/wireless/ci_wifi_repo/patches/xegfx-kms-shmem-multipage-and-lowmem.patch"]
+                "kms_core": ["subsystems/display-kms/patches/kernel/xegfx-kms-shmem-multipage-and-lowmem.patch"]
                             + [s["files"][0] for s in fixture_slices],
             },
             "patch_slices": fixture_slices,
             "components": {
-                "active_builders": {"libdrm": {"layer": "L2", "script": "subsystems/wireless/ci_wifi_repo/build_libdrm_flmh.py"}},
+                "active_builders": {"libdrm": {"layer": "L2", "script": "subsystems/graphics-metal/build_libdrm_flmh.py"}},
                 "legacy_rollback_builders": {},
                 "active_ops": ["platform/tools/_lib.sh", "platform/tools/macos-dev.sh"],
                 "legacy_rollback_ops": [],
@@ -523,8 +523,12 @@ def main() -> int:
         (m_repo / "platform/manifest.json").write_text(json.dumps(m_min, indent=2) + "\n", encoding="utf-8")
         assert not ci.check_manifest(m_repo)[0], f"Minimal manifest v2 fixture failed: {ci.check_manifest(m_repo)[0]}"
 
-        # Orphan patch under subsystems/display-kms/patches/ and subsystems/wireless/ci_wifi_repo/patches/ both rejected
-        for rel_orphan in ("subsystems/display-kms/patches/orphan-unused.patch", "subsystems/wireless/ci_wifi_repo/patches/orphan-ci.patch"):
+        # Orphan patch under display-kms, graphics-metal, and wireless patch roots all rejected
+        for rel_orphan in (
+            "subsystems/display-kms/patches/orphan-unused.patch",
+            "subsystems/graphics-metal/patches/orphan-mesa.patch",
+            "subsystems/wireless/patches/orphan-wifi.patch",
+        ):
             orphan = m_repo / rel_orphan
             orphan.write_text("--- a/x\n+++ b/x\n", encoding="utf-8")
             _expect_fail(ci.check_manifest(m_repo)[0], "orphan patch", f"manifest orphan patch {rel_orphan}")
@@ -543,12 +547,12 @@ def main() -> int:
         _expect_fail(ci.check_manifest(m_repo)[0], "wrong upstream key", "manifest wrong upstream key")
 
         # Literal builder SHA drift rejected
-        (m_repo / "subsystems/wireless/ci_wifi_repo/build_literal_dummy.py").write_text('DUMMY_REV = "1111111111111111111111111111111111111111"\n', encoding="utf-8")
+        (m_repo / "subsystems/graphics-metal/build_literal_dummy.py").write_text('DUMMY_REV = "1111111111111111111111111111111111111111"\n', encoding="utf-8")
         m_bad = copy.deepcopy(m_min)
         m_bad["upstreams"]["dummy"] = {
             "repo": "x/y",
             "rev": "0" * 40,
-            "builder_pins": [{"file": "subsystems/wireless/ci_wifi_repo/build_literal_dummy.py", "var": "DUMMY_REV"}],
+            "builder_pins": [{"file": "subsystems/graphics-metal/build_literal_dummy.py", "var": "DUMMY_REV"}],
         }
         (m_repo / "platform/manifest.json").write_text(json.dumps(m_bad, indent=2) + "\n", encoding="utf-8")
         _expect_fail(ci.check_manifest(m_repo)[0], "SHA drift", "manifest literal SHA drift")

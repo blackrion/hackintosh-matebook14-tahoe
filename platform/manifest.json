@@ -41,7 +41,7 @@
       "manifest": "platform/manifest.json",
       "checker": "platform/tools/check_invariants.py",
       "shell_lib": "platform/tools/_lib.sh",
-      "ci_lib": "subsystems/wireless/ci_wifi_repo/_ci_lib.py",
+      "ci_lib": "platform/tools/_ci_lib.py",
       "ops_cli": "platform/tools/macos-dev.sh"
     }
   },
@@ -67,11 +67,11 @@
       "rev": "380043070b2a34c25f336b416832d3f0f89ac61d",
       "builder_pins": [
         {
-          "file": "subsystems/wireless/ci_wifi_repo/build_libdrm_flmh.py",
+          "file": "subsystems/graphics-metal/build_libdrm_flmh.py",
           "var": "WTL_XENEXT_REV"
         },
         {
-          "file": "subsystems/wireless/ci_wifi_repo/build_mesa_anv_flmh.py",
+          "file": "subsystems/graphics-metal/build_mesa_anv_flmh.py",
           "var": "WTL_XENEXT_REV"
         }
       ]
@@ -87,11 +87,11 @@
       "rev": "b97cbde15c5c3abfe44d78e8f57139e50f612fec",
       "builder_pins": [
         {
-          "file": "subsystems/wireless/ci_wifi_repo/build_libdrm_flmh.py",
+          "file": "subsystems/graphics-metal/build_libdrm_flmh.py",
           "var": "DRM_REV"
         },
         {
-          "file": "subsystems/wireless/ci_wifi_repo/build_mesa_anv_flmh.py",
+          "file": "subsystems/graphics-metal/build_mesa_anv_flmh.py",
           "var": "DRM_REV"
         }
       ]
@@ -102,11 +102,11 @@
       "rev": "bffd91947efc1932da99aca69fc540d6d4201b0c",
       "builder_pins": [
         {
-          "file": "subsystems/wireless/ci_wifi_repo/build_mesa_anv_flmh.py",
+          "file": "subsystems/graphics-metal/build_mesa_anv_flmh.py",
           "var": "MESA_REV"
         },
         {
-          "file": "subsystems/wireless/ci_wifi_repo/build_videotoolbox_flmh.py",
+          "file": "subsystems/media/build_videotoolbox_flmh.py",
           "var": "MESA_REV"
         }
       ]
@@ -117,7 +117,7 @@
       "rev": "v20.1.19",
       "builder_pins": [
         {
-          "file": "subsystems/wireless/ci_wifi_repo/build_mesa_anv_flmh.py",
+          "file": "subsystems/graphics-metal/build_mesa_anv_flmh.py",
           "var": "SPIRV_LLVM_TAG"
         }
       ]
@@ -128,7 +128,7 @@
       "rev": "990b650315b1727f825ab37186be9d1142c97bf7",
       "builder_pins": [
         {
-          "file": "subsystems/wireless/ci_wifi_repo/build_videotoolbox_flmh.py",
+          "file": "subsystems/media/build_videotoolbox_flmh.py",
           "var": "IGPU_REV"
         }
       ]
@@ -139,7 +139,7 @@
       "rev": "8e5351e1367fa00663312415f3a371cf7aebfa05",
       "builder_pins": [
         {
-          "file": "subsystems/wireless/ci_wifi_repo/build_nmtrust_flmh.py",
+          "file": "subsystems/security/build_nmtrust_flmh.py",
           "var": "NULLMOTH_COMMIT"
         }
       ]
@@ -150,7 +150,7 @@
       "rev": "3f750085caa17ec3a7880f11c11bf4f48cd6a164",
       "builder_pins": [
         {
-          "file": "subsystems/wireless/ci_wifi_repo/build_nmtrust_flmh.py",
+          "file": "subsystems/security/build_nmtrust_flmh.py",
           "var": "MACKERNELSDK_COMMIT"
         }
       ]
@@ -161,7 +161,7 @@
       "rev": "e11ddbfb52fbb0f19ed23828957a240731175b63",
       "builder_pins": [
         {
-          "file": "subsystems/wireless/ci_wifi_repo/build_s0ixstandby_flmh.py",
+          "file": "subsystems/power-s0ix/build_s0ixstandby_flmh.py",
           "var": "S0IX_COMMIT"
         }
       ],
@@ -173,7 +173,7 @@
       "rev": "3f750085caa17ec3a7880f11c11bf4f48cd6a164",
       "builder_pins": [
         {
-          "file": "subsystems/wireless/ci_wifi_repo/build_s0ixstandby_flmh.py",
+          "file": "subsystems/power-s0ix/build_s0ixstandby_flmh.py",
           "var": "MACKERNELSDK_COMMIT"
         }
       ]
@@ -184,7 +184,7 @@
       "rev": "1b660b65a9d82965c07df7be49c9ab468fb666b9",
       "builder_pins": [
         {
-          "file": "subsystems/wireless/ci_wifi_repo/build_voodooi2c_flmh.py",
+          "file": "subsystems/input/touchpad/build_voodooi2c_flmh.py",
           "var": "VOODOOI2C_COMMIT"
         }
       ]
@@ -195,7 +195,7 @@
       "rev": "a2ba595133100d5d3bba02c54819b46b792ed6aa",
       "builder_pins": [
         {
-          "file": "subsystems/wireless/ci_wifi_repo/build_voodooi2c_flmh.py",
+          "file": "subsystems/input/touchpad/build_voodooi2c_flmh.py",
           "var": "MACKERNELSDK_COMMIT"
         }
       ]
@@ -206,7 +206,7 @@
       "rev": "d897813718c2ef9ad143b6a86240fe52dcb1693e",
       "builder_pins": [
         {
-          "file": "subsystems/wireless/ci_wifi_repo/build_voodooi2c_flmh.py",
+          "file": "subsystems/input/touchpad/build_voodooi2c_flmh.py",
           "var": "VOODOOINPUT_COMMIT"
         }
       ]
@@ -217,7 +217,7 @@
       "rev": "62de794b8a810c51369901a5b98579a4dfb17db9",
       "builder_pins": [
         {
-          "file": "subsystems/wireless/ci_wifi_repo/patch_and_build_tahoe_ax201.py",
+          "file": "subsystems/wireless/patch_and_build_tahoe_ax201.py",
           "var": "VEDCLOUD_COMMIT"
         }
       ]
@@ -234,14 +234,14 @@
     "kms_core": [
       "subsystems/display-kms/patches/slices/01-board-identity.patch",
       "subsystems/display-kms/patches/slices/02-cross-process-surfaces.patch",
-      "subsystems/wireless/ci_wifi_repo/patches/xegfx-kms-shmem-multipage-and-lowmem.patch",
-      "subsystems/wireless/ci_wifi_repo/patches/xegfx-kms-mtl-pg-and-mediagt.patch",
+      "subsystems/display-kms/patches/kernel/xegfx-kms-shmem-multipage-and-lowmem.patch",
+      "subsystems/display-kms/patches/kernel/xegfx-kms-mtl-pg-and-mediagt.patch",
       "subsystems/display-kms/patches/slices/03-boot-display-handoff.patch",
       "subsystems/display-kms/patches/slices/04-s0ix-power.patch",
       "subsystems/display-kms/patches/slices/05-kms-memory-alloc.patch"
     ],
     "kms_drm": [
-      "subsystems/wireless/ci_wifi_repo/patches/xegfx-drm-shmem-multipage.patch",
+      "subsystems/display-kms/patches/kernel/xegfx-drm-shmem-multipage.patch",
       "subsystems/display-kms/patches/slices/03-boot-display-handoff.patch"
     ],
     "kms_plugin": [
@@ -252,24 +252,24 @@
       "subsystems/display-kms/patches/slices/09-xemtl-render-correctness.patch"
     ],
     "mesa_anv": [
-      "subsystems/wireless/ci_wifi_repo/patches/aw-0033-mesa-anv-xemtl-residency-pointer-push.patch",
-      "subsystems/wireless/ci_wifi_repo/patches/fn-0025-mesa-anv-dyn-ssbo-push-and-bulk-desc-copy.patch",
-      "subsystems/wireless/ci_wifi_repo/patches/mesa-anv-perf-fastpath.patch",
-      "subsystems/wireless/ci_wifi_repo/patches/hostptr-mesa.patch",
-      "subsystems/wireless/ci_wifi_repo/patches/mesa-anv-video-decode.patch",
-      "subsystems/wireless/ci_wifi_repo/patches/mesa-anv-bo-pool-cap.patch"
+      "subsystems/graphics-metal/patches/aw-0033-mesa-anv-xemtl-residency-pointer-push.patch",
+      "subsystems/graphics-metal/patches/fn-0025-mesa-anv-dyn-ssbo-push-and-bulk-desc-copy.patch",
+      "subsystems/graphics-metal/patches/mesa-anv-perf-fastpath.patch",
+      "subsystems/graphics-metal/patches/hostptr-mesa.patch",
+      "subsystems/graphics-metal/patches/mesa-anv-video-decode.patch",
+      "subsystems/graphics-metal/patches/mesa-anv-bo-pool-cap.patch"
     ],
     "videotoolbox": [
-      "subsystems/wireless/ci_wifi_repo/patches/videotoolbox-gen12-av1-and-64-bindings.patch",
-      "subsystems/wireless/ci_wifi_repo/patches/videotoolbox-encoder-anv-relocatable.patch"
+      "subsystems/media/patches/videotoolbox-gen12-av1-and-64-bindings.patch",
+      "subsystems/media/patches/videotoolbox-encoder-anv-relocatable.patch"
     ],
     "s0ix": [
       "subsystems/power-s0ix/patch/s0ix-mtl-flmh.patch"
     ],
     "wifi_ax201": [
-      "subsystems/wireless/ci_wifi_repo/patches/tahoe-ax201.patch",
-      "subsystems/wireless/ci_wifi_repo/patches/tahoe-ax201-he-and-cmd-safety.patch",
-      "subsystems/wireless/ci_wifi_repo/patches/tahoe-ax201-quiet-lqm.patch"
+      "subsystems/wireless/patches/tahoe-ax201.patch",
+      "subsystems/wireless/patches/tahoe-ax201-he-and-cmd-safety.patch",
+      "subsystems/wireless/patches/tahoe-ax201-quiet-lqm.patch"
     ],
     "touchpad": [
       "subsystems/input/touchpad/voodoogpio-mtl/0001-voodoogpio-intel-rebased-fa247b0.patch",
@@ -282,31 +282,31 @@
     "active_builders": {
       "nmtrust": {
         "layer": "L1",
-        "script": "subsystems/wireless/ci_wifi_repo/build_nmtrust_flmh.py"
+        "script": "subsystems/security/build_nmtrust_flmh.py"
       },
       "libdrm": {
         "layer": "L2",
-        "script": "subsystems/wireless/ci_wifi_repo/build_libdrm_flmh.py"
+        "script": "subsystems/graphics-metal/build_libdrm_flmh.py"
       },
       "mesa_anv": {
         "layer": "L2",
-        "script": "subsystems/wireless/ci_wifi_repo/build_mesa_anv_flmh.py"
+        "script": "subsystems/graphics-metal/build_mesa_anv_flmh.py"
       },
       "videotoolbox": {
         "layer": "L2",
-        "script": "subsystems/wireless/ci_wifi_repo/build_videotoolbox_flmh.py"
+        "script": "subsystems/media/build_videotoolbox_flmh.py"
       },
       "wifi_ax201": {
         "layer": "L3",
-        "script": "subsystems/wireless/ci_wifi_repo/patch_and_build_tahoe_ax201.py"
+        "script": "subsystems/wireless/patch_and_build_tahoe_ax201.py"
       },
       "touchpad_voodooi2c": {
         "layer": "L3",
-        "script": "subsystems/wireless/ci_wifi_repo/build_voodooi2c_flmh.py"
+        "script": "subsystems/input/touchpad/build_voodooi2c_flmh.py"
       },
       "s0ixstandby": {
         "layer": "L3",
-        "script": "subsystems/wireless/ci_wifi_repo/build_s0ixstandby_flmh.py"
+        "script": "subsystems/power-s0ix/build_s0ixstandby_flmh.py"
       },
       "cpufriend_madt": {
         "layer": "L3",

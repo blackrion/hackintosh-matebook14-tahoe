@@ -5,7 +5,7 @@ export LC_ALL=C
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-CI_DIR="$REPO_ROOT/subsystems/wireless/ci_wifi_repo"
+CI_DIR="$REPO_ROOT/subsystems/wireless"
 SECURITY_DIR="$REPO_ROOT/subsystems/security"
 ALLOW_TXT="$SECURITY_DIR/nvmtl-allow.txt"
 DIST_DIR="$CI_DIR/dist"

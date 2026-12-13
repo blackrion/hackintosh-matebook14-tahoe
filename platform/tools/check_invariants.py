@@ -949,7 +949,7 @@ def check_manifest(repo_root: pathlib.Path) -> tuple[list[str], str]:
     l2 = data["layers"].get("L2_thin_kernel_userspace", {})
     contig_def = l2.get("shmem_contig_default_pages")
     if isinstance(contig_def, int):
-        shmem_patch = repo_root / "subsystems/wireless/ci_wifi_repo/patches/xegfx-kms-shmem-multipage-and-lowmem.patch"
+        shmem_patch = repo_root / "subsystems/display-kms/patches/kernel/xegfx-kms-shmem-multipage-and-lowmem.patch"
         if shmem_patch.is_file():
             needle = f"int xg_vm_shmem_contig = {contig_def};"
             if needle not in shmem_patch.read_text(encoding="utf-8", errors="replace"):
@@ -1013,8 +1013,10 @@ def check_manifest(repo_root: pathlib.Path) -> tuple[list[str], str]:
 
     for p_root_rel, recursive in (
         ("subsystems/display-kms/patches", True),
+        ("subsystems/graphics-metal/patches", False),
+        ("subsystems/media/patches", False),
         ("subsystems/power-s0ix/patch", False),
-        ("subsystems/wireless/ci_wifi_repo/patches", False),
+        ("subsystems/wireless/patches", False),
         ("subsystems/input/touchpad", True),
     ):
         p_root = repo_root / p_root_rel
@@ -1129,7 +1131,7 @@ def check_repo(repo_root: pathlib.Path, max_kexts: int = 28) -> tuple[list[str],
             text=True,
         )
         git_ign_proc = subprocess.Popen(
-            ["git", "-C", str(repo_root), "check-ignore", "-q", "subsystems/wireless/ci_wifi_repo/build_voodooi2c/"],
+            ["git", "-C", str(repo_root), "check-ignore", "-q", "subsystems/input/touchpad/build_voodooi2c/"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -1155,7 +1157,7 @@ def check_repo(repo_root: pathlib.Path, max_kexts: int = 28) -> tuple[list[str],
         man_errs, _ = check_manifest(repo_root)
         errors.extend(man_errs)
 
-    _check_wifi_patch(repo_root / "subsystems/wireless/ci_wifi_repo/patches/tahoe-ax201.patch", errors)
+    _check_wifi_patch(repo_root / "subsystems/wireless/patches/tahoe-ax201.patch", errors)
 
     if git_ls_proc is not None and git_ign_proc is not None:
         ls_out, ls_err = git_ls_proc.communicate()
@@ -1163,7 +1165,7 @@ def check_repo(repo_root: pathlib.Path, max_kexts: int = 28) -> tuple[list[str],
             raise subprocess.CalledProcessError(git_ls_proc.returncode, git_ls_proc.args, output=ls_out, stderr=ls_err)
         rel_files = ls_out.splitlines()
         if git_ign_proc.wait() != 0:
-            errors.append("subsystems/wireless/ci_wifi_repo/build_voodooi2c/ is not gitignored")
+            errors.append("subsystems/input/touchpad/build_voodooi2c/ is not gitignored")
     else:
         rel_files = [p.relative_to(repo_root).as_posix() for p in repo_root.rglob("*") if p.is_file() and ".git" not in p.parts]
 

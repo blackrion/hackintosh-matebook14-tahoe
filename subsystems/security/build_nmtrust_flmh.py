@@ -21,7 +21,12 @@ from pathlib import Path
 import plistlib
 import shutil
 import subprocess
+import sys
 import urllib.request
+
+_TOOLS_DIR = str(Path(__file__).resolve().parents[2] / "platform" / "tools")
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
 
 from _ci_lib import (
     codesign_bundle,

@@ -43,7 +43,7 @@ sudo nvram xegfx-disp-phase=%02%00%00%00 xegfx-disp-trial=%01%00%00%00 xegfx-dis
 
 ## 3. Target Repository Layout (LTS Roadmap)
 
-During Phase 1 -> Phase 3, the repository converges from `subsystems/display-kms/patches/` + `macos/` + `subsystems/wireless/ci_wifi_repo/` into cohesive BSP domains:
+The repository is organized into cohesive BSP domains (`platform/`, `subsystems/*`, `efi/`, `tests/`, `./flmh`):
 
 - `platform/`: Hardware profile (`FLMH-XX-PCB`), ACPI tables/patches, board capability contracts.
 - `subsystems/`: Domain-isolated drivers, Thin-Hook patches, and unit tests:

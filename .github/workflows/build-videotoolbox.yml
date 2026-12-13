@@ -4,16 +4,16 @@ on:
   push:
     paths:
       - "platform/manifest.json"
-      - "subsystems/wireless/ci_wifi_repo/_ci_lib.py"
-      - "subsystems/wireless/ci_wifi_repo/build_videotoolbox_flmh.py"
-      - "subsystems/wireless/ci_wifi_repo/patches/videotoolbox-gen12-av1-and-64-bindings.patch"
-      - "subsystems/wireless/ci_wifi_repo/patches/videotoolbox-encoder-anv-relocatable.patch"
+      - "platform/tools/_ci_lib.py"
+      - "subsystems/media/build_videotoolbox_flmh.py"
+      - "subsystems/media/patches/videotoolbox-gen12-av1-and-64-bindings.patch"
+      - "subsystems/media/patches/videotoolbox-encoder-anv-relocatable.patch"
       - ".github/workflows/build-videotoolbox.yml"
   workflow_dispatch:
 
 defaults:
   run:
-    working-directory: subsystems/wireless/ci_wifi_repo
+    working-directory: subsystems/media
 
 jobs:
   build-tahoe-videotoolbox:
@@ -29,6 +29,6 @@ jobs:
         with:
           name: IntelXe-VideoToolbox-FLMH
           path: |
-            subsystems/wireless/ci_wifi_repo/dist/IntelXe-VideoToolbox-FLMH.zip
-            subsystems/wireless/ci_wifi_repo/dist/VIDEOTOOLBOX-REPORT.json
+            subsystems/media/dist/IntelXe-VideoToolbox-FLMH.zip
+            subsystems/media/dist/VIDEOTOOLBOX-REPORT.json
           if-no-files-found: error

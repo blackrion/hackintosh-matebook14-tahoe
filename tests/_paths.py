@@ -9,9 +9,14 @@ REPO = pathlib.Path(__file__).resolve().parents[1]
 MODULE_DIRS = [
     "platform/tools",
     "subsystems/display-kms/builders",
-    "subsystems/wireless/ci_wifi_repo",
+    "subsystems/graphics-metal",
+    "subsystems/media",
+    "subsystems/wireless",
+    "subsystems/power-s0ix",
+    "subsystems/security",
     "subsystems/cpu-pm",
     "subsystems/acpi/sources",
+    "subsystems/input/touchpad",
     "subsystems/input/touchpad/voodoogpio-mtl",
 ]
 
