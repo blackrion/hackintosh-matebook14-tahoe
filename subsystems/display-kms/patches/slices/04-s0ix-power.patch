@@ -15,10 +15,10 @@ index dbdba95..6fea115 100644
  struct thread;
  struct file;
 diff --git a/gpu/xegfx/shim/include/xg_i915.h b/gpu/xegfx/shim/include/xg_i915.h
-index a0bcb9b..32647cc 100644
+index a0bcb9b..a7b7f7c 100644
 --- a/gpu/xegfx/shim/include/xg_i915.h
 +++ b/gpu/xegfx/shim/include/xg_i915.h
-@@ -79,6 +79,28 @@ int xg_flip_unmap(unsigned int slot, unsigned long long surface_bytes);
+@@ -79,6 +79,37 @@ int xg_flip_unmap(unsigned int slot, unsigned long long surface_bytes);
  #define XG_SCANOUT_GGTT_MAX	2
  int xg_scanout_ggtt_map(unsigned long long size, unsigned long long pa, unsigned long long *ggtt_out);
  int xg_scanout_ggtt_unmap(unsigned long long ggtt_offset, unsigned long long size);
@@ -44,6 +44,15 @@ index a0bcb9b..32647cc 100644
 +};
 +int xg_i915_pm_suspend(struct xg_pm_trace *tr);
 +int xg_i915_pm_resume(struct xg_pm_trace *tr);
++int xg_i915_pm_diag_text(char *out, int max);
++
++/* Dynamic PSR1 + on-demand vblank power saving (opt-in via xegfx.dyn_psr=1) */
++void xg_dyn_psr_kick(void);
++int xg_dyn_psr_get(void);
++int xg_dyn_psr_set(int enable);
++void xg_dyn_psr_suspend_prep(void);
++void xg_dyn_psr_resume_post(void);
++int xg_dyn_psr_diag_text(char *out, int max);
  
  #ifdef __cplusplus
  }
@@ -233,7 +242,7 @@ index 3d20d47..49d0c1f 100644
  	}
  	if (error == 0 && (cmd & IOC_OUT) && len != 0)
 diff --git a/gpu/xegfx/shim/src/xnu/xg_kext.cpp b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
-index c296b74..7443227 100644
+index 41d7097..fd97aa6 100644
 --- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
 +++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
 @@ -245,6 +245,7 @@ class XeGfxResident : public IOService {
@@ -244,7 +253,7 @@ index c296b74..7443227 100644
  	using IOService::callPlatformFunction;
  	IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
  };
-@@ -321,6 +322,176 @@ static char gLog[256 * 1024];	/* last 256 KiB of the shim's console output, for
+@@ -321,6 +322,180 @@ static char gLog[256 * 1024];	/* last 256 KiB of the shim's console output, for
  static size_t gLogLen;
  static IOSimpleLock *gLogLock;
  static IOLock *gSnapLock;	/* GGTT entry behind PLANE_SURF_1_A at probe time, 0 if unknown */
@@ -269,9 +278,11 @@ index c296b74..7443227 100644
 +extern "C" int
 +xg_sleep_exec_enter(unsigned long cmd)
 +{
-+	(void)cmd;
-+	if (!gPmEnabled || gSleepGateLock == nullptr)
++	if (!gPmEnabled || gSleepGateLock == nullptr) {
++		if (cmd != 0x504D0001u)
++			xg_dyn_psr_kick();
 +		return 0;
++	}
 +	IOLockLock(gSleepGateLock);
 +	if (gSleepGateClosed) {
 +		gPmBlockedIoctls++;
@@ -287,6 +298,8 @@ index c296b74..7443227 100644
 +	}
 +	gSleepActiveExec++;
 +	IOLockUnlock(gSleepGateLock);
++	if (cmd != 0x504D0001u)
++		xg_dyn_psr_kick();
 +	return 0;
 +}
 +
@@ -421,7 +434,21 @@ index c296b74..7443227 100644
  
  bool
  XeGfxResident::start(IOService *provider)
-@@ -406,6 +577,8 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
+@@ -359,11 +534,13 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
+ 	 * phys page array, npages, surface bytes) / "xgFlipUnmap" (slot, surface bytes): zero-copy scanout.  The
+ 	 * accelerator writes PLANE_SURF itself; this side owns the GGTT slots and the PTEs. */
+ 	if (name && name->isEqualTo("xgFlipInit") && p3 && p4) {
++		xg_dyn_psr_kick();
+ 		int err = xg_flip_init((unsigned long long)(uintptr_t)p1, (unsigned int)(uintptr_t)p2,
+ 		    (unsigned long long *)p3, (unsigned int *)p4);
+ 		return (err == 0 ? kIOReturnSuccess : kIOReturnError);
+ 	}
+ 	if (name && name->isEqualTo("xgFlipMap") && p2) {
++		xg_dyn_psr_kick();
+ 		int err = xg_flip_map((unsigned int)(uintptr_t)p1, (unsigned long long)(uintptr_t)p4,
+ 		    (const unsigned long long *)p2, (unsigned int)(uintptr_t)p3);
+ 		return (err == 0 ? kIOReturnSuccess : kIOReturnError);
+@@ -406,6 +583,8 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
  	/* "xgPlaneLayout" (int want, int *cur out): §32.16 -- the primary plane scans Tile4 (1) or linear (0) frames; want
  	 * < 0 only reads it.  A change re-commits the placeholder (plane-only) and re-reads the joiner delta. */
  	if (name && name->isEqualTo("xgPlaneLayout") && p2) {
@@ -430,7 +457,7 @@ index c296b74..7443227 100644
  		int err = xg_display_kms_plane_layout((int)(intptr_t)p1, (int *)p2);
  		return (err == 0 ? kIOReturnSuccess : err == -EAGAIN ? kIOReturnNotReady : kIOReturnError);
  	}
-@@ -413,18 +586,24 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
+@@ -413,18 +592,24 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
  	 * WindowServer's display transactions committed to the pipe's degamma LUT, CSC and gamma LUT (xg_display_hook.c).
  	 * Thread context, sleeps (an atomic commit). */
  	if (name && name->isEqualTo("xgPipeColour") && p1 && p3) {
@@ -455,7 +482,7 @@ index c296b74..7443227 100644
  		int err = xg_display_kms_plane_config(p1);
  		return (err == 0 ? kIOReturnSuccess : err == -EAGAIN ? kIOReturnNotReady : kIOReturnError);
  	}
-@@ -451,6 +630,8 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
+@@ -451,6 +636,8 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
  	/* "xgGtMin" (int set_mhz or 0 to read, int *min out, int *max out): §37.29 -- XeGfxAccel raises the GPU clock floor
  	 * while compositor frames miss their vblank and puts it back after.  Thread context, sleeps (an SLPC request). */
  	if (name && name->isEqualTo("xgGtMin") && p2) {
@@ -464,7 +491,7 @@ index c296b74..7443227 100644
  		const int r = xg_i915_gt_min_mhz((int)(intptr_t)p1);
  		*(int *)p2 = r;
  		if (p3)
-@@ -1727,6 +1908,8 @@ xg_run_stage(int s)
+@@ -1727,6 +1914,8 @@ xg_run_stage(int s)
  				if (err == -28 && gBootSurf < 0xfee00000u)
  					rc = -28;	/* something else sits there: compositing into it would overwrite it */
  			}
@@ -473,7 +500,7 @@ index c296b74..7443227 100644
  		}
  	}
  	if (s == 5)
-@@ -1965,6 +2148,10 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_disp, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_
+@@ -1965,6 +2154,10 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_disp, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_
  static int
  xegfx_gt_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
  {
@@ -484,7 +511,7 @@ index c296b74..7443227 100644
  	char b[256];
  	int n = xg_i915_gt_text(b, sizeof(b));
  
-@@ -1979,7 +2166,7 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LO
+@@ -1979,7 +2172,7 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LO
  static int
  xegfx_gt_act_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
  {
@@ -493,7 +520,7 @@ index c296b74..7443227 100644
  
  	return SYSCTL_OUT(req, &v, sizeof(v));
  }
-@@ -1988,17 +2175,47 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt_act, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_L
+@@ -1988,17 +2181,78 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt_act, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_L
  static int
  xegfx_gt_min_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
  {
@@ -538,18 +565,51 @@ index c296b74..7443227 100644
 +SYSCTL_PROC(_debug, OID_AUTO, xegfx_pm_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
 +    xegfx_pm_state_sysctl, "A", "XeGfx L3 S0ix PM state, phase RCs/timings, and D3 sleep gate counters");
 +
++static int
++xegfx_pm_diag_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++	if (gSleepGateClosed)
++		return EBUSY;
++	char *b = (char *)IOMalloc(512);
++	if (b == nullptr)
++		return ENOMEM;
++	int n = xg_i915_pm_diag_text(b, 512);
++	int err = n <= 0 ? ENOENT : SYSCTL_OUT(req, b, (size_t)n + 1);
++	IOFree(b, 512);
++	return err;
++}
++SYSCTL_PROC(_debug, OID_AUTO, xegfx_pm_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
++    xegfx_pm_diag_sysctl, "A", "Read-only GPU PM diagnostics: GT0 RC6, GT1 Media MC6, DMC DC5/DC6, eDP PSR");
++
++static int
++xegfx_dyn_psr_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++	if (gSleepGateClosed)
++		return EBUSY;
++	int v = xg_dyn_psr_get();
++	int err = sysctl_handle_int(nullptr, &v, 0, req);
++	if (err || req->newptr == USER_ADDR_NULL)
++		return err;
++	int rc = xg_dyn_psr_set(v ? 1 : 0);
++	return rc < 0 ? ENODEV : 0;
++}
++SYSCTL_PROC(_debug, OID_AUTO, xegfx_dyn_psr, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
++    xegfx_dyn_psr_sysctl, "I", "Dynamic PSR1 + on-demand vblank runtime toggle (0=active/off, 1=on)");
++
  /* §32.10: per-stage i915 execbuffer timing (i915_gem_execbuffer.c overlay); the maxes restart at every read */
  extern "C" int xg_eb_stats_text(char *out, int max);
  static int
-@@ -2201,6 +2418,7 @@ static struct sysctl_oid *const gOids[] = {
+@@ -2201,6 +2455,9 @@ static struct sysctl_oid *const gOids[] = {
  	&sysctl__debug_xegfx_gt,
  	&sysctl__debug_xegfx_gt_act,
  	&sysctl__debug_xegfx_gt_min,
 +	&sysctl__debug_xegfx_pm_state,
++	&sysctl__debug_xegfx_pm_diag,
++	&sysctl__debug_xegfx_dyn_psr,
  };
  
  /* Linux's struct va_format, the argument of "%pV" */
-@@ -2761,11 +2979,12 @@ _start(kmod_info_t *ki, void *)
+@@ -2761,11 +3018,12 @@ _start(kmod_info_t *ki, void *)
  	gStageLock = IOLockAlloc();
  	gLogLock = IOSimpleLockAlloc();
  	gSnapLock = IOLockAlloc();
@@ -563,7 +623,23 @@ index c296b74..7443227 100644
  		return KERN_FAILURE;
  	/*
  	 * i915 stays off the display until XeGfx owns it, and gets the GuC explicitly: drm-kmod leaves enable_guc at -1 on
-@@ -2882,5 +3101,6 @@ _stop(kmod_info_t *, void *)
+@@ -2816,10 +3074,14 @@ _start(kmod_info_t *ki, void *)
+ 					 * FLMH OLED (EDO142): DisplayID 2.0 EDID lacks CTA-861 HDR static metadata and
+ 					 * drm_panel_backlight_quirks.c is excluded, so force Intel HDR DPCD 0x340 backlight (=3).
+ 					 */
++					int dyn_psr_arg = 0;
++					(void)PE_parse_boot_argn("xegfx.dyn_psr", &dyn_psr_arg, sizeof(dyn_psr_arg));
+ 					snprintf(kv, sizeof(kv),
+ 					    " compat.linuxkpi.i915_xegfx_no_display=0 compat.linuxkpi.i915_xegfx_kms=%u"
+ 					    " compat.linuxkpi.i915_enable_dpcd_backlight=3%s",
+-					    kms, kms >= 2 ? " compat.linuxkpi.i915_enable_psr=0 compat.linuxkpi.i915_enable_dpt=0" : "");
++					    kms, kms >= 2 ? (dyn_psr_arg == 1 ?
++					        " compat.linuxkpi.i915_enable_psr=1 compat.linuxkpi.i915_enable_dpt=0" :
++					        " compat.linuxkpi.i915_enable_psr=0 compat.linuxkpi.i915_enable_dpt=0") : "");
+ 					strlcat(xg_env, kv, sizeof(xg_env));
+ 					IOLog("XeGfx: staged eDP takeover armed by NVRAM xegfx-disp-kms=%u (%s)\n", kms,
+ 					    kms == 1 ? "K1 read-only adoption" : kms == 2 ? "K2a read-only adoption + atomic check" :
+@@ -2882,5 +3144,6 @@ _stop(kmod_info_t *, void *)
  	IOLockFree(gStageLock);
  	IOSimpleLockFree(gLogLock);
  	IOLockFree(gSnapLock);
@@ -571,10 +647,26 @@ index c296b74..7443227 100644
  	return KERN_SUCCESS;
  }
 diff --git a/gpu/xkpi/src/i915/xg_i915_exec.c b/gpu/xkpi/src/i915/xg_i915_exec.c
-index 4b42399..a85498b 100644
+index 4b42399..bb35b8c 100644
 --- a/gpu/xkpi/src/i915/xg_i915_exec.c
 +++ b/gpu/xkpi/src/i915/xg_i915_exec.c
-@@ -399,3 +399,157 @@ xg_i915_flip_snap_free(void *s)
+@@ -21,8 +21,15 @@
+ #include "i915_gem_gtt.h"
+ 
+ #include "xg_i915.h"
++#include "gt/intel_gt_regs.h"
++#include "gt/intel_rc6.h"
+ #include "gt/intel_rps.h"
+ #include "gt/intel_timeline.h"
++#include "display/intel_dmc_regs.h"
++#include "display/intel_display_power.h"
++#include "display/intel_display_types.h"
++#include "display/intel_dp.h"
++#include "i915_reg.h"
+ #include "i915_active.h"
+ #include <linux/dma-fence.h>
+ #include <linux/slab.h>
+@@ -399,3 +406,243 @@ xg_i915_flip_snap_free(void *s)
  		dma_fence_put(snap->f[i]);
  	kfree(snap);
  }
@@ -620,6 +712,7 @@ index 4b42399..a85498b 100644
 +	if (i915 == NULL || pdev == NULL)
 +		return (-ENODEV);
 +
++	xg_dyn_psr_suspend_prep();
 +	gXgPmSavedMinMhz = (int)intel_rps_get_min_frequency(&to_gt(i915)->rps);
 +
 +	t0 = ktime_get();
@@ -716,6 +809,7 @@ index 4b42399..a85498b 100644
 +
 +	/* Rebind persistent KAPI/cursor GGTT slots wiped by i915_ggtt_resume_vm(), then reapply HW cursor (Fromnowon 0005) */
 +	t0 = ktime_get();
++	xg_dyn_psr_resume_post();
 +	xg_scanout_ggtt_rebind_all();
 +	xg_kms_cursor_reapply();
 +	if (tr != NULL)
@@ -732,6 +826,323 @@ index 4b42399..a85498b 100644
 +	pci_dev_put(pdev);
 +	return (rc_early != 0 ? rc_early : rc_res);
 +}
++
++int
++xg_i915_pm_diag_text(char *out, int max)
++{
++	struct pci_dev *pdev = NULL;
++	struct drm_i915_private *i915 = xg_i915_find(&pdev);
++	struct intel_gt *gt0;
++	struct intel_uncore *u;
++	u64 rc6_us, mc6_us = 0;
++	u32 mc6_raw = 0, dc_en, dc5, dc6, dc_state;
++	int rc6_en, gt_wake, rpm_wake, off;
++
++	if (i915 == NULL || pdev == NULL || out == NULL || max <= 1)
++		return (0);
++	gt0 = to_gt(i915);
++	u = &i915->uncore;
++	rc6_en = gt0->rc6.enabled ? 1 : 0;
++	rc6_us = intel_rc6_residency_us(&gt0->rc6, INTEL_RC6_RES_RC6);
++	gt_wake = atomic_read(&gt0->wakeref.count);
++	rpm_wake = atomic_read(&i915->runtime_pm.wakeref_count);
++	if (i915->media_gt != NULL) {
++		mc6_us = intel_rc6_residency_us(&i915->media_gt->rc6, INTEL_RC6_RES_RC6);
++		mc6_raw = intel_uncore_read(i915->media_gt->uncore, MTL_MEDIA_MC6);
++	}
++	dc_en = intel_uncore_read(u, DC_STATE_EN);
++	if (DISPLAY_VER(&i915->display) >= 14) {
++		dc5 = intel_uncore_read(u, DG1_DMC_DEBUG_DC5_COUNT);
++		dc6 = intel_uncore_read(u, DG1_DMC_DEBUG3);
++	} else {
++		dc5 = intel_uncore_read(u, TGL_DMC_DEBUG_DC5_COUNT);
++		dc6 = intel_uncore_read(u, TGL_DMC_DEBUG_DC6_COUNT);
++	}
++	dc_state = i915->display.power.domains.dc_state;
++
++	off = snprintf(out, max,
++	    "rc6_en=%d rc6_us=%llu gt_wake=%d mc6_us=%llu mc6_raw=%u "
++	    "rpm_wake=0x%x dc_en=0x%x dc_st=0x%x dc5=%u dc6=%u p_psr=%d p_fbc=%d dc_off=%d",
++	    rc6_en, (unsigned long long)rc6_us, gt_wake, (unsigned long long)mc6_us, mc6_raw,
++	    rpm_wake, dc_en, dc_state, dc5, dc6,
++	    i915->display.params.enable_psr,
++	    i915->display.params.enable_fbc,
++	    i915->display.power.domains.domain_use_count[POWER_DOMAIN_DC_OFF]);
++
++	{
++		struct intel_encoder *enc;
++		for_each_intel_encoder(i915->display.drm, enc) {
++			if (enc->type == INTEL_OUTPUT_EDP) {
++				struct intel_dp *dp = enc_to_intel_dp(enc);
++				if (off > 0 && off < max) {
++					off += snprintf(out + off, max - off,
++					    " edp_psr_dpcd=%02x,%02x,%02x,%02x pr=%02x sink=%d/%d/%d src=%d/%d en=%d/%d",
++					    dp->psr_dpcd[0], dp->psr_dpcd[1], dp->psr_dpcd[2], dp->psr_dpcd[3],
++					    dp->pr_dpcd,
++					    dp->psr.sink_support ? 1 : 0,
++					    dp->psr.sink_psr2_support ? 1 : 0,
++					    dp->psr.sink_panel_replay_support ? 1 : 0,
++					    dp->psr.source_support ? 1 : 0,
++					    dp->psr.source_panel_replay_support ? 1 : 0,
++					    dp->psr.enabled ? 1 : 0,
++					    dp->psr.active ? 1 : 0);
++				}
++				break;
++			}
++		}
++	}
++
++	if (off > 0 && off < max) {
++		int shown = 0;
++		off += snprintf(out + off, max - off, " doms=");
++		for (int d = 0; d < POWER_DOMAIN_NUM && shown < 10 && off < max - 12; d++) {
++			int cnt = i915->display.power.domains.domain_use_count[d];
++			if (cnt > 0) {
++				off += snprintf(out + off, max - off, "%s%d:%d", shown ? "," : "", d, cnt);
++				shown++;
++			}
++		}
++	}
++	if (off > 0 && off < max - 2) {
++		off += snprintf(out + off, max - off, " ");
++		off += xg_dyn_psr_diag_text(out + off, max - off);
++	}
++	pci_dev_put(pdev);
++	return (off);
++}
+diff --git a/gpu/xkpi/src/i915/xg_display_hook.c b/gpu/xkpi/src/i915/xg_display_hook.c
+index f4d48a7..2ff52a9 100644
+--- a/gpu/xkpi/src/i915/xg_display_hook.c
++++ b/gpu/xkpi/src/i915/xg_display_hook.c
+@@ -17,6 +17,9 @@
+ #include "i915_drv.h"
+ #include "intel_display_device.h"
+ #include "intel_display_types.h"
++#include "intel_display_power.h"
++#include "intel_frontbuffer.h"
++#include "intel_psr.h"
+ 
+ #include "xg_display_hook.h"
+ #include "xg_i915.h"
+@@ -1758,6 +1761,7 @@ blobs:
+ static unsigned int
+ xg_kms_set_mode(void *ctx, unsigned int fb_index, unsigned int mode_id)
+ {
++	xg_dyn_psr_kick();
+ 	const struct drm_display_mode *m;
+ 	struct intel_crtc_state *cs;
+ 	char tag[48], line[160];
+@@ -1823,6 +1827,7 @@ xg_kms_backlight_pct(const struct intel_panel *panel)
+ static unsigned int
+ xg_kms_backlight(void *ctx, int set_percent, unsigned int *percent_out)
+ {
++	xg_dyn_psr_kick();
+ 	struct intel_connector *conn = gXgKmsEdp;
+ 	struct drm_device *dev;
+ 	struct intel_panel *panel;
+@@ -1867,6 +1872,132 @@ xg_kms_backlight(void *ctx, int set_percent, unsigned int *percent_out)
+  * reference, vblank_disable_immediate); drm_handle_vblank() wakes the queue at every vblank, and drm_crtc_vblank_off()
+  * at a modeset wakes it too and fails the next get until the pipe is back.
+  */
++/* Dynamic PSR1 + on-demand vblank (120 Hz zero-degradation idle power, opt-in via xegfx.dyn_psr=1) */
++static DEFINE_MUTEX(gXgPsrGateLock);
++static DECLARE_WAIT_QUEUE_HEAD(gXgPsrWakeQ);
++static int gXgDynPsrEnabled;
++static int gXgPsrReady;
++static int gXgPsrIdle;
++static u64 gXgPsrBootNs;
++static u64 gXgPsrLastActNs;
++static intel_wakeref_t gXgPsrDcRef;
++static unsigned long long gXgPsrKicks;
++static unsigned long long gXgPsrEnters;
++static unsigned long long gXgPsrExits;
++static unsigned long long gXgPsrIdleWaits;
++
++#define XG_DYN_PSR_BOOT_GRACE_NS	45000000000ULL	/* 45 s post-boot grace */
++#define XG_DYN_PSR_IDLE_HYST_NS		400000000ULL	/* 400 ms continuous idle before PSR1+DC5 */
++#define XG_DYN_PSR_IDLE_TICK_US		40000U		/* 40 ms light heartbeat while static */
++
++static void
++xg_dyn_psr_init(struct intel_display *display)
++{
++	struct drm_i915_private *i915;
++
++	if (display == NULL || display->drm == NULL || display->params.enable_psr <= 0)
++		return;
++	i915 = to_i915(display->drm);
++	mutex_lock(&gXgPsrGateLock);
++	if (gXgPsrDcRef == 0)
++		gXgPsrDcRef = intel_display_power_get(i915, POWER_DOMAIN_DC_OFF);
++	intel_psr_invalidate(display, INTEL_FRONTBUFFER_ALL_MASK(PIPE_A), ORIGIN_DIRTYFB);
++	gXgPsrBootNs = ktime_get_ns();
++	WRITE_ONCE(gXgPsrLastActNs, gXgPsrBootNs);
++	WRITE_ONCE(gXgPsrIdle, 0);
++	WRITE_ONCE(gXgDynPsrEnabled, 1);
++	WRITE_ONCE(gXgPsrReady, 1);
++	mutex_unlock(&gXgPsrGateLock);
++	xg_disp_line(display, "kms: dyn-psr1 armed (boot grace 45s, hyst 400ms, active DC_OFF held)");
++}
++
++void
++xg_dyn_psr_kick(void)
++{
++	struct drm_i915_private *i915;
++
++	if (unlikely(!READ_ONCE(gXgPsrReady)))
++		return;
++	WRITE_ONCE(gXgPsrLastActNs, ktime_get_ns());
++	gXgPsrKicks++;
++	if (likely(READ_ONCE(gXgPsrIdle) == 0))
++		return;
++	if (!preemption_enabled() || !ml_get_interrupts_enabled())
++		return;
++	if (gXgKmsDisplay == NULL || gXgKmsDisplay->drm == NULL)
++		return;
++
++	mutex_lock(&gXgPsrGateLock);
++	if (READ_ONCE(gXgPsrIdle) != 0) {
++		i915 = to_i915(gXgKmsDisplay->drm);
++		if (gXgPsrDcRef == 0)
++			gXgPsrDcRef = intel_display_power_get(i915, POWER_DOMAIN_DC_OFF);
++		intel_psr_invalidate(gXgKmsDisplay, INTEL_FRONTBUFFER_ALL_MASK(PIPE_A), ORIGIN_DIRTYFB);
++		WRITE_ONCE(gXgPsrIdle, 0);
++		gXgPsrExits++;
++		wake_up_all(&gXgPsrWakeQ);
++	}
++	mutex_unlock(&gXgPsrGateLock);
++}
++
++int
++xg_dyn_psr_get(void)
++{
++	return READ_ONCE(gXgDynPsrEnabled);
++}
++
++int
++xg_dyn_psr_set(int enable)
++{
++	if (!READ_ONCE(gXgPsrReady))
++		return (-ENODEV);
++	if (enable == 0) {
++		WRITE_ONCE(gXgDynPsrEnabled, 0);
++		xg_dyn_psr_kick();
++	} else {
++		WRITE_ONCE(gXgPsrLastActNs, ktime_get_ns());
++		WRITE_ONCE(gXgDynPsrEnabled, 1);
++	}
++	return (0);
++}
++
++void
++xg_dyn_psr_suspend_prep(void)
++{
++	if (!READ_ONCE(gXgPsrReady) || gXgKmsDisplay == NULL || gXgKmsDisplay->drm == NULL)
++		return;
++	mutex_lock(&gXgPsrGateLock);
++	if (gXgPsrDcRef != 0) {
++		intel_display_power_put(to_i915(gXgKmsDisplay->drm), POWER_DOMAIN_DC_OFF, gXgPsrDcRef);
++		gXgPsrDcRef = 0;
++	}
++	WRITE_ONCE(gXgPsrIdle, 1);
++	mutex_unlock(&gXgPsrGateLock);
++}
++
++void
++xg_dyn_psr_resume_post(void)
++{
++	if (!READ_ONCE(gXgPsrReady) || gXgKmsDisplay == NULL || gXgKmsDisplay->drm == NULL)
++		return;
++	mutex_lock(&gXgPsrGateLock);
++	if (gXgPsrDcRef == 0)
++		gXgPsrDcRef = intel_display_power_get(to_i915(gXgKmsDisplay->drm), POWER_DOMAIN_DC_OFF);
++	intel_psr_invalidate(gXgKmsDisplay, INTEL_FRONTBUFFER_ALL_MASK(PIPE_A), ORIGIN_DIRTYFB);
++	WRITE_ONCE(gXgPsrLastActNs, ktime_get_ns());
++	WRITE_ONCE(gXgPsrIdle, 0);
++	wake_up_all(&gXgPsrWakeQ);
++	mutex_unlock(&gXgPsrGateLock);
++}
++
++int
++xg_dyn_psr_diag_text(char *out, int max)
++{
++	return snprintf(out, max, "dyn_psr=%d rdy=%d idle=%d kicks=%llu ent=%llu ext=%llu iwait=%llu",
++	    READ_ONCE(gXgDynPsrEnabled), READ_ONCE(gXgPsrReady), READ_ONCE(gXgPsrIdle),
++	    gXgPsrKicks, gXgPsrEnters, gXgPsrExits, gXgPsrIdleWaits);
++}
++
+ static unsigned int
+ xg_kms_wait_vblank(void *ctx, unsigned long long last, unsigned int timeout_us, unsigned long long *count_out,
+     unsigned long long *age_ns_out)
+@@ -1882,6 +2013,37 @@ xg_kms_wait_vblank(void *ctx, unsigned long long last, unsigned int timeout_us,
+ 		return (XG_KMS_ERR_BAD_ARGUMENT);
+ 	if (!READ_ONCE(gXgKmsModesReady) || gXgKmsCrtc == NULL)
+ 		return (XG_KMS_ERR_NOT_READY);
++	if (READ_ONCE(gXgPsrReady) && READ_ONCE(gXgDynPsrEnabled)) {
++		u64 now_ns = ktime_get_ns();
++		if (now_ns > gXgPsrBootNs + XG_DYN_PSR_BOOT_GRACE_NS &&
++		    now_ns > READ_ONCE(gXgPsrLastActNs) + XG_DYN_PSR_IDLE_HYST_NS) {
++			if (READ_ONCE(gXgPsrIdle) == 0) {
++				mutex_lock(&gXgPsrGateLock);
++				if (READ_ONCE(gXgPsrIdle) == 0 && READ_ONCE(gXgDynPsrEnabled) &&
++				    ktime_get_ns() > READ_ONCE(gXgPsrLastActNs) + XG_DYN_PSR_IDLE_HYST_NS) {
++					WRITE_ONCE(gXgPsrIdle, 1);
++					gXgPsrEnters++;
++					intel_psr_flush(gXgKmsDisplay, INTEL_FRONTBUFFER_ALL_MASK(PIPE_A), ORIGIN_DIRTYFB);
++					if (gXgPsrDcRef != 0) {
++						intel_display_power_put(to_i915(gXgKmsDisplay->drm), POWER_DOMAIN_DC_OFF, gXgPsrDcRef);
++						gXgPsrDcRef = 0;
++					}
++				}
++				mutex_unlock(&gXgPsrGateLock);
++			}
++			if (READ_ONCE(gXgPsrIdle) != 0) {
++				gXgPsrIdleWaits++;
++				(void)wait_event_timeout(gXgPsrWakeQ,
++				    READ_ONCE(gXgPsrIdle) == 0 || !READ_ONCE(gXgDynPsrEnabled),
++				    usecs_to_jiffies(XG_DYN_PSR_IDLE_TICK_US));
++				if (READ_ONCE(gXgPsrIdle) != 0) {
++					*count_out = last + 1;
++					*age_ns_out = 0;
++					return (XG_KMS_OK);
++				}
++			}
++		}
++	}
+ 	crtc = &gXgKmsCrtc->base;
+ 	if (drm_crtc_vblank_get(crtc) != 0)
+ 		return (XG_KMS_ERR_BUSY);
+@@ -1960,6 +2122,7 @@ xg_kms_plane_commit(struct drm_framebuffer *fb)
+ static unsigned int
+ xg_kms_set_plane(void *ctx, unsigned int width, unsigned int height, unsigned int pitch)
+ {
++	xg_dyn_psr_kick();
+ 	struct drm_mode_fb_cmd2 cmd = {};
+ 	struct drm_framebuffer *fb;
+ 	char line[160];
+@@ -2528,6 +2691,7 @@ xg_kms_cursor_scale_y(void)
+ static unsigned int
+ xg_kms_cursor_image(void *ctx, const unsigned int *argb, unsigned int width, unsigned int height, unsigned int pitch)
+ {
++	xg_dyn_psr_kick();
+ 	unsigned int sx, sy, ow, oh, ox, oy;
+ 	unsigned long fl;
+ 	unsigned int *buf;
+@@ -2620,6 +2784,7 @@ xg_kms_cursor_move(void *ctx, int x, int y, unsigned int visible)
+ 	(void)ctx;
+ 	if (!gXgCurOn || gXgKmsFb == NULL || gXgKmsCrtc == NULL)
+ 		return (XG_KMS_ERR_NOT_READY);
++	xg_dyn_psr_kick();
+ 	spin_lock_irqsave(&gXgCurLock, fl);
+ 	gXgCurX = (int)(((long long)x * (long long)xg_kms_cursor_scale_x()) >> 16);
+ 	gXgCurY = (int)(((long long)y * (long long)xg_kms_cursor_scale_y()) >> 16);
+@@ -3345,6 +3510,7 @@ xg_display_kms_check(struct intel_display *display)
+ 		intel_display_driver_enable_user_access(display);
+ 		xg_kms_update_joiner();
+ 		wmb();
++		xg_dyn_psr_init(display);
+ 		WRITE_ONCE(gXgKmsModesReady, 1);
+ 	}
+ 	if (fb != NULL)
 diff --git a/gpu/xkpi/src/i915/xg_i915_flip.c b/gpu/xkpi/src/i915/xg_i915_flip.c
 index 13a2de6..ba5dc86 100644
 --- a/gpu/xkpi/src/i915/xg_i915_flip.c

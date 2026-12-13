@@ -8,6 +8,6 @@ Stage the experimental `Eric-AirportItlwm` / `ForbiddenItlwm` MLD-AWDL build und
 ```
 
 Keep it isolated from `daily-lts` and from S0ix Wi-Fi power measurements. The slot only copies the staged
-kext into the explicit USB target; it does not enable `BTLEAdvFixup`, change boot-args or write the internal
-`OC_ESP`. The hard MLD requirements are in
+kext into the explicit USB target; it does not change boot-args or write the internal
+`OC_ESP` (BLE advertising / IRK is already handled in `daily-lts` by `BTLEAdvFixup 0.9.13`). The hard MLD requirements are in
 [`forbiddenitlwm-mtl-mld-blueprint.md`](forbiddenitlwm-mtl-mld-blueprint.md).

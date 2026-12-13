@@ -22,8 +22,7 @@ ISSUE_LABEL = "upstream-watch"
 
 # Projects this repo follows but does not pin (yet): (repo, ref we are on, why it matters).
 WATCH_ONLY = [
-    ("retropineaple/ForbiddenItlwm", None, "AirDrop/接力（AWDL）上游；本机 AX201 7E40 需移植 MA-B0 适配"),
-    # Wi-Fi / 蓝牙 / Continuity（#28）
+    # Wi-Fi / 蓝牙 / Continuity（#28）；retropineaple/ForbiddenItlwm 已锁定在 manifest.json (upstreams.btleadvfixup)
     ("Ersiter/Eric-AirportItlwm", None, "BE200/BE201 MLD+AWDL+llw0 路径参考；评估迁移到 AX201 8086:7E40（#28）"),
     ("Ersiter/Eric-BlueToolFixup", None, "Intel 蓝牙与 Continuity 配套修复；评估对 AX201 蓝牙链路的适配面（#28）"),
     ("kevineduardo/ax210-airdrop-awdl-hackintosh", None, "AX210 AirDrop/AWDL 实机路径参考；对照本机 AX201 7E40 缺口（#28）"),

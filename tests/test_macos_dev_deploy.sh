@@ -148,7 +148,7 @@ for e in cfg["Kernel"]["Add"]:
     if not e.get("Enabled"): continue
     bp, ep = e["BundlePath"], e.get("ExecutablePath", ""); b = kdir / bp
     (b / "Contents").mkdir(parents=True, exist_ok=True)
-    ver = "2.9.2" if bp == "VoodooI2C.kext" else ("2.5.3" if bp == "IntelBTPatcher.kext" else "1.0.0")
+    ver = "2.9.2" if bp == "VoodooI2C.kext" else ("2.5.3" if bp == "IntelBTPatcher.kext" else ("0.9.13" if bp == "BTLEAdvFixup.kext" else "1.0.0"))
     info = {"CFBundleShortVersionString": ver}
     if bp == "VoodooI2C.kext/Contents/PlugIns/VoodooGPIO.kext":
         info["IOKitPersonalities"] = {"VoodooGPIOMeteorLakeP": {"IONameMatch": ["INTC105E", "INTC1083"]}}

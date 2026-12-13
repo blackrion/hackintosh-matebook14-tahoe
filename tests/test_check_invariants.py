@@ -48,7 +48,11 @@ def _build_full_kext_tree(cfg: dict, kext_dir: pathlib.Path) -> None:
         ep = e.get("ExecutablePath", "")
         bdir = kext_dir / bp
         (bdir / "Contents").mkdir(parents=True, exist_ok=True)
-        ver = "2.9.2" if bp == "VoodooI2C.kext" else ("2.5.3" if bp == "IntelBTPatcher.kext" else "1.0.0")
+        ver = (
+            "2.9.2" if bp == "VoodooI2C.kext"
+            else ("2.5.3" if bp == "IntelBTPatcher.kext"
+                  else ("0.9.13" if bp == "BTLEAdvFixup.kext" else "1.0.0"))
+        )
         info = {"CFBundleShortVersionString": ver}
         if bp == "VoodooI2C.kext/Contents/PlugIns/VoodooGPIO.kext":
             info["IOKitPersonalities"] = {
@@ -101,21 +105,52 @@ def main() -> int:
         c["Kernel"]["Add"][0]["Comment"] = "Lilu \u2014 bad dash"
         _expect_fail(ci.check_plist(_write_plist(tmp / "ascii.plist", c))[0], "Non-ASCII", "non-ASCII comment")
 
-        # 5. Banned kexts (CpuTopologyRebuild, BTLEAdvFixup) and banned boot-args (-ctrfixcnt, -btleadv) rejected
-        for banned_k in ("CpuTopologyRebuild.kext", "BTLEAdvFixup.kext"):
+        # 5. Banned kexts (CpuTopologyRebuild, ForbiddenItlwm) and banned boot-arg (-ctrfixcnt) rejected
+        for banned_k in ("CpuTopologyRebuild.kext", "ForbiddenItlwm.kext"):
             c = copy.deepcopy(base_cfg)
             c["Kernel"]["Add"].append({"BundlePath": banned_k, "Enabled": True, "ExecutablePath": "", "PlistPath": "Contents/Info.plist"})
             _expect_fail(ci.check_plist(_write_plist(tmp / f"{banned_k}.plist", c), max_kexts=30)[0], banned_k, banned_k)
-        for banned_arg in ("-ctrfixcnt", "-btleadv"):
-            c = copy.deepcopy(base_cfg)
-            c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] += f" {banned_arg}"
-            _expect_fail(ci.check_plist(_write_plist(tmp / f"arg{banned_arg}.plist", c))[0], banned_arg, banned_arg)
+        c = copy.deepcopy(base_cfg)
+        c["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] += " -ctrfixcnt"
+        _expect_fail(ci.check_plist(_write_plist(tmp / "arg-ctrfixcnt.plist", c))[0], "-ctrfixcnt", "-ctrfixcnt")
 
-        # 6. IntelBTPatcher < 2.5.3 rejected
-        bad_kdir = tmp / "KextsOldBT"
+        # 6. BTLEAdvFixup / IntelBTPatcher invariants: mutual exclusion, load order, -btleadv, min version
+        c = copy.deepcopy(base_cfg)
+        for e in c["Kernel"]["Add"]:
+            if e["BundlePath"] == "IntelBTPatcher.kext":
+                e["Enabled"] = True
+        _expect_fail(ci.check_plist(_write_plist(tmp / "bt-both.plist", c), max_kexts=30)[0], "mutually exclusive", "BTLEAdvFixup + IntelBTPatcher")
+
+        c = copy.deepcopy(base_cfg)
+        kadd = c["Kernel"]["Add"]
+        i_btf = next(i for i, x in enumerate(kadd) if x["BundlePath"] == "BlueToolFixup.kext")
+        i_adv = next(i for i, x in enumerate(kadd) if x["BundlePath"] == "BTLEAdvFixup.kext")
+        kadd[i_btf], kadd[i_adv] = kadd[i_adv], kadd[i_btf]
+        _expect_fail(ci.check_plist(_write_plist(tmp / "bt-order.plist", c))[0], "after BlueToolFixup", "BTLEAdvFixup order")
+
+        bad_kdir = tmp / "KextsOldBTLA"
         shutil.copytree(kdir, bad_kdir)
-        (bad_kdir / "IntelBTPatcher.kext/Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": "2.4.0"}))
-        _expect_fail(ci.check_plist(p_ok, kext_dir=bad_kdir)[0], "< 2.5.3", "old IntelBTPatcher")
+        (bad_kdir / "BTLEAdvFixup.kext/Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": "0.9.12"}))
+        _expect_fail(ci.check_plist(p_ok, kext_dir=bad_kdir)[0], "< 0.9.13", "old BTLEAdvFixup")
+
+        # Rollback path: IntelBTPatcher enabled (BTLEAdvFixup disabled) rejects < 2.5.3 and rejects -btleadv
+        c_rb = copy.deepcopy(base_cfg)
+        for e in c_rb["Kernel"]["Add"]:
+            if e["BundlePath"] == "IntelBTPatcher.kext":
+                e["Enabled"] = True
+            elif e["BundlePath"] == "BTLEAdvFixup.kext":
+                e["Enabled"] = False
+        _expect_fail(ci.check_plist(_write_plist(tmp / "bt-rb-arg.plist", c_rb))[0], "-btleadv", "IntelBTPatcher with -btleadv")
+        c_rb["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"] = " ".join(
+            t for t in c_rb["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"].split() if not t.startswith("-btleadv")
+        )
+        p_rb = _write_plist(tmp / "bt-rb.plist", c_rb)
+        rb_kdir = tmp / "KextsOldBTP"
+        shutil.copytree(kdir, rb_kdir)
+        (rb_kdir / "IntelBTPatcher.kext/Contents/MacOS").mkdir(parents=True, exist_ok=True)
+        (rb_kdir / "IntelBTPatcher.kext/Contents/MacOS/IntelBTPatcher").write_bytes(b"\x00")
+        (rb_kdir / "IntelBTPatcher.kext/Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": "2.4.0"}))
+        _expect_fail(ci.check_plist(p_rb, kext_dir=rb_kdir)[0], "< 2.5.3", "old IntelBTPatcher")
 
         # 7. VoodooI2C invariants: order, dup VoodooInput, missing -vi2c-force-polling, missing SSDT-FTSC-OFF, version < 2.9.2
         c = copy.deepcopy(base_cfg)

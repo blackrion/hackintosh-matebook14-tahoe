@@ -669,9 +669,9 @@
 				<key>BundlePath</key>
 				<string>IntelBTPatcher.kext</string>
 				<key>Comment</key>
-				<string>lshbluesky IntelBTPatcher 2.5.4 for macOS 26 Tahoe BLE/HCI + USB idle suspend (ibtidle)</string>
+				<string>lshbluesky IntelBTPatcher 2.5.4 (disabled; rollback for BTLEAdvFixup 0.9.13)</string>
 				<key>Enabled</key>
-				<true/>
+				<false/>
 				<key>ExecutablePath</key>
 				<string>Contents/MacOS/IntelBTPatcher</string>
 				<key>MaxKernel</key>
@@ -696,6 +696,24 @@
 				<string></string>
 				<key>MinKernel</key>
 				<string></string>
+				<key>PlistPath</key>
+				<string>Contents/Info.plist</string>
+			</dict>
+			<dict>
+				<key>Arch</key>
+				<string>x86_64</string>
+				<key>BundlePath</key>
+				<string>BTLEAdvFixup.kext</string>
+				<key>Comment</key>
+				<string>retropineaple BTLEAdvFixup 0.9.13 (Tahoe 25G342 BLE Adv/IRK/Continuity; replaces IntelBTPatcher)</string>
+				<key>Enabled</key>
+				<true/>
+				<key>ExecutablePath</key>
+				<string>Contents/MacOS/BTLEAdvFixup</string>
+				<key>MaxKernel</key>
+				<string>25.99.99</string>
+				<key>MinKernel</key>
+				<string>25.0.0</string>
 				<key>PlistPath</key>
 				<string>Contents/Info.plist</string>
 			</dict>
@@ -759,7 +777,7 @@
 				<key>BundlePath</key>
 				<string>XeGfx.kext</string>
 				<key>Comment</key>
-				<string>KMS XeGfx 0.0.44 (multipage shmem + vm_lowmem + xg_vm_prefault_kernel + XGDR + xg_surf_sync, ESP-only)</string>
+				<string>KMS XeGfx 0.0.44 (multipage shmem + vm_lowmem + XGDR + xg_surf_sync + dyn-PSR1/DC5/pm_diag, ESP-only)</string>
 				<key>Enabled</key>
 				<true/>
 				<key>ExecutablePath</key>
@@ -1048,7 +1066,7 @@
 				AAAAAAAAAAAAAAAAAAA=
 				</data>
 				<key>boot-args</key>
-				<string>keepsyms=1 revpatch=sbvmm,cpuname revcpu=1 xegfx.nvram_trace=0 xegfx.irqoff_check=0 itlwm_mtl_internal_aux=1 itlwm_he=1 -xedisp=1 ibtidle=0 -s0ixpwrbtnwake xegfx.s0ix_pm=1 -s0ixhdapm -s0ixwifipm -s0ixl12 -s0ixclkpm -s0ixpcidump -s0ixd3 -s0ixl12noclkpm -s0ixtpmidle -flmhpm flmhpmepp=48 flmhpmcst=1 hcpower=4,4 hcboost=8 -hctput</string>
+				<string>keepsyms=1 revpatch=sbvmm,cpuname revcpu=1 xegfx.nvram_trace=0 xegfx.irqoff_check=0 itlwm_mtl_internal_aux=1 itlwm_he=1 -xedisp=1 ibtidle=0 -s0ixpwrbtnwake xegfx.s0ix_pm=1 xegfx.dyn_psr=1 -s0ixhdapm -s0ixwifipm -s0ixl12 -s0ixclkpm -s0ixpcidump -s0ixd3 -s0ixl12noclkpm -s0ixtpmidle -flmhpm flmhpmepp=48 flmhpmcst=1 hcpower=4,4 hcboost=8 -hctput -btleadv -btleadvnodupfilter -btleadvlocalkeys -btleadvirklist</string>
 				<key>csr-active-config</key>
 				<data>
 				QwoAAA==

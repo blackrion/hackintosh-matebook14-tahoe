@@ -54,9 +54,8 @@ NMTRUST_SCAN_SUBDIRS = (
 NMTRUST_SKIP_DIRS = frozenset({"aircache", "spvcache", "mesa-ro"})
 
 BANNED_KEXTS = {
-    "BTLEAdvFixup.kext": "Tahoe double-hook panic & AirportItlwm conflict",
     "CpuTopologyRebuild.kext": "Hangs on Meteor Lake BSP=APIC 32 topology",
-    "ForbiddenItlwm.kext": "Superseded by AirportItlwm-Tahoe",
+    "ForbiddenItlwm.kext": "Superseded by AirportItlwm-Tahoe (stock ForbiddenItlwm lacks MTL MA-B0 API 83 MLD)",
     "AppleALC.kext": "Embedded inside SimpleHDA.kext 1.0.3+; do not duplicate",
 }
 LIVE_BANNED_KEXTS = {
@@ -72,7 +71,6 @@ LIVE_BANNED_BOOT_ARGS = {
 LPE_BANNED_APIC_IDS = frozenset({64, 66})
 
 BANNED_BOOT_ARGS = {
-    "-btleadv": "Conflicts with AirportItlwm-Tahoe & IntelBTPatcher",
     "-ctrfixcnt": "Blocked on Meteor Lake BSP=APIC 32 topology",
 }
 
@@ -444,12 +442,32 @@ def check_plist(
         errors.append("Required MADT table 'APIC-FLMH-BSP0.aml' missing or disabled in ACPI->Add")
 
     if (not allow_quarantined) and ("IntelBTPatcher.kext" in enabled_set):
+        if "BTLEAdvFixup.kext" in enabled_set:
+            errors.append("IntelBTPatcher.kext and BTLEAdvFixup.kext are mutually exclusive (Tahoe double-hook panic)")
+        if "-btleadv" in toks:
+            errors.append("boot-arg '-btleadv' must not be set while IntelBTPatcher.kext is enabled")
         if kext_dir is not None:
             btp_plist = kext_dir / "IntelBTPatcher.kext/Contents/Info.plist"
             if btp_plist.is_file():
                 ver_str, ver = _parse_ver(btp_plist)
                 if ver < (2, 5, 3):
                     errors.append(f"IntelBTPatcher.kext version {ver_str!r} < 2.5.3 unsupported on Tahoe")
+
+    if (not allow_quarantined) and ("BTLEAdvFixup.kext" in enabled_set):
+        if "BlueToolFixup.kext" in enabled_set and enabled_list.index("BlueToolFixup.kext") > enabled_list.index("BTLEAdvFixup.kext"):
+            errors.append("BTLEAdvFixup.kext must load after BlueToolFixup.kext in Kernel->Add")
+        if "Lilu.kext" in enabled_set and enabled_list.index("Lilu.kext") > enabled_list.index("BTLEAdvFixup.kext"):
+            errors.append("BTLEAdvFixup.kext must load after Lilu.kext in Kernel->Add")
+        if "-btleadv" not in toks:
+            errors.append("BTLEAdvFixup.kext enabled without '-btleadv' boot-arg")
+        if kext_dir is not None:
+            btla_plist = kext_dir / "BTLEAdvFixup.kext/Contents/Info.plist"
+            if btla_plist.is_file():
+                ver_str, ver = _parse_ver(btla_plist)
+                if ver < (0, 9, 13):
+                    errors.append(
+                        f"BTLEAdvFixup.kext version {ver_str!r} < 0.9.13 lacks AX201 EP0 burst-cap & Tahoe 25G342 fixes"
+                    )
 
     if (not allow_quarantined) and ("NMTrust.kext" in enabled_set):
         if "Lilu.kext" in enabled_set:

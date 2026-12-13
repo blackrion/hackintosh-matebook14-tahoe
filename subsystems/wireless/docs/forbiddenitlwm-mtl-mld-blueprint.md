@@ -1,10 +1,10 @@
-# ForbiddenItlwm 0.7.0-beta.3 + BTLEAdvFixup 0.9.12 on Meteor Lake (`8086:7E40`)
+# ForbiddenItlwm 0.7.0-beta.4 Audit & BTLEAdvFixup 0.9.13 on Meteor Lake (`8086:7E40`)
 
 Engineering assessment and staged roadmap for bringing native AirDrop / Continuity to HUAWEI MateBook 14 2024 (`FLMH-XX-PCB`, Meteor Lake CNVi `8086:7E40` MA-B0 + AX201 HR-B0, Bluetooth `8087:0026`).
 
-## 1. Hard Architectural Finding (Verified Against `v0.7.0-beta.3`, commit `5271d05`)
+## 1. Hard Architectural Finding (Verified Against `v0.7.0-beta.4`, commit `d11dfc9`)
 
-Stock `ForbiddenItlwm v0.7.0-beta.3` **cannot** run on `8086:7E40` (`ma-b0`) via a simple device-ID or firmware-name patch:
+Stock `ForbiddenItlwm v0.7.0-beta.4` **cannot** run on `8086:7E40` (`ma-b0`) via a simple device-ID or firmware-name patch:
 
 - `ForbiddenItlwm` is built on OpenBSD / `laobamac` legacy **API 68** non-MLD firmware (`iwlwifi-so-a0-hr-b0-68.ucode`, `iwlwifi-ty-a0-gf-a0-68.ucode`).
 - Its `tools/compat/check_compat.sh` explicitly marks `7e40` (`ma`) as `unsupported`.
@@ -23,12 +23,13 @@ Stock `ForbiddenItlwm v0.7.0-beta.3` **cannot** run on `8086:7E40` (`ma-b0`) via
 
 ## 2. Two-Stage Path Forward
 
-### Stage A — Offline Staging of `BTLEAdvFixup 0.9.12` (Held Until Stage B)
+### Stage A — Active `BTLEAdvFixup 0.9.13` Alongside `AirportItlwm-Tahoe.kext` (Verified on Tahoe `25G342`)
 
-- `BTLEAdvFixup-0.9.12-Tahoe.zip` (SHA-256 `c7790d2f07b58d8311d254ceb832fa2af435893db3a69a9eacfadef6deeb9f61`) has been downloaded and verified offline under `firmware/staged-kexts/wifi-experimental/` for macOS Tahoe 26.7.3 (`25G342`).
-- **Active repo invariant (`platform/tools/check_invariants.py`)**: `BTLEAdvFixup.kext` and `-btleadv` remain explicitly banned alongside `AirportItlwm-Tahoe.kext` (`Tahoe double-hook panic & AirportItlwm conflict`). Do **not** enable `BTLEAdvFixup.kext` on an EFI running `AirportItlwm-Tahoe.kext` or `IntelBTPatcher.kext`; keep it staged offline until Stage B produces an MLD-capable `ForbiddenItlwm.kext`.
-- **Known AX201 (`8087:0026`) caveat**: Do **not** enable `-btleadvirklist` on 0.9.12 — upstream issue #156 documented BLE public-address disconnects and EP0 FIFO overflow on AX201 until the burst-cap patch lands. Keep `-btleadv` only when Stage B is tested.
-- **Keep isolated from S0ix testing**: Upstream #133/#138 note occasional `bluetoothd` restarts after sleep wakes; test separately from L3 S0ix power measurements.
+- Built from `retropineaple/ForbiddenItlwm` `v0.7.0-beta.4` (`d11dfc95d415`) and verified on USB boot on macOS Tahoe 26.7.3 (`25G342`) with `AirportItlwm-Tahoe.kext` + `BlueToolFixup.kext` (`IntelBTPatcher.kext` disabled as rollback):
+  - `BTLEAdvHookRouted=1`, `BTLEAdvVerifyHook=1`, `BTLEAdvVerifyLookupMatch=1`, `BTLEAdvPatchedPages=12`, `BTLEAdvLocalKeys=1`, `BTLEAdvIrkPatches=4`, `BTLEAdvIrkAdds=4`, `BTLEAdvIrkPrivacySent=4`, `BTLEAdvIrkPrivacyStatus=0`, `BTLEAdvSetAddresses=2`, `BTLEAdvEnableAddresses=2`, `BTLEAdvVerifyRescueFailures=0`.
+- **AX201 (`8087:0026`) issue #153/#156 fixed in `0.9.13`**: `0.9.13` caps IRK bursts at `<= 3` HCI commands to stay within AX201's EP0 FIFO limit and enables Device Privacy Mode so public-address BLE mice/keyboards reconnect cleanly with `-btleadvirklist`. It also fixes the `bluetoothd` restart after Bluetooth off/on.
+- **Active repo invariants (`platform/tools/check_invariants.py`)**: `BTLEAdvFixup.kext` (>= `0.9.13`) must load after `BlueToolFixup.kext`, requires `-btleadv`, and is **strictly mutually exclusive** with `IntelBTPatcher.kext`.
+- **macOS OTA update caveat**: Per upstream `BTLEAdvFixup` README, boot once without `-btleadv` (and `-btleadvnodupfilter -btleadvlocalkeys -btleadvirklist`) before applying a macOS incremental update.
 
 ### Stage B — Meteor Lake MLD-AWDL Port (Dedicated Kernel Milestone)
 

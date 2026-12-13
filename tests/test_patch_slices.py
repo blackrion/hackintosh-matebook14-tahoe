@@ -60,6 +60,7 @@ def test_canary_routes_slices_to_each_tree() -> str:
 def test_slice_markers() -> str:
     s1 = (REPO / "subsystems/display-kms/patches/slices/01-board-identity.patch").read_text(encoding="utf-8")
     s3 = (REPO / "subsystems/display-kms/patches/slices/03-boot-display-handoff.patch").read_text(encoding="utf-8")
+    s4 = (REPO / "subsystems/display-kms/patches/slices/04-s0ix-power.patch").read_text(encoding="utf-8")
     s8 = (REPO / "subsystems/display-kms/patches/slices/08-xemtl-safety-video-qos.patch").read_text(encoding="utf-8")
     s9 = (REPO / "subsystems/display-kms/patches/slices/09-xemtl-render-correctness.patch").read_text(encoding="utf-8")
     assert "flmh_board_mtl.h" in stack_build.CORE_INCLUDES, \
@@ -68,6 +69,8 @@ def test_slice_markers() -> str:
         assert needle in s1, f"slice 01 missing {needle}"
     for needle in ("tools/m4a2-bootguard.sh", "drivers/gpu/drm/i915", "FLMH_BOARD_BOOST_US", "shutdown=clean"):
         assert needle in s3, f"slice 03 missing {needle}"
+    for needle in ("xg_dyn_psr_init", "xg_i915_pm_diag_text", "DG1_DMC_DEBUG_DC5_COUNT", "xegfx_pm_diag", "xegfx.dyn_psr"):
+        assert needle in s4, f"slice 04 missing {needle}"
     for needle in ("NVMTLQoS.h", "NVMTLQoS.m", "nvmtl_qos_classify", "nvmtl_qos_commit_gate",
                    "VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR", "VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR",
                    "xemtl_accel_registry_id", "VTDecoderMetalRegistryID"):
