@@ -25,7 +25,7 @@
 | CPU 大核满睿频、大小核调度与散热控制 | ✅ | `FLMHHybridPM 0.4.0`（`flmhpmepp=48 flmhpmcst=1`、实时封装温度/双 RAPL `MSR 0x610`、华为原生 `WMI1.WMAA` 双风扇与充电上限、`subsystems/cpu-pm/flmh-perf.sh`）+ 上游 `IntelHybridCores 0.5.0`（`hcpower=4,4 hcboost=8 -hctput`、前台大核/后台小核 QoS 分流、`hw.nperflevels=2`） |
 | 原生 AMFI（不关系统安全） | ✅ | NMTrust CDHash 白名单，`/System` 保持封存 |
 | 睡眠（S0ix） | 🔄 | 全栈已进正式 EFI，合盖秒醒已打通；日常仍 `disablesleep=1`，见 [#27](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/27) |
-| 内置麦克风 | ❌ | [#30](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/30) |
+| 内置麦克风 | ❌ | [#30](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/30)（ACE 1.5 `sof-mtl.ri` 引导与全双工扬声器桥已验证，但本机 Windows 11 下同样无收音，暂跳过） |
 | USB-C 外接显示 | ❌ | [#29](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/29) |
 | AirDrop / AWDL（Wi-Fi 侧） | ❌ | 蓝牙 BLE 广播/IRK 已由 `BTLEAdvFixup 0.9.13` 打通；Wi-Fi 侧需 MLD API 83 版 `awdl0`，见 [#28](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/28) |
 | 指纹 | ❌ | 没有 macOS 驱动；本机没有 SD 读卡器 |
@@ -80,7 +80,7 @@ python3 platform/tools/upstream_watch.py                # 看各上游比锁定�
 | `tests/` | 全部单元测试（Python 与 shell），`python3 tests/…` 直接运行 |
 | `workspace/` | 工作区 `Makefile` 与入口 |
 
-## 常用命令
+## `flmh` 统一入口
 
 ```sh
 ./flmh check                    # 门禁 + manifest/补丁 + 构建器离线检查 + Tahoe ABI
