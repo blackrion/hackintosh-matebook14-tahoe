@@ -51,4 +51,56 @@ static inline uint64_t flmh_hwp_rescale_any(uint64_t req, uint64_t pkg, uint32_t
     if (epp >= 0 && epp <= 255) nv = (nv & ~0xFF000000ULL) | ((uint64_t)epp << 24) | FLMH_HWP_VALID_EPP;
     return nv;
 }
+
+// Package thermal & RAPL MSR helpers (pure arithmetic, shared with test_hwp_math.c).
+// MSR_TEMPERATURE_TARGET (0x1A2) bits [23:16] = TjMax C; MSR_IA32_PACKAGE_THERM_STATUS (0x1B1) bits [22:16] = readout.
+static inline int flmh_pkg_tjmax_c(uint64_t temp_target_msr)
+{
+    const uint32_t tj = (uint32_t)((temp_target_msr >> 16) & 0xffu);
+    return (tj >= 60u && tj <= 125u) ? (int)tj : -1;
+}
+
+static inline int flmh_pkg_temp_c(uint64_t temp_target_msr, uint64_t pkg_therm_status_msr)
+{
+    const int tj = flmh_pkg_tjmax_c(temp_target_msr);
+    if (tj < 0) return -1;
+    const int delta = (int)((pkg_therm_status_msr >> 16) & 0x7fu);
+    return tj - delta;
+}
+
+#define FLMH_RAPL_LOCK_BIT   (1ULL << 63)
+#define FLMH_RAPL_PL1_ENABLE (1ULL << 15)
+#define FLMH_RAPL_PL1_MASK   0x7FFFULL
+
+static inline uint32_t flmh_rapl_unit_shift(uint64_t power_unit_msr)
+{
+    const uint32_t s = (uint32_t)(power_unit_msr & 0xFu);
+    return s <= 12u ? s : 0u;
+}
+
+static inline uint32_t flmh_rapl_pl1_watts(uint64_t power_unit_msr, uint64_t pkg_power_limit_msr)
+{
+    const uint32_t s = flmh_rapl_unit_shift(power_unit_msr);
+    return (uint32_t)((pkg_power_limit_msr & FLMH_RAPL_PL1_MASK) >> s);
+}
+
+static inline uint32_t flmh_rapl_pl2_watts(uint64_t power_unit_msr, uint64_t pkg_power_limit_msr)
+{
+    const uint32_t s = flmh_rapl_unit_shift(power_unit_msr);
+    return (uint32_t)(((pkg_power_limit_msr >> 32) & FLMH_RAPL_PL1_MASK) >> s);
+}
+
+// Rewrite MSR_PKG_POWER_LIMIT (0x610) PL1 while preserving PL2, clamping, time windows, and respecting LOCK bit 63.
+static inline uint64_t flmh_rapl_set_pl1(uint64_t power_unit_msr, uint64_t cur_msr, uint32_t watts,
+                                         uint32_t min_w, uint32_t max_w)
+{
+    if (cur_msr & FLMH_RAPL_LOCK_BIT) return cur_msr;
+    if (min_w > max_w) return cur_msr;
+    if (watts < min_w) watts = min_w;
+    if (watts > max_w) watts = max_w;
+    const uint32_t s = flmh_rapl_unit_shift(power_unit_msr);
+    const uint64_t raw = (uint64_t)watts << s;
+    if (raw == 0 || raw > FLMH_RAPL_PL1_MASK) return cur_msr;
+    return (cur_msr & ~FLMH_RAPL_PL1_MASK) | raw | FLMH_RAPL_PL1_ENABLE;
+}
 #endif

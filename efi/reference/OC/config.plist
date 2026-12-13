@@ -777,7 +777,7 @@
 				<key>BundlePath</key>
 				<string>FLMHHybridPM.kext</string>
 				<key>Comment</key>
-				<string>FLMHHybridPM 0.1.0 (Meteor Lake P-core HWP rescale; -flmhpm, flmhpmepp=0)</string>
+				<string>FLMHHybridPM 0.4.0 (Meteor Lake HWP rescale, live temp/RAPL MSR 0x610, Huawei WMI1 fans/bat_limit)</string>
 				<key>Enabled</key>
 				<true/>
 				<key>ExecutablePath</key>
@@ -795,7 +795,7 @@
 				<key>BundlePath</key>
 				<string>IntelHybridCores.kext</string>
 				<key>Comment</key>
-				<string>IntelHybridCores 0.5.0 (QoS P/E scheduling, sig-resolved offsets + hc_selftest, hcboost, hw.perflevel; hcpower=4,2)</string>
+				<string>IntelHybridCores 0.5.0 (QoS P/E scheduling, sig-resolved offsets + hc_selftest, hcboost, hw.perflevel; hcpower=4,4 hcboost=8 -hctput)</string>
 				<key>Enabled</key>
 				<true/>
 				<key>ExecutablePath</key>
@@ -1048,7 +1048,7 @@
 				AAAAAAAAAAAAAAAAAAA=
 				</data>
 				<key>boot-args</key>
-				<string>keepsyms=1 revpatch=sbvmm,cpuname revcpu=1 xegfx.nvram_trace=0 xegfx.irqoff_check=0 itlwm_mtl_internal_aux=1 itlwm_he=1 -xedisp=1 ibtidle=0 -s0ixpwrbtnwake xegfx.s0ix_pm=1 -s0ixhdapm -s0ixwifipm -s0ixl12 -s0ixclkpm -s0ixpcidump -s0ixd3 -s0ixl12noclkpm -s0ixtpmidle -flmhpm flmhpmepp=0 hcpower=4,2</string>
+				<string>keepsyms=1 revpatch=sbvmm,cpuname revcpu=1 xegfx.nvram_trace=0 xegfx.irqoff_check=0 itlwm_mtl_internal_aux=1 itlwm_he=1 -xedisp=1 ibtidle=0 -s0ixpwrbtnwake xegfx.s0ix_pm=1 -s0ixhdapm -s0ixwifipm -s0ixl12 -s0ixclkpm -s0ixpcidump -s0ixd3 -s0ixl12noclkpm -s0ixtpmidle -flmhpm flmhpmepp=48 flmhpmcst=1 hcpower=4,4 hcboost=8 -hctput</string>
 				<key>csr-active-config</key>
 				<data>
 				QwoAAA==

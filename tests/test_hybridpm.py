@@ -4,7 +4,6 @@ the XCPM routine the kext routes exists byte for byte in the installed kernel.""
 from __future__ import annotations
 
 import pathlib
-import sys
 import platform
 import struct
 import subprocess
@@ -66,8 +65,17 @@ def kernel_site_test() -> None:
     print(f"PASS: XCPM HWP request routine at _xcpm_enable_pstate_ctrs+0x{off:x} on {build}")
 
 
+def perf_script_test() -> None:
+    script = REPO / "subsystems/cpu-pm/flmh-perf.sh"
+    if not script.is_file():
+        raise SystemExit(f"FAIL: missing {script}")
+    subprocess.run(["bash", "-n", str(script)], check=True)
+    print("PASS: flmh-perf.sh syntax check")
+
+
 def main() -> int:
     math_test()
+    perf_script_test()
     kernel_site_test()
     return 0
 

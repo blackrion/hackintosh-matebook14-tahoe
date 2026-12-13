@@ -14,7 +14,7 @@ Read this file and [platform/architecture.md](platform/architecture.md) before m
 
 Aligned strictly with [platform/manifest.json](platform/manifest.json):
 
-- **Board & CPU / ACPI**: Huawei MateBook 14 2024 (`FLMH-XX-PCB`), Intel Core Ultra 5 125H (Meteor Lake, `4P+8E` 16T; custom MADT `APIC-FLMH-BSP0.aml` masks cacheless LP-E cores `64, 66`, `BSP=32`). `FLMHHybridPM` rescues P-core HWP package/epp0 limits while upstream `IntelHybridCores 0.5.0` (`hcpower=4,2`, signature-resolved offsets + `hc_selftest` + `hcboost`) handles heterogenous QoS and HT avoidance.
+- **Board & CPU / ACPI**: Huawei MateBook 14 2024 (`FLMH-XX-PCB`), Intel Core Ultra 5 125H (Meteor Lake, `4P+8E` 16T; custom MADT `APIC-FLMH-BSP0.aml` masks cacheless LP-E cores `64, 66`, `BSP=32`). `FLMHHybridPM 0.4.0` (`flmhpmepp=48 flmhpmcst=1`) rescues P-core HWP scaling, live package temp/RAPL `MSR 0x610`, and Huawei `WMI1.WMAA` dual-fan/battery-limit control, while upstream `IntelHybridCores 0.5.0` (`hcpower=4,4 hcboost=8 -hctput`, signature-resolved offsets + `hc_selftest`) handles Apple-like heterogeneous QoS and HT avoidance.
 - **Graphics & Panel**: Intel Arc Xe-LPG (`8086:7D55`); `EDO142` `2880×1920@120Hz` OLED (`3:2` aspect, `300×200 mm`, eDP DPCD `0x340` backlight, 3:2 HiDPI via `DisplayProductID-142`, logical widths `W % 32 == 0` for 256B Tile4 pitch).
 - **Wireless & Bluetooth**: `Intel AX201 CNVi (8086:7E40 MA-B0 API83 / BT 8087:0026)` via `AirportItlwm-Tahoe.kext` (`itlwm_he=1`, 160 MHz) + `IntelBTPatcher` + `BlueToolFixup`.
 - **Audio & Input**: Realtek `ALC256` via `SimpleHDA 1.0.3` (`layout-id=95`, `/System` SSV intact; `VoodooHDA_BL.kext` kept disabled for rollback); `INTC1083` native GPIO touchpad (pin `0x0049`, `VoodooI2C 2.9.2` + `VoodooI2CHID`).

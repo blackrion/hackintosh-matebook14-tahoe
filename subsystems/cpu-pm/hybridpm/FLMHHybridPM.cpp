@@ -19,6 +19,8 @@
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_util.hpp>
 #include <IOKit/IOLib.h>
+#include <IOKit/IORegistryEntry.h>
+#include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <kern/thread_call.h>
 #include <sys/sysctl.h>
 #include "hwp_math.h"
@@ -26,13 +28,27 @@
 static inline uint64_t rdmsr64(uint32_t m) { uint32_t lo, hi; asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(m)); return ((uint64_t)hi << 32) | lo; }
 static inline void wrmsr64(uint32_t m, uint64_t v) { asm volatile("wrmsr" : : "c"(m), "a"((uint32_t)v), "d"((uint32_t)(v >> 32))); }
 
-enum : uint32_t { MSR_PM_ENABLE = 0x770, MSR_HWP_CAPABILITIES = 0x771, MSR_HWP_REQUEST = 0x774 };
+enum : uint32_t {
+    MSR_TEMPERATURE_TARGET = 0x1A2,
+    MSR_IA32_PKG_THERM_STATUS = 0x1B1,
+    MSR_RAPL_POWER_UNIT = 0x606,
+    MSR_PKG_POWER_LIMIT = 0x610,
+    MSR_IA32_PERF_LIMIT_REASONS = 0x64F,
+    MSR_GT_PERF_LIMIT_REASONS = 0x6B0,
+    MSR_PM_ENABLE = 0x770,
+    MSR_HWP_CAPABILITIES = 0x771,
+    MSR_HWP_REQUEST = 0x774,
+};
+static constexpr uint32_t kPl1MinW = 15, kPl1MaxW = 65;
 
 static int gOn = 0;              // debug.flmhpm.on: rescale active (set 20 s after boot, writable for A/B)
 static int gEpp = -1;            // debug.flmhpm.epp: -1 keeps XCPM's EPP
 static int gRoute = 0;           // 1 routed; 2 symbol missing; 3 site not found; 4 route failed
 static int gCst = 0;             // 1 C8/C10 on; 0 stock; 2 table missing; 3 unexpected hints; 4 write failed
 static int gCstWant = 0;
+static int gPl1Want = 0;         // boot-arg flmhpmpl1=W (0 = leave BIOS MSR 0x610 untouched, 15..65 W)
+static uint64_t gPowerUnitMsr = 0, gBiosPl1Msr = 0;
+static bool gHasPkgTherm = false;
 static uint64_t gRouteOff = 0;   // offset of the routed site from _xcpm_enable_pstate_ctrs
 static SInt64 gRescaled = 0;     // requests rewritten
 static int gHighestSeen = 0;     // largest HWP highest performance seen on a rescaled core
@@ -146,13 +162,399 @@ static void cstDescribe()
     }
 }
 
+static int msrPl1Apply(int watts)
+{
+    if (!gPowerUnitMsr) return ENODEV;
+    const uint64_t cur = rdmsr64(MSR_PKG_POWER_LIMIT);
+    if (cur & FLMH_RAPL_LOCK_BIT) return EPERM;
+    if (watts == 0) {
+        if (gBiosPl1Msr && gBiosPl1Msr != cur) wrmsr64(MSR_PKG_POWER_LIMIT, gBiosPl1Msr);
+        return 0;
+    }
+    if (watts < (int)kPl1MinW || watts > (int)kPl1MaxW) return EINVAL;
+    const uint64_t nv = flmh_rapl_set_pl1(gPowerUnitMsr, cur, (uint32_t)watts, kPl1MinW, kPl1MaxW);
+    if (nv != cur) wrmsr64(MSR_PKG_POWER_LIMIT, nv);
+    return 0;
+}
+
 static void applyProfile(thread_call_param_t, thread_call_param_t)
 {
     cstDescribe();
     if (gCstWant) gCst = cstSet(true);
+    if (gPl1Want >= (int)kPl1MinW && gPl1Want <= (int)kPl1MaxW) (void)msrPl1Apply(gPl1Want);
     if (gOrgSetReq) gOn = 1;   // takes effect at XCPM's next request on each CPU
-    SYSLOG("flmhpm", "profile: route %d (+0x%llx), rescale %d, EPP %d, C8/C10 %d, idle table [%s]",
-           gRoute, gRouteOff, gOn, gEpp, gCst, gCstHints);
+    const uint32_t curPl1 = gPowerUnitMsr ? flmh_rapl_pl1_watts(gPowerUnitMsr, rdmsr64(MSR_PKG_POWER_LIMIT)) : 0;
+    SYSLOG("flmhpm", "profile: route %d (+0x%llx), rescale %d, EPP %d, C8/C10 %d, msr_pl1 %uW (want %dW), idle table [%s]",
+           gRoute, gRouteOff, gOn, gEpp, gCst, curPl1, gPl1Want, gCstHints);
+}
+
+static int sysctlPkgTemp SYSCTL_HANDLER_ARGS
+{
+    int v = gHasPkgTherm ? flmh_pkg_temp_c(rdmsr64(MSR_TEMPERATURE_TARGET), rdmsr64(MSR_IA32_PKG_THERM_STATUS)) : -1;
+    return SYSCTL_OUT(req, &v, sizeof(v));
+}
+
+static int sysctlTjMax SYSCTL_HANDLER_ARGS
+{
+    int v = gHasPkgTherm ? flmh_pkg_tjmax_c(rdmsr64(MSR_TEMPERATURE_TARGET)) : -1;
+    return SYSCTL_OUT(req, &v, sizeof(v));
+}
+
+static int sysctlMsrPl1 SYSCTL_HANDLER_ARGS
+{
+    int v = gPowerUnitMsr ? (int)flmh_rapl_pl1_watts(gPowerUnitMsr, rdmsr64(MSR_PKG_POWER_LIMIT)) : -1;
+    int err = SYSCTL_OUT(req, &v, sizeof(v));
+    if (err || !req->newptr) return err;
+    if ((err = SYSCTL_IN(req, &v, sizeof(v)))) return err;
+    err = msrPl1Apply(v);
+    if (!err) gPl1Want = v;
+    return err;
+}
+
+static int sysctlMsrPlInfo SYSCTL_HANDLER_ARGS
+{
+    char buf[256];
+    const uint64_t lim = gPowerUnitMsr ? rdmsr64(MSR_PKG_POWER_LIMIT) : 0;
+    const uint32_t biosW = gPowerUnitMsr ? flmh_rapl_pl1_watts(gPowerUnitMsr, gBiosPl1Msr) : 0;
+    const uint32_t pl1W  = gPowerUnitMsr ? flmh_rapl_pl1_watts(gPowerUnitMsr, lim) : 0;
+    const uint32_t pl2W  = gPowerUnitMsr ? flmh_rapl_pl2_watts(gPowerUnitMsr, lim) : 0;
+    const int lock = (lim & FLMH_RAPL_LOCK_BIT) ? 1 : 0;
+    const uint32_t sh = flmh_rapl_unit_shift(gPowerUnitMsr);
+    const int temp = gHasPkgTherm ? flmh_pkg_temp_c(rdmsr64(MSR_TEMPERATURE_TARGET), rdmsr64(MSR_IA32_PKG_THERM_STATUS)) : -1;
+    const int tj = gHasPkgTherm ? flmh_pkg_tjmax_c(rdmsr64(MSR_TEMPERATURE_TARGET)) : -1;
+    const uint64_t ia = gHasHwp ? rdmsr64(MSR_IA32_PERF_LIMIT_REASONS) : 0;
+    const uint64_t gt = gHasHwp ? rdmsr64(MSR_GT_PERF_LIMIT_REASONS) : 0;
+    const int n = snprintf(buf, sizeof(buf),
+        "bios_pl1=%uW pl1=%uW pl2=%uW lock=%d unit=1/%uW temp=%dC tjmax=%dC | ia_act=0x%04x ia_log=0x%04x gt_act=0x%04x",
+        biosW, pl1W, pl2W, lock, 1u << sh, temp, tj,
+        (unsigned)(ia & 0xFFFFu), (unsigned)((ia >> 16) & 0xFFFFu), (unsigned)(gt & 0xFFFFu));
+    const size_t len = (n > 0 && (size_t)n < sizeof(buf)) ? (size_t)n : sizeof(buf) - 1;
+    buf[len] = 0;
+    return SYSCTL_OUT(req, buf, len + 1);
+}
+
+// Native ACPI fan RPM (TFN1/TFN2._FST via INTC1048) & Huawei WMI1 (PNP0C14) probe/turbo control.
+// All calls go through Apple's IOACPIPlatformDevice::evaluateObject() and Huawei's own DSDT MEC2 lock.
+static IOACPIPlatformDevice *findAcpiDev(const char *devName, const char *hidMatch)
+{
+    const IORegistryPlane *plane = IORegistryEntry::getPlane("IOACPIPlane");
+    if (!plane) return nullptr;
+    IORegistryIterator *it = IORegistryIterator::iterateOver(plane, kIORegistryIterateRecursively);
+    if (!it) return nullptr;
+    OSString *sym = OSString::withCStringNoCopy(devName);
+    if (!sym) { it->release(); return nullptr; }
+    IOACPIPlatformDevice *found = nullptr;
+    while (IORegistryEntry *e = it->getNextObject()) {
+        if (!e->compareName(sym)) continue;
+        auto *dev = OSDynamicCast(IOACPIPlatformDevice, e);
+        if (!dev) continue;
+        if (hidMatch) {
+            OSObject *prop = dev->copyProperty("name");
+            bool ok = false;
+            if (auto *d = OSDynamicCast(OSData, prop)) {
+                const size_t hlen = strlen(hidMatch);
+                if (d->getLength() >= hlen && !memcmp(d->getBytesNoCopy(), hidMatch, hlen)) ok = true;
+            } else if (auto *s = OSDynamicCast(OSString, prop)) {
+                ok = s->isEqualTo(hidMatch);
+            }
+            OSSafeReleaseNULL(prop);
+            if (!ok) continue;
+        }
+        dev->retain();
+        found = dev;
+        break;
+    }
+    sym->release();
+    it->release();
+    return found;
+}
+
+static int readFanRpm(const char *uidName, uint32_t *rpmOut, IOReturn *rcOut)
+{
+    *rpmOut = 0;
+    *rcOut = kIOReturnNotFound;
+    IOACPIPlatformDevice *dev = findAcpiDev(uidName, "INTC1048");
+    if (!dev) return -1;
+    OSObject *res = nullptr;
+    *rcOut = dev->evaluateObject("_FST", &res);
+    dev->release();
+    if (*rcOut != kIOReturnSuccess || !res) { OSSafeReleaseNULL(res); return -2; }
+    int ret = -3;
+    if (auto *arr = OSDynamicCast(OSArray, res)) {
+        if (arr->getCount() >= 3) {
+            if (auto *num = OSDynamicCast(OSNumber, arr->getObject(2))) {
+                *rpmOut = num->unsigned32BitValue();
+                ret = 0;
+            }
+        }
+    }
+    res->release();
+    return ret;
+}
+
+static int evalHuaweiWmiCmd(IOACPIPlatformDevice *wmi, const char *method, uint64_t cmd,
+                            uint8_t *outBytes, size_t *outLen, char *desc, size_t descCap);
+
+static int sysctlFans SYSCTL_HANDLER_ARGS
+{
+    char buf[192];
+    uint32_t r1 = 0, g0 = 0, g1 = 0;
+    IOReturn rc1 = 0;
+    const int e1 = readFanRpm("TFN1", &r1, &rc1);
+    int ge0 = -1, ge1 = -1;
+    if (IOACPIPlatformDevice *wmi = findAcpiDev("WMI1", "PNP0C14")) {
+        if (wmi->validateObject("WMAA") == kIOReturnSuccess) {
+            uint8_t out[32] = {0}; size_t olen = sizeof(out);
+            if (evalHuaweiWmiCmd(wmi, "WMAA", 0x000802ULL, out, &olen, nullptr, 0) == 0 && olen >= 3 && out[0] == 0) {
+                g0 = (uint32_t)out[1] | ((uint32_t)out[2] << 8); ge0 = 0;
+            }
+            olen = sizeof(out);
+            if (evalHuaweiWmiCmd(wmi, "WMAA", 0x010802ULL, out, &olen, nullptr, 0) == 0 && olen >= 3 && out[0] == 0) {
+                g1 = (uint32_t)out[1] | ((uint32_t)out[2] << 8); ge1 = 0;
+            }
+        }
+        wmi->release();
+    }
+    const int n = snprintf(buf, sizeof(buf),
+        "fan0=%u rpm (%d) | fan1=%u rpm (%d) | tfn1=%u rpm (%d)",
+        g0, ge0, g1, ge1, r1, e1);
+    const size_t len = (n > 0 && (size_t)n < sizeof(buf)) ? (size_t)n : sizeof(buf) - 1;
+    buf[len] = 0;
+    return SYSCTL_OUT(req, buf, len + 1);
+}
+
+static char gWmiLast[192] = "none";
+
+static void fmtAcpiObj(OSObject *obj, char *out, size_t cap)
+{
+    if (!obj) { snprintf(out, cap, "null"); return; }
+    if (auto *num = OSDynamicCast(OSNumber, obj)) {
+        snprintf(out, cap, "int:0x%llx", (unsigned long long)num->unsigned64BitValue());
+        return;
+    }
+    if (auto *d = OSDynamicCast(OSData, obj)) {
+        const uint8_t *b = static_cast<const uint8_t *>(d->getBytesNoCopy());
+        const unsigned len = d->getLength();
+        size_t pos = (size_t)snprintf(out, cap, "buf(%u):", len);
+        for (unsigned i = 0; i < len && i < 16 && pos + 3 < cap; i++)
+            pos += (size_t)snprintf(out + pos, cap - pos, "%02x", b[i]);
+        return;
+    }
+    if (auto *arr = OSDynamicCast(OSArray, obj)) {
+        const unsigned cnt = arr->getCount();
+        size_t pos = (size_t)snprintf(out, cap, "arr(%u)[", cnt);
+        for (unsigned i = 0; i < cnt && i < 4 && pos + 8 < cap; i++) {
+            char sub[64];
+            fmtAcpiObj(arr->getObject(i), sub, sizeof(sub));
+            pos += (size_t)snprintf(out + pos, cap - pos, "%s%s", i ? "," : "", sub);
+        }
+        if (pos + 2 < cap) snprintf(out + pos, cap - pos, "]");
+        return;
+    }
+    snprintf(out, cap, "obj:%s", obj->getMetaClass()->getClassName());
+}
+
+// Extract first payload byte buffer from direct OSData or Huawei 2-element OSArray({buf/int, buf}).
+static size_t extractAcpiBytes(OSObject *obj, uint8_t *out, size_t cap)
+{
+    if (!obj || !out || !cap) return 0;
+    if (auto *d = OSDynamicCast(OSData, obj)) {
+        const size_t n = d->getLength() < cap ? d->getLength() : cap;
+        memcpy(out, d->getBytesNoCopy(), n);
+        return n;
+    }
+    if (auto *arr = OSDynamicCast(OSArray, obj)) {
+        // Huawei WMAA returns Package(2) where element [1] (or [0]) is the response Buffer.
+        for (int idx = (int)arr->getCount() - 1; idx >= 0; idx--) {
+            if (auto *d = OSDynamicCast(OSData, arr->getObject((unsigned)idx))) {
+                const size_t n = d->getLength() < cap ? d->getLength() : cap;
+                memcpy(out, d->getBytesNoCopy(), n);
+                return n;
+            }
+        }
+    }
+    if (auto *num = OSDynamicCast(OSNumber, obj)) {
+        uint64_t v = num->unsigned64BitValue();
+        const size_t n = sizeof(v) < cap ? sizeof(v) : cap;
+        memcpy(out, &v, n);
+        return n;
+    }
+    return 0;
+}
+
+static int evalHuaweiWmiCmd(IOACPIPlatformDevice *wmi, const char *method, uint64_t cmd,
+                            uint8_t *outBytes, size_t *outLen, char *desc, size_t descCap)
+{
+    OSObject *p[3];
+    p[0] = OSNumber::withNumber(0ULL, 32);
+    p[1] = OSNumber::withNumber(1ULL, 32);
+    uint8_t argBuf[32] = {0};
+    for (int i = 0; i < 8; i++) argBuf[i] = (uint8_t)((cmd >> (i * 8)) & 0xFFu);
+    p[2] = OSData::withBytes(argBuf, sizeof(argBuf));
+    OSObject *res = nullptr;
+    IOReturn rc = wmi->evaluateObject(method, &res, p, 3);
+    p[2]->release();
+    if (rc != kIOReturnSuccess || !res) {
+        OSSafeReleaseNULL(res);
+        p[2] = OSNumber::withNumber(cmd, 64);
+        rc = wmi->evaluateObject(method, &res, p, 3);
+        p[2]->release();
+    }
+    p[0]->release();
+    p[1]->release();
+    if (desc && descCap) {
+        char tmp[128];
+        fmtAcpiObj(res, tmp, sizeof(tmp));
+        snprintf(desc, descCap, "%s(0x%llx) rc=0x%x %s", method, (unsigned long long)cmd, (unsigned)rc, tmp);
+    }
+    size_t got = (rc == kIOReturnSuccess && res) ? extractAcpiBytes(res, outBytes, *outLen) : 0;
+    *outLen = got;
+    OSSafeReleaseNULL(res);
+    return (rc == kIOReturnSuccess && got > 0) ? 0 : -1;
+}
+
+static int sysctlWmiProbe SYSCTL_HANDLER_ARGS
+{
+    char buf[1024];
+    size_t pos = 0;
+    IOACPIPlatformDevice *wmi = findAcpiDev("WMI1", "PNP0C14");
+    if (!wmi) {
+        pos = (size_t)snprintf(buf, sizeof(buf), "WMI1(PNP0C14) not found");
+        return SYSCTL_OUT(req, buf, pos + 1);
+    }
+    pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "WMI1 found | methods:");
+    static const char *const kNames[] = {
+        "WMAA", "WMBB", "WMAB", "WMAE", "HWMI",
+        "\\GTUB", "\\STUB", "\\GFNM", "\\SFNM", "\\GFNS", "\\SFND", "\\GTMP",
+        "\\GBTT", "\\SBTT", "\\GFRS", "\\SFRS", "\\GBCM", "\\SBCM", nullptr
+    };
+    for (int i = 0; kNames[i] && pos + 20 < sizeof(buf); i++) {
+        if (wmi->validateObject(kNames[i]) == kIOReturnSuccess)
+            pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, " %s", kNames[i]);
+    }
+    OSObject *wdg = nullptr;
+    if (wmi->evaluateObject("_WDG", &wdg) == kIOReturnSuccess && wdg) {
+        if (auto *d = OSDynamicCast(OSData, wdg)) {
+            const uint8_t *b = static_cast<const uint8_t *>(d->getBytesNoCopy());
+            const unsigned cnt = d->getLength() / 20u;
+            pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, " | _WDG(%u):", cnt);
+            for (unsigned i = 0; i < cnt && pos + 48 < sizeof(buf); i++) {
+                const uint8_t *g = b + i * 20u;
+                const uint32_t d1 = (uint32_t)g[0] | ((uint32_t)g[1] << 8) | ((uint32_t)g[2] << 16) | ((uint32_t)g[3] << 24);
+                const uint16_t d2 = (uint16_t)((uint32_t)g[4] | ((uint32_t)g[5] << 8));
+                const uint8_t oid0 = g[16], oid1 = g[17], ic = g[18], fl = g[19];
+                pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, " [%08x-%04x %c%c/0x%02x%02x n=%u fl=0x%02x]",
+                    d1, d2,
+                    (oid0 >= 32 && oid0 < 127) ? (char)oid0 : '.',
+                    (oid1 >= 32 && oid1 < 127) ? (char)oid1 : '.',
+                    oid0, oid1, ic, fl);
+            }
+        }
+        wdg->release();
+    }
+    wmi->release();
+    if (pos >= sizeof(buf)) pos = sizeof(buf) - 1;
+    buf[pos] = 0;
+    return SYSCTL_OUT(req, buf, pos + 1);
+}
+
+// Explicit opt-in Huawei firmware mode via WMI1.WMAA (read 0x001204 / 0x000E04, write 0x0F04).
+static int sysctlEcTurbo SYSCTL_HANDLER_ARGS
+{
+    IOACPIPlatformDevice *wmi = findAcpiDev("WMI1", "PNP0C14");
+    if (!wmi) return ENODEV;
+    if (wmi->validateObject("WMAA") != kIOReturnSuccess) { wmi->release(); return ENODEV; }
+    int cur = -1;
+    uint8_t out[32] = {0}; size_t olen = sizeof(out);
+    if (evalHuaweiWmiCmd(wmi, "WMAA", 0x001204ULL, out, &olen, gWmiLast, sizeof(gWmiLast)) == 0 && olen >= 2 && out[0] == 0)
+        cur = (int)out[1];
+    int v = cur;
+    int err = SYSCTL_OUT(req, &v, sizeof(v));
+    if (err || !req->newptr) { wmi->release(); return err; }
+    if ((err = SYSCTL_IN(req, &v, sizeof(v)))) { wmi->release(); return err; }
+    if (v != 0 && v != 1) { wmi->release(); return EINVAL; }
+    const uint64_t cmd = ((uint64_t)v << 16) | 0x0F04ULL;
+    olen = sizeof(out);
+    (void)evalHuaweiWmiCmd(wmi, "WMAA", cmd, out, &olen, gWmiLast, sizeof(gWmiLast));
+    olen = sizeof(out);
+    int rc = evalHuaweiWmiCmd(wmi, "WMAA", cmd, out, &olen, gWmiLast, sizeof(gWmiLast));
+    wmi->release();
+    return (rc == 0 && olen >= 1 && out[0] == 0) ? 0 : EIO;
+}
+
+// Explicit opt-in Huawei dual-fan speed control via WMI1.WMAA SFND (0x1102):
+//   0 = restore vendor EC auto curve (0x000000001102)
+//   2000..5500 = set both fans ({0x02, 0x11, fan, 1, rpm_lo, rpm_hi})
+static int gFanManualRpm = 0;
+static int sysctlFanRpm SYSCTL_HANDLER_ARGS
+{
+    int v = gFanManualRpm;
+    int err = SYSCTL_OUT(req, &v, sizeof(v));
+    if (err || !req->newptr) return err;
+    if ((err = SYSCTL_IN(req, &v, sizeof(v)))) return err;
+    if (v != 0 && (v < 2000 || v > 5500)) return EINVAL;
+    IOACPIPlatformDevice *wmi = findAcpiDev("WMI1", "PNP0C14");
+    if (!wmi) return ENODEV;
+    if (wmi->validateObject("WMAA") != kIOReturnSuccess) { wmi->release(); return ENODEV; }
+    uint8_t out[32] = {0}; size_t olen = sizeof(out);
+    int rc = 0;
+    if (v == 0) {
+        rc = evalHuaweiWmiCmd(wmi, "WMAA", 0x000000001102ULL, out, &olen, gWmiLast, sizeof(gWmiLast));
+        if (rc == 0 && (olen < 1 || out[0] != 0)) rc = -1;
+    } else {
+        for (uint64_t fan = 0; fan < 2 && rc == 0; fan++) {
+            const uint64_t cmd = ((uint64_t)(uint16_t)v << 32) | (1ULL << 24) | (fan << 16) | 0x1102ULL;
+            olen = sizeof(out);
+            rc = evalHuaweiWmiCmd(wmi, "WMAA", cmd, out, &olen, gWmiLast, sizeof(gWmiLast));
+            if (rc == 0 && (olen < 1 || out[0] != 0)) rc = -1;
+        }
+    }
+    wmi->release();
+    if (rc == 0) gFanManualRpm = v;
+    return rc == 0 ? 0 : EIO;
+}
+
+// Explicit opt-in Huawei battery charge end threshold via WMI1.WMAA GBTT (0x1103) / SBTT (0x1003).
+static int sysctlBatLimit SYSCTL_HANDLER_ARGS
+{
+    IOACPIPlatformDevice *wmi = findAcpiDev("WMI1", "PNP0C14");
+    if (!wmi) return ENODEV;
+    if (wmi->validateObject("WMAA") != kIOReturnSuccess) { wmi->release(); return ENODEV; }
+    int cur = -1;
+    uint8_t out[32] = {0}; size_t olen = sizeof(out);
+    if (evalHuaweiWmiCmd(wmi, "WMAA", 0x001103ULL, out, &olen, gWmiLast, sizeof(gWmiLast)) == 0 && olen >= 3 && out[0] == 0)
+        cur = (int)out[2]; // byte[1]=start, byte[2]=end
+    int v = cur;
+    int err = SYSCTL_OUT(req, &v, sizeof(v));
+    if (err || !req->newptr) { wmi->release(); return err; }
+    if ((err = SYSCTL_IN(req, &v, sizeof(v)))) { wmi->release(); return err; }
+    if (v != 0 && (v < 50 || v > 100)) { wmi->release(); return EINVAL; }
+    const uint64_t endPct = (v == 0) ? 100ULL : (uint64_t)v;
+    const uint64_t startPct = (endPct >= 100ULL) ? 95ULL : (endPct > 50ULL ? endPct - 10ULL : 40ULL);
+    const uint64_t cmd = (endPct << 24) | (startPct << 16) | 0x1003ULL;
+    olen = sizeof(out);
+    int rc = evalHuaweiWmiCmd(wmi, "WMAA", cmd, out, &olen, gWmiLast, sizeof(gWmiLast));
+    wmi->release();
+    return (rc == 0 && olen >= 1 && out[0] == 0) ? 0 : EIO;
+}
+
+// Raw WMI1 read/write diagnostic (root-only write of 64-bit Huawei HWMI opcode; result stored in wmi_last).
+static int sysctlWmiCall SYSCTL_HANDLER_ARGS
+{
+    uint64_t cmd = 0;
+    int err = SYSCTL_OUT(req, &cmd, sizeof(cmd));
+    if (err || !req->newptr) return err;
+    if ((err = SYSCTL_IN(req, &cmd, sizeof(cmd)))) return err;
+    IOACPIPlatformDevice *wmi = findAcpiDev("WMI1", "PNP0C14");
+    if (!wmi) return ENODEV;
+    const char *m = (wmi->validateObject("WMAA") == kIOReturnSuccess) ? "WMAA"
+                  : (wmi->validateObject("WMBB") == kIOReturnSuccess) ? "WMBB"
+                  : (wmi->validateObject("HWMI") == kIOReturnSuccess) ? "HWMI" : nullptr;
+    if (!m) { wmi->release(); return ENODEV; }
+    uint8_t out[32] = {0}; size_t olen = sizeof(out);
+    (void)evalHuaweiWmiCmd(wmi, m, cmd, out, &olen, gWmiLast, sizeof(gWmiLast));
+    wmi->release();
+    return 0;
 }
 
 static int sysctlCst SYSCTL_HANDLER_ARGS
@@ -217,13 +619,39 @@ SYSCTL_PROC(_debug_flmhpm, OID_AUTO, percpu, CTLTYPE_STRING | CTLFLAG_RD, nullpt
 SYSCTL_PROC(_debug_flmhpm, OID_AUTO, percpu_reset, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, sysctlPercpuReset, "I",
             "write anything to clear the per-CPU longest gaps (root)");
 SYSCTL_STRING(_debug_flmhpm, OID_AUTO, idle_table, CTLFLAG_RD, gCstHints, sizeof(gCstHints), "XCPM idle table hint:enable");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, pkg_temp, CTLTYPE_INT | CTLFLAG_RD, nullptr, 0, sysctlPkgTemp, "I",
+            "live CPU package temperature in Celsius (MSR 0x1A2/0x1B1)");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, tjmax, CTLTYPE_INT | CTLFLAG_RD, nullptr, 0, sysctlTjMax, "I",
+            "CPU TjMax in Celsius (MSR 0x1A2)");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, msr_pl1, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, sysctlMsrPl1, "I",
+            "MSR 0x610 package PL1 in watts (root: 0=BIOS, 15..65)");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, msr_pl_info, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, sysctlMsrPlInfo, "A",
+            "live RAPL MSR 0x610, package temp and active perf limit reasons");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, fans, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, sysctlFans, "A",
+            "live dual fan RPM via ACPI TFN1/TFN2._FST");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, wmi_probe, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, sysctlWmiProbe, "A",
+            "read-only Huawei WMI1 _WDG directory and method probe");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, ec_turbo, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, sysctlEcTurbo, "I",
+            "Huawei EC firmware turbo mode (0=balanced, 1=performance, root)");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, fan_rpm, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, sysctlFanRpm, "I",
+            "Huawei dual fan speed via \\SFND (root: 0=EC auto, 2000..5000 rpm)");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, bat_limit, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, sysctlBatLimit, "I",
+            "Huawei battery charge end threshold via \\GBTT/\\SBTT (root: 0=100%, 50..100)");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, wmi_call, CTLTYPE_QUAD | CTLFLAG_RW, nullptr, 0, sysctlWmiCall, "Q",
+            "evaluate Huawei WMI1 opcode (root); response in wmi_last");
+SYSCTL_STRING(_debug_flmhpm, OID_AUTO, wmi_last, CTLFLAG_RD, gWmiLast, sizeof(gWmiLast), "last Huawei WMI1 call response");
 
 static void onPatcherLoad(void *, KernelPatcher &patcher)
 {
     uint32_t a, b, c, d;
     asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(6), "c"(0));
+    gHasPkgTherm = ((a >> 6) & 1) != 0;
     gHasHwp = (a >> 7) & 1; gHasHwpPkg = (a >> 11) & 1;
     gHwpCaps = (gHasHwp ? 1 : 0) | (gHasHwpPkg ? 2 : 0);
+    if (gHasHwp) {
+        gPowerUnitMsr = rdmsr64(MSR_RAPL_POWER_UNIT);
+        gBiosPl1Msr = rdmsr64(MSR_PKG_POWER_LIMIT);
+    }
     gCstTablePtr = patcher.solveSymbol(KernelPatcher::KernelID, "_xcpm_cstate_table");
     patcher.clearError();
     const mach_vm_address_t base = patcher.solveSymbol(KernelPatcher::KernelID, "_xcpm_enable_pstate_ctrs");
@@ -259,6 +687,17 @@ static void onPatcherLoad(void *, KernelPatcher &patcher)
     sysctl_register_oid(&sysctl__debug_flmhpm_last_req);
     sysctl_register_oid(&sysctl__debug_flmhpm_last_cap);
     sysctl_register_oid(&sysctl__debug_flmhpm_last_pkg_req);
+    sysctl_register_oid(&sysctl__debug_flmhpm_pkg_temp);
+    sysctl_register_oid(&sysctl__debug_flmhpm_tjmax);
+    sysctl_register_oid(&sysctl__debug_flmhpm_msr_pl1);
+    sysctl_register_oid(&sysctl__debug_flmhpm_msr_pl_info);
+    sysctl_register_oid(&sysctl__debug_flmhpm_fans);
+    sysctl_register_oid(&sysctl__debug_flmhpm_wmi_probe);
+    sysctl_register_oid(&sysctl__debug_flmhpm_ec_turbo);
+    sysctl_register_oid(&sysctl__debug_flmhpm_fan_rpm);
+    sysctl_register_oid(&sysctl__debug_flmhpm_bat_limit);
+    sysctl_register_oid(&sysctl__debug_flmhpm_wmi_call);
+    sysctl_register_oid(&sysctl__debug_flmhpm_wmi_last);
 
     uint64_t dl = 0;
     if (thread_call_t t = thread_call_allocate(applyProfile, nullptr)) {
@@ -276,6 +715,8 @@ static void pluginStart()
     if (PE_parse_boot_argn("flmhpmepp", &v, sizeof(v)) && v >= 0 && v <= 255) gEpp = v;
     v = 0;
     if (PE_parse_boot_argn("flmhpmcst", &v, sizeof(v))) gCstWant = v != 0;
+    v = 0;
+    if (PE_parse_boot_argn("flmhpmpl1", &v, sizeof(v)) && v >= (int)kPl1MinW && v <= (int)kPl1MaxW) gPl1Want = v;
     lilu.onPatcherLoadForce(onPatcherLoad);
 }
 
@@ -297,4 +738,4 @@ PluginConfiguration ADDPR(config) {
 // The kernel (and OpenCore's injector) only take a kext with a _kmod_info symbol; Xcode generates it, this build does not.
 extern "C" kern_return_t FLMHHybridPM_kern_start(kmod_info_t *, void *);
 extern "C" kern_return_t FLMHHybridPM_kern_stop(kmod_info_t *, void *);
-extern "C" { KMOD_EXPLICIT_DECL(com.flmh.FLMHHybridPM, "0.1.0", FLMHHybridPM_kern_start, FLMHHybridPM_kern_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.flmh.FLMHHybridPM, "0.4.0", FLMHHybridPM_kern_start, FLMHHybridPM_kern_stop) }

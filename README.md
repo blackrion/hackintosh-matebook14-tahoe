@@ -22,7 +22,7 @@
 | 触控板（`INTC1083` 原生 GPIO 中断） | ✅ | VoodooI2C 2.9.2 |
 | Wi-Fi 6（AX201，160 MHz）/ 蓝牙 | ✅ | 自研 `AirportItlwm-Tahoe` |
 | 扬声器 | ✅ | SimpleHDA，ALC256 `layout-id=95` |
-| CPU 大核满睿频与大小核调度 | ✅ | `FLMHHybridPM` 修正 XCPM HWP 单位（单线程 3.4 → 4.45 GHz）+ 上游 `IntelHybridCores 0.5.0`（`hcpower=4,2`、`debug.hc_selftest`、前台大核/后台小核 QoS 分流、`hw.nperflevels=2`、活动监视器大小核标签） |
+| CPU 大核满睿频、大小核调度与散热控制 | ✅ | `FLMHHybridPM 0.4.0`（`flmhpmepp=48 flmhpmcst=1`、实时封装温度/双 RAPL `MSR 0x610`、华为原生 `WMI1.WMAA` 双风扇与充电上限、`subsystems/cpu-pm/flmh-perf.sh`）+ 上游 `IntelHybridCores 0.5.0`（`hcpower=4,4 hcboost=8 -hctput`、前台大核/后台小核 QoS 分流、`hw.nperflevels=2`） |
 | 原生 AMFI（不关系统安全） | ✅ | NMTrust CDHash 白名单，`/System` 保持封存 |
 | 睡眠（S0ix） | 🔄 | 全栈已进正式 EFI，合盖秒醒已打通；日常仍 `disablesleep=1`，见 [#27](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/27) |
 | 内置麦克风 | ❌ | [#30](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/30) |
@@ -67,7 +67,7 @@ python3 platform/tools/upstream_watch.py                # 看各上游比锁定�
 | `flmh` | 统一入口：`check` / `build` / `deploy` / `usb` / `foz` / `golden` / `longevity`（Python 3 + bash） |
 | `platform/` | 板级规格、`manifest.json`、Tahoe ABI 基线（`abi/`）、归档报告（`reports/`）与跨域工具（`tools/`：门禁、巡检、部署 CLI） |
 | `subsystems/acpi/` | 自写 Darwin SSDT 源码（`sources/`）与原厂 ACPI dump（`artifacts/dump/`） |
-| `subsystems/cpu-pm/` | CPUFriend/FLMHHybridPM 构建与 HWP 数学验证 |
+| `subsystems/cpu-pm/` | CPUFriend / `FLMHHybridPM 0.4.0` 构建、HWP/RAPL 单测与 `flmh-perf.sh` 性能/散热档位工具 |
 | `subsystems/display-kms/` | XeGfx 0.0.44 补丁（`patches/`）、四件套构建器（`builders/`）与 OLED 护屏/EDO142 ICC 工具 |
 | `subsystems/graphics-metal/` | Mesa ANV / libdrm 构建与补丁（`patches/`）、XeMTLDriver 交换与直连测试（`xemtl-swap.sh`、`foz_bake.py`、`selfsnap_test.m`、`latency/`） |
 | `subsystems/media/` | IntelXe VideoToolbox 编解码构建与补丁（`patches/`）、SidecarFix-Xe / GT_MEDIA 实验契约（#29） |

@@ -8,7 +8,7 @@ LILU=$1; MKSDK=$2; OUT=$3; SDK="$LILU/Contents/Resources"; K="$MKSDK/Headers"
 [ -d "$K" ] || { echo "STOP: no MacKernelSDK at $MKSDK" >&2; exit 1; }
 mkdir -p "$OUT/FLMHHybridPM.kext/Contents/MacOS"; : > "$OUT/build.err"
 FLAGS=(-arch x86_64 -mmacosx-version-min=15.0 -fapple-kext -mkernel -nostdinc -I"$K" -I"$SDK" -I.
-       -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -DPRODUCT_NAME=FLMHHybridPM -DMODULE_VERSION=0.1.0
+       -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -DPRODUCT_NAME=FLMHHybridPM -DMODULE_VERSION=0.4.0
        -std=c++17 -fno-rtti -fno-exceptions -fno-builtin -fno-common -O2 -Wall -Wno-unused-parameter -g0)
 xcrun clang++ "${FLAGS[@]}" -c FLMHHybridPM.cpp -o "$OUT/hybridpm.o" 2>> "$OUT/build.err" || { cat "$OUT/build.err"; exit 1; }
 xcrun clang++ "${FLAGS[@]}" -Wno-sign-conversion -Wno-shadow -c "$SDK/Library/plugin_start.cpp" -o "$OUT/plugin_start.o" 2>> "$OUT/build.err" || { cat "$OUT/build.err"; exit 1; }

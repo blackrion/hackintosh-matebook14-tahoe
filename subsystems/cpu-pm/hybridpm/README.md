@@ -17,7 +17,7 @@ XCPM 在这台机器上用的是 **HWP 包级请求**：每个核的请求都带
 | `on=1` + `epp=64` | 4.04–4.10 GHz |
 | `on=1` + `epp=0` | **4.44–4.47 GHz**（满睿频） |
 
-- 大小核 QoS 调度（前台优先大核、后台压到小核、`hw.nperflevels=2` 与活动监视器大小核标签）由上游 `rodgod-rr/IntelHybridCores`（`0.5.0`，`hcpower=4,2`，支持指令特征偏移解析与 `debug.hc_selftest`/`debug.hc_boost`，已锁定在 `platform/manifest.json`）负责；2026-12-10 实测插电前台 4T 97.8% 在大核、后台 4T 98.2% 在小核，电池模式 4 后台 100% 锁小核，且与 `FLMHHybridPM` 零冲突共存。
+- 大小核 QoS 调度（前台优先大核、后台压到小核、`hw.nperflevels=2` 与活动监视器大小核标签）由上游 `rodgod-rr/IntelHybridCores`（`0.5.0`，参考配置 `hcpower=4,4 hcboost=8 -hctput`，支持指令特征偏移解析与 `debug.hc_selftest`/`debug.hc_boost`，已锁定在 `platform/manifest.json`）负责；2026-12-13 实测混合负载下 Mode 4 + `hcboost=8` 较旧 Mode 2 降 16°C 且前台响应高 9.6%，与 `FLMHHybridPM` 零冲突共存。
 - 帧率基本是 GPU 决定的：神奇效果 88.8 → 92.9 fps，稳态 102 → 104 fps，变化不大。
 - 第一次试机时 kext 根本没被加载，原因是缺 `_kmod_info`，现在 `build.sh` 会直接拦下这种构建。第二次加载上了，但改写数一直是 0，原因是没处理包级控制；靠 `calls` / `skip_*` / `last_*` 这些诊断计数才定位出来。
 
@@ -26,11 +26,13 @@ XCPM 在这台机器上用的是 **HWP 包级请求**：每个核的请求都带
 | 方式 | 作用 |
 | --- | --- |
 | boot-arg `-flmhpm` | 必须加才生效（不加时 kext 加载了也什么都不做） |
-| `flmhpmepp=N`（0–255） | 覆盖 XCPM 的能耗偏好 EPP（XCPM 默认 128，Intel 说 ≤102 才不压单核睿频）；不写就保持 XCPM 的值 |
-| `flmhpmcst=1` | XCPM 空闲表里改开 C8/C10、关 C3（只在表项正好是 0x60/0x40/0x10 时才改），可能和 PC10 一直 0% 有关（#27） |
+| `flmhpmepp=N`（0–255） | 覆盖 XCPM 的能耗偏好 EPP（XCPM 默认 128；2026-12-13 实测 `48` 为 1T/4T/16T 甜蜜点，全核比 `0` 高 ~10% 且单核省 6 W） |
+| `flmhpmcst=1` | XCPM 空闲表里改开 C8/C10、关 C3（只在表项正好是 0x60/0x40/0x10 时才改），配合 `EPP=48` 与 `-hctput` 降低空载功耗 |
+| `flmhpmpl1=W`（15–65） | （`0.2.0+` 新增，默认关闭）写包级 `MSR 0x610` PL1（仅未锁位 `lock=0` 时生效，保留 PL2 与时间窗；配合 `IntelHybridCores` `hcpl1` 同步抬升 MMIO+MSR 双功耗墙） |
 | `-flmhpmoff` | 彻底关掉插件 |
-| `sudo sysctl -w debug.flmhpm.on=0/1` | 不重启做 A/B；`debug.flmhpm.epp`、`debug.flmhpm.cst` 同理 |
-| `sysctl debug.flmhpm` | 状态：`route`（1 = 已挂上）、`rescaled`（改写次数）、`highest`（实际用到的大核最高档）、`idle_table` |
+| `sudo sysctl -w debug.flmhpm.on=0/1` | 不重启做 A/B；`debug.flmhpm.epp`、`debug.flmhpm.cst`、`debug.flmhpm.msr_pl1`（`0` 还原 BIOS 值，或 `15..65`）、`debug.flmhpm.fan_rpm`（`0` 还原 EC 自动，或 `2000..5500` 双风扇转速）、`debug.flmhpm.bat_limit`（华为原生电池充电上限 `50..100`）同理 |
+| `sysctl debug.flmhpm` | 状态：`route`、`rescaled`、`highest`、`idle_table`；`0.4.0` 新增 `pkg_temp`、`tjmax`、`msr_pl_info`、`fans`（左/右双风扇实时 RPM）、`bat_limit`、`wmi_probe` |
+| `bash subsystems/cpu-pm/flmh-perf.sh` | 一键性能/散热档位工具：`status` / `balanced`（45W+自动风扇） / `turbo`（50W 双墙） / `max`（55W 双墙+5100+ RPM 双风扇） / `fan` / `bat` |
 
 开机 20 s 后才开始改写，让引导期间保持苹果原样。
 
