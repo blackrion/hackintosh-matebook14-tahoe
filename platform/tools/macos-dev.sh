@@ -4,8 +4,10 @@ set -euo pipefail
 export LC_ALL=C
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-CI_DIR="$REPO_ROOT/ci_wifi_repo"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+CI_DIR="$REPO_ROOT/subsystems/wireless/ci_wifi_repo"
+SECURITY_DIR="$REPO_ROOT/subsystems/security"
+ALLOW_TXT="$SECURITY_DIR/nvmtl-allow.txt"
 DIST_DIR="$CI_DIR/dist"
 BASELINE_JSON="$CI_DIR/baseline_undef_symbols.json"
 GH_REPO="blackrion/hackintosh-matebook14-tahoe"
@@ -155,11 +157,11 @@ cmd_status() {
     | grep -E 'XeGfx|watchthelight' || echo "  (kmutil inspect unavailable or no XeGfx entries)"
   if [ -f /Library/GPUBundles/xemtl-allow.txt ]; then
     /usr/bin/python3 "$SCRIPT_DIR/check_invariants.py" nvmtl-allow /Library/GPUBundles/xemtl-allow.txt || true
-    if ! diff -q <(grep -Ev '^[[:space:]]*(#|$)' "$SCRIPT_DIR/nvmtl-allow.txt") <(grep -Ev '^[[:space:]]*(#|$)' /Library/GPUBundles/xemtl-allow.txt) >/dev/null 2>&1; then
+    if ! diff -q <(grep -Ev '^[[:space:]]*(#|$)' "$ALLOW_TXT") <(grep -Ev '^[[:space:]]*(#|$)' /Library/GPUBundles/xemtl-allow.txt) >/dev/null 2>&1; then
       echo "  [WARN] Active rules in /Library/GPUBundles/xemtl-allow.txt differ from repo subsystems/security/nvmtl-allow.txt"
     fi
   else
-    /usr/bin/python3 "$SCRIPT_DIR/check_invariants.py" nvmtl-allow "$SCRIPT_DIR/nvmtl-allow.txt" --live /Library/GPUBundles/nvmtl-allow.txt || true
+    /usr/bin/python3 "$SCRIPT_DIR/check_invariants.py" nvmtl-allow "$ALLOW_TXT" --live /Library/GPUBundles/nvmtl-allow.txt || true
   fi
   echo ""; echo "=== Shader Cache Health ==="
   local me_user cache_bad=0 cache_p cache_owner cache_mode
@@ -221,15 +223,15 @@ cmd_nmtrust() {
   local sub="${1:-status}"
   shift || true
   case "$sub" in
-    sync) exec bash "$SCRIPT_DIR/nmtrust-sync.sh" "$@" ;;
-    status|arm-step1|on|off) exec bash "$SCRIPT_DIR/nmtrust-ctl.sh" "$sub" "$@" ;;
+    sync) exec bash "$SECURITY_DIR/nmtrust-sync.sh" "$@" ;;
+    status|arm-step1|on|off) exec bash "$SECURITY_DIR/nmtrust-ctl.sh" "$sub" "$@" ;;
     -h|--help) echo "Usage: bash $0 nmtrust <status|sync|arm-step1|on|off> [args...]" >&2; return 0 ;;
     *) echo "ERROR: Unknown nmtrust subcommand: $sub" >&2; return 2 ;;
   esac
 }
 
 cmd_stage_s0ix_usb() {
-  exec bash "$SCRIPT_DIR/stage-s0ix-usb.sh" "$@"
+  exec bash "$REPO_ROOT/subsystems/power-s0ix/stage-s0ix-usb.sh" "$@"
 }
 
 cmd_doctor() {
@@ -288,7 +290,7 @@ cmd_doctor() {
   fi
 
   if [ -f /Library/GPUBundles/xemtl-allow.txt ]; then
-    if /usr/bin/python3 "$SCRIPT_DIR/check_invariants.py" nvmtl-allow "$SCRIPT_DIR/nvmtl-allow.txt" --live /Library/GPUBundles/xemtl-allow.txt >/dev/null 2>&1; then
+    if /usr/bin/python3 "$SCRIPT_DIR/check_invariants.py" nvmtl-allow "$ALLOW_TXT" --live /Library/GPUBundles/xemtl-allow.txt >/dev/null 2>&1; then
       ok "L2 Live /Library/GPUBundles/xemtl-allow.txt synced with repo"
     else
       warn "L2 Live /Library/GPUBundles/xemtl-allow.txt differs from repo subsystems/security/nvmtl-allow.txt"
@@ -329,9 +331,9 @@ cmd_verify_esp() {
   local cfg="$ESP_MNT/EFI/OC/config.plist"
   [ -f "$cfg" ] || { echo "ERROR: Missing $cfg" >&2; return 1; }
   if command -v plutil >/dev/null 2>&1; then plutil -lint "$cfg" || return 1; fi
-  /usr/bin/python3 - "$SCRIPT_DIR" "$cfg" "$ESP_MNT/EFI/OC/ACPI" "$ESP_MNT/EFI/OC/Kexts" "${FLMH_TEST_NO_ROOT:-0}" "${FLMH_GPU_BUNDLES_DIR:-/Library/GPUBundles}" <<'PYEOF' || return 1
+  /usr/bin/python3 - "$SCRIPT_DIR" "$cfg" "$ESP_MNT/EFI/OC/ACPI" "$ESP_MNT/EFI/OC/Kexts" "${FLMH_TEST_NO_ROOT:-0}" "${FLMH_GPU_BUNDLES_DIR:-/Library/GPUBundles}" "$ALLOW_TXT" <<'PYEOF' || return 1
 import pathlib, sys
-script_dir, cfg, acpi_dir, kext_dir, no_root, gpu_dir_s = sys.argv[1:7]
+script_dir, cfg, acpi_dir, kext_dir, no_root, gpu_dir_s, allow_txt_s = sys.argv[1:8]
 sys.path.insert(0, script_dir)
 import check_invariants as ci
 rc = ci._emit(*ci.check_plist(pathlib.Path(cfg), pathlib.Path(acpi_dir), pathlib.Path(kext_dir)), "plist")
@@ -351,7 +353,7 @@ if no_root != "1":
         rc = ci._emit(*ci.check_nmtrust_drift(bundles_dir=pathlib.Path(gpu_dir_s)), "nmtrust-drift")
         if rc != 0:
             raise SystemExit(rc)
-    repo_allow = pathlib.Path(script_dir) / "nvmtl-allow.txt"
+    repo_allow = pathlib.Path(allow_txt_s)
     gpu_dir = pathlib.Path(gpu_dir_s)
     xemtl_allow = gpu_dir / "xemtl-allow.txt"
     nvmtl_allow = gpu_dir / "nvmtl-allow.txt"
@@ -688,7 +690,7 @@ PYEOF
   if [ "$kind" = "wifi" ]; then
     echo "Syncing macos ops scripts -> $ESP_MNT/TahoeXeGfx/"
     local s base
-    for s in "$SCRIPT_DIR"/*.sh "$SCRIPT_DIR/check_invariants.py" "$SCRIPT_DIR/nvmtl-allow.txt"; do
+    for s in "$SCRIPT_DIR"/*.sh "$SCRIPT_DIR/check_invariants.py" "$ALLOW_TXT"; do
       [ -f "$s" ] || continue; base="$(basename "$s")"
       case "$base" in test_*) continue ;; esac
       cp -f "$s" "$ESP_MNT/TahoeXeGfx/$base"

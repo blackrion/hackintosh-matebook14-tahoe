@@ -22,7 +22,7 @@ export LC_ALL=C
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CACHE_DIR="${FLMH_SMOOTH_CACHE:-$HOME/Library/Caches/flmh-smooth}"
-GENIE_SRC="${FLMH_GENIE_SRC:-$SCRIPT_DIR/../../build/xegfx/src-xemtl/ArrowWhatever/scripts/tools/genie-fps.m}"
+GENIE_SRC="${FLMH_GENIE_SRC:-$SCRIPT_DIR/../../../build/xegfx/src-xemtl/ArrowWhatever/scripts/tools/genie-fps.m}"
 PANEL_HZ="${FLMH_PANEL_HZ:-120}"
 
 usage() { sed -n '/^# Usage:/,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }

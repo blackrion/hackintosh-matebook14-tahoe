@@ -39,7 +39,7 @@ while [ $# -gt 0 ]; do
 done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 OUT_DIR="${HOME}/Library/Logs/flmh-kpi"
 mkdir -p "$OUT_DIR"
 STAMP=$(date +"%Y%m%d-%H%M%S")

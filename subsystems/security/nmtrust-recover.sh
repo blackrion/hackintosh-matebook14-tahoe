@@ -53,9 +53,13 @@ log_msg() {
   fi
 }
 
-_FLMH_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_lib.sh"
-if [ -f "$_FLMH_LIB" ]; then
-  # shellcheck source=_lib.sh
+_SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_FLMH_LIB=""
+for _cand in "$_SELF_DIR/_lib.sh" "$_SELF_DIR/../../platform/tools/_lib.sh"; do
+  if [ -f "$_cand" ]; then _FLMH_LIB="$_cand"; break; fi
+done
+if [ -n "$_FLMH_LIB" ]; then
+  # shellcheck source=../../platform/tools/_lib.sh
   source "$_FLMH_LIB"
 else
   read_sysctl() {

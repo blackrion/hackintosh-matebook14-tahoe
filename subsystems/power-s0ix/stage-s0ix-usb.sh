@@ -16,10 +16,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 WORKSPACE_ROOT="${HACKINTOSH_ROOT:-$(cd "$REPO_ROOT/.." && pwd)}"
 
-if [ -f "$SCRIPT_DIR/_lib.sh" ]; then
-  # shellcheck source=_lib.sh
-  source "$SCRIPT_DIR/_lib.sh"
-fi
+for _cand in "$REPO_ROOT/platform/tools/_lib.sh" "$SCRIPT_DIR/_lib.sh"; do
+  if [ -f "$_cand" ]; then
+    # shellcheck source=../../platform/tools/_lib.sh
+    source "$_cand"
+    break
+  fi
+done
 
 STAGE="2"
 OUT_DIR=""

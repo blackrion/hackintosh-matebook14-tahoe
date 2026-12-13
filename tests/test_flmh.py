@@ -253,6 +253,15 @@ def test_slot_file_is_valid_and_single_layer() -> None:
             assert len(layers) <= 1, p
 
 
+def test_daily_lts_slot_sources_exist_and_avoid_auxkc_to_esp() -> None:
+    slot = json.loads((REPO / "efi/slots/daily-lts.json").read_text(encoding="utf-8"))
+    assert slot["ops"], "daily-lts must define at least one op"
+    for op in slot["ops"]:
+        src = REPO / op["source"]
+        assert src.exists(), f"daily-lts op source missing in repo: {op['source']}"
+        assert "Library/Extensions" not in op["source"], "must never copy AuxKC /Library/Extensions into OC_ESP"
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:

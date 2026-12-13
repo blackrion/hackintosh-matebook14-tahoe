@@ -352,7 +352,7 @@ ws_cpu="$(ps -Ao pcpu,comm | awk '!s && /WindowServer$/{print $1; s=1}')"
 kt_cpu="$(top -l 2 -s 1 -pid 0 -stats pid,cpu 2>/dev/null | tail -1 | awk '{print $2}')"   # ps cannot see pid 0
 
 # Collect read-only build/component identifiers so A/B snapshots remain comparable
-repo_sha="$(git -C "$(dirname "$0")/.." rev-parse --short HEAD 2>/dev/null || echo 'n/a')"
+repo_sha="$(git -C "$(dirname "$0")/../.." rev-parse --short HEAD 2>/dev/null || echo 'n/a')"
 xemtl_bin="/Library/GPUBundles/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver"
 nvmtl_bin="/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"
 xemtl_sha="$([ -f "$xemtl_bin" ] && shasum -a 256 "$xemtl_bin" 2>/dev/null | cut -c1-12 || echo 'n/a')"

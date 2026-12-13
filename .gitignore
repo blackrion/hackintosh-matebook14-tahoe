@@ -22,7 +22,7 @@ subsystems/wireless/ci_wifi_repo/build_videotoolbox/
 subsystems/wireless/ci_wifi_repo/build_nmtrust/
 subsystems/wireless/ci_wifi_repo/build_s0ixstandby/
 subsystems/wireless/ci_wifi_repo/dist/
-subsystems/cpu-pm/dist/
+subsystems/*/dist/
 
 # Python / OS / Windows script logs
 __pycache__/

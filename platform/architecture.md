@@ -62,11 +62,11 @@ During Phase 1 -> Phase 3, the repository converges from `subsystems/display-kms
    - Delete ~13.5k lines of obsolete pre-KMS Track-1 artifacts (`metal-renderfix` legacy patches, `clamshell-sleepd`, superseded workflows).
    - Bring active `XeGfx 0.0.44` + `XeMTLDriver` build pipelines into repo & GitHub Actions CI.
    - Upgrade `upstream-watch.yml` with weekly `git apply --check` canary rehearsals and Tahoe minor-update offline ABI checks.
-3. **Phase 3 — BSP Domain Cohesion, Orthogonal Slices & QoS** (3A merged; 3B in review):
+3. **Phase 3 — BSP Domain Cohesion, Orthogonal Slices & QoS** (3A/3B merged):
    - Reorganize files into `platform/`, `subsystems/*`, `efi/`, `./flmh`, `tests/` with byte/tree-equivalence verification against Phase 1.
    - Extract `flmh_board_*` into `platform/board/flmh_board_mtl.json` and re-slice the 19 graphics patches into 9 orthogonal topic slices; remove the deprecated `/tmp` selfsnap sentinel and `com.flmh.gpu-boost.plist`.
    - Resolve `#38` self-sampling snapshot cost with lazy, scissor-local copies; implement 3-tier GPU priority isolation (`WindowServer` > foreground > background analysis); ship the offline Mesa FOZ bake/verify tool. Physical p50 `<= 5 ms` acceptance stays on the USB lab boot.
-4. **Phase 4 — Hardware Longevity, CPU 0 NMI Root Fix, Ecosystem & Rescue** (4A merged; 4B in review):
+4. **Phase 4 — Hardware Longevity, CPU 0 NMI Root Fix, Ecosystem & Rescue** (4A/4B merged):
    - Hardware longevity: independent `displaysleep` -> `0%` DPCD OLED blanking under `disablesleep=1`, SDR burn-in brightness cap, fixed `hibernatemode 0`, calibrated `EDO142` ICC (`edo142_icc.py`), battery charge threshold + SMC telemetry (`subsystems/platform-ec/`), UTC clock & BT key sync (read-only plan).
    - S0ixStandby `0.9.1` (`e11ddbfb52`) with `-s0ixlpssd3` / `-s0ixecfilter` in the `lab-s0ix` USB slot; the internal OC_ESP remains untouched.
    - OC-GOLDEN rescue toolchain (`./flmh golden seal|verify|stage|picker`), reference config and `daily-lts` picker state unchanged.
