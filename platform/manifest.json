@@ -159,6 +159,8 @@
     ],
     "kms_drm": [
       "subsystems/display-kms/patches/kernel/xegfx-drm-shmem-multipage.patch",
+      "subsystems/display-kms/patches/kernel/xegfx-kms-mtl-pg-and-mediagt.patch",
+      "subsystems/display-kms/patches/kernel/xegfx-drm-s2idle-rc6.patch",
       "subsystems/display-kms/patches/slices/03-boot-display-handoff.patch"
     ],
     "kms_plugin": [

@@ -100,6 +100,9 @@ assert len(mtl_pf["IP names"]) == 64 and mtl_pf["IP names"][3] == "XHCI" and mtl
 
 # Stage 3 checks
 c3 = load_cfg(tmp / "stage3")
+for cfg in (c1, c2, c3):
+    args = cfg["NVRAM"]["Add"][GUID]["boot-args"].split()
+    assert not any(t.startswith("s0ixltrignore=") or t == "-s0ixpmcdump" for t in args)
 a3_on = [a["Path"] for a in c3["ACPI"]["Add"] if a.get("Enabled")]
 assert "SSDT-DEEPIDLE.aml" in a3_on and "SSDT-LIDWAKE.aml" in a3_on and "SSDT-LID-PRW0.aml" in a3_on and "SSDT-PWRB-PRW0.aml" in a3_on
 k3_on = [k["BundlePath"] for k in c3["Kernel"]["Add"] if k.get("Enabled")]
@@ -117,16 +120,28 @@ expect_fail bash "$STAGE_SH" --stage 3 --xegfx-s0ix-pm --s0ix-deep-pm --s0ix-flm
   --s0ix-kext "$S0IX_SRC/unpacked-0.8.2/S0ixStandby.kext" \
   --base-efi "$REPO_ROOT/efi/reference" --s0ix-src "$S0IX_SRC" --out "$TMP/stage3-stock-reject"
 
-mkdir -p "$TMP/s0ix-flmh/S0ixStandby.kext/Contents/MacOS"
-cp "$S0IX_SRC/unpacked-0.8.2/S0ixStandby.kext/Contents/Info.plist" "$TMP/s0ix-flmh/S0ixStandby.kext/Contents/Info.plist"
+# Exercise the default PC10 path in a temporary repo, even if a local dist already exists.
+lab="$TMP/repo/subsystems/power-s0ix"
+bundle="$lab/dist/0.10.0-flmh-d0/S0ixStandby.kext"
+mkdir -p "$bundle/Contents/MacOS"
+ln -s "$REPO_ROOT/efi" "$TMP/repo/efi"
+ln -s "$REPO_ROOT/platform" "$TMP/repo/platform"
+cp "$STAGE_SH" "$lab/"
+sed 's/0\.8\.2/0.10.0/g' "$S0IX_SRC/unpacked-0.8.2/S0ixStandby.kext/Contents/Info.plist" > "$bundle/Contents/Info.plist"
 printf 'const char *s0ix_flmh_marker(void) { return "-s0ixl12noclkpm -s0ixtpmidle"; }\n' > "$TMP/stub_flmh.c"
-xcrun clang -arch x86_64 -dynamiclib "$TMP/stub_flmh.c" -o "$TMP/s0ix-flmh/S0ixStandby.kext/Contents/MacOS/S0ixStandby"
+xcrun clang -arch x86_64 -dynamiclib "$TMP/stub_flmh.c" -o "$bundle/Contents/MacOS/S0ixStandby"
+# Older FLMH builds share the version and both boot-arg markers but program in D3hot.
+expect_fail bash "$STAGE_SH" --stage 3 --s0ix-flmh-pc10 \
+  --s0ix-kext "$bundle" \
+  --base-efi "$REPO_ROOT/efi/reference" --s0ix-src "$S0IX_SRC" --out "$TMP/stage3-pre-d0"
+[ ! -e "$TMP/stage3-pre-d0" ] || fail "D0 check must run before staging"
+printf 'const char *s0ix_d0_marker(void) { return "SN740 D0 pre-notify"; }\n' >> "$TMP/stub_flmh.c"
+xcrun clang -arch x86_64 -dynamiclib "$TMP/stub_flmh.c" -o "$bundle/Contents/MacOS/S0ixStandby"
 # --s0ix-tpmidle must reject a kext without the 0.10.0 s0ixtpmidle marker
 expect_fail bash "$STAGE_SH" --stage 3 --s0ix-tpmidle \
   --s0ix-kext "$S0IX_SRC/unpacked-0.8.2/S0ixStandby.kext" \
   --base-efi "$REPO_ROOT/efi/reference" --s0ix-src "$S0IX_SRC" --out "$TMP/stage3-tpm-reject"
-bash "$STAGE_SH" --stage 3 --xegfx-s0ix-pm --s0ix-deep-pm --s0ix-flmh-pc10 --s0ix-tpmidle \
-  --s0ix-kext "$TMP/s0ix-flmh/S0ixStandby.kext" \
+bash "$lab/stage-s0ix-usb.sh" --stage 3 --xegfx-s0ix-pm --s0ix-deep-pm --s0ix-flmh-pc10 --s0ix-tpmidle \
   --base-efi "$REPO_ROOT/efi/reference" --s0ix-src "$S0IX_SRC" --out "$TMP/stage3-flmh" >/dev/null
 
 /usr/bin/python3 - "$TMP" <<'PYEOF'
@@ -136,6 +151,8 @@ GUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
 c = plistlib.loads((tmp / "stage3-flmh/EFI/OC/config.plist").read_bytes())
 ba = c["NVRAM"]["Add"][GUID]["boot-args"].split()
 assert "-s0ixd3" in ba and "-s0ixl12noclkpm" in ba and "-s0ixl12" in ba and "-s0ixhdapm" in ba and "-s0ixtpmidle" in ba
+assert [t for t in ba if t.startswith("s0ixltrignore=")] == ["s0ixltrignore=0x02000000"]
+assert "-s0ixpmcdump" not in ba
 PYEOF
 
-echo "PASS: stage-s0ix-usb.sh safety guards + Stage 1/2/3 + cpu-aa + xegfx.s0ix_pm + flmh-pc10 + tpmidle validation (12 scenarios)"
+echo "PASS: stage-s0ix-usb.sh safety guards + Stage 1/2/3 + cpu-aa + xegfx.s0ix_pm + FLMH D0/LTR + tpmidle"

@@ -1,0 +1,30 @@
+diff --git a/drivers/gpu/drm/i915/gt/intel_gt_pm.c b/drivers/gpu/drm/i915/gt/intel_gt_pm.c
+index d48411f..7fff781 100644
+--- a/drivers/gpu/drm/i915/gt/intel_gt_pm.c
++++ b/drivers/gpu/drm/i915/gt/intel_gt_pm.c
+@@ -2,8 +2,11 @@
+ /*
+  * Copyright © 2019 Intel Corporation
+  */
+ 
++#ifdef __XNU_LKPI__
++#include <linux/acpi.h>
++#endif
+ #include <linux/string_helpers.h>
+ #include <linux/suspend.h>
+ 
+ #include "i915_drv.h"
+@@ -383,8 +386,13 @@ void intel_gt_suspend_late(struct intel_gt *gt)
+ 	 */
+ #ifdef __linux__
+ 	if (pm_suspend_target() == PM_SUSPEND_TO_IDLE)
+ 		return;
++#elif defined(__XNU_LKPI__) && IS_ENABLED(CONFIG_ACPI_SLEEP)
++	/* XeGfx defaults to S0 even during __intel_gt_disable(). */
++	if (!intel_gt_has_unrecoverable_error(gt) &&
++	    acpi_target_system_state() < ACPI_STATE_S3)
++		return;
+ #endif
+ 
+ 	with_intel_runtime_pm(gt->uncore->rpm, wakeref) {
+ 		intel_rps_disable(&gt->rps);

@@ -7,7 +7,7 @@
 #
 # Stages:
 #   1 (ec-nolock) : Base EFI + 8-bit NoLock SSDT-BAT0.aml + ECEnabler disabled + Ice Lake CPUID
-#   2 (deepidle)  : Stage 1 + flmh-exact/SSDT-DEEPIDLE.aml + S0ixStandby v0.9.1 + -s0ixpwrbtnwake + S0ixTools/
+#   2 (deepidle)  : Stage 1 + flmh-exact/SSDT-DEEPIDLE.aml + S0ixStandby + -s0ixpwrbtnwake + S0ixTools/
 #   3 (wake-prw0) : Stage 2 + flmh-exact/SSDT-LIDWAKE.aml + SSDT-LID-PRW0.aml + SSDT-PWRB-PRW0.aml
 set -euo pipefail
 export LC_ALL=C
@@ -35,6 +35,7 @@ S0IX_KEXT_OVERRIDE=""
 XEGFX_S0IX_PM=0
 S0IX_DEEP_PM=0
 S0IX_FLMH_PC10=0
+S0IX_LTR_ARG=""
 S0IX_LPSSD3=0
 S0IX_ECFILTER=0
 S0IX_TPMIDLE=0
@@ -45,15 +46,16 @@ Usage:
   bash subsystems/power-s0ix/stage-s0ix-usb.sh --stage <1|2|3> --out <usb_or_dir> [options]
 
 Options:
-  --stage <1|2|3>     1=ec-nolock, 2=deepidle (S0ixStandby v0.9.1), 3=wake-prw0 (LIDWAKE _PRW + LID/PWRB PRW0)
+  --stage <1|2|3>     1=ec-nolock, 2=deepidle (S0ixStandby), 3=wake-prw0 (LIDWAKE _PRW + LID/PWRB PRW0)
   --out <dir>         Target removable USB mount or local staging directory (never OC_ESP or system ESP)
   --base-efi <dir>    Source EFI directory (default: newest firmware/golden/baseline-*/EFI, else efi/reference)
   --s0ix-src <dir>    Override s0ix-experimental directory
   --xegfx-kext <dir>  Overlay an experimental XeGfx.kext bundle onto the staged USB EFI
-  --s0ix-kext <dir>   Override S0ixStandby.kext bundle path (default: unpacked-0.8.2, or unpacked-0.9.1-flmh with --s0ix-flmh-pc10)
+  --s0ix-kext <dir>   Override S0ixStandby.kext (PC10 default: dist/0.10.0-flmh-d0/S0ixStandby.kext)
   --xegfx-s0ix-pm     Add boot-arg xegfx.s0ix_pm=1 & disable UEFIGraphicsFB.kext on USB EFI (arms XeGfx i915 S0ix PM + clears fWsWait)
-  --s0ix-deep-pm      Add safe sleep-time S0ixStandby PM & PCI dump flags (-s0ixhdapm -s0ixwifipm -s0ixl12 -s0ixclkpm -s0ixpcidump; never -s0ixd3)
-  --s0ix-flmh-pc10    Use FLMH-patched S0ixStandby 0.9.1 (SimpleHDA D3 guard + MTL LTR + -s0ixl12noclkpm) and add -s0ixd3 -s0ixl12noclkpm
+  --s0ix-deep-pm      Add sleep-time S0ixStandby PM & PCI dump flags (-s0ixhdapm -s0ixwifipm -s0ixl12 -s0ixclkpm -s0ixpcidump; never -s0ixd3)
+  --s0ix-flmh-pc10    Require FLMH 0.10.0 SN740 D0 timing and add -s0ixd3 -s0ixl12 -s0ixl12noclkpm
+                      plus the lab-s0ix LTR mask for Deep Idle. Other stages omit LTR override.
   --s0ix-lpssd3       Add -s0ixlpssd3 (0.9.1+: LPSS D3hot during Deep Idle for VoodooI2C/INTC1083)
   --s0ix-ecfilter     Add -s0ixecfilter (0.9.1+: consume EC dark-wake events during Deep Idle)
   --s0ix-tpmidle      Add -s0ixtpmidle (0.10.0+: put Intel PTT firmware TPM CRB into idle to unblock CSME/PC10)
@@ -148,9 +150,10 @@ if [ -d "$BASE_EFI/OC/Kexts/Lilu.kext" ]; then HAS_FULL_KEXTS=1; fi
 FLMH_EXACT="$S0IX_SRC/flmh-exact"
 if [ -n "$S0IX_KEXT_OVERRIDE" ]; then
   S0IX_KEXT="$S0IX_KEXT_OVERRIDE"
+elif [ "$S0IX_FLMH_PC10" -eq 1 ]; then
+  S0IX_KEXT="$SCRIPT_DIR/dist/0.10.0-flmh-d0/S0ixStandby.kext"
 else
   versions=(0.10.0-flmh 0.9.1-flmh)
-  if [ "$S0IX_FLMH_PC10" -eq 1 ]; then versions+=(0.8.3-flmh); fi
   S0IX_KEXT="$S0IX_SRC/unpacked-0.8.2/S0ixStandby.kext"
   for version in "${versions[@]}"; do
     candidate="$S0IX_SRC/unpacked-$version/S0ixStandby.kext"
@@ -164,8 +167,19 @@ if [ "$STAGE" -ge 2 ]; then
   [ -f "$FLMH_EXACT/SSDT-DEEPIDLE.aml" ] || { echo "ERROR: Missing $FLMH_EXACT/SSDT-DEEPIDLE.aml" >&2; exit 1; }
   [ -d "$S0IX_KEXT" ] || { echo "ERROR: Missing $S0IX_KEXT (stage S0ixStandby first or specify --s0ix-kext)" >&2; exit 1; }
   if [ "$S0IX_FLMH_PC10" -eq 1 ]; then
-    if ! grep -aq 's0ixl12noclkpm' "$S0IX_KEXT/Contents/MacOS/S0ixStandby"; then
-      echo "ERROR: --s0ix-flmh-pc10 requires FLMH-patched S0ixStandby.kext (SimpleHDA D3 guard + -s0ixl12noclkpm): $S0IX_KEXT" >&2
+    # Keep the experimental mask in the lab slot only. Resolve it before writing the target.
+    S0IX_LTR_ARG=$(/usr/bin/python3 - "$REPO_ROOT/efi/slots/lab-s0ix.json" <<'PYLTR'
+import json, pathlib, re, sys
+args = json.loads(pathlib.Path(sys.argv[1]).read_text())["boot_args_add"]
+masks = [arg for arg in args if arg.startswith("s0ixltrignore=")]
+if len(masks) != 1 or not re.fullmatch(r"s0ixltrignore=0x[0-9a-fA-F]{8}", masks[0]):
+    raise SystemExit("ERROR: expected a single lab-s0ix LTR mask")
+print(masks[0])
+PYLTR
+)
+    s0ix_bin="$S0IX_KEXT/Contents/MacOS/S0ixStandby"
+    if ! grep -aq 's0ixl12noclkpm' "$s0ix_bin" || ! grep -aq 'SN740 D0 pre-notify' "$s0ix_bin"; then
+      echo "ERROR: --s0ix-flmh-pc10 requires FLMH S0ixStandby with the SimpleHDA D3 guard and SN740 D0 timing: $S0IX_KEXT" >&2
       exit 1
     fi
   fi
@@ -235,7 +249,7 @@ if [ "$HAS_FULL_KEXTS" -eq 1 ] && [ -d "$USBMAP_SRC" ] && [ ! -d "$OUT_DIR/EFI/O
   SYNC_USBMAP=1
 fi
 
-# Stage 2+: overlay flmh-exact/SSDT-DEEPIDLE.aml, S0ixStandby.kext v0.8.2, and S0ixTools/
+# Stage 2+: overlay flmh-exact/SSDT-DEEPIDLE.aml, S0ixStandby.kext, and S0ixTools/
 if [ "$STAGE" -ge 2 ]; then
   cp -f "$FLMH_EXACT/SSDT-DEEPIDLE.aml" "$OUT_DIR/EFI/OC/ACPI/SSDT-DEEPIDLE.aml"
   mkdir -p "$OUT_DIR/EFI/OC/Kexts"
@@ -292,7 +306,7 @@ if [ -n "$XEGFX_KEXT" ]; then
 fi
 
 # Mutate staged config.plist atomically and emit S0IX-STAGE-MANIFEST.json
-/usr/bin/python3 - "$OUT_DIR" "$STAGE" "$KEEP_SMBIOS" "$BASE_EFI" "$SYNC_NMTRUST" "$SYNC_USBMAP" "$XEGFX_S0IX_PM" "$S0IX_DEEP_PM" "$S0IX_FLMH_PC10" "$S0IX_LPSSD3" "$S0IX_ECFILTER" "$S0IX_TPMIDLE" <<'PYEOF'
+/usr/bin/python3 - "$OUT_DIR" "$STAGE" "$KEEP_SMBIOS" "$BASE_EFI" "$SYNC_NMTRUST" "$SYNC_USBMAP" "$XEGFX_S0IX_PM" "$S0IX_DEEP_PM" "$S0IX_LTR_ARG" "$S0IX_LPSSD3" "$S0IX_ECFILTER" "$S0IX_TPMIDLE" <<'PYEOF'
 import base64, hashlib, json, os, pathlib, plistlib, tempfile, sys
 
 out_dir = pathlib.Path(sys.argv[1])
@@ -302,7 +316,7 @@ sync_nmtrust = sys.argv[5] == "1"
 sync_usbmap = sys.argv[6] == "1"
 xegfx_s0ix_pm = sys.argv[7] == "1"
 s0ix_deep_pm = sys.argv[8] == "1"
-s0ix_flmh_pc10 = sys.argv[9] == "1"
+s0ix_ltr_arg = sys.argv[9]
 s0ix_lpssd3 = sys.argv[10] == "1"
 s0ix_ecfilter = sys.argv[11] == "1"
 s0ix_tpmidle = sys.argv[12] == "1"
@@ -372,7 +386,7 @@ def ensure_s0ix_kext() -> None:
     entry = {
         "Arch": "x86_64",
         "BundlePath": "S0ixStandby.kext",
-        "Comment": "S0ixStandby v0.9.1 (USB experimental S0ix)",
+        "Comment": "S0ixStandby (USB)",
         "Enabled": True,
         "ExecutablePath": "Contents/MacOS/S0ixStandby",
         "MaxKernel": "",
@@ -387,6 +401,8 @@ def ensure_s0ix_kext() -> None:
 
 # 2. Stage-specific ACPI, kext, and boot-args declarations (idempotent even when --base-efi already has Stage 3 promoted)
 DEAD_BOOT_ARG_KEYS = {"xegfxagdc_fbcapex", "xegfxaccel_gpufb", "xegfx_gt_min", "vi2c-idle-ms"}
+# Never inherit a diagnostic dump or a different LTR mask from the base.
+DEAD_BOOT_ARG_KEYS |= {"-s0ixpmcdump", "s0ixltrignore"}
 if sync_nmtrust:
     DEAD_BOOT_ARG_KEYS |= {"amfi_get_out_of_my_way", "amfi", "ipc_control_port_options"}
 ba_dict = cfg.setdefault("NVRAM", {}).setdefault("Add", {}).setdefault(NVRAM_GUID, {})
@@ -436,7 +452,7 @@ else:
 if s0ix_deep_pm:
     # Stock S0ixStandby -s0ixd3 skips display (class 0x03) but puts SimpleHDA (00:1f.3, class 0x040100) into D3hot
     # because SimpleHDA has no direct IOPCIDevice client. Only enable -s0ixd3 when --s0ix-flmh-pc10 verified our patched kext.
-    if not s0ix_flmh_pc10:
+    if not s0ix_ltr_arg:
         toks = [t for t in toks if t not in ("-s0ixd3", "-s0ixl12noclkpm")]
     for flg in ("-s0ixhdapm", "-s0ixwifipm", "-s0ixl12", "-s0ixclkpm", "-s0ixpcidump"):
         if flg not in toks:
@@ -444,7 +460,8 @@ if s0ix_deep_pm:
 else:
     toks = [t for t in toks if t not in ("-s0ixhdapm", "-s0ixwifipm", "-s0ixl12", "-s0ixclkpm", "-s0ixpcidump", "-s0ixd3", "-s0ixl12noclkpm")]
 
-if s0ix_flmh_pc10:
+if s0ix_ltr_arg:
+    toks.append(s0ix_ltr_arg)
     for flg in ("-s0ixd3", "-s0ixl12", "-s0ixl12noclkpm"):
         if flg not in toks:
             toks.append(flg)

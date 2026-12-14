@@ -7,9 +7,12 @@
 - `slots/lab-*.json` are external USB experiments: `./flmh usb --slot lab-graphics --target /Volumes/LAB`.
   They inherit the real SMBIOS **read-only** from a mounted `OC_ESP` into the target only — the
   repository is never written with machine identifiers.
-- `slots/lab-s0ix.json` is the S0ixStandby 0.10.0 USB lab slot (single kernel layer) and adds
-  `-s0ixlpssd3` and `-s0ixecfilter` to the staged target. The reference already has `-s0ixtpmidle`. Build/stage the kext first:
-  `python3 subsystems/power-s0ix/build_s0ixstandby_flmh.py --stage-dir subsystems/power-s0ix/dist`.
+- Only `slots/lab-s0ix.json` sets `s0ixltrignore=0x02000000`. The public reference has no LTR mask.
+  The slot adds `-s0ixlpssd3` and `-s0ixecfilter`, keeps `-s0ixtpmidle` and removes `-s0ixpmcdump`.
+  Run `python3 subsystems/power-s0ix/build_s0ixstandby_flmh.py` to build the signed bundle at
+  `subsystems/power-s0ix/dist/0.10.0-flmh-d0/S0ixStandby.kext`. Before copying, `flmh usb` checks
+  the binary for `SN740 D0 pre-notify` and both FLMH and TPM markers. A dry run only prints the plan.
+  The slot does not supply the XeGfx s2idle RC6 fix. See the [Run 7 evidence and limits](../subsystems/power-s0ix/patch/README.md).
 - `slots/lab-hybridcores.json` is the IntelHybridCores 0.5.1 USB lab slot (single kernel layer; instruction-signature
   offset resolver + `debug.hc_selftest` + runtime-toggleable `debug.hc_boost`). Stage the verified bundle first:
   `python3 subsystems/cpu-pm/stage_hybridcores.py`.

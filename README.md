@@ -25,7 +25,7 @@
 | 扬声器 | ✅ | SimpleHDA，ALC256 `layout-id=95` |
 | CPU 大核满睿频、大小核调度与散热控制 | ✅ | `FLMHHybridPM 0.4.0`（`flmhpmepp=48 flmhpmcst=1`、实时封装温度/双 RAPL `MSR 0x610`、华为原生 `WMI1.WMAA` 双风扇与充电上限、`subsystems/cpu-pm/flmh-perf.sh`）+ 上游 `IntelHybridCores`（实机已验证 `0.5.0`，参考升级目标 `0.5.1` 待 USB 验证；`hcpower=4,4 hcboost=8 -hctput`、前台大核/后台小核 QoS 分流、`hw.nperflevels=2`） |
 | 原生 AMFI（不关系统安全） | ✅ | NMTrust CDHash 白名单，`/System` 保持封存 |
-| 睡眠（S0ix） | 🔄 | 全栈已进正式 EFI，合盖快醒已有 U 盘实测记录，日常仍 `disablesleep=1`，见 [#27](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/27) |
+| 睡眠（S0ix） | 🔄 | 2026-12-14 [U 盘 Run 7](subsystems/power-s0ix/patch/README.md) 诊断版短睡通过。XeGfx s2idle RC6 + SN740 D0 L1.2 + `s0ixltrignore=0x02000000` 下，PC10 99%，SLP_S0 99.89%（128.43 s），SOC-M 和 IOE-P 的 S0i2.1 均为 99.95%，误醒 0 次。仅 [lab-s0ix](efi/slots/lab-s0ix.json) 槽添加该 LTR 参数，公共参考配置不带此参数。精简版复测、整夜掉电率（mAh/h）和内盘推广待完成，日常保留 `disablesleep=1`。见 [#27](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/27) |
 | 内置麦克风 | ❌ | [#30](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/30)（ACE 1.5 `sof-mtl.ri` 引导与全双工扬声器桥已验证，但本机 Windows 11 下同样无收音，暂跳过） |
 | USB-C 外接显示 | ❌ | [#29](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/29) |
 | AirDrop / AWDL（Wi-Fi 侧） | ❌ | 蓝牙 BLE 广播/IRK 已由 `BTLEAdvFixup 0.9.13` 打通，Wi-Fi 侧需 MLD API 83 版 `awdl0`，见 [#28](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/28) |

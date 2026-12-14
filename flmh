@@ -110,6 +110,15 @@ def _op_paths(op: dict, base_dir: pathlib.Path, check: bool = True) -> tuple[pat
         dst = base_dir / dst
     if check and not src.exists():
         raise FlmhError(f"slot op source missing: {src}")
+    if check and op.get("kext_markers"):
+        binary = src / "Contents/MacOS" / dst.stem
+        try:
+            data = binary.read_bytes()
+        except OSError as exc:
+            raise FlmhError(f"cannot read kext executable: {exc}") from exc
+        for marker in op["kext_markers"]:
+            if marker.encode() not in data:
+                raise FlmhError(f"{binary} lacks required marker {marker!r}")
     return src, dst
 
 

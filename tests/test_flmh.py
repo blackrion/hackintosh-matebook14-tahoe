@@ -62,10 +62,24 @@ def _load_flmh():
 def test_lab_s0ix_slot_boot_args() -> None:
     slot = json.loads((REPO / "efi/slots/lab-s0ix.json").read_text(encoding="utf-8"))
     assert slot["layer"] == "kernel"
-    assert slot["boot_args_add"] == ["-s0ixlpssd3", "-s0ixecfilter", "-s0ixtpmidle"]
+    mask = "s0ixltrignore=0x02000000"
+    assert slot["boot_args_add"] == ["-s0ixlpssd3", "-s0ixecfilter", "-s0ixtpmidle", mask]
     mod = _load_flmh()
-    cfg = {}
-    toks = mod._boot_args_edit(cfg, slot["boot_args_add"], [])
+    assert mod._boot_args_edit({}, slot["boot_args_add"], slot["boot_args_remove"]) == slot["boot_args_add"]
+    cfg = plistlib.loads((REPO / "efi/reference/OC/config.plist").read_bytes())
+    nv = cfg["NVRAM"]["Add"][mod.BOOT_GUID]
+    ref = nv["boot-args"].split()
+    assert not any(t.split("=", 1)[0] == "s0ixltrignore" for t in ref)
+    for path in (REPO / "efi/slots").glob("*.json"):
+        if path.stem != "lab-s0ix":
+            args = json.loads(path.read_text()).get("boot_args_add", [])
+            assert not any(t.startswith("s0ixltrignore=") for t in args), path
+    assert "-s0ixpmcdump" not in ref and {"-s0ixl12", "-s0ixl12noclkpm"} <= set(ref)
+    nv["boot-args"] += " -s0ixpmcdump s0ixltrignore=0x1"
+    for _ in range(2):
+        toks = mod._boot_args_edit(cfg, slot["boot_args_add"], slot["boot_args_remove"])
+        assert [t for t in toks if t.startswith("s0ixltrignore=")] == [mask]
+        assert "-s0ixpmcdump" not in toks
     assert "-s0ixlpssd3" in toks and "-s0ixecfilter" in toks and "-s0ixtpmidle" in toks
     assert cfg["NVRAM"]["Add"][mod.BOOT_GUID]["boot-args"].count("-s0ixlpssd3") == 1
     mod._boot_args_edit(cfg, ["-s0ixecfilter"], ["-s0ixlpssd3"])
@@ -73,6 +87,34 @@ def test_lab_s0ix_slot_boot_args() -> None:
     assert "-s0ixlpssd3" not in ba and "-s0ixecfilter" in ba and "-s0ixtpmidle" in ba
     r = run(["usb", "--slot", "lab-s0ix", "--target", "/tmp/flmh-lab-s0ix-test", "--no-inherit", "--dry-run"])
     assert r.returncode == 0 and "-s0ixlpssd3" in r.stdout and "-s0ixecfilter" in r.stdout and "-s0ixtpmidle" in r.stdout
+    source = "subsystems/power-s0ix/dist/0.10.0-flmh-d0/S0ixStandby.kext"
+    assert slot["ops"][0]["source"] == source
+    assert mask in r.stdout and source in r.stdout
+
+
+def test_lab_s0ix_rejects_old_kext_before_copy() -> None:
+    slot = json.loads((REPO / "efi/slots/lab-s0ix.json").read_text())
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        target = root / "usb"
+        kext = root / slot["ops"][0]["source"]
+        slot["ops"][0]["source"] = str(kext)
+        write_slot(root / "slots", "lab-s0ix", slot)
+        env = {"FLMH_SLOTS_DIR": str(root / "slots")}
+        cmd = ["usb", "--slot", "lab-s0ix", "--target", str(target), "--no-inherit"]
+        binary = kext / "Contents/MacOS/S0ixStandby"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"0.10.0\0s0ixl12noclkpm\0s0ixtpmidle")
+        r = run(cmd, env)
+        assert r.returncode != 0 and "SN740 D0 pre-notify" in r.stderr
+        assert not target.exists()
+        binary.write_bytes(binary.read_bytes() + b"\0SN740 D0 pre-notify")
+        r = run(cmd, env)
+        assert r.returncode == 0, r.stderr
+        assert (target / slot["ops"][0]["dest"] / "Contents/MacOS/S0ixStandby").read_bytes() == binary.read_bytes()
+        cfg = plistlib.loads((target / "EFI/OC/config.plist").read_bytes())
+        args = cfg["NVRAM"]["Add"][_load_flmh().BOOT_GUID]["boot-args"].split()
+        assert [t for t in args if t.startswith("s0ixltrignore=")] == ["s0ixltrignore=0x02000000"]
 
 
 def test_lab_hybridcores_slot_dry_run() -> None:

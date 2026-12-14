@@ -41,8 +41,9 @@
 | USB-C 外接显示（DP） | `M0` | 未支持 | [media README](../subsystems/media/README.md)、[README](../README.md) | 当前仅占位目录，后续 U 盘按热插拔、EDID、独立输出逐级验收（`#29`） |
 | Sidecar 有线桥接 | `M1` | 待验证 | [media README](../subsystems/media/README.md) | 仅用户态实验契约，对齐构建产物后在 U 盘单独验收（`#29`） |
 | 合盖快醒 | `M4` | 历史通过待复测 | [README](../README.md) | 多轮合盖开盖复核亮屏无闪黑、触控板首触与无线恢复 |
-| S0ix 驱动加载（S0ixStandby） | `M3` | 历史通过待复测 | [S0ix 补丁说明](../subsystems/power-s0ix/patch/README.md) | 复核日常槽与 `lab-s0ix` 下 D3 设备列表及音频不静音 |
-| 深度睡眠与整夜掉电 | `M1` | 待验证 | [S0ix 补丁说明](../subsystems/power-s0ix/patch/README.md)、[lab-s0ix.json](../efi/slots/lab-s0ix.json)、[sleep_evidence.py](../platform/tools/sleep_evidence.py) | 工具变更待实机验证，本地用 [sleep_evidence.py](../platform/tools/sleep_evidence.py) 读 `pmset -g log` 仅统计区间掉电（原始日志不公开），不能证明 `PC10`、`SLP_S0`、开盖可用或稳定，仍需 U 盘分变量实测，未过维持 `disablesleep=1` |
+| S0ix 短睡驻留（U 盘 Run 7） | `M4` | 已验证通过 | 2026-12-14，Tahoe 26.7.3（25G342），XeGfx s2idle RC6 + S0ixStandby 0.10.0-flmh 诊断版（SN740 D0 L1.2）+ `s0ixltrignore=0x02000000`。[硬件计数器](../subsystems/power-s0ix/patch/README.md) 显示 PC10 99%，SLP_S0 99.89%（128.43 s），SOC-M 与 IOE-P 的 S0i2.1 均为 99.95%，误醒 0 次 | 仅覆盖这次短睡，需多轮复测 |
+| S0ixStandby 生产版（去双 PMC 诊断） | `M2` | 待验证 | [生产版构建](../subsystems/power-s0ix/patch/README.md) 输出到 `dist/0.10.0-flmh-d0/`。[lab-s0ix](../efi/slots/lab-s0ix.json) 独占 `s0ixltrignore=0x02000000`，公共参考配置无此参数。暂存前检查 `SN740 D0 pre-notify` | U 盘单独替换驱动，复测 PC10、SLP_S0、D3 设备列表与唤醒后音频。确认 D0 恢复超过 500 ms 时 IORegistry 仍能更新最终结果 |
+| 整夜掉电与内盘推广 | `M1` | 待验证 | [sleep_evidence.py](../platform/tools/sleep_evidence.py) 只能统计日志区间掉电 | 日常维持 `disablesleep=1`。先在 U 盘实测整夜电池掉电率（mAh/h）、误醒与开盖恢复，内盘推广另行审批与验证 |
 | 驱动信任（SSV / NMTrust） | `M4` | 历史通过待复测 | [README](../README.md)、[nmtrust-sync.sh](../subsystems/security/nmtrust-sync.sh) | 补齐 `flmh deploy` 与 `xemtl-swap.sh` 写前快照核验并复核 AuxKC 漂移 |
 | 救援启动（OC-GOLDEN / U 盘） | `M1` | 待验证 | [oc_golden.py](../platform/tools/oc_golden.py)、[recovery.md](runbooks/recovery.md) | 补齐 U 盘基底复制与 `ocvalidate` 后实机演练空白 U 盘冷启与 `Option` 进 `OC-GOLDEN` |
 | 指纹识别（SPI SIL6250） | `M0` | 未支持 | [architecture.md](../platform/architecture.md) | 无 macOS 驱动，保持非支持边界记录 |

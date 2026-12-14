@@ -3,9 +3,16 @@
   "layer": "kernel",
   "inherit_smbios": true,
   "marker": true,
-  "boot_args_add": ["-s0ixlpssd3", "-s0ixecfilter", "-s0ixtpmidle"],
+  "boot_args_remove": ["s0ixltrignore", "-s0ixpmcdump"],
+  "boot_args_add": ["-s0ixlpssd3", "-s0ixecfilter", "-s0ixtpmidle", "s0ixltrignore=0x02000000"],
   "ops": [
-    {"kind": "kext-dir", "layer": "kernel", "source": "subsystems/power-s0ix/dist/S0ixStandby.kext", "dest": "EFI/OC/Kexts/S0ixStandby.kext"},
+    {
+      "kind": "kext-dir",
+      "layer": "kernel",
+      "source": "subsystems/power-s0ix/dist/0.10.0-flmh-d0/S0ixStandby.kext",
+      "dest": "EFI/OC/Kexts/S0ixStandby.kext",
+      "kext_markers": ["s0ixl12noclkpm", "s0ixtpmidle", "SN740 D0 pre-notify"]
+    },
     {"kind": "acpi", "layer": "kernel", "source": "subsystems/acpi/sources/s0ix", "dest": "EFI/OC/ACPI"}
   ]
 }
