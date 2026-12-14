@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline tests for platform/tools/upstream_watch.py rendering (no network)."""
-import importlib.util, pathlib, sys
+import importlib.util, json, pathlib, sys
+from unittest.mock import patch
 spec = importlib.util.spec_from_file_location("uw", pathlib.Path(__file__).resolve().parents[1] / "platform/tools/upstream_watch.py")
 uw = importlib.util.module_from_spec(spec); spec.loader.exec_module(uw)
 
@@ -25,6 +26,22 @@ def main() -> int:
     bad = [k for k, ok in checks.items() if not ok]
     if bad:
         print("FAIL:", bad); print(md); return 1
+    # Sharing a label must never give the bot permission to overwrite another issue.
+    issues = [{"number": 99, "title": "manual", "body": "preserve"},
+              {"number": 36, "title": uw.ISSUE_TITLE, "body": md}]
+    with patch.object(uw, "run", side_effect=["owner/repo", json.dumps(issues)]) as invoke:
+        uw.upsert_issue(md)
+        assert invoke.call_count == 2
+    with patch.object(uw, "run", side_effect=["owner/repo", json.dumps(issues), ""]) as invoke:
+        uw.upsert_issue("updated")
+        assert invoke.call_args.args[0][:4] == ["gh", "issue", "edit", "36"]
+    with patch.object(uw, "run", side_effect=["owner/repo", json.dumps(issues[:1])]):
+        try:
+            uw.upsert_issue(md)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("must not overwrite a manually labelled issue")
     print(f"PASS: upstream_watch render ({len(checks)} checks)")
     return 0
 

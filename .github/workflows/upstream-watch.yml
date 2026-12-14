@@ -1,4 +1,4 @@
-name: Upstream Watch (weekly drift report)
+name: Upstream Watch
 
 # Read-only towards upstreams: compares the pins in platform/manifest.json (and a few watch-only projects) with their
 # upstream heads and keeps one tracking issue (label upstream-watch) up to date. Never edits the manifest.
@@ -7,25 +7,28 @@ on:
     - cron: "17 1 * * 1"   # Mondays 01:17 UTC (09:17 Beijing)
   workflow_dispatch:
 
+concurrency: flmh-upstream-watch
+
 permissions:
   contents: read
-  issues: write
 
 jobs:
   watch:
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      issues: write
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Offline self-test
         run: |
           python3 tests/test_upstream_watch.py
           python3 tests/test_upstream_canary.py
-      # Canary: clone the three core upstreams at their current HEAD and run `git apply --check` with
-      # every patch the manifest routes at them.  Purely informational — conflicts land in the Job
-      # Summary and never fail the weekly run or (this workflow has no PR trigger) any PR.
       - name: Canary preflight (patch stack vs upstream HEAD)
-        continue-on-error: true
         run: python3 platform/tools/upstream_canary.py --summary "$GITHUB_STEP_SUMMARY"
       - name: Refresh the tracking issue
         env:

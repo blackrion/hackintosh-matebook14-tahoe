@@ -1,18 +1,90 @@
-name: Lint & Unit Tests (FLMH Tahoe Invariants)
+name: FLMH CI
 
 on:
-  push:
   pull_request:
+  push:
+    branches: [main]
+    tags: ['**']
   workflow_dispatch:
+    inputs:
+      component:
+        description: Run checks and optionally build drivers
+        type: choice
+        default: tests
+        options: [tests, all, wifi, touchpad, libdrm, mesa, videotoolbox]
+
+permissions:
+  contents: read
+
+# Only PRs supersede older runs. Preserve every main, tag and manual build.
+concurrency:
+  group: flmh-ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   invariants-and-tests:
-    # x86_64 host: matches the kext arch and avoids the starved macos-15 arm64 pool
     runs-on: macos-15-intel
     timeout-minutes: 10
+    outputs:
+      components: ${{ steps.plan.outputs.components }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - name: Check repository, builders and Tahoe ABI
         run: ./flmh check --skip-plugin
       - name: Run all Python and shell suites
         run: python3 platform/tools/run-tests.py --ci
+      - name: Select affected components
+        id: plan
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          SELECT: ${{ inputs.component || (github.ref_type == 'tag' && 'all') || 'auto' }}
+        run: python3 platform/tools/ci_builds.py "$SELECT" "$BASE"
+
+  build:
+    needs: invariants-and-tests
+    if: needs.invariants-and-tests.outputs.components != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.invariants-and-tests.outputs.components) }}
+    name: Build ${{ matrix.name }}
+    runs-on: macos-15
+    timeout-minutes: ${{ matrix.timeout }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install libdrm tools
+        if: matrix.name == 'libdrm'
+        run: brew install meson ninja
+      - name: Install Mesa tools
+        if: matrix.name == 'mesa'
+        run: |
+          brew install llvm@20 spirv-tools glslang ninja cmake pkg-config bison flex
+          python3 -m venv "$RUNNER_TEMP/mesa-venv"
+          "$RUNNER_TEMP/mesa-venv/bin/pip" install --quiet --upgrade pip meson mako pyyaml packaging
+          echo "$RUNNER_TEMP/mesa-venv/bin" >> "$GITHUB_PATH"
+      - name: Build and validate outputs
+        working-directory: ${{ matrix.directory }}
+        env:
+          BUILDER: ${{ matrix.script }}
+          FILES: ${{ matrix.files }}
+        run: |
+          sw_vers
+          xcrun clang --version
+          python3 --version
+          python3 "$BUILDER"
+          mkdir "$RUNNER_TEMP/publish"
+          for file in $FILES; do
+            test -s "dist/$file"
+            cp "dist/$file" "$RUNNER_TEMP/publish/"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ runner.temp }}/publish/
+          if-no-files-found: error
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}

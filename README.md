@@ -98,10 +98,11 @@ python3 platform/tools/upstream_watch.py                # 看各上游比锁定�
 
 ## GitHub 上的自动化
 
-- **CI**（Actions）：每次推送跑门禁和单元测试；改到对应组件时自动构建 Wi-Fi、触控板、libdrm、Mesa ANV、VideoToolbox，产物在各次运行的 Artifacts 里下载。
-- **每周上游巡检**：周一自动对比所有锁定的上游，结果更新在 [#36](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/36)。它只报告，升级仍按 AGENTS.md 单变量、可回滚的方式人工评估。
-- **Dependabot**：每周给 GitHub Actions 的版本升级开 PR，构建跑过再合并。
-- **Issues**：待办和实测都记在这里，按 `kms` / `perf` / `power` / `infra` 标签分类。
+- [FLMH CI](.github/workflows/lint-and-test.yml) 在 PR、`main` 推送和标签上校验仓库、构建器、Tahoe ABI 和全部离线测试。同一个 PR 再推送会取消前一轮未完成的检查。普通开发分支开 PR 前可在本机跑 `make test`。
+- 校验通过后，[构建选择脚本](platform/tools/ci_builds.py) 根据变更文件、补丁顺序和上游版本决定构建哪些组件。修改共享构建工具、CI 定义或打标签会构建全部五项。只改文档或清单中的状态描述会保留检查，省去驱动编译。
+- 手动构建在 **Actions → FLMH CI → Run workflow** 选择 `tests`、`all` 或单个组件（`wifi`、`touchpad`、`libdrm`、`mesa`、`videotoolbox`）。产物名称和压缩包布局保持不变。PR 产物保留 7 天，主分支、标签及手动构建保留 90 天。Wi-Fi 继续用 `bash platform/tools/macos-dev.sh fetch-ci <run_id> --commit <sha>` 核对来源。
+- [上游巡检](.github/workflows/upstream-watch.yml) 每周一对照锁定版本，补丁兼容性写入运行摘要。内容变化时更新 [#36](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/36)。[Dependabot](.github/dependabot.yml) 将每周 Actions 版本更新归入同一份 PR。
+- PR 通过 CI 后还需机主按 [AGENTS.md](AGENTS.md) 实机验收，确认后再 squash 合并。
 
 ## 许可证
 
