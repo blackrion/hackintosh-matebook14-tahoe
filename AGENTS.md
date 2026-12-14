@@ -1,59 +1,46 @@
-# Agent Operational Charter — Huawei MateBook 14 2024 (`FLMH-XX-PCB` / White-Mac LTS)
+# Agent Operational Charter — MateBook 14 2024 (`FLMH-XX-PCB` / White-Mac LTS)
 
-Read this file and [platform/architecture.md](platform/architecture.md) before modifying anything in this repository.
+动手前先读本文件与 [platform/architecture.md](platform/architecture.md)，文档地图见 [docs/index.md](docs/index.md)。
 
 ## 0. 最高技术原则
 
 **我们应该坚持的是苹果原生系统的接口、语义、行为和体验，而不是坚持某个社区组件的实现。**
 
-做技术取舍时，先看目标原生行为，再定实机验收办法。现有的 kext、补丁和脚本都可以按需替换，Upstream-first 只是工程手段。所有兼容方案都要可验证、可回退，同时严格遵守下文的稳定性、隐私、安全和单变量验证要求。具体评估见 [项目实现审查](platform/reports/2026-12-14-native-macos-review.md)。
+取舍先看目标原生行为与实机验收。现有 kext、补丁、脚本与版本锁定均可按需替换，Upstream-first 只是手段而非目标。所有方案须可验证、可回退并遵守下文安全与单变量要求，详见 [项目实现审查](platform/reports/2026-12-14-native-macos-review.md)。
 
-## 1. Physical Safety Red Lines (Non-Negotiable)
+## 1. 协作分工与授权
 
-1. **Windows 11 EFI & Dual-Boot Untouchable**: NEVER wipe, reformat, overwrite, or modify the factory Windows 11 EFI (`disk0s1` / `EFI/Microsoft`). Keep the minimal Windows 11 firmware-maintenance partition intact.
-2. **Never Auto-Reboot**: NEVER execute `reboot`, `shutdown -r`, or unattended reset flows. Always stop after staging, building, or documenting install commands and let the owner trigger manual reboots.
-3. **SSV Sealed & Runtime Zero-NVRAM**: Keep macOS `/System` 100% SSV sealed (never recommend or require disabling SSV). Keep `WriteFlash=False` in OpenCore and emit zero runtime NVRAM writes from userland/kernel code.
-4. **Public Repo Zero-Privacy Leak**: Keep template `efi/reference/OC/config.plist` SMBIOS identifiers (`SystemSerialNumber`, `MLB`, `SystemUUID`, `ROM`) zeroed. Never commit personal home paths, MAC addresses, tokens, or keys. When generating an external USB test drive, inherit real SMBIOS identifiers locally from the host `OC_ESP` only on local staging media (to protect Apple ID / iMessage trust).
-5. **No Stackshot Panic Triggers Until CPU 0 NMI Is Fixed**: Until `CPU 0` NMI rendezvous loss is root-caused and resolved, forbid stackshot-triggering tools (`spindump` / `stackshot` / panic-inducing sampling daemons) in repo automation and scripts.
+- **机主**负责确定目标与优先级，审批高风险操作，授权对外发布与改动实机，执行实机验收与手动重启。
+- **Codex**仅作主控与独立审核，拆解任务、把关架构与红线、复核改动与证据。
+- **Neon**在隔离分支或工作树做离线实现、研究、测试与 Git 协作。
+- 离线研发、单测与文档同步可自主推进，已在原授权范围内的常规操作无需重复授权。重大决策（架构、核心驱动替换、安全边界或高风险实机）须列依据、替代方案、验收与回退并记入 [ADR](docs/decisions/README.md)，跨会话或复杂任务才记 [交接](docs/plans/handoff.md)。
 
-## 2. Target Hardware Baseline (`FLMH-XX-PCB` / macOS Tahoe `26.7.3` `25G342`)
+## 2. 物理与安全红线
 
-Aligned strictly with [platform/manifest.json](platform/manifest.json):
+1. 严禁清空、格式化、覆盖或修改原厂 Windows 11 EFI（`disk0s1`、`EFI/Microsoft`），保留最小维护分区用于 BIOS/EC 更新。
+2. 严禁自动执行 `reboot`、`shutdown -r`、自动重启、自动关机或任何无人值守复位。构建、暂存或部署说明完成后停下，由机主手动重启（`reboot`）。
+3. `/System` 须 100% 保持 SSV 封存，绝不关闭也不得建议或要求关闭 SSV。OpenCore 保持 `WriteFlash=False`，内核与用户态运行时严禁自动写入 NVRAM，KMS `nvram` 恢复仅限机主特批手动救援，禁止任何普通路径或脚本调用，边界见 [docs/runbooks/recovery.md](docs/runbooks/recovery.md)。
+4. `efi/reference/OC/config.plist` 的 SMBIOS 四项（`SystemSerialNumber`、`MLB`、`SystemUUID`、`ROM`）须归零。严禁提交个人路径、真实 MAC、令牌或密钥，外部 U 盘仅从本机 `OC_ESP` 只读继承，绝不回写仓库。
+5. `CPU 0` NMI 失联根因查明且修复前，脚本与自动化禁用 `spindump`、`stackshot`、`fs_usage` 等 NMI 采样工具，见 [CPU 0 排查记录](platform/reports/2026-12-10-cpu0-rendezvous-panics.md)。
 
-- **Board & CPU / ACPI**: Huawei MateBook 14 2024 (`FLMH-XX-PCB`), Intel Core Ultra 5 125H (Meteor Lake, `4P+8E` 16T; custom MADT `APIC-FLMH-BSP0.aml` masks cacheless LP-E cores `64, 66`, `BSP=32`). `FLMHHybridPM 0.4.0` (`flmhpmepp=48 flmhpmcst=1`) rescues P-core HWP scaling, live package temp/RAPL `MSR 0x610`, and Huawei `WMI1.WMAA` dual-fan/battery-limit control, while upstream `IntelHybridCores 0.5.0` (`hcpower=4,4 hcboost=8 -hctput`, signature-resolved offsets + `hc_selftest`) handles Apple-like heterogeneous QoS and HT avoidance.
-- **Graphics & Panel**: Intel Arc Xe-LPG (`8086:7D55`); `EDO142` `2880×1920@120Hz` OLED (`3:2` aspect, `300×200 mm`, eDP DPCD `0x340` backlight, 3:2 HiDPI via `DisplayProductID-142`, logical widths `W % 32 == 0` for 256B Tile4 pitch).
-- **Wireless & Bluetooth**: `Intel AX201 CNVi (8086:7E40 MA-B0 API83 / BT 8087:0026)` via `AirportItlwm-Tahoe.kext` (`itlwm_he=1`, 160 MHz) + `BlueToolFixup` + `BTLEAdvFixup 0.9.13` (`-btleadv -btleadvnodupfilter -btleadvlocalkeys -btleadvirklist`; `IntelBTPatcher` kept disabled for rollback).
-- **Audio & Input**: Realtek `ALC256` via `SimpleHDA 1.0.3` (`layout-id=95`, `/System` SSV intact; `VoodooHDA_BL.kext` kept disabled for rollback); `INTC1083` native GPIO touchpad (pin `0x0049`, `VoodooI2C 2.9.2` + `VoodooI2CHID`).
-- **Other Peripherals & Sleep**: USB UVC FHD Camera (`0x3277:0x00A0`), SPI Fingerprint (`SIL6250`, no macOS driver), no physical SD card reader. S0ix-only platform (`S0ixStandby` ~1.25 s clamshell wake ready; daily `pmset sleep 0 disablesleep 1` kept until `PC10 / SLP_S0 > 0%`).
-- **Active Verified Graphics Stack**: `XeGfx 0.0.44` (KMS + `XeGfxDisplay` + `XeGfxAccel` + `XeGfxAGDC`) + `XeMTLDriver` + `Mesa ANV 0033` + `libdrm 0032`; 4-stream HW video decode (`xegfx-media-gt=3`) and HEVC HW encode are active and verified.
+## 3. 写入、隔离与验证纪律
 
-## 3. Collaboration & Release Workflow
+1. 所有内核实验（EFI、ACPI、APIC、`XeGfx.kext`、OpenCore quirk）须 USB-first，先在外部 U 盘冷启验证再同步内置 `OC_ESP`，拔盘即回内置稳态。
+2. 坚持 single-variable 单变量验证，每次实机测试只变一个独立变量。
+3. 内核级（所有内核实验、`OC_ESP`、`AuxKC`）与用户态（`XeMTLDriver`、`Mesa`）须分不同重启周期隔离，先推一层验收再推另一层。
+4. 改 `/Library/Extensions`、`/Library/GPUBundles`、`/usr/local/xegfx`、`AuxKC` 或内置 `OC_ESP` 前，都须先建 `tmutil localsnapshot` 并核验新快照存在，严禁先写后补。
+5. APFS 不覆盖 FAT32，改内置 `OC_ESP` 前须同时完成并核验 APFS 新快照与独立 EFI 备份，两项都要。
+6. 未经机主批准，不得改写内置 `OC_ESP`、系统 `/Library` 或 `/usr/local/xegfx`，也不得将实验代码直拷入系统路径，应先暂存或干跑并列快照、备份、安装与回退步骤。
 
-- **GitHub Branch & PR Gate**: Direct pushes to `main` are forbidden. Every change follows: **Phase/topic branch -> Pull Request -> GitHub Actions green -> owner physical-machine verification -> squash/merge**.
-- **Upstream-first & single-variable verification**: Keep upstream patch trees clean (`Upstream-first`), and test high-risk EFI, ACPI, kernel, or OpenCore quirk changes with **single-variable** isolation on an external USB boot disk before touching the internal `OC_ESP`.
-- **No Unconfirmed Live System Writes**: Do not overwrite internal `OC_ESP` or system `/Library` bundles without owner confirmation. Build into staging directories, list `tmutil localsnapshot` + install + rollback commands, and pause for owner verification.
+## 4. 工程纪律与回退保护
 
-## 4. Zero-Glue Engineering Rules & Host Recovery
+1. 不新增 `/tmp` 或 `.xemtl-*` 轮询文件哨兵，不新增只改 `sysctl` 或内核默认值的开机 `LaunchDaemon`。常量归口 `flmh_board_*` 或 `IOKitPersonalities`，跨层经 `IORegistry` 与 `IOKitPersonalities` 传递，上游坚持薄补丁按专题正交切片，不做跨专题叠补丁。
+2. `xcode-select` 保持 `/Library/Developer/CommandLineTools`（CLT），避免 `/usr/bin/python3` 触发 Xcode 检查拖慢 40–55 秒，仅单条命令临时覆盖 `DEVELOPER_DIR`。
+3. 维护内置 `OC_ESP` 的 `EFI/OC-GOLDEN/OpenCore.efi`，磁盘保留禁用态 `AMFIPass.kext`、`VoodooHDA_BL.kext`、`IntelBTPatcher.kext` 回退槽，边界见上文恢复手册。
+4. 禁直推 `main`，经专题分支提 PR、过 CI 与离线门禁并由机主验收后 squash 合并，同步校准 `platform/tools/check_invariants.py` 与 [platform/manifest.json](platform/manifest.json)。
 
-1. **No New Polling Sentinels or Glue Daemons**: Do NOT introduce new `/tmp` or `.xemtl-*` polling sentinel files, and do NOT add new boot-time `LaunchDaemon`s just to override sysctl/kernel defaults.
-2. **Co-located Platform Constants**: Platform tunables and board quirks belong inside their owning subsystem source/config (`flmh_board_*` / `IOKitPersonalities`), not scattered across shell wrappers.
-3. **Clean Cross-Layer State**: Communicate state across driver/compositor boundaries via `IORegistry` properties or `IOKitPersonalities`, never via ad-hoc filesystem semaphores.
-4. **Thin-Hook Upstream Patching**: Isolate FLMH-specific board logic into standalone `flmh_board_*` files and maintain orthogonal feature slices per topic. Never layer patch-on-patch edits across unrelated topics.
-5. **Host Toolchain Hygiene (`xcode-select` 40–55 s Boot Delay Rule)**: Keep system `xcode-select` pointed at `/Library/Developer/CommandLineTools`. Boot-time guards (`m4a2-bootguard` / `nmtrust-recover`) invoke the `/usr/bin/python3` shim; when `xcode-select` points to full Xcode (`Xcode.app`), every boot triggers `xcodebuild` first-launch checks and stalls boot protection for **40–55 s**. Override `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` per-command when Xcode is required.
-6. **Bootguard KMS Failure Recovery Cheat Sheet**: `m4a2-bootguard` logs to `/Library/XeGfxTrial/boot-stage.log` and falls back to `XeGfxIntelFB` if WindowServer fails to settle within 90 s. Once a false trip is ruled out, re-arm KMS takeover manually and trigger a manual reboot:
-   ```sh
-   sudo nvram xegfx-disp-phase=%02%00%00%00 xegfx-disp-trial=%01%00%00%00 xegfx-disp-starts=%00%00%00%00 xegfx-disp-fail=%00%00%00%00
-   ```
+## 5. 共用入口
 
-## 5. Dual-Layer Non-USB Rollback Target
-
-- **USB-First Experiments (Hard Red Line)**: All EFI / ACPI / core `XeGfx.kext` experiments must first be deployed and verified on the external USB boot disk's EFI partition. Never overwrite the internal steady-state `OC_ESP` until the change has booted cleanly from USB; pulling the USB must always return the machine to the internal steady-state boot.
-- **Snapshot Before Any Disk Write (Hard Red Line)**: Before modifying anything under `/Library/Extensions`, `/Library/GPUBundles`, `/usr/local/xegfx`, or `OC_ESP`, first run `tmutil localsnapshot` and verify the snapshot exists. A snapshot created after a kext write (as happened 2026-12-10: kexts written 20:05, snapshot only at 20:39) is worthless — never repeat that ordering.
-- **Kernel/Userland Reboot Isolation (Hard Red Line)**: Never change kernel-level components (`OC_ESP` / `AuxKC`) and userland graphics components (`XeMTLDriver` / `Mesa`) in the same reboot cycle. Ship one layer, reboot, verify, then ship the other — otherwise a boot failure cannot be attributed to a single variable.
-- **Userland & Kernel Extension Rollback**: Automatically create a `tmutil localsnapshot` APFS snapshot prior to `/Library` GPU bundle (`sudo bash subsystems/graphics-metal/xemtl-swap.sh install <bin>`) or `AuxKC` updates so single-user/recovery rollback works without external USB media. Keep `AMFIPass.kext` and `VoodooHDA_BL.kext` disabled on disk as fallback slots.
-- **Bootloader Rescue Entry**: Maintain a dedicated `EFI/OC-GOLDEN/OpenCore.efi` rescue entry in `OC_ESP`. Once daily LTS configuration is verified stable, set `ShowPicker=False` (boot straight to Apple logo; hold `Option` to select Windows 11 or `OC-GOLDEN`).
-
-## 6. Invariant Gate Calibration
-
-- `platform/tools/check_invariants.py` enforces physical safety red lines (public zero-privacy, zero `disk0s1`/`spindump`, LF line endings), `platform/manifest.json` patch hygiene (`@@` hunk counts, no path escapes), and plist invariants (`WriteFlash=False`, `UIScale`, SMBIOS redaction).
-- As White-Mac LTS migrates directories and builds away from legacy pre-KMS Track-1 artifacts, update `check_invariants.py` and `platform/manifest.json` in lockstep rather than pinning obsolete legacy paths.
+- 质量与工作区见 [docs/quality.md](docs/quality.md)、[workspace/README.md](workspace/README.md)。
+- 技能见 [flmh-safe-deployment](.agents/skills/flmh-safe-deployment/SKILL.md)、[flmh-hardware-validation](.agents/skills/flmh-hardware-validation/SKILL.md)。
+- 离线检查可按需选用 `./flmh check`（仓库门禁与 ABI）、`./flmh docs`（文档结构与链接）、`./flmh evidence`（只读参考基线清单 JSON）与 `./flmh preflight`（只读实验目录与备份预检）。
