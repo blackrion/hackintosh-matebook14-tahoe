@@ -68,7 +68,8 @@ def test_slice_markers() -> str:
     for needle in ("flmh_board_mtl.h", "FLMH_BOARD_DEVICE_ID_MTL", "FLMH_BOARD_DEVICE_ID_MTL_ALT"):
         assert needle in s1, f"slice 01 missing {needle}"
     for needle in ("tools/m4a2-bootguard.sh", "drivers/gpu/drm/i915", "FLMH_BOARD_BOOST_US", "shutdown=clean",
-                   "xg_kms_prewarm_work_fn", "queued %ux%u for atomic first-frame handoff"):
+                   "xg_kms_prewarm_work_fn", "queue_work(system_unbound_wq, &gXgKmsPrewarmWork)",
+                   "queued %ux%u for atomic first-frame handoff"):
         assert needle in s3, f"slice 03 missing {needle}"
     for needle in ("xg_dyn_psr_init", "xg_dyn_psr_idle_work_fn", "xg_i915_pm_diag_text",
                    "DG1_DMC_DEBUG_DC5_COUNT", "EDP_PSR_STATUS", "intel_dmc_enable_pipe",
