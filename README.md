@@ -15,7 +15,7 @@
 
 | 功能 | 状态 | 说明 |
 | --- | --- | --- |
-| 显卡加速（Metal / Vulkan，i915 KMS） | ✅ | `XeGfx 0.0.44`（动态 PSR1 / DMC DC5 / `debug.xegfx_pm_diag`）+ `XeGfxAccel`（120 Hz `boost_us=5800`）+ XeMTL 插件，开机无闪屏接管；开机保护会在接管失败时自动退回 IntelFB |
+| 显卡加速（Metal / Vulkan，i915 KMS） | ✅ | `XeGfx 0.0.44`（动态 PSR1 `SRDENT`/`LINK_FULL_OFF` + DMC DC5 实测跑通、`debug.xegfx_pm_diag`）+ `XeGfxAccel`（120 Hz `boost_us=5800`）+ XeMTL 插件，开机无闪屏接管；开机保护会在接管失败时自动退回 IntelFB |
 | 120 Hz OLED、DPCD 背光、3:2 HiDPI | ✅ | 流畅度建议见下文 |
 | 视频硬解（H.264 / HEVC 8&10-bit / AV1 / VP9） | ✅ | VideoToolbox 零拷贝 |
 | 视频硬编（HEVC） | ✅ | 0 错误，122.5 fps |

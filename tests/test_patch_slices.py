@@ -69,7 +69,9 @@ def test_slice_markers() -> str:
         assert needle in s1, f"slice 01 missing {needle}"
     for needle in ("tools/m4a2-bootguard.sh", "drivers/gpu/drm/i915", "FLMH_BOARD_BOOST_US", "shutdown=clean"):
         assert needle in s3, f"slice 03 missing {needle}"
-    for needle in ("xg_dyn_psr_init", "xg_i915_pm_diag_text", "DG1_DMC_DEBUG_DC5_COUNT", "xegfx_pm_diag", "xegfx.dyn_psr"):
+    for needle in ("xg_dyn_psr_init", "xg_dyn_psr_idle_work_fn", "xg_i915_pm_diag_text",
+                   "DG1_DMC_DEBUG_DC5_COUNT", "EDP_PSR_STATUS", "intel_dmc_enable_pipe",
+                   "intel_crtc_vblank_on", "xegfx_pm_diag", "xegfx.dyn_psr"):
         assert needle in s4, f"slice 04 missing {needle}"
     for needle in ("NVMTLQoS.h", "NVMTLQoS.m", "nvmtl_qos_classify", "nvmtl_qos_commit_gate",
                    "VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR", "VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR",
