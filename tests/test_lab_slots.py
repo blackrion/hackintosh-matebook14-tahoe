@@ -77,7 +77,7 @@ def test_single_variable_security_slots() -> str:
             cfg_path = pathlib.Path(td) / name / "config.plist"
             cfg_path.parent.mkdir(parents=True)
             cfg_path.write_bytes(before)
-            flmh_mod._plist_apply(cfg_path, d["plist_overrides"])
+            flmh_mod._configure_usb(cfg_path, d, {})
             cfg = plistlib.loads(cfg_path.read_bytes())
             node = cfg
             for key in path.split("/"):
@@ -135,7 +135,7 @@ def test_kernel_add_disable_target_plist() -> str:
             cfg_path = pathlib.Path(td) / name / "EFI/OC/config.plist"
             cfg_path.parent.mkdir(parents=True)
             cfg_path.write_bytes(ref_before)
-            flmh_mod._plist_kernel_apply(cfg_path, d["kernel_add"], d.get("kernel_disable", []))
+            flmh_mod._configure_usb(cfg_path, d, {})
             cfg = plistlib.loads(cfg_path.read_bytes())
             entries = {e["BundlePath"]: e for e in cfg["Kernel"]["Add"]}
             assert bundle in entries and entries[bundle]["Enabled"] is True

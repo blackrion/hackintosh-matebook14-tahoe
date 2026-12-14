@@ -261,7 +261,7 @@ def main(argv: list[str]) -> int:
     args = ap.parse_args(argv)
     try:
         if args.cmd == "bake":
-            manifest = bake(args.cache, args.out)
+            manifest = bake(args.cache, args.out, args.pattern)
             print(f"PASS: baked {args.out} ({len(manifest['payloads'])} payload(s), {len(manifest['entries'])} cache object(s))")
             return 0
         if args.cmd == "verify":

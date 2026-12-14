@@ -148,25 +148,21 @@ if [ -d "$BASE_EFI/OC/Kexts/Lilu.kext" ]; then HAS_FULL_KEXTS=1; fi
 FLMH_EXACT="$S0IX_SRC/flmh-exact"
 if [ -n "$S0IX_KEXT_OVERRIDE" ]; then
   S0IX_KEXT="$S0IX_KEXT_OVERRIDE"
-elif [ "$S0IX_FLMH_PC10" -eq 1 ] && [ -d "$S0IX_SRC/unpacked-0.10.0-flmh/S0ixStandby.kext" ]; then
-  S0IX_KEXT="$S0IX_SRC/unpacked-0.10.0-flmh/S0ixStandby.kext"
-elif [ "$S0IX_FLMH_PC10" -eq 1 ] && [ -d "$S0IX_SRC/unpacked-0.9.1-flmh/S0ixStandby.kext" ]; then
-  S0IX_KEXT="$S0IX_SRC/unpacked-0.9.1-flmh/S0ixStandby.kext"
-elif [ "$S0IX_FLMH_PC10" -eq 1 ] && [ -d "$S0IX_SRC/unpacked-0.8.3-flmh/S0ixStandby.kext" ]; then
-  S0IX_KEXT="$S0IX_SRC/unpacked-0.8.3-flmh/S0ixStandby.kext"
-elif [ -d "$S0IX_SRC/unpacked-0.10.0-flmh/S0ixStandby.kext" ]; then
-  S0IX_KEXT="$S0IX_SRC/unpacked-0.10.0-flmh/S0ixStandby.kext"
-elif [ -d "$S0IX_SRC/unpacked-0.9.1-flmh/S0ixStandby.kext" ]; then
-  S0IX_KEXT="$S0IX_SRC/unpacked-0.9.1-flmh/S0ixStandby.kext"
 else
+  versions=(0.10.0-flmh 0.9.1-flmh)
+  if [ "$S0IX_FLMH_PC10" -eq 1 ]; then versions+=(0.8.3-flmh); fi
   S0IX_KEXT="$S0IX_SRC/unpacked-0.8.2/S0ixStandby.kext"
+  for version in "${versions[@]}"; do
+    candidate="$S0IX_SRC/unpacked-$version/S0ixStandby.kext"
+    if [ -d "$candidate" ]; then S0IX_KEXT="$candidate"; break; fi
+  done
 fi
 NMTRUST_SRC="${FLMH_NMTRUST_SRC:-$WORKSPACE_ROOT/firmware/staged-kexts/nmtrust/NMTrust.kext}"
 USBMAP_SRC="$REPO_ROOT/efi/reference/OC/Kexts/USBMap.kext"
 [ -f "$REPO_ROOT/efi/reference/OC/ACPI/SSDT-BAT0.aml" ] || { echo "ERROR: Missing repo SSDT-BAT0.aml" >&2; exit 1; }
 if [ "$STAGE" -ge 2 ]; then
   [ -f "$FLMH_EXACT/SSDT-DEEPIDLE.aml" ] || { echo "ERROR: Missing $FLMH_EXACT/SSDT-DEEPIDLE.aml" >&2; exit 1; }
-  [ -d "$S0IX_KEXT" ] || { echo "ERROR: Missing $S0IX_KEXT (run S0ixStandby v0.9.1 staging first)" >&2; exit 1; }
+  [ -d "$S0IX_KEXT" ] || { echo "ERROR: Missing $S0IX_KEXT (stage S0ixStandby first or specify --s0ix-kext)" >&2; exit 1; }
   if [ "$S0IX_FLMH_PC10" -eq 1 ]; then
     if ! grep -aq 's0ixl12noclkpm' "$S0IX_KEXT/Contents/MacOS/S0ixStandby"; then
       echo "ERROR: --s0ix-flmh-pc10 requires FLMH-patched S0ixStandby.kext (SimpleHDA D3 guard + -s0ixl12noclkpm): $S0IX_KEXT" >&2

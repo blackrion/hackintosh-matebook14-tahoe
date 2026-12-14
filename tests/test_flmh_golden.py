@@ -2,6 +2,7 @@
 """OC-GOLDEN rescue slot: seal/verify integrity, staging guard, picker policy and dry-run."""
 from __future__ import annotations
 
+import json
 import pathlib
 import plistlib
 import subprocess
@@ -118,6 +119,9 @@ def test_flmh_cli() -> str:
         ver = subprocess.run([sys.executable, str(REPO / "flmh"), "golden", "verify", "--target", td],
                              capture_output=True, text=True)
         assert ver.returncode == 0 and "PASS: golden tree verified" in ver.stdout
+        raw = subprocess.check_output([sys.executable, str(REPO / "flmh"), "golden", "verify",
+                                       "--target", td, "--json"], text=True)
+        assert json.loads(raw)["files"] == 2
         dry = subprocess.run([sys.executable, str(REPO / "flmh"), "golden", "seal", "--target", td, "--dry-run"],
                              capture_output=True, text=True)
         assert dry.returncode == 0 and "DRY-RUN" in dry.stdout and "would seal" in dry.stdout

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import pathlib
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -56,6 +57,10 @@ def test_bake_verify_two_payloads_and_determinism() -> str:
         assert m1["payloads"][0]["source"] == "app-a/shared.foz"
         assert m1["payloads"][1]["source"] == "app-a/shared_idx.foz"
         assert len(m1["entries"]) == 3, "empty and non-foz files are ignored"
+        selected = root / "selected.fozpack"
+        subprocess.run([sys.executable, str(REPO / "flmh"), "foz", "bake", "--cache", str(cache),
+                        "--out", str(selected), "--pattern", "shared*.foz"], check=True)
+        assert len(foz_bake.verify(selected)["entries"]) == 2
         back = foz_bake.verify(p1)
         assert {p["name"] for p in back["payloads"]} == {"shared.foz", "shared_idx.foz"}
         assert not list(root.glob("one.fozpack.*.tmp")), "no temporary file may survive a successful bake"

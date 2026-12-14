@@ -177,6 +177,18 @@ def test_usb_inherits_smbios_from_efi_oc_layout() -> None:
     assert hashlib.sha256(repo_cfg.read_bytes()).hexdigest() == before, "repository config must stay untouched"
 
 
+def test_usb_missing_identity_preserves_existing_target() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        cfg = root / "LAB/EFI/OC/config.plist"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_bytes(b"existing config")
+        r = run(["usb", "--slot", "lab-sec-advise", "--target", str(root / "LAB"),
+                 "--esp", str(root / "missing")])
+        assert r.returncode == 2 and "config.plist not found" in r.stderr
+        assert cfg.read_bytes() == b"existing config"
+
+
 def test_usb_inherits_smbios_from_oc_layout() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)
@@ -223,6 +235,7 @@ def test_usb_missing_op_source_fails_without_pass() -> None:
                 env={"FLMH_SLOTS_DIR": str(slots)})
         assert r.returncode == 2 and "source missing" in r.stderr
         assert "PASS: usb slot staged" not in r.stdout
+        assert not target.exists(), "a missing payload must fail before copying the EFI template"
 
 
 def test_usb_dry_run_writes_nothing() -> None:

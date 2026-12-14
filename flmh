@@ -38,21 +38,17 @@ class FlmhError(RuntimeError):
     pass
 
 
-def _run(cmd: list[str], dry: bool = False) -> int:
-    print(("DRY-RUN: " if dry else "+ ") + " ".join(cmd))
-    if dry:
-        return 0
-    return subprocess.run(cmd, cwd=str(ROOT)).returncode
+def _run(cmd: list[str]) -> int:
+    print("+ " + " ".join(cmd), flush=True)
+    return subprocess.run(cmd, cwd=ROOT).returncode
 
 
 def cmd_check(args) -> int:
     abi = ["python3", str(ROOT / "platform/tools/check_tahoe_abi.py")]
-    abi.append("--skip-plugin" if args.skip_plugin or not _plugin_installed() else "")
-    if not pathlib.Path("/Library/Extensions/XeGfxDisplay.kext").is_dir():
+    if args.skip_plugin or not _plugin_installed():
+        abi.append("--skip-plugin")
+    if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS") or not pathlib.Path("/Library/Extensions/XeGfxDisplay.kext").is_dir():
         abi.append("--skip-iokit")
-    if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
-        abi.append("--skip-iokit")
-    abi = [a for a in abi if a]
     steps = [
         ["python3", str(ROOT / "platform/tools/check_invariants.py"), "repo", str(ROOT)],
         ["python3", str(ROOT / "subsystems/display-kms/builders/stack_build.py"), "check"],
@@ -111,9 +107,7 @@ def _op_paths(op: dict, base_dir: pathlib.Path, check: bool = True) -> tuple[pat
     return src, dst
 
 
-def _apply_op(op: dict, base_dir: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
-    kind = op["kind"]
-    src, dst = _op_paths(op, base_dir)
+def _copy(kind: str, src: pathlib.Path, dst: pathlib.Path) -> None:
     if kind in ("kext-dir", "acpi", "tree"):
         shutil.copytree(src, dst, dirs_exist_ok=True)
     elif kind in ("file", "auxkc", "dylib"):
@@ -121,7 +115,6 @@ def _apply_op(op: dict, base_dir: pathlib.Path) -> tuple[pathlib.Path, pathlib.P
         shutil.copy2(src, dst)
     else:
         raise FlmhError(f"unknown slot op kind {kind!r}")
-    return src, dst
 
 
 def cmd_deploy(args) -> int:
@@ -153,14 +146,14 @@ def cmd_deploy(args) -> int:
         if args.dry_run:
             print(f"DRY-RUN: {op['kind']} {src} -> {dst}")
             continue
-        _apply_op(op, deploy_root)
+        _copy(op["kind"], src, dst)
         print(f"+ {op['kind']} {src} -> {dst}")
 
     print("PASS: deploy plan" if args.dry_run else "PASS: deploy completed")
     return 0
 
 
-def _inherit_smbios(target_cfg: pathlib.Path, esp: pathlib.Path) -> list[str]:
+def _read_smbios(esp: pathlib.Path) -> dict:
     # Accept both --esp /Volumes/OC_ESP and --esp /Volumes/OC_ESP/EFI.
     for src_cfg in (esp / "EFI" / "OC" / "config.plist", esp / "OC" / "config.plist"):
         if src_cfg.is_file():
@@ -168,16 +161,9 @@ def _inherit_smbios(target_cfg: pathlib.Path, esp: pathlib.Path) -> list[str]:
     else:
         raise FlmhError(f"OC_ESP config.plist not found under {esp} (pass --esp or --no-inherit)")
     src = plistlib.loads(src_cfg.read_bytes())
-    dst = plistlib.loads(target_cfg.read_bytes()) if target_cfg.is_file() else {}
-    s_generic = src.get("PlatformInfo", {}).get("Generic", {})
-    d_generic = dst.setdefault("PlatformInfo", {}).setdefault("Generic", {})
-    keys = []
-    for key in ("SystemProductName", "SystemSerialNumber", "MLB", "SystemUUID", "ROM"):
-        if key in s_generic:
-            d_generic[key] = s_generic[key]
-            keys.append(key)
-    target_cfg.write_bytes(plistlib.dumps(dst))
-    return keys
+    generic = src.get("PlatformInfo", {}).get("Generic", {})
+    keys = ("SystemProductName", "SystemSerialNumber", "MLB", "SystemUUID", "ROM")
+    return {key: generic[key] for key in keys if key in generic}
 
 
 BOOT_GUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
@@ -217,13 +203,6 @@ def _plist_write(cfg_path: pathlib.Path, cfg: dict) -> None:
         raise
 
 
-def _plist_apply(cfg_path: pathlib.Path, overrides: list[dict]) -> None:
-    cfg = plistlib.loads(cfg_path.read_bytes())
-    for op in overrides:
-        _plist_set(cfg, op["path"], op.get("value"), op.get("encoding"))
-    _plist_write(cfg_path, cfg)
-
-
 def _kernel_apply(cfg: dict, add: list[dict], disable: list[str]) -> None:
     kadd = cfg.setdefault("Kernel", {}).setdefault("Add", [])
     by_path = {e.get("BundlePath"): e for e in kadd if isinstance(e, dict)}
@@ -244,12 +223,6 @@ def _kernel_apply(cfg: dict, add: list[dict], disable: list[str]) -> None:
             by_path[bundle]["Enabled"] = False
 
 
-def _plist_kernel_apply(cfg_path: pathlib.Path, add: list[dict], disable: list[str]) -> None:
-    cfg = plistlib.loads(cfg_path.read_bytes())
-    _kernel_apply(cfg, add, disable)
-    _plist_write(cfg_path, cfg)
-
-
 def _boot_args_edit(cfg: dict, add: list[str], remove: list[str]) -> list[str]:
     ba = cfg.setdefault("NVRAM", {}).setdefault("Add", {}).setdefault(BOOT_GUID, {})
     toks = str(ba.get("boot-args", "")).split()
@@ -262,13 +235,23 @@ def _boot_args_edit(cfg: dict, add: list[str], remove: list[str]) -> list[str]:
     return toks
 
 
-def _boot_args_write(cfg_path: pathlib.Path, add: list[str], remove: list[str]) -> list[str]:
+def _configure_usb(cfg_path: pathlib.Path, slot: dict, identity: dict) -> None:
+    """Apply all slot changes in memory before a single atomic plist replacement."""
     cfg = plistlib.loads(cfg_path.read_bytes())
-    toks = _boot_args_edit(cfg, add, remove)
-    tmp = cfg_path.with_suffix(cfg_path.suffix + ".tmp")
-    tmp.write_bytes(plistlib.dumps(cfg))
-    tmp.replace(cfg_path)
-    return toks
+    if identity:
+        cfg.setdefault("PlatformInfo", {}).setdefault("Generic", {}).update(identity)
+        print(f"+ inherited SMBIOS keys: {', '.join(identity)}")
+    for op in slot.get("plist_overrides", []):
+        _plist_set(cfg, op["path"], op.get("value"), op.get("encoding"))
+        print(f"+ plist override: {op['path']}")
+    add, disable = slot.get("kernel_add", []), slot.get("kernel_disable", [])
+    if add or disable:
+        _kernel_apply(cfg, add, disable)
+        print(f"+ kernel registrations: add={[i['bundle_path'] for i in add]} disable={disable}")
+    if slot.get("boot_args_add") or slot.get("boot_args_remove"):
+        toks = _boot_args_edit(cfg, slot.get("boot_args_add", []), slot.get("boot_args_remove", []))
+        print(f"+ boot-args: {' '.join(toks)}")
+    _plist_write(cfg_path, cfg)
 
 
 def cmd_usb(args) -> int:
@@ -308,71 +291,36 @@ def cmd_usb(args) -> int:
         print("PASS: usb plan")
         return 0
 
+    # Check every payload before replacing the target's existing template.
+    copies = [(op["kind"], *_op_paths(op, target)) for op in ops]
+    identity = _read_smbios(esp) if slot.get("inherit_smbios") and not args.no_inherit else {}
     shutil.copytree(base, target / "EFI" / "OC", dirs_exist_ok=True)
     print(f"+ copy {base} -> {target / 'EFI/OC'}")
-    # P2: apply the slot's ops (kext/ACPI/file overlays); a missing source aborts.
-    for op in ops:
-        src, dst = _apply_op(op, target)
-        print(f"+ {op['kind']} {src} -> {dst}")
-    if slot.get("inherit_smbios") and not args.no_inherit:
-        keys = _inherit_smbios(target / "EFI" / "OC" / "config.plist", esp)
-        print(f"+ inherited SMBIOS keys: {', '.join(keys)}")
-    if slot.get("plist_overrides"):
-        _plist_apply(target / "EFI" / "OC" / "config.plist", slot["plist_overrides"])
-        print(f"+ plist overrides: {', '.join(o['path'] for o in slot['plist_overrides'])}")
-    if slot.get("kernel_add") or slot.get("kernel_disable"):
-        _plist_kernel_apply(target / "EFI" / "OC" / "config.plist", slot.get("kernel_add", []), slot.get("kernel_disable", []))
-        print(f"+ kernel registrations: add={[i['bundle_path'] for i in slot.get('kernel_add', [])]} disable={slot.get('kernel_disable', [])}")
-    if slot.get("boot_args_add") or slot.get("boot_args_remove"):
-        toks = _boot_args_write(target / "EFI" / "OC" / "config.plist", slot.get("boot_args_add", []), slot.get("boot_args_remove", []))
-        print(f"+ boot-args: {' '.join(toks)}")
+    for kind, src, dst in copies:
+        _copy(kind, src, dst)
+        print(f"+ {kind} {src} -> {dst}")
+    edits = ("plist_overrides", "kernel_add", "kernel_disable", "boot_args_add", "boot_args_remove")
+    if identity or any(slot.get(k) for k in edits):
+        _configure_usb(target / "EFI/OC/config.plist", slot, identity)
     if slot.get("marker"):
         (target / "FLMH-SLOT").write_text(args.slot + "\n", encoding="utf-8")
     print("PASS: usb slot staged")
     return 0
 
 
-def cmd_foz(args) -> int:
-    tool = ROOT / "subsystems" / "graphics-metal" / "foz_bake.py"
-    cmd = [sys.executable, str(tool)]
-    if args.foz_cmd == "bake":
-        cmd += ["bake", "--cache", args.cache, "--out", args.out]
-    elif args.foz_cmd == "verify":
-        cmd += ["verify", args.pack]
-    else:
-        cmd += ["plan", args.pack]
-    return _run(cmd)
-
-
-def cmd_longevity(args) -> int:
-    tool = ROOT / "subsystems" / "display-kms" / "oled_guard.py"
-    cmd = [sys.executable, str(tool), args.longevity_cmd]
-    if args.longevity_cmd == "validate":
-        cmd += ["--pmset", args.pmset]
-    return _run(cmd)
-
-
-def cmd_golden(args) -> int:
-    tool = ROOT / "platform" / "tools" / "oc_golden.py"
-    cmd = [sys.executable, str(tool), args.golden_cmd]
-    if args.golden_cmd in ("verify", "seal"):
-        cmd += ["--target", args.target]
-        if args.golden_cmd == "seal" and getattr(args, "dry_run", False):
-            cmd.append("--dry-run")
-    elif args.golden_cmd == "stage":
-        cmd += ["--source", args.source, "--target", args.target]
-        if args.dry_run:
-            cmd.append("--dry-run")
-    else:
-        cmd += ["--config", args.config, "--show-picker", args.show_picker]
-        if args.timeout is not None:
-            cmd += ["--timeout", str(args.timeout)]
-        if args.dry_run:
-            cmd.append("--dry-run")
-    return _run(cmd)
+# Subsystem CLIs own their options and validation. Keep the historical repository cwd.
+TOOLS = {
+    "foz": "subsystems/graphics-metal/foz_bake.py",
+    "longevity": "subsystems/display-kms/oled_guard.py",
+    "golden": "platform/tools/oc_golden.py",
+}
 
 
 def main(argv: list[str]) -> int:
+    if argv and argv[0] in TOOLS:
+        tool = ROOT / TOOLS[argv[0]]
+        return subprocess.run([sys.executable, str(tool), *argv[1:]], cwd=ROOT).returncode
+
     ap = argparse.ArgumentParser(prog="flmh", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -392,27 +340,8 @@ def main(argv: list[str]) -> int:
     d.add_argument("--dry-run", action="store_true")
     d.add_argument("--yes", action="store_true")
 
-    f = sub.add_parser("foz")
-    fsub = f.add_subparsers(dest="foz_cmd", required=True)
-    fb = fsub.add_parser("bake")
-    fb.add_argument("--cache", required=True)
-    fb.add_argument("--out", required=True)
-    fv = fsub.add_parser("verify")
-    fv.add_argument("pack")
-    fp = fsub.add_parser("plan")
-    fp.add_argument("pack")
-
-    l = sub.add_parser("longevity")
-    lsub = l.add_subparsers(dest="longevity_cmd", required=True)
-    lp = lsub.add_parser("plan")
-    lv = lsub.add_parser("validate"); lv.add_argument("--pmset", required=True)
-
-    g = sub.add_parser("golden")
-    gsub = g.add_subparsers(dest="golden_cmd", required=True)
-    gv = gsub.add_parser("verify"); gv.add_argument("--target", required=True)
-    gs = gsub.add_parser("seal"); gs.add_argument("--target", required=True); gs.add_argument("--dry-run", action="store_true")
-    gt = gsub.add_parser("stage"); gt.add_argument("--source", required=True); gt.add_argument("--target", required=True); gt.add_argument("--dry-run", action="store_true")
-    gp = gsub.add_parser("picker"); gp.add_argument("--config", required=True); gp.add_argument("--show-picker", choices=("true", "false"), required=True); gp.add_argument("--timeout", type=int); gp.add_argument("--dry-run", action="store_true")
+    for name in TOOLS:
+        sub.add_parser(name)
 
     u = sub.add_parser("usb")
     u.add_argument("--slot", default="lab-graphics")
@@ -431,12 +360,6 @@ def main(argv: list[str]) -> int:
             return cmd_build(args)
         if args.cmd == "deploy":
             return cmd_deploy(args)
-        if args.cmd == "foz":
-            return cmd_foz(args)
-        if args.cmd == "golden":
-            return cmd_golden(args)
-        if args.cmd == "longevity":
-            return cmd_longevity(args)
         return cmd_usb(args)
     except FlmhError as e:
         print(f"flmh: {e}", file=sys.stderr)
