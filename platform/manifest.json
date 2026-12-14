@@ -334,6 +334,8 @@
       "subsystems/power-s0ix/stage-s0ix-usb.sh",
       "platform/tools/perf-kpi.sh",
       "platform/tools/frame_timeline.py",
+      "platform/tools/indexed_draw.py",
+      "subsystems/graphics-metal/indexed_draw_probe.c",
       "platform/tools/pixel_transfer.py",
       "subsystems/media/pixel_transfer_probe.c",
       "platform/tools/gva_services.py",
