@@ -3,7 +3,7 @@
 
 The weekly `Upstream Watch` job in .github/workflows/upstream-watch.yml already reports how far the
 pins in platform/manifest.json have drifted.  This canary goes one step further: it shallow-clones the
-head of the three core upstreams (WTLNvidiaGfx, ArrowWhatever, S0ixStandby) and runs
+head of each target (WTLNvidiaGfx core and plugin, drm-kmod, S0ixStandby) and runs
 `git apply --check` with every patch the manifest routes at them, so drift shows up as "patch N now
 conflicts" instead of a surprise at the next manual rebase.
 

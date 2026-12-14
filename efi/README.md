@@ -1,13 +1,14 @@
 # efi/ — sanitised OpenCore templates and boot slots
 
 - `reference/OC/` is the public template. SMBIOS fields are zeroed; never commit a real serial, MLB,
-  SystemUUID or ROM here.
+  SystemUUID or ROM here. The template omits OpenCore binaries, UEFI drivers and most kexts.
+  A successful slot copy alone does not establish that a blank USB device can boot.
 - `slots/daily-lts.json` is the internal steady-state plan used by `./flmh deploy`.
 - `slots/lab-*.json` are external USB experiments: `./flmh usb --slot lab-graphics --target /Volumes/LAB`.
   They inherit the real SMBIOS **read-only** from a mounted `OC_ESP` into the target only — the
   repository is never written with machine identifiers.
 - `slots/lab-s0ix.json` is the S0ixStandby 0.10.0 USB lab slot (single kernel layer) and adds
-  `-s0ixlpssd3` / `-s0ixecfilter` / `-s0ixtpmidle` only to the staged target. Build/stage the kext first:
+  `-s0ixlpssd3` and `-s0ixecfilter` to the staged target. The reference already has `-s0ixtpmidle`. Build/stage the kext first:
   `python3 subsystems/power-s0ix/build_s0ixstandby_flmh.py --stage-dir subsystems/power-s0ix/dist`.
 - `slots/lab-hybridcores.json` is the IntelHybridCores 0.5.0 USB lab slot (single kernel layer; instruction-signature
   offset resolver + `debug.hc_selftest` + runtime-toggleable `debug.hc_boost`). Stage the verified bundle first:

@@ -41,35 +41,9 @@ Bootguard NVRAM reset cheat sheet (only after ruling out a real KMS crash; manua
 sudo nvram xegfx-disp-phase=%02%00%00%00 xegfx-disp-trial=%01%00%00%00 xegfx-disp-starts=%00%00%00%00 xegfx-disp-fail=%00%00%00%00
 ```
 
-## 3. Target Repository Layout (LTS Roadmap)
+## 3. Repository and verification
 
-The repository is organized into cohesive BSP domains (`platform/`, `subsystems/*`, `efi/`, `tests/`, `./flmh`):
-
-- `platform/`: Hardware profile (`FLMH-XX-PCB`), ACPI tables/patches, board capability contracts.
-- `subsystems/`: Domain-isolated drivers, Thin-Hook patches, and unit tests:
-  - `acpi/`, `cpu-pm/`, `display-kms/`, `graphics-metal/`, `media/`, `audio/`, `wireless/`, `input/`, `power-s0ix/`, `security/`.
-- `efi/`: OpenCore reference config (`efi/reference/`), `OC-GOLDEN` rescue template, dual-boot layout.
-- `tests/` & `platform/tools/check_invariants.py`: Security red-line enforcement, patch integrity (`@@` hunk verification), offline unit/ABI checks.
-- `./flmh` CLI (Phase 3): Unified entrypoint for `daily-lts` and `lab-*` external USB workflows (inheriting host SMBIOS locally without leaking to Git).
-
-## 4. Four-Phase Refactoring Roadmap
-
-1. **Phase 1 — Charter & Seamless Boot/Desktop Baseline**:
-   - Rewrite `AGENTS.md` / `platform/architecture.md`; establish `White-Mac LTS` Milestone & Phase Epics.
-   - Eliminate boot black-screen window and Apple progress bar jumps (`xg_display_kms_check` 2880x1920 GOP fastset preserve + `NVXE_PRESENT_PRESERVE_BOOT` handoff guard + NVRAM `UIScale=02`).
-   - Fix 10 s post-login CCS pause (`512 B` stride gate + static `-2`/`-13` exclusion), enable RO Mesa FOZ for all non-sandboxed/sandboxed processes, add Gamma 2.2 backlight mapping + `usable-linear-brightness`, trim watchdog polling overhead, and harden `#38` `_snap` retention / barrier state.
-2. **Phase 2 — Legacy Purge, Full-Stack Build Closure & Upstream Canary CI**:
-   - Delete ~13.5k lines of obsolete pre-KMS Track-1 artifacts (`metal-renderfix` legacy patches, `clamshell-sleepd`, superseded workflows).
-   - Bring active `XeGfx 0.0.44` + `XeMTLDriver` build pipelines into repo & GitHub Actions CI.
-   - Upgrade `upstream-watch.yml` with weekly `git apply --check` canary rehearsals and Tahoe minor-update offline ABI checks.
-3. **Phase 3 — BSP Domain Cohesion, Orthogonal Slices & QoS** (3A/3B merged):
-   - Reorganize files into `platform/`, `subsystems/*`, `efi/`, `./flmh`, `tests/` with byte/tree-equivalence verification against Phase 1.
-   - Extract `flmh_board_*` into `platform/board/flmh_board_mtl.json` and re-slice the 19 graphics patches into 9 orthogonal topic slices; remove the deprecated `/tmp` selfsnap sentinel and `com.flmh.gpu-boost.plist`.
-   - Resolve `#38` self-sampling snapshot cost with lazy, scissor-local copies; implement 3-tier GPU priority isolation (`WindowServer` > foreground > background analysis); ship the offline Mesa FOZ bake/verify tool. Physical p50 `<= 5 ms` acceptance stays on the USB lab boot.
-4. **Phase 4 — Hardware Longevity, CPU 0 NMI Root Fix, Ecosystem & Rescue** (4A/4B merged):
-   - Hardware longevity: independent `displaysleep` -> `0%` DPCD OLED blanking under `disablesleep=1`, SDR burn-in brightness cap, fixed `hibernatemode 0`, calibrated `EDO142` ICC (`edo142_icc.py`), battery charge threshold + SMC telemetry (`subsystems/platform-ec/`), UTC clock & BT key sync (read-only plan).
-   - S0ixStandby `0.9.1` (`e11ddbfb52`) with `-s0ixlpssd3` / `-s0ixecfilter` in the `lab-s0ix` USB slot; the internal OC_ESP remains untouched.
-   - OC-GOLDEN rescue toolchain (`./flmh golden seal|verify|stage|picker`), reference config and `daily-lts` picker state unchanged.
-   - CPU 0/1 NMI: `subsystems/acpi/x2apic_madt.py` preserves native Type 9 records, drops only LP-E APIC 64/66 and re-checksums (`lab-x2apic-nmi`); `irq_spin_audit.py` reports IRQ-off long-wait hotspots with `--strict` CI gating.
-   - Boot-security single-variable slots `lab-sec-csr`, `lab-sec-exitbs`, `lab-sec-advise` (plus combined `lab-security-tighten` smoke test) override only the staged plist; `daily-lts` and `efi/reference` stay safe.
-   - Ecosystem/media isolation: `lab-media-vt` (#29 + GT_MEDIA/XeDecVT/XeEncVT), `lab-audio-sof` (#30), `lab-awdl` (#28) and `lab-ridgekey`; all single-layer USB only.
+- [Manifest](manifest.json) pins upstream revisions, patch ordering and OpenCore entries. The [graphics slice guide](../subsystems/display-kms/patches/README.md) explains how shared patches reach each tree.
+- [Boot slots](../efi/README.md) describe daily and USB configurations. The [S0ix notes](../subsystems/power-s0ix/patch/README.md) distinguish the reference settings from low-power experiments. The [CPU 0 investigation](reports/2026-12-10-cpu0-rendezvous-panics.md) remains open.
+- [Workspace commands](../workspace/README.md) cover local tests and CI. Run `./flmh check` from the repository for static and ABI checks. Confirm boot, wake and frame timing separately on the target machine.
+- [KMS migration archive](reports/2026-12-08-kms-staging/README.md) records the original compatibility work. [Phases 1–4](https://github.com/blackrion/hackintosh-matebook14-tahoe/blob/60fa06a07109629f1453e710d6fae0ac12fa5a1e/platform/architecture.md#4-four-phase-refactoring-roadmap) remain in Git history.

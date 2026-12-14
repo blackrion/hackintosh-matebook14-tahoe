@@ -1,11 +1,12 @@
-# 2026-12-08 KMS 迁移暂存审计（归档）
+# 2026-12-08 KMS 迁移记录
 
-从 Track-1 迁到活跃 i915 KMS 栈时的审计与构建报告，原件在工作区 `kms-staging-reports/`。本机绝对路径已替换成 `<workspace>/`、`<repo>/`。原始 ioreg / sysctl 抓取（`m4a2-verify-linear/`）含机器标识，没有收进来。
+硬件兼容性资料保留在仓库中，文中的版本、路径和安装步骤仅反映当时的实验环境。当前构建请使用[显卡构建器](../../../subsystems/display-kms/builders/README.md)。
 
-| 文件 | 内容 |
-| --- | --- |
-| `mtl-oled-audit.md` | Meteor Lake `7D55` + `EDO142` OLED 兼容性审计（显示引擎、面板时序、背光） |
-| `tree-and-patch-report.md` | 上游树与补丁链对照 |
-| `abi-and-usb-audit.md` | kext ABI 与 USB 映射审计 |
-| `phase2-build-report.md` | 第二阶段构建产物（UUID、SHA、未定义符号检查） |
-| `phase3-k1-preflight.md` | K1 外置 U 盘试启动前检查 |
+- [Meteor Lake 与 OLED 面板审计](mtl-oled-audit.md)记录显示引擎、面板时序和背光。
+- [内核接口和 USB 映射审计](abi-and-usb-audit.md)记录 Tahoe 25G342 的兼容性检查。
+
+一次性实验记录可从 Git 历史查阅，包括[补丁重放](https://github.com/blackrion/hackintosh-matebook14-tahoe/blob/60fa06a07109629f1453e710d6fae0ac12fa5a1e/platform/reports/2026-12-08-kms-staging/tree-and-patch-report.md)、[构建产物与哈希](https://github.com/blackrion/hackintosh-matebook14-tahoe/blob/60fa06a07109629f1453e710d6fae0ac12fa5a1e/platform/reports/2026-12-08-kms-staging/phase2-build-report.md)和[首次 U 盘启动前检查](https://github.com/blackrion/hackintosh-matebook14-tahoe/blob/60fa06a07109629f1453e710d6fae0ac12fa5a1e/platform/reports/2026-12-08-kms-staging/phase3-k1-preflight.md)。离线查看可在仓库根目录运行以下命令。
+
+```sh
+git show 60fa06a:platform/reports/2026-12-08-kms-staging/phase3-k1-preflight.md
+```

@@ -34,7 +34,7 @@
       "touchpad_gpio_irq": "active",
       "wifi_continuity": "active-airportitlwm-btleadvfixup-0.9.13-verified",
       "s0ix_standby": "active-0.10.0-flmh-lab-s0ix-lidwake-nvme-l12-d3-tpmidle",
-      "cpu_hybrid_pm": "active-flmhhybridpm-0.1.0-pcore-hwp-rescale-epp0"
+      "cpu_hybrid_pm": "active-flmhhybridpm-0.4.0-pcore-hwp-rescale-epp48"
     },
     "L4_source_of_truth_gates": {
       "status": "active",

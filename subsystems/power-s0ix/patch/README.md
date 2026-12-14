@@ -2,13 +2,14 @@
 
 Source-of-truth patch on top of [`labrouss/S0ixStandby` `v0.10.0`](https://github.com/labrouss/S0ixStandby/releases/tag/v0.10.0) for HUAWEI MateBook 14 2024 (`FLMH-XX-PCB`, Core Ultra 5 125H / Meteor Lake `0xAA`).
 
-## Status (2026-12-13)
+## Reference and lab settings
 
-- **0.10.0 is lab-only for now**: the built kext and `-s0ixlpssd3` / `-s0ixecfilter` / `-s0ixtpmidle` live in the `lab-s0ix` USB slot; the internal `OC_ESP` is not rewritten by this repo. The previously promoted `0.8.3` flags remain the daily reference until the 0.10.0 USB run proves PC10/SLP_S0 and touchpad wake. `platform/tools/check_invariants.py` refuses `-s0ixd3`/`-s0ixl12noclkpm` unless an enabled S0ixStandby binary carries the `s0ixl12noclkpm` marker.
+- The [reference plist](../../../efi/reference/OC/config.plist) enables S0ixStandby and `-s0ixtpmidle`. The [lab slot](../../../efi/slots/lab-s0ix.json) stages the pinned driver and adds `-s0ixlpssd3` and `-s0ixecfilter`. The slot also requests `-s0ixtpmidle` for older templates. Boot arguments are deduplicated by key.
+- `platform/tools/check_invariants.py` refuses `-s0ixd3`/`-s0ixl12noclkpm` unless an enabled S0ixStandby binary carries the `s0ixl12noclkpm` marker.
 - Daily policy stays `pmset sleep 0 disablesleep 1` until long sleeps are stable and package `PC10 / SLP_S0` leaves `0%` (issue #27).
 - The earlier commit `34fddeb` (2026-12-09) forbade `-s0ixd3` for stock `v0.6.29`, which put `GFX0@2` into `D3hot`. `v0.9.1+`'s `scanUnbound()` skips display class `0x03`, and this patch also skips audio `0x04`, so that rule no longer applies.
 - Live `D3 devices` on the daily boot: `00:04.0` DPTF, `00:0a.0` PMT, `00:0b.0` NPU, `00:15.1` LPSS I2C1, `00:16.0` MEI, `00:1e.0` LPSS UART0, `00:1e.2` LPSS SPI. `00:02.0` (GPU) and `00:1f.3` (HDA) stay in `D0`.
-- Upstream is pinned by commit in `platform/manifest.json` (`upstreams.s0ixstandby` = `a6ce3edb41`, tag `v0.10.0`; MacKernelSDK `upstreams.mackernelsdk_s0ix`), patch chain `patches.s0ix`, builder `subsystems/power-s0ix/build_s0ixstandby_flmh.py` (#40). `0.9.1` added `-s0ixlpssd3` (LPSS D3hot during Deep Idle for VoodooI2C/INTC1083) and `-s0ixecfilter` (consume EC dark-wake events); `0.10.0` adds `-s0ixtpmidle` (puts Intel PTT firmware TPM CRB into idle to unblock CSME/PC10 without touching keys or PCRs). All three stay opt-in in the `lab-s0ix` USB slot until the physical run proves PC10/SLP_S0.
+- Upstream is pinned by commit in `platform/manifest.json` (`upstreams.s0ixstandby` = `a6ce3edb41`, tag `v0.10.0`; MacKernelSDK `upstreams.mackernelsdk_s0ix`), patch chain `patches.s0ix`, builder `subsystems/power-s0ix/build_s0ixstandby_flmh.py` (#40). `0.9.1` added `-s0ixlpssd3` (LPSS D3hot during Deep Idle for VoodooI2C/INTC1083) and `-s0ixecfilter` (consume EC dark-wake events); `0.10.0` adds `-s0ixtpmidle` (puts Intel PTT firmware TPM CRB into idle to unblock CSME/PC10 without touching keys or PCRs). A loaded driver alone does not establish low-power residency.
 
 ## Why These 3 Changes Are Needed
 
