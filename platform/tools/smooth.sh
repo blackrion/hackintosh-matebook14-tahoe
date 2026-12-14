@@ -11,8 +11,8 @@
 #     (4-5 full-screen passes, ~5 of ~7.7 ms per composite); "Reduce transparency" removes them.
 #
 # Usage:
-#   bash platform/tools/smooth.sh [report]            live KPI: refresh, composite cost, late frames, GPU clock, display mode
-#   bash platform/tools/smooth.sh bench [seconds]     steady + Genie frame rate (builds upstream genie-fps once, opens a window)
+#   bash platform/tools/smooth.sh [report]            live desktop snapshot (mixed/idle): flip interval, pop->mark span, GPU clock, display mode
+#   bash platform/tools/smooth.sh bench [seconds]     continuous animation (steady + Genie; builds upstream genie-fps once, opens a window)
 #   bash platform/tools/smooth.sh display             list HiDPI modes and the current one
 #   bash platform/tools/smooth.sh display <points-w> [--session]
 #                                            switch to the HiDPI mode that is <points-w> points wide (1440 = native 2x);
@@ -29,23 +29,58 @@ usage() { sed -n '/^# Usage:/,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
 
 sysctl_n() { sysctl -n "$1" 2>/dev/null || true; }
 
+is_nonneg_int() {
+  case "${1:-}" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac
+}
+
 # Percentile summary of a flip timeline dump on stdin; one "key=value" per line so callers and tests can grep it.
 # Columns (accel §37.9): gap queued->pop pop->mark mark->arm arm->latch latch->sig sig->next sid e ok (us, -1 = n/a).
 tl_summary() {
   python3 -I -c '
-import sys
-hz = float(sys.argv[1]); budget = 1e6 / hz
-rows = [[int(x) for x in l.split()[:7]] for l in sys.stdin
-        if len(l.split()) >= 10 and l.split()[0].lstrip("-").isdigit()]
-def pct(col, p):
-    v = sorted(r[col] for r in rows if r[col] >= 0)
-    return v[min(len(v) - 1, int(p * len(v)))] if v else -1
-gaps = [r[0] for r in rows if r[0] >= 0]
+import math, sys
+try:
+    hz = float(sys.argv[1])
+except ValueError:
+    hz = float("nan")
+if not (math.isfinite(hz) and hz > 0.0):
+    sys.stderr.write("ERROR: invalid FLMH_PANEL_HZ: %s\n" % sys.argv[1])
+    sys.exit(2)
+budget = 1e6 / hz
+
+def parse_int(tok):
+    s = tok[1:] if tok[:1] in "+-" else tok
+    if s and all("0" <= ch <= "9" for ch in s):
+        return int(tok)
+    return None
+
+rows = []
+for line in sys.stdin:
+    parts = line.split()
+    if len(parts) < 10:
+        continue
+    vals = [parse_int(x) for x in parts[:7]]
+    meta = [parse_int(x) for x in parts[7:10]]
+    if all(v is not None for v in vals) or all(m is not None for m in meta):
+        rows.append(vals)
+
+def valid_col(col):
+    return sorted(r[col] for r in rows if r[col] is not None and r[col] >= 0)
+
+def pct(vals, p):
+    return vals[min(len(vals) - 1, int(p * len(vals)))] if vals else -1
+
+cols = {k: valid_col(c) for k, c in (("gap", 0), ("composite", 2), ("latch", 4))}
 print("frames=%d" % len(rows))
-for k, c in (("gap", 0), ("composite", 2), ("latch", 4)):
-    print("%s_p50_us=%d" % (k, pct(c, .5))); print("%s_p90_us=%d" % (k, pct(c, .9)))
-print("over_budget_pct=%.1f" % (100.0 * sum(g > budget * 1.5 for g in gaps) / len(gaps) if gaps else -1))
-print("composite_over_budget_pct=%.1f" % (100.0 * sum(r[2] > budget for r in rows if r[2] >= 0) / len(rows) if rows else -1))
+for k in ("gap", "composite", "latch"):
+    v = cols[k]
+    print("%s_valid=%d" % (k, len(v)))
+    print("%s_p50_us=%d" % (k, pct(v, 0.5)))
+    print("%s_p90_us=%d" % (k, pct(v, 0.9)))
+    print("%s_p95_us=%d" % (k, pct(v, 0.95)))
+gaps = cols["gap"]
+comps = cols["composite"]
+print("over_budget_pct=%.1f" % (100.0 * sum(g > budget * 1.5 for g in gaps) / len(gaps) if gaps else -1.0))
+print("composite_over_budget_pct=%.1f" % (100.0 * sum(c > budget for c in comps) / len(comps) if comps else -1.0))
 ' "$PANEL_HZ"
 }
 
@@ -85,10 +120,18 @@ SWIFT
   printf '%s\n' "$bin"
 }
 
-rate_per_s() {  # counter, seconds -> integer rate
-  local a b; a="$(sysctl_n "$1")"; sleep "$2"; b="$(sysctl_n "$1")"
-  case "$a$b" in ''|*[!0-9]*) echo "n/a"; return ;; esac
-  echo $(( (b - a) / $2 ))
+rate_per_s() {  # counter, seconds -> integer rate (or n/a on missing/invalid/wrap/div-by-zero)
+  local key="${1:-}" secs="${2:-}" a b
+  if [ -z "$key" ] || ! is_nonneg_int "$secs"; then echo "n/a"; return; fi
+  secs=$(( 10#$secs ))
+  if [ "$secs" -le 0 ]; then echo "n/a"; return; fi
+  a="$(sysctl_n "$key")"
+  if ! is_nonneg_int "$a"; then echo "n/a"; return; fi
+  sleep "$secs"
+  b="$(sysctl_n "$key")"
+  if ! is_nonneg_int "$b"; then echo "n/a"; return; fi
+  if [ $(( 10#$b )) -lt $(( 10#$a )) ]; then echo "n/a"; return; fi
+  echo $(( (10#$b - 10#$a) / secs ))
 }
 
 cmd_report() {
@@ -96,47 +139,120 @@ cmd_report() {
   if [ -z "$tl" ]; then echo "accel flip timeline not available (debug.nvaccel_iop_xe_tl) -- is the KMS stack active?" >&2; exit 1; fi
   local s; s="$(printf '%s\n' "$tl" | tl_summary)"
   kv() { printf '%s\n' "$s" | sed -n "s/^$1=//p"; }
-  local flips late; flips="$(rate_per_s debug.xegfxaccel_iop_xe_flips 2)"; late="$(sysctl_n debug.xegfxaccel_iop_xe_late)"
-  local budget_us=$(( 1000000 / PANEL_HZ ))
-  local mode="" rt; rt="$(defaults read com.apple.universalaccess reduceTransparency 2>/dev/null || echo 0)"
-  if bin="$(display_helper 2>/dev/null)"; then mode="$("$bin" | head -1)"; fi
+  local flips late total_flips gpu_gt
+  flips="$(rate_per_s debug.xegfxaccel_iop_xe_flips 2)"
+  late="$(sysctl_n debug.xegfxaccel_iop_xe_late)"
+  total_flips="$(sysctl_n debug.xegfxaccel_iop_xe_flips)"
+  gpu_gt="$(sysctl_n debug.xegfx_gt)"
+  local budget_us
+  if is_nonneg_int "$PANEL_HZ"; then
+    budget_us=$(( 1000000 / 10#$PANEL_HZ ))
+  else
+    budget_us="$(python3 -I -c 'import sys; print(int(1e6 / float(sys.argv[1])))' "$PANEL_HZ")"
+  fi
+  local mode="" bin="" rt; rt="$(defaults read com.apple.universalaccess reduceTransparency 2>/dev/null || echo 0)"
+  if bin="$(display_helper 2>/dev/null)"; then mode="$("$bin" 2>/dev/null | sed -n '1p' || true)"; fi
 
-  echo "=== Desktop smoothness (panel ${PANEL_HZ} Hz, frame budget ${budget_us} us) ==="
+  local frames gap_valid gap_p50 gap_p90 gap_p95 over_pct
+  local comp_valid comp_p50 comp_p90 comp_p95 comp_over_pct
+  local latch_valid latch_p50 latch_p90 latch_p95
+  frames="$(kv frames)"
+  gap_valid="$(kv gap_valid)"; gap_p50="$(kv gap_p50_us)"; gap_p90="$(kv gap_p90_us)"; gap_p95="$(kv gap_p95_us)"
+  over_pct="$(kv over_budget_pct)"
+  comp_valid="$(kv composite_valid)"; comp_p50="$(kv composite_p50_us)"; comp_p90="$(kv composite_p90_us)"; comp_p95="$(kv composite_p95_us)"
+  comp_over_pct="$(kv composite_over_budget_pct)"
+  latch_valid="$(kv latch_valid)"; latch_p50="$(kv latch_p50_us)"; latch_p90="$(kv latch_p90_us)"; latch_p95="$(kv latch_p95_us)"
+
+  local scene="mixed/idle desktop (gaps include idle waits; run 'bench' for continuous animation)"
+  if is_nonneg_int "$flips" && [ $(( 10#$flips * budget_us )) -ge 700000 ] \
+     && is_nonneg_int "$gap_valid" && [ $(( 10#$gap_valid )) -gt 0 ] \
+     && is_nonneg_int "$gap_p50" && [ $(( 10#$gap_p50 )) -le $(( budget_us * 3 / 2 )) ]; then
+    scene="active live desktop (uncontrolled; run 'bench' for continuous animation)"
+  fi
+
+  echo "=== Desktop smoothness (live desktop snapshot, panel ${PANEL_HZ} Hz, frame budget ${budget_us} us) ==="
+  printf '  %-30s %s\n' "workload context" "$scene"
   printf '  %-30s %s\n' "flips/s right now" "$flips"
-  printf '  %-30s %s us p50, %s us p90 (%s%% of the last %s frames >1.5 budget)\n' "frame interval" \
-    "$(kv gap_p50_us)" "$(kv gap_p90_us)" "$(kv over_budget_pct)" "$(kv frames)"
-  printf '  %-30s %s us p50, %s us p90 (%s%% over budget)\n' "composite (pop->mark, GPU)" \
-    "$(kv composite_p50_us)" "$(kv composite_p90_us)" "$(kv composite_over_budget_pct)"
-  printf '  %-30s %s us p50\n' "wait for vblank latch" "$(kv latch_p50_us)"
-  printf '  %-30s %s\n' "late frames (cumulative)" "$late / $(sysctl_n debug.xegfxaccel_iop_xe_flips)"
-  printf '  %-30s %s\n' "GPU clock" "$(sysctl_n debug.xegfx_gt)"
+  if is_nonneg_int "$gap_valid" && [ $(( 10#$gap_valid )) -gt 0 ]; then
+    printf '  %-30s %s us p50, %s us p90, %s us p95 (%s%% >1.5 budget, n=%s/%s; flip gap, not panel drops)\n' \
+      "flip interval (gap)" "$gap_p50" "$gap_p90" "$gap_p95" "$over_pct" "$gap_valid" "$frames"
+  else
+    printf '  %-30s n/a (n=0/%s; flip gap, not panel drops)\n' "flip interval (gap)" "${frames:-0}"
+  fi
+  if is_nonneg_int "$comp_valid" && [ $(( 10#$comp_valid )) -gt 0 ]; then
+    printf '  %-30s %s us p50, %s us p90, %s us p95 (%s%% over budget, n=%s/%s; host/queue span, not GPU time)\n' \
+      "composite span (pop->mark)" "$comp_p50" "$comp_p90" "$comp_p95" "$comp_over_pct" "$comp_valid" "$frames"
+  else
+    printf '  %-30s n/a (n=0/%s; host/queue span, not GPU time)\n' "composite span (pop->mark)" "${frames:-0}"
+  fi
+  if is_nonneg_int "$latch_valid" && [ $(( 10#$latch_valid )) -gt 0 ]; then
+    printf '  %-30s %s us p50, %s us p90, %s us p95 (n=%s/%s)\n' \
+      "wait for vblank latch" "$latch_p50" "$latch_p90" "$latch_p95" "$latch_valid" "$frames"
+  else
+    printf '  %-30s n/a (n=0/%s)\n' "wait for vblank latch" "${frames:-0}"
+  fi
+  printf '  %-30s %s / %s\n' "late frames (cumulative)" "${late:-n/a}" "${total_flips:-n/a}"
+  printf '  %-30s %s\n' "GPU clock" "${gpu_gt:-n/a}"
   printf '  %-30s %s\n' "display mode" "${mode:-n/a}"
   printf '  %-30s %s\n' "reduce transparency" "$([ "$rt" = 1 ] && echo on || echo off)"
 
   echo "=== Advice ==="
-  local cp50; cp50="$(kv composite_p50_us)"
   case "$mode" in
     *pixels\ 2880x1920*) ;;
     current*) echo "  * scaled HiDPI: every frame is composited above panel size. Native 2x measured ~40% cheaper per composite:"
               echo "      bash platform/tools/smooth.sh display 1440        (back: bash platform/tools/smooth.sh display <old width>)" ;;
   esac
-  if [ "$rt" != 1 ] && [ "${cp50:-0}" -gt $(( budget_us / 2 )) ] 2>/dev/null; then
-    echo "  * composites take more than half the frame: a translucent full-screen window is re-blurred every frame."
-    echo "      System Settings > Accessibility > Display > Reduce transparency (toggle there; 'defaults write' is not picked up live)"
+  if ! is_nonneg_int "$comp_valid" || [ $(( 10#$comp_valid )) -le 0 ] || ! is_nonneg_int "$comp_p50"; then
+    echo "  * no valid composite (pop->mark) samples: timing budget status unavailable"
+  elif [ $(( 10#$comp_p50 )) -gt $(( budget_us / 2 )) ]; then
+    if [ "$rt" != 1 ]; then
+      echo "  * composite span (pop->mark) p50 exceeds half the frame budget: a translucent full-screen window may be re-blurred every frame."
+      echo "      System Settings > Accessibility > Display > Reduce transparency (toggle there; 'defaults write' is not picked up live)"
+    else
+      echo "  * composite span (pop->mark) p50 exceeds half the frame budget (${comp_p50} us > $(( budget_us / 2 )) us)"
+    fi
+  elif is_nonneg_int "$comp_p95" && [ $(( 10#$comp_p95 )) -gt "$budget_us" ]; then
+    echo "  * composite span (pop->mark) p50 is low, but p95 (${comp_p95} us) exceeds frame budget (${budget_us} us)"
+  else
+    echo "  * composite span (pop->mark) p50/p95 is within budget across ${comp_valid} valid samples (not GPU time or panel drop proof)"
   fi
-  if [ "${cp50:-0}" -le $(( budget_us / 2 )) ] 2>/dev/null; then echo "  * composite cost is inside budget"; fi
+  if ! is_nonneg_int "$gap_valid" || [ $(( 10#$gap_valid )) -le 0 ]; then
+    echo "  * no valid flip-interval samples: frame pacing status unavailable"
+  else
+    case "$scene" in
+      mixed/idle*) echo "  * mixed/idle desktop snapshot: >1.5x flip intervals include idle gaps, not panel drops; run 'smooth.sh bench' for continuous animation" ;;
+    esac
+  fi
 }
 
 cmd_bench() {
   local secs="${1:-6}" bin="$CACHE_DIR/genie-fps"
+  if ! is_nonneg_int "$secs" || [ $(( 10#$secs )) -le 0 ]; then
+    echo "ERROR: bench seconds must be a positive integer: $secs" >&2; exit 2
+  fi
+  secs=$(( 10#$secs ))
   [ -f "$GENIE_SRC" ] || { echo "ERROR: genie-fps source not found: $GENIE_SRC (set FLMH_GENIE_SRC)" >&2; exit 1; }
   if [ ! -x "$bin" ] || [ "$GENIE_SRC" -nt "$bin" ]; then
     mkdir -p "$CACHE_DIR"
     clang -O2 -fobjc-arc -framework Cocoa -framework QuartzCore -framework CoreVideo "$GENIE_SRC" -o "$bin" 2>/dev/null \
       || { echo "ERROR: could not build genie-fps" >&2; exit 1; }
   fi
-  "$bin" "$secs" 0 2>/dev/null | grep -E '^(steady|gpu clock)'
-  sysctl_n debug.nvaccel_iop_xe_tl | tl_summary | grep -E '^composite_p(50|90)'
+  echo "=== Continuous animation benchmark (${secs}s steady + Genie, panel ${PANEL_HZ} Hz) ==="
+  local steady_out
+  steady_out="$("$bin" "$secs" 0 2>/dev/null | grep -E '^(steady|gpu clock)')"
+  if ! grep -Eq '^steady([[:space:]]+|:)[[:space:]]*[0-9]' <<< "$steady_out"; then
+    echo "ERROR: genie-fps steady produced no valid steady output" >&2
+    exit 1
+  fi
+  printf '%s\n' "$steady_out"
+  local tl; tl="$(sysctl_n debug.nvaccel_iop_xe_tl)"
+  if [ -n "$tl" ]; then
+    local summary; summary="$(printf '%s\n' "$tl" | tl_summary)"
+    printf '%s\n' "$summary" | grep -E '^(frames|gap_(valid|p50_us|p90_us|p95_us)|over_budget_pct|composite_(valid|p50_us|p90_us|p95_us|over_budget_pct))='
+    echo "# note: continuous-animation flip intervals != panel drops; composite pop->mark is host/queue span, not GPU time"
+  else
+    echo "# note: accel flip timeline unavailable (debug.nvaccel_iop_xe_tl)"
+  fi
   "$bin" 1 3 2>/dev/null | grep -E '^genie +[0-9]'
 }
 

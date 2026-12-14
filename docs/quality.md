@@ -22,9 +22,9 @@
 | 场景 | 等级 | 当前状态 | 依据 | 下一步 |
 | --- | --- | --- | --- | --- |
 | 120 Hz OLED / 背光 / HiDPI | `M4` | 历史通过待复测 | [README](../README.md)、[architecture.md](../platform/architecture.md) | 复核 `1536×1024` 与 `1440×960` 120 Hz 及 DPCD 背光 |
-| K4 开机桌面交接 | `M1` | 待验证 | [03 切片](../subsystems/display-kms/patches/slices/03-boot-display-handoff.patch)、[原生体验审查](../platform/reports/2026-12-14-native-macos-review.md) | 当前仅有补丁与审查证据，修准 [desktop-ready-probe.sh](../platform/tools/desktop-ready-probe.sh) 后复核冷启无闪黑与首帧 |
+| K4 开机桌面交接 | `M1` | 待验证 | [03 切片](../subsystems/display-kms/patches/slices/03-boot-display-handoff.patch)、[原生体验审查](../platform/reports/2026-12-14-native-macos-review.md)、[desktop-ready-probe.sh](../platform/tools/desktop-ready-probe.sh)、[desktop_ready.m](../platform/tools/desktop_ready.m) | 工具变更基于 `main c0a2803` 待实机验证，不等于整机验收，需至少 3 次同条件冷启分项观察桌面出现、Dock/Finder 首次可操作、设置页控件首次响应与首次滚动，热切换另测，区分 AX 控件就绪与屏幕呈现且不由探针自动断言 K4 |
 | 四类硬解与 HEVC 硬编 | `M4` | 历史通过待复测 | [README](../README.md)、[media README](../subsystems/media/README.md) | 逐类核对 VideoToolbox 硬件会话与画面，不看 `media-gt-on` |
-| 图形 QoS 调度 | `M1` | 待验证 | [08 切片](../subsystems/display-kms/patches/slices/08-xemtl-safety-video-qos.patch)、[原生体验审查](../platform/reports/2026-12-14-native-macos-review.md) | 重写 QoS 信号与 `smooth.sh` 后测后台负载下前台 `p95` 与后台进度 |
+| 图形 QoS 调度 | `M1` | 待验证 | [08 切片](../subsystems/display-kms/patches/slices/08-xemtl-safety-video-qos.patch)、[原生体验审查](../platform/reports/2026-12-14-native-macos-review.md)、[smooth.sh](../platform/tools/smooth.sh) | 工具变更待实机验证，先以 `bash platform/tools/smooth.sh report` 核对 `p95` 与有效样本并分开静止与连续动画，后续改写 QoS 信号再测后台负载下前台 `p95` 与后台进度 |
 | CPU 混合调度与功耗散热 | `M4` | 历史通过待复测 | [README](../README.md)、[FLMHHybridPM.cpp](../subsystems/cpu-pm/hybridpm/FLMHHybridPM.cpp) | 将 `FLMHHybridPM` 补登 `active_builders` 并复测低负载功耗与风扇 |
 | CPU 0 NMI 汇合稳定性（现行 Type 0 实测失败，Type 9 假说为 `M1`） | `M3` | 已知失败 | [CPU 0 排查报告](../platform/reports/2026-12-10-cpu0-rendezvous-panics.md)、[lab-x2apic-nmi.json](../efi/slots/lab-x2apic-nmi.json) | 现行配置有本机实测失败，Type 9 x2APIC 对照仅为 `M1` 待验证假说，根因查明且修复前禁用 stackshot 工具并在 U 盘单变量排查 |
 | 触控板（INTC1083 GPIO） | `M4` | 历史通过待复测 | [README](../README.md)、[触控板补丁](../subsystems/input/touchpad/VoodooI2CHID-glitch-guard.patch) | 实测冷启与唤醒后首触即响、无跳指针及多指手势 |
@@ -40,7 +40,7 @@
 | Sidecar 有线桥接 | `M1` | 待验证 | [media README](../subsystems/media/README.md) | 仅用户态实验契约，对齐构建产物后在 U 盘单独验收（`#29`） |
 | 合盖快醒 | `M4` | 历史通过待复测 | [README](../README.md) | 多轮合盖开盖复核亮屏无闪黑、触控板首触与无线恢复 |
 | S0ix 驱动加载（S0ixStandby） | `M3` | 历史通过待复测 | [S0ix 补丁说明](../subsystems/power-s0ix/patch/README.md) | 复核日常槽与 `lab-s0ix` 下 D3 设备列表及音频不静音 |
-| 深度睡眠与整夜掉电 | `M1` | 待验证 | [S0ix 补丁说明](../subsystems/power-s0ix/patch/README.md)、[lab-s0ix.json](../efi/slots/lab-s0ix.json) | U 盘分变量实测 `PC10 / SLP_S0` 驻留、整夜掉电与开盖即用，未过维持 `disablesleep=1` |
+| 深度睡眠与整夜掉电 | `M1` | 待验证 | [S0ix 补丁说明](../subsystems/power-s0ix/patch/README.md)、[lab-s0ix.json](../efi/slots/lab-s0ix.json)、[sleep_evidence.py](../platform/tools/sleep_evidence.py) | 工具变更待实机验证，本地用 [sleep_evidence.py](../platform/tools/sleep_evidence.py) 读 `pmset -g log` 仅统计区间掉电（原始日志不公开），不能证明 `PC10`、`SLP_S0`、开盖可用或稳定，仍需 U 盘分变量实测，未过维持 `disablesleep=1` |
 | 驱动信任（SSV / NMTrust） | `M4` | 历史通过待复测 | [README](../README.md)、[nmtrust-sync.sh](../subsystems/security/nmtrust-sync.sh) | 补齐 `flmh deploy` 与 `xemtl-swap.sh` 写前快照核验并复核 AuxKC 漂移 |
 | 救援启动（OC-GOLDEN / U 盘） | `M1` | 待验证 | [oc_golden.py](../platform/tools/oc_golden.py)、[recovery.md](runbooks/recovery.md) | 补齐 U 盘基底复制与 `ocvalidate` 后实机演练空白 U 盘冷启与 `Option` 进 `OC-GOLDEN` |
 | 指纹识别（SPI SIL6250） | `M0` | 未支持 | [architecture.md](../platform/architecture.md) | 无 macOS 驱动，保持非支持边界记录 |

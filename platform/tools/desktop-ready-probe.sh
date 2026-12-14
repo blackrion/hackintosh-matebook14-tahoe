@@ -3,7 +3,8 @@
 # Measures separately:
 #   - Boot timeline relative to kern.boottime (WindowServer / Dock / Finder start times + latest bootguard summary)
 #   - Runtime XeMTL build ID, display mode, and /private/tmp/xemtl-ws-nowait state
-#   - Native System Settings pane open: process spawn time vs first on-screen window visible time (CGWindowList)
+#   - Native System Settings pane readiness via standalone desktop_ready.m (ARC / AppKit / ApplicationServices)
+#     using pre-open baseline, monotonic clock, and pane-specific AX content controls (not visual scanout)
 #   - Warm in-session pane switches + driver latch proxy delta (debug.nvaccel_iop_xe_tl)
 set -euo pipefail
 
@@ -12,186 +13,443 @@ PANE="com.apple.Displays-Settings.extension"
 WARM_SWITCHES=2
 NO_QUIT=0
 DRY_RUN=0
+TIMEOUT_MS=15000
 
 usage() {
     cat <<'EOF'
-Usage: desktop-ready-probe.sh [--label NAME] [--pane EXT] [--warm-switches N] [--no-quit] [--dry-run]
+Usage: desktop-ready-probe.sh [--label NAME] [--pane EXT] [--warm-switches N] [--no-quit] [--dry-run] [--timeout-ms MS]
 
   --label NAME        Tag for saved report under ~/Library/Logs/flmh-kpi/ (default: check)
   --pane EXT          Target System Settings extension (default: com.apple.Displays-Settings.extension)
-  --warm-switches N   Number of warm in-session pane switches to measure (default: 2)
-  --no-quit           Do not quit System Settings before opening (for immediate post-login first-open)
-  --dry-run           Print collected boot/component info without launching System Settings
+  --warm-switches N   Number of warm in-session pane switches to measure (0..20, default: 2)
+  --no-quit           Do not quit System Settings before or after probing
+  --dry-run           Print collected boot/component info without compiling, launching, quitting, or requesting permissions
+  --timeout-ms MS     Per-pane observation timeout in milliseconds (50..120000, default: 15000)
 EOF
+}
+
+die_usage() {
+    echo "$1" >&2
+    usage >&2
+    exit 2
+}
+
+invalid_arg() {
+    echo "Invalid $1: $2" >&2
+    return 2
+}
+
+validate_label() {
+    case "$1" in
+        ''|*[!A-Za-z0-9._-]*|*..*)
+            invalid_arg "--label" "must match [A-Za-z0-9._-]+ without '..'"
+            return 2
+            ;;
+    esac
+}
+
+validate_pane() {
+    local val="$1"
+    if [ "${#val}" -eq 0 ] || [ "${#val}" -gt 128 ]; then
+        invalid_arg "--pane" "length must be 1..128"
+        return 2
+    fi
+    case "$val" in
+        *[!A-Za-z0-9._-]*|*..*)
+            invalid_arg "--pane" "must match [A-Za-z0-9._-]+ without '..'"
+            return 2
+            ;;
+        [!A-Za-z0-9]*|*[!A-Za-z0-9])
+            invalid_arg "--pane" "must start and end with an alphanumeric character"
+            return 2
+            ;;
+    esac
+}
+
+parse_uint_range() {
+    local flag="$1" val="$2" lo="$3" hi="$4" zeros="" norm=""
+    case "$val" in
+        ''|*[!0-9]*)
+            invalid_arg "$flag" "expected integer in ${lo}..${hi}"
+            return 2
+            ;;
+    esac
+    zeros="${val%%[!0]*}"
+    norm="${val#"$zeros"}"
+    norm="${norm:-0}"
+    if [ "${#norm}" -gt "${#hi}" ] || [ "$norm" -lt "$lo" ] || [ "$norm" -gt "$hi" ]; then
+        invalid_arg "$flag" "expected integer in ${lo}..${hi}"
+        return 2
+    fi
+    printf '%s' "$norm"
 }
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --label)         shift; LABEL="${1:?missing label}" ;;
-        --pane)          shift; PANE="${1:?missing pane}" ;;
-        --warm-switches) shift; WARM_SWITCHES="${1:?missing count}" ;;
-        --no-quit)       NO_QUIT=1 ;;
-        --dry-run)       DRY_RUN=1 ;;
-        -h|--help)       usage; exit 0 ;;
-        *)               echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+        --label|--pane|--warm-switches|--timeout-ms)
+            [ $# -ge 2 ] || die_usage "Missing value for $1"
+            case "$1" in
+                --label) LABEL="$2" ;;
+                --pane) PANE="$2" ;;
+                --warm-switches) WARM_SWITCHES="$2" ;;
+                --timeout-ms) TIMEOUT_MS="$2" ;;
+            esac
+            shift 2
+            ;;
+        --no-quit) NO_QUIT=1; shift ;;
+        --dry-run) DRY_RUN=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) die_usage "Unknown option: $1" ;;
     esac
-    shift
 done
+
+validate_label "$LABEL" || exit 2
+validate_pane "$PANE" || exit 2
+WARM_SWITCHES="$(parse_uint_range "--warm-switches" "$WARM_SWITCHES" 0 20)" || exit 2
+TIMEOUT_MS="$(parse_uint_range "--timeout-ms" "$TIMEOUT_MS" 50 120000)" || exit 2
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+HELPER_SRC="${SCRIPT_DIR}/desktop_ready.m"
 OUT_DIR="${HOME}/Library/Logs/flmh-kpi"
-mkdir -p "$OUT_DIR"
-STAMP=$(date +"%Y%m%d-%H%M%S")
+STAMP="$(date +"%Y%m%d-%H%M%S")"
 OUT_FILE="${OUT_DIR}/${STAMP}-desktop-ready-${LABEL}.txt"
 
-PROBE_BIN="/tmp/flmh-win-open-probe"
-ensure_probe_bin() {
-    if [ -x "$PROBE_BIN" ]; then
+umask 077
+mkdir -p -m 0700 "$OUT_DIR"
+
+WORK_DIR=""
+PROBE_BIN=""
+OVERALL_RC=0
+LAST_HELPER_OUT=""
+LAST_HELPER_RC=0
+LAST_HELPER_STATUS=""
+
+cleanup() {
+    if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
+        if ! rm -rf "$WORK_DIR"; then
+            echo "WARNING: failed to remove temporary workdir: ${WORK_DIR}" >&2
+        fi
+    fi
+}
+
+on_signal() {
+    local code="$1"
+    trap - EXIT HUP INT TERM
+    cleanup
+    exit "$code"
+}
+trap cleanup EXIT
+trap 'on_signal 129' HUP
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+
+if [ "$DRY_RUN" = "0" ]; then
+    WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/flmh-desktop-ready.XXXXXX")"
+    chmod 0700 "$WORK_DIR"
+    PROBE_BIN="${WORK_DIR}/desktop_ready"
+fi
+
+record_rc() {
+    [ "$1" -eq 0 ] || [ "$OVERALL_RC" -ne 0 ] || OVERALL_RC="$1"
+}
+
+print_overall_status() {
+    if [ "$1" -eq 0 ]; then
+        echo "overall_status: ok"
+    else
+        echo "overall_status: failed (rc=$1)"
+    fi
+}
+
+compile_probe_bin() {
+    if [ ! -f "$HELPER_SRC" ]; then
+        echo "ERROR: missing helper source: ${HELPER_SRC}" >&2
+        return 1
+    fi
+    local build_err=""
+    if ! build_err="$(clang -O2 -Wall -Wextra -fobjc-arc -framework Foundation -framework AppKit -framework ApplicationServices "$HELPER_SRC" -o "$PROBE_BIN" 2>&1)"; then
+        echo "ERROR: failed to compile desktop_ready helper" >&2
+        [ -z "$build_err" ] || printf '%s\n' "$build_err" >&2
+        return 1
+    fi
+    chmod 0700 "$PROBE_BIN"
+}
+
+maybe_quit_system_settings() {
+    local phase="$1" osa_err="" tries=0
+    if [ "$NO_QUIT" = "1" ]; then
+        echo "${phase}: skipped (--no-quit)"
         return 0
     fi
-    local src="/tmp/flmh-win-open-probe.$$.m"
-    cat > "$src" <<'OBJC'
-#import <CoreGraphics/CoreGraphics.h>
-#import <Foundation/Foundation.h>
-#include <stdio.h>
-#include <time.h>
-#include <unistd.h>
-
-static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
-
-static int find_pid(const char *proc_name) {
-    char cmd[256];
-    snprintf(cmd, sizeof(cmd), "/usr/bin/pgrep -x '%s'", proc_name);
-    FILE *fp = popen(cmd, "r");
-    if (!fp) return -1;
-    int pid = -1;
-    if (fscanf(fp, "%d", &pid) != 1) pid = -1;
-    pclose(fp);
-    return pid;
+    if ! pgrep -x "System Settings" >/dev/null 2>&1; then
+        echo "${phase}: not_running"
+        return 0
+    fi
+    if ! osa_err="$(osascript -e 'tell application "System Settings" to quit' 2>&1)"; then
+        echo "${phase}: quit_failed (${osa_err:-osascript_error})"
+        return 1
+    fi
+    while [ "$tries" -lt 50 ]; do
+        if ! pgrep -x "System Settings" >/dev/null 2>&1; then
+            echo "${phase}: quit_ok"
+            return 0
+        fi
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    echo "${phase}: quit_timeout (System Settings still running)"
+    return 1
 }
 
-int main(int argc, const char **argv) {
-    @autoreleasepool {
-        if (argc < 3) { fprintf(stderr, "Usage: %s <proc_name> <url>\n", argv[0]); return 2; }
-        const char *proc = argv[1];
-        NSString *url = @(argv[2]);
-        uint64_t t0 = now_ns();
-        NSTask *task = [[NSTask alloc] init];
-        task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/open"];
-        task.arguments = @[url];
-        [task launchAndReturnError:nil];
-        double proc_ms = -1.0;
-        int pid = -1;
-        while ((now_ns() - t0) < 15000000000ULL) {
-            if (pid < 0) {
-                pid = find_pid(proc);
-                if (pid > 0) proc_ms = (now_ns() - t0) / 1e6;
-            }
-            if (pid > 0) {
-                CFArrayRef arr = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
-                if (arr) {
-                    NSArray *wins = (__bridge_transfer NSArray *)arr;
-                    for (NSDictionary *w in wins) {
-                        if ([w[(__bridge NSString *)kCGWindowOwnerPID] intValue] == pid &&
-                            [w[(__bridge NSString *)kCGWindowLayer] intValue] == 0) {
-                            NSDictionary *b = w[(__bridge NSString *)kCGWindowBounds];
-                            if ([b[@"Width"] doubleValue] >= 300 && [b[@"Height"] doubleValue] >= 200) {
-                                double ms = (now_ns() - t0) / 1e6;
-                                printf("proc_ms=%.1f first_visible_ms=%.1f size=%.0fx%.0f\n",
-                                       proc_ms, ms, [b[@"Width"] doubleValue], [b[@"Height"] doubleValue]);
-                                return 0;
-                            }
-                        }
-                    }
-                }
-            }
-            usleep(10000);
-        }
-        printf("proc_ms=%.1f first_visible_ms=-1 (timeout pid=%d)\n", proc_ms, pid);
-        return 1;
-    }
-}
-OBJC
-    clang -fobjc-arc -framework Foundation -framework CoreGraphics "$src" -o "${PROBE_BIN}.tmp.$$"
-    mv -f "${PROBE_BIN}.tmp.$$" "$PROBE_BIN"
-    rm -f "$src"
+collect_repo_sha() {
+    local sha=""
+    sha="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null)" || sha=""
+    printf '%s' "${sha:-unknown}"
 }
 
-proc_rel_boot_s() {
-    local proc="$1"
-    python3 - "$proc" <<'PY'
+collect_xemtl_sha() {
+    local bin="/Library/GPUBundles/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver" line=""
+    if [ -r "$bin" ] && line="$(shasum -a 256 "$bin" 2>/dev/null)" && [ -n "$line" ]; then
+        printf '%s' "$line" | awk '{print substr($1, 1, 12)}'
+        return 0
+    fi
+    printf 'missing'
+}
+
+collect_display_mode() {
+    local sp_out="" mode=""
+    if sp_out="$(system_profiler SPDisplaysDataType 2>/dev/null)"; then
+        mode="$(printf '%s\n' "$sp_out" | awk -F': ' '/UI Looks like/{print $2; exit}')"
+    fi
+    printf '%s' "${mode:-unknown}"
+}
+
+latest_bootguard_dir() {
+    local d latest=""
+    for d in /Library/XeGfxTrial/m4a2-run-*; do
+        [ -d "$d" ] || continue
+        [ -n "$latest" ] && [ ! "$d" -nt "$latest" ] || latest="$d"
+    done
+    printf '%s' "$latest"
+}
+
+collect_boot_proc_offsets() {
+    python3 - "$@" <<'PY'
 import datetime, re, subprocess, sys
-proc = sys.argv[1]
-bt = subprocess.check_output(["sysctl", "-n", "kern.boottime"], text=True)
-m = re.search(r"sec\s*=\s*(\d+)", bt)
-boot_sec = int(m.group(1)) if m else 0
-r = subprocess.run(["pgrep", "-x", proc], capture_output=True, text=True)
-pids = [p for p in r.stdout.strip().splitlines() if p.isdigit()]
-if not pids:
-    print("missing")
-    raise SystemExit(0)
-pid = pids[0]
-ls = subprocess.check_output(["ps", "-p", pid, "-o", "lstart="], text=True).strip()
+
+def fmt_proc(proc, boot_sec):
+    if boot_sec is None:
+        return "boottime_unavailable"
+    try:
+        r = subprocess.run(["pgrep", "-x", proc], capture_output=True, text=True)
+    except Exception:
+        return "unavailable"
+    pids = [p for p in r.stdout.strip().splitlines() if p.isdigit()]
+    if not pids:
+        return "missing"
+    pid = pids[0]
+    try:
+        ls = subprocess.check_output(["ps", "-p", pid, "-o", "lstart="], text=True, stderr=subprocess.DEVNULL).strip()
+        delta = int(datetime.datetime.strptime(ls, "%a %b %d %H:%M:%S %Y").timestamp()) - boot_sec
+        return f"pid={pid} +{delta}s"
+    except Exception:
+        return f"pid={pid}"
+
 try:
-    dt = datetime.datetime.strptime(ls, "%a %b %d %H:%M:%S %Y")
-    delta = int(dt.timestamp()) - boot_sec
-    print(f"pid={pid} +{delta}s")
+    bt = subprocess.check_output(["sysctl", "-n", "kern.boottime"], text=True, stderr=subprocess.DEVNULL)
+    m = re.search(r"sec\s*=\s*(\d+)", bt)
+    boot_sec = int(m.group(1)) if m else 0
 except Exception:
-    print(f"pid={pid}")
+    boot_sec = None
+
+print(" ".join(f"{p}=({fmt_proc(p, boot_sec)})" for p in sys.argv[1:]))
 PY
 }
 
-{
-    echo "# FLMH Desktop Readiness Probe (#33): label=${LABEL} stamp=${STAMP}"
-    REPO_SHA=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo "unknown")
-    XEMTL_SHA=$(shasum -a 256 /Library/GPUBundles/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver 2>/dev/null | awk '{print substr($1,1,12)}' || echo "missing")
-    echo "build_ids: repo=${REPO_SHA} xemtl=${XEMTL_SHA}"
-    MODE=$(system_profiler SPDisplaysDataType 2>/dev/null | awk -F': ' '/UI Looks like/{print $2; exit}' || echo "unknown")
-    echo "display_mode: ${MODE}"
-    NOWAIT="absent"
-    [ -e /private/tmp/xemtl-ws-nowait ] && NOWAIT="PRESENT"
-    echo "ws_nowait_sentinel: ${NOWAIT}"
-    echo "boot_proc_offsets: WindowServer=($(proc_rel_boot_s WindowServer)) Dock=($(proc_rel_boot_s Dock)) Finder=($(proc_rel_boot_s Finder))"
+extract_status() {
+    printf '%s\n' "$1" | awk '{
+        for (i = 1; i <= NF; i++) {
+            if (substr($i, 1, 7) == "status=") { print substr($i, 8); exit }
+        }
+    }'
+}
 
-    LATEST_BG=$(ls -dt /Library/XeGfxTrial/m4a2-run-* 2>/dev/null | head -1 || true)
-    if [ -n "$LATEST_BG" ] && [ -f "$LATEST_BG/bootguard.log" ]; then
-        echo "latest_bootguard: $(basename "$LATEST_BG")"
-        grep -E 'ws-handoff|cleaned .*xemtl-ws-nowait|SUCCESS:' "$LATEST_BG/bootguard.log" | sed 's/^/  /' || true
+run_helper_exec() {
+    local out="" rc=0
+    if out="$("$PROBE_BIN" "$@" 2>&1)"; then rc=0; else rc=$?; fi
+    case "$out" in
+        *[![:space:]]*) ;;
+        *) out="" ;;
+    esac
+    LAST_HELPER_OUT="$out"
+    LAST_HELPER_RC="$rc"
+    LAST_HELPER_STATUS=""
+    [ -z "$out" ] || LAST_HELPER_STATUS="$(extract_status "$out")"
+}
+
+run_access_check() {
+    local target_pane="$1"
+    run_helper_exec --check-access --pane "$target_pane"
+    case "$LAST_HELPER_STATUS" in
+        permission_denied|unobservable|open_failed|wrong_page|timeout|no_op|failed|error)
+            [ "$LAST_HELPER_RC" -ne 0 ] || LAST_HELPER_RC=1
+            ;;
+    esac
+    if [ "$LAST_HELPER_RC" -ne 0 ]; then
+        [ -n "$LAST_HELPER_OUT" ] || LAST_HELPER_OUT="status=unobservable reason=helper_empty_output helper_rc=${LAST_HELPER_RC}"
+        printf 'access_check (%s): %s\n' "$target_pane" "$LAST_HELPER_OUT"
+        return "$LAST_HELPER_RC"
     fi
+    printf 'access_check (%s): %s\n' "$target_pane" "${LAST_HELPER_OUT:-ok}"
+    return 0
+}
+
+run_helper_pane() {
+    local target_pane="$1"
+    run_helper_exec --pane "$target_pane" --timeout-ms "$TIMEOUT_MS"
+    if [ -z "$LAST_HELPER_OUT" ]; then
+        LAST_HELPER_OUT="status=unobservable reason=helper_empty_output helper_rc=${LAST_HELPER_RC}"
+        LAST_HELPER_STATUS="unobservable"
+    elif [ -z "$LAST_HELPER_STATUS" ] || { [ "$LAST_HELPER_STATUS" = "ready" ] && [ "$LAST_HELPER_RC" -ne 0 ]; }; then
+        LAST_HELPER_STATUS="unobservable"
+    fi
+    if [ "$LAST_HELPER_STATUS" != "ready" ] && [ "$LAST_HELPER_RC" -eq 0 ]; then
+        LAST_HELPER_RC=1
+    fi
+}
+
+capture_tl() {
+    if sysctl -n debug.nvaccel_iop_xe_tl > "$1" 2>/dev/null && [ -s "$1" ]; then
+        return 0
+    fi
+    rm -f "$1"
+    return 1
+}
+
+report_latch_proxy() {
+    local has_tl0="$1" tl0_file="$2" tl1_file="$3" tl_summary="" tl_rc=0
+    if [ "$has_tl0" = "1" ] && capture_tl "$tl1_file" && [ -f "$SCRIPT_DIR/perf-kpi.sh" ]; then
+        if tl_summary="$(bash "$SCRIPT_DIR/perf-kpi.sh" --parse-tl "$tl0_file" "$tl1_file" 2>&1)"; then
+            echo "latch_proxy_during_probe: ${tl_summary}"
+        else
+            tl_rc=$?
+            echo "latch_proxy_during_probe: parse_failed (rc=${tl_rc}; ${tl_summary})"
+            record_rc "$tl_rc"
+        fi
+    else
+        echo "latch_proxy_during_probe: unavailable"
+    fi
+}
+
+run_warm_switches() {
+    local current_pane="$1" idx=0 cursor=0 wp=""
+    local warm_panes=(
+        "com.apple.Displays-Settings.extension"
+        "com.apple.Appearance-Settings.extension"
+        "com.apple.Network-Settings.extension"
+        "com.apple.Desktop-Settings.extension"
+    )
+    while [ "$idx" -lt "$WARM_SWITCHES" ]; do
+        wp="${warm_panes[$cursor]}"
+        cursor=$(( (cursor + 1) % ${#warm_panes[@]} ))
+        [ "$wp" != "$current_pane" ] || continue
+        idx=$((idx + 1))
+        run_helper_pane "$wp"
+        printf 'warm_switch_%d (%s): %s\n' "$idx" "$wp" "$LAST_HELPER_OUT"
+        record_rc "$LAST_HELPER_RC"
+        case "$LAST_HELPER_STATUS" in
+            ready|no_op) current_pane="$wp" ;;
+            *)
+                [ "$idx" -ge "$WARM_SWITCHES" ] || echo "warm_switches: stopped_early (status=${LAST_HELPER_STATUS})"
+                break
+                ;;
+        esac
+    done
+}
+
+run_probe_report() {
+    OVERALL_RC=0
+    local nowait="absent" latest_bg="" bg_lines="" compile_out="" access_rc=0
+    local tl0_file="" tl1_file="" has_tl0=0 first_status=""
+
+    echo "# FLMH Desktop Readiness Probe (#33): label=${LABEL} stamp=${STAMP}"
+    echo "build_ids: repo=$(collect_repo_sha) xemtl=$(collect_xemtl_sha)"
+    echo "display_mode: $(collect_display_mode)"
+    [ ! -e /private/tmp/xemtl-ws-nowait ] || nowait="PRESENT"
+    echo "ws_nowait_sentinel: ${nowait}"
+    echo "boot_proc_offsets: $(collect_boot_proc_offsets WindowServer Dock Finder)"
+
+    latest_bg="$(latest_bootguard_dir)"
+    if [ -n "$latest_bg" ] && [ -f "$latest_bg/bootguard.log" ]; then
+        echo "latest_bootguard: $(basename "$latest_bg")"
+        if bg_lines="$(grep -E 'ws-handoff|cleaned .*xemtl-ws-nowait|SUCCESS:' "$latest_bg/bootguard.log" 2>/dev/null)"; then
+            printf '%s\n' "$bg_lines" | sed 's/^/  /'
+        fi
+    fi
+
+    echo "probe_note: ready_ms measures AX content-control observation from pre-open monotonic clock (not visual display scanout)"
+    echo "probe_config: pane=${PANE} warm_switches=${WARM_SWITCHES} no_quit=${NO_QUIT} timeout_ms=${TIMEOUT_MS}"
 
     if [ "$DRY_RUN" = "1" ]; then
-        echo "dry_run: skipped UI launch"
-    else
-        ensure_probe_bin
-        if [ "$NO_QUIT" = "0" ]; then
-            osascript -e 'tell application "System Settings" to quit' 2>/dev/null || true
-            sleep 1
-        fi
-        TL0=$(sysctl -n debug.nvaccel_iop_xe_tl 2>/dev/null || true)
-        RES=$("$PROBE_BIN" "System Settings" "x-apple.systempreferences:${PANE}" || true)
-        echo "first_open (${PANE}): ${RES}"
-        if [ "$WARM_SWITCHES" -gt 0 ]; then
-            WARM_LIST="com.apple.Appearance-Settings.extension com.apple.Network-Settings.extension com.apple.Desktop-Settings.extension"
-            idx=0
-            for wp in $WARM_LIST; do
-                idx=$((idx + 1))
-                [ "$idx" -gt "$WARM_SWITCHES" ] && break
-                t0=$(python3 -c 'import time; print(time.monotonic())')
-                open "x-apple.systempreferences:${wp}"
-                sleep 0.8
-                t1=$(python3 -c 'import time; print(time.monotonic())')
-                dt=$(python3 -c "print(f'{($t1-$t0)*1000:.1f}')")
-                echo "warm_switch_${idx} (${wp}): settled_window=${dt}ms"
-            done
-        fi
-        TL1=$(sysctl -n debug.nvaccel_iop_xe_tl 2>/dev/null || true)
-        if [ -n "$TL1" ] && [ -x "$SCRIPT_DIR/perf-kpi.sh" ]; then
-            TL_SUMMARY=$(bash "$SCRIPT_DIR/perf-kpi.sh" --parse-tl <(printf '%s\n' "$TL0") <(printf '%s\n' "$TL1") 2>/dev/null || true)
-            echo "latch_proxy_during_probe: ${TL_SUMMARY:-n/a}"
-        fi
-        osascript -e 'tell application "System Settings" to quit' 2>/dev/null || true
+        echo "dry_run: skipped helper build, permission check, UI launch, and quit"
+        echo "overall_status: ok (dry_run)"
+        return 0
     fi
-} | tee "$OUT_FILE"
 
-echo "Saved: $OUT_FILE"
+    if ! compile_out="$(compile_probe_bin 2>&1)"; then
+        echo "helper_build: failed"
+        [ -z "$compile_out" ] || printf '%s\n' "$compile_out" | sed 's/^/  /'
+        print_overall_status 1
+        return 1
+    fi
+
+    if run_access_check "$PANE"; then access_rc=0; else access_rc=$?; fi
+    if [ "$access_rc" -ne 0 ]; then
+        print_overall_status "$access_rc"
+        return "$access_rc"
+    fi
+
+    if ! maybe_quit_system_settings "pre_quit"; then
+        print_overall_status 1
+        return 1
+    fi
+
+    tl0_file="${WORK_DIR}/tl0.txt"
+    tl1_file="${WORK_DIR}/tl1.txt"
+    if capture_tl "$tl0_file"; then has_tl0=1; fi
+
+    run_helper_pane "$PANE"
+    printf 'first_open (%s): %s\n' "$PANE" "$LAST_HELPER_OUT"
+    first_status="$LAST_HELPER_STATUS"
+    record_rc "$LAST_HELPER_RC"
+
+    if [ "$WARM_SWITCHES" -gt 0 ]; then
+        case "$first_status" in
+            ready|no_op) run_warm_switches "$PANE" ;;
+            *) echo "warm_switches: skipped (first_open_status=${first_status})" ;;
+        esac
+    fi
+
+    report_latch_proxy "$has_tl0" "$tl0_file" "$tl1_file"
+    maybe_quit_system_settings "post_quit" || record_rc 1
+
+    print_overall_status "$OVERALL_RC"
+    return "$OVERALL_RC"
+}
+
+if ! (set -o noclobber && : > "$OUT_FILE"); then
+    echo "ERROR: failed to create report file exclusively: ${OUT_FILE}" >&2
+    exit 1
+fi
+chmod 0600 "$OUT_FILE"
+
+set +e
+run_probe_report | tee "$OUT_FILE"
+PIPE_RCS=("${PIPESTATUS[@]}")
+set -e
+PROBE_RC="${PIPE_RCS[0]}"
+[ "$PROBE_RC" -ne 0 ] || PROBE_RC="${PIPE_RCS[1]}"
+
+echo "Saved: ${OUT_FILE}"
+exit "$PROBE_RC"

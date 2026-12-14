@@ -4,14 +4,14 @@
 
 ## 交接示例（`#33` 登录后桌面就绪测量）
 
-- **版本基线** 公开基线 `a52560c`（PR `#64`，macOS Tahoe `26.7.3` `25G342`），目标为 [desktop-ready-probe.sh](../../platform/tools/desktop-ready-probe.sh) 与相关 [03 切片](../../subsystems/display-kms/patches/slices/03-boot-display-handoff.patch)。`./flmh evidence` 仅输出仓库参考配置与可选构建文件哈希，绝非系统运行数据，主机实际加载版本与系统构建号须在本机另行核验。
-- **单一变量** 本轮只修探针的就绪判据与结果分类，不动 `XeGfx.kext`、`XeMTLDriver`、OpenCore 或 Bootguard 信号。移除 `/private/tmp/xemtl-ws-nowait` 留在后续独立重启周期。
-- **已试与未知** [原生体验审查](../../platform/reports/2026-12-14-native-macos-review.md) 已从源码确认三处缺陷——仅凭窗口层为 `0` 且尺寸不小于 `300x200` 即判首次可见，热切换循环以固定 `sleep 0.8` 记为耗时，且传入 `--no-quit` 时脚本末尾仍退出系统设置。修复后的冷启登录首开延迟尚无实测资料（`M0` / `待验证`）。
-- **可复现反例** 空白占位窗或错页只要尺寸达标会被误判成功，热切换结果固定贴近 `800 ms`，无权限、错页或空操作与系统未就绪无法区分。在修复现有 `--no-quit` 逻辑前，不要对用户当前打开的应用直接运行该探针。
-- **下一个实验** 先重写 [desktop-ready-probe.sh](../../platform/tools/desktop-ready-probe.sh)，删除 `sleep 0.8` 假成功与 `--no-quit` 末尾误退逻辑，改为校验页面专属控件或真实画面变化，分开输出空操作、错页、无权限与超时并补离线单测。驱动不变的前提下，再执行 `--dry-run` 与登录后首开实测。
-- **失败停止与回退** 第一步只改仓内脚本与单测，异常直接 `git revert`。后续若改造 Bootguard 信号，触发 90 秒回退或误杀 WindowServer 立即停止，按 [恢复手册](../runbooks/recovery.md) 核对 `/Library/XeGfxTrial/boot-stage.log` 并回退。
-- **跨重启前后核对** 重启前固定显示模式（如 `1536×1024@120Hz`），运行 `./flmh docs` 与 `./flmh evidence` 记录仓库基线，并单独核验本机系统构建号与已加载驱动版本。机主手动重启登录后先核对 WindowServer 与 Bootguard 日志，待 `--no-quit` 修复后再执行首开探测。
-- **证据脱敏** 探针原始日志留在本地 `~/Library/Logs/flmh-kpi/` 且不公开。公开回写仅保留脱敏指标、版本号与结论，剔除绝对路径、三码、`ROM` 与 MAC 地址。
+- **版本基线** 公开基线 `main c0a2803`（macOS Tahoe `26.7.3` `25G342`），本轮涉及 [desktop-ready-probe.sh](../../platform/tools/desktop-ready-probe.sh)、[desktop_ready.m](../../platform/tools/desktop_ready.m)、[smooth.sh](../../platform/tools/smooth.sh) 与 [sleep_evidence.py](../../platform/tools/sleep_evidence.py)，关联 [03 切片](../../subsystems/display-kms/patches/slices/03-boot-display-handoff.patch)。`./flmh evidence` 仅输出仓库参考配置与可选构建文件哈希，绝非系统运行数据，主机实际加载版本与系统构建号须在本机另行核验。
+- **单一变量** 本轮只改动上述仓内测量工具与配套说明，不动 `XeGfx.kext`、`XeMTLDriver`、OpenCore、电源策略或 Bootguard 信号。移除 `/private/tmp/xemtl-ws-nowait` 留在后续独立重启周期。
+- **已试与未知** `#33` 已改进探针测量方式，但不等于完成整机验收，工具变更均待本机实测，K4、图形 QoS 与深度睡眠维持原等级与 `待验证`。探针测得的是辅助功能（AX）控件就绪，不等同于屏幕实际呈现，不能由探针自动断言 K4 交接通过。
+- **可复现反例** 遇到辅助功能权限不足时，探针不弹窗申请权限而直接停止，不得将无权限、错页、空操作或超时记作通过。运行 `bash platform/tools/smooth.sh report` 须同时核对 `p95` 与有效样本数，且静止桌面与连续动画分开采样，样本不足或静止画面不代表流畅。`#27` 仅通过 `pmset -g log | python3 platform/tools/sleep_evidence.py` 在本地读日志统计区间掉电，不能证明 `PC10`、`SLP_S0`、开盖可用或长睡稳定。
+- **下一个实验** 驱动与电源策略保持不变，由机主先跑 `bash platform/tools/desktop-ready-probe.sh --dry-run` 核对基线信息与探针行为。登录首开实测用 `bash platform/tools/desktop-ready-probe.sh --no-quit --warm-switches 0`，默认模式未加 `--no-quit` 时会退出系统设置，加 `--no-quit` 则保留已开的系统设置。在相同显示模式与启动条件下由机主手动冷启至少 3 次，分别观察并记录桌面出现、Dock 与 Finder 首次可操作、设置页控件首次响应与首次滚动，热切换另行单独测试。另在静止与连续动画两种场景下分别运行 `bash platform/tools/smooth.sh report` 记录 `p95` 与有效样本。
+- **失败停止与回退** 若辅助功能权限不足、页面不匹配或探针异常，直接停止记录反例，仓内工具异常直接 `git revert`。严禁为跑通测量改写系统配置、开启自动重启或改动 `disablesleep=1` 策略。后续若改造 Bootguard 信号，触发 90 秒回退或误杀 WindowServer 立即停止，按 [恢复手册](../runbooks/recovery.md) 核对 `/Library/XeGfxTrial/boot-stage.log` 并回退。
+- **跨重启前后核对** 重启前固定显示模式（如 `1536×1024@120Hz`），运行 `./flmh docs` 与 `./flmh evidence` 记录仓库基线，并单独核验本机系统构建号与已加载驱动版本。每次由机主手动重启登录后先核对 WindowServer 与 Bootguard 日志，再按冷启与热切换拆分流程采集数据，`CPU 0` NMI 根因未解前继续禁用 stackshot 类工具。
+- **证据脱敏** 探针与 `pmset -g log` 原始日志均留在本地（如 `~/Library/Logs/flmh-kpi/`）且绝不公开。公开回写仅保留脱敏后的指标、有效样本数、版本号与结论，剔除绝对路径、三码、`ROM` 与 MAC 地址。
 
 ## 轻量交接模板
 
