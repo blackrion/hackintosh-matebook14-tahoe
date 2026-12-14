@@ -20,9 +20,7 @@ from pathlib import Path
 import plistlib
 import random
 import re
-import shutil
 import struct
-import subprocess
 import sys
 import tempfile
 
@@ -30,6 +28,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 sys.path.insert(0, str(HERE))
 import _paths  # noqa: F401,E402
+from _native import run_native
 
 import build_cpufriend_flmh as cpufriend
 import build_mesa_anv_flmh as mesa_mod
@@ -38,12 +37,10 @@ import patch_dsdt_bat0 as dsdt_mod
 
 SEED = int(os.environ.get("FLMH_PBT_SEED", "20261206"))
 TRIALS = int(os.environ.get("FLMH_PBT_TRIALS", "60"))
-CACHE_ROOT = Path(os.environ.get("FLMH_TEST_CACHE", f"/tmp/flmh-test-cache-{os.getuid()}"))
-CLANG = shutil.which("clang") or "clang"
 
 
 def forall(name: str, commits: tuple[str, ...], gen, prop, trials: int = TRIALS) -> None:
-    rng = random.Random(SEED ^ (hash(name) & 0xFFFFFFFF))
+    rng = random.Random(SEED ^ int.from_bytes(hashlib.sha256(name.encode()).digest()[:4], "big"))
     for i in range(trials):
         sample = gen(rng)
         try:
@@ -702,22 +699,10 @@ int main(void) {
     return 0;
 }
 """
-    CACHE_ROOT.mkdir(parents=True, exist_ok=True)
-    h = hashlib.sha256(c_src.encode()).hexdigest()[:24]
-    exe = CACHE_ROOT / f"pbt_native_{h}"
-    if not exe.is_file():
-        with tempfile.TemporaryDirectory(prefix="pbt-c-") as td:
-            src, tmp = Path(td) / "pbt.c", Path(td) / "pbt"
-            src.write_text(c_src, encoding="utf-8")
-            flags = [CLANG, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(tmp)]
-            if sys.platform == "darwin":
-                flags.insert(1, "-fsanitize=address,undefined")
-            subprocess.run(flags, check=True)
-            os.replace(tmp, exe)
-    p = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
-    if p.returncode != 0:
-        raise RuntimeError(f"Native PBT failed:\n{p.stdout}\n{p.stderr}")
-    print(p.stdout.strip())
+    flags = ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"]
+    if sys.platform == "darwin":
+        flags.insert(0, "-fsanitize=address,undefined")
+    print(run_native("pbt_native", c_src, "c", flags))
 
 
 def main() -> int:

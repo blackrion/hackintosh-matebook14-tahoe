@@ -21,19 +21,15 @@ Optional artifact checks when paths are provided:
 from __future__ import annotations
 
 import argparse
-import hashlib
-import os
 import plistlib
 import re
-import shutil
 import struct
 import subprocess
-import tempfile
 from pathlib import Path
 
+from _native import run_native
+
 MOD_DIR = Path(__file__).resolve().parents[1] / "subsystems/input/touchpad/voodoogpio-mtl"
-CACHE_ROOT = Path(os.environ.get("FLMH_TEST_CACHE", f"/tmp/flmh-test-cache-{os.getuid()}"))
-CLANGXX = shutil.which("clang++") or "clang++"
 PATCH_FILE = MOD_DIR / "0001-voodoogpio-intel-rebased-fa247b0.patch"
 MTL_HPP = MOD_DIR / "VoodooGPIOMeteorLakeP.hpp"
 MTL_CPP = MOD_DIR / "VoodooGPIOMeteorLakeP.cpp"
@@ -72,14 +68,6 @@ def check_text_hygiene() -> None:
     # Must NOT reintroduce stale pre-fa247b0 hunks that overwrite PR #23 or AlderLake-S is_offset
     assert "intel_is_offset" not in patch_txt
     print("PASS: text hygiene (pure LF, pure ASCII, no hardcoded paths, clean rebased patch)")
-
-
-def _compiler_sig() -> str:
-    try:
-        st = os.stat(CLANGXX)
-        return f"{CLANGXX}:{st.st_mtime_ns}:{st.st_size}"
-    except OSError:
-        return CLANGXX
 
 
 def check_cpp_table_and_pin_math() -> None:
@@ -241,32 +229,10 @@ int main() {
         "-fsanitize=address,undefined",
         "-fno-sanitize-recover=all",
     ]
-    CACHE_ROOT.mkdir(parents=True, exist_ok=True)
-    key = hashlib.sha256(
-        f"{_compiler_sig()}\0{' '.join(flags)}\0{intel_stub}\0{mtl_hpp_txt}\0{harness_src}".encode("ascii")
-    ).hexdigest()[:24]
-    cached_bin = CACHE_ROOT / f"voodoogpio_mtlp_{key}"
-    if not cached_bin.is_file():
-        with tempfile.TemporaryDirectory(prefix="voodoogpio-mtl-test.") as td:
-            tmp = Path(td)
-            inc_parent = tmp / "VoodooGPIO"
-            inc_mtl = inc_parent / "MeteorLake-P"
-            inc_mtl.mkdir(parents=True)
-            (inc_parent / "VoodooGPIOIntel.hpp").write_text(intel_stub, encoding="ascii", newline="\n")
-            (inc_mtl / "VoodooGPIOMeteorLakeP.hpp").write_text(mtl_hpp_txt, encoding="ascii", newline="\n")
-            harness = tmp / "test_mtlp.cpp"
-            harness.write_text(harness_src, encoding="ascii", newline="\n")
-            tmp_bin = CACHE_ROOT / f".voodoogpio_mtlp_{key}.{os.getpid()}.tmp"
-            try:
-                subprocess.run(
-                    [CLANGXX, *flags, f"-I{tmp}", str(harness), "-o", str(tmp_bin)],
-                    check=True,
-                )
-                os.replace(tmp_bin, cached_bin)
-            except BaseException:
-                tmp_bin.unlink(missing_ok=True)
-                raise
-    subprocess.run([str(cached_bin)], check=True)
+    print(run_native("voodoogpio_mtlp", harness_src, "cpp", flags, {
+        "VoodooGPIO/VoodooGPIOIntel.hpp": intel_stub,
+        "VoodooGPIO/MeteorLake-P/VoodooGPIOMeteorLakeP.hpp": mtl_hpp_txt,
+    }))
 
 
 def check_patch_dry_run(src_dir: Path) -> None:

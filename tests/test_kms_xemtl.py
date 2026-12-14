@@ -9,72 +9,12 @@ upstream checkout.
 """
 from __future__ import annotations
 
-import hashlib
-import pathlib
 import os
-from pathlib import Path
 import re
-import shutil
-import subprocess
 import sys
-import tempfile
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import _paths  # noqa: F401,E402
-REPO = HERE.parent
-CACHE_ROOT = Path(os.environ.get("FLMH_TEST_CACHE", f"/tmp/flmh-test-cache-{os.getuid()}"))
-CLANG = shutil.which("clang") or shutil.which("cc") or "clang"
-
-
-def _compiler_sig() -> str:
-    try:
-        st = os.stat(CLANG)
-        return f"{CLANG}:{st.st_mtime_ns}:{st.st_size}"
-    except OSError:
-        return CLANG
-
-
-_CC_SIG = _compiler_sig()
-
-
-def cached_compile(
-    tag: str,
-    src_text: str,
-    ext: str,
-    flags: list[str],
-    extra_hash: str = "",
-) -> Path:
-    CACHE_ROOT.mkdir(parents=True, exist_ok=True)
-    h = hashlib.sha256(f"{_CC_SIG}\0{' '.join(flags)}\0{extra_hash}\0{src_text}".encode("utf-8")).hexdigest()[:24]
-    exe = CACHE_ROOT / f"nvmtl_{tag}_{h}"
-    if not exe.is_file():
-        with tempfile.TemporaryDirectory(prefix=f"nvmtl-cc-{tag}-") as td:
-            src = Path(td) / f"test_{tag}.{ext}"
-            tmp_exe = Path(td) / f"test_{tag}"
-            src.write_text(src_text, encoding="utf-8")
-            subprocess.run([CLANG, *flags, str(src), "-o", str(tmp_exe)], check=True)
-            os.replace(tmp_exe, exe)
-    return exe
-
-
-def _run_exe(tag: str, exe: Path, run_args: list[str] | None = None) -> str:
-    p = subprocess.run([str(exe), *(run_args or [])], capture_output=True, text=True, check=False)
-    if p.returncode != 0:
-        raise RuntimeError(f"{tag} failed (rc={p.returncode}):\n{p.stdout}\n{p.stderr}")
-    return p.stdout.strip()
-
-
-def cached_compile_and_run(
-    tag: str,
-    src_text: str,
-    ext: str,
-    flags: list[str],
-    run_args: list[str] | None = None,
-    extra_hash: str = "",
-) -> str:
-    exe = cached_compile(tag, src_text, ext, flags, extra_hash=extra_hash)
-    return _run_exe(tag, exe, run_args)
+from _native import run_native
+from _paths import REPO
 
 
 def test_kms_xemtl_opt() -> str:
@@ -153,7 +93,7 @@ int main(void) {
     return 0;
 }
 """
-    r_foz = cached_compile_and_run("kms_ro_foz_all_procs", src_foz, "c", ["-O2", "-Wall", "-Wextra", "-Werror"], extra_hash="v1")
+    r_foz = run_native("kms_ro_foz_all_procs", src_foz, "c", ["-O2", "-Wall", "-Wextra", "-Werror"])
 
     # Issue #19 structural invariants on the active KMS XeMTL patch:
     assert "X(vkGetFenceStatus)" in txt, "Issue #19: missing vkGetFenceStatus device proc"
@@ -659,8 +599,8 @@ int main(void) {
 """
 
     flags = ["-O2", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined"]
-    r17 = cached_compile_and_run("kms_17_layout", src_17, "c", flags, extra_hash="v1")
-    r19 = cached_compile_and_run("kms_19_fence", src_19, "c", flags, extra_hash="v1")
+    r17 = run_native("kms_17_layout", src_17, "c", flags)
+    r19 = run_native("kms_19_fence", src_19, "c", flags)
 
     # Issue #21 structural + behavioral ObjC ARC ASan/UBSan regression against actual fromnowon-14-flmh.patch code:
     fn14 = (REPO / "subsystems/display-kms/patches/slices/06-xemtl-buffer-pool.patch").read_text(encoding="utf-8")
@@ -949,7 +889,7 @@ int main(void) {{
         "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
         "-fsanitize=address,undefined",
     ]
-    r21 = cached_compile_and_run("kms_21_fcwarm", src_21, "m", objc_flags, extra_hash="v1")
+    r21 = run_native("kms_21_fcwarm", src_21, "m", objc_flags)
     return f"{r17}\n{r19}\n{r21}\n{r_foz}"
 
 
@@ -1004,7 +944,7 @@ int main(void) {
     return 0;
 }
 """
-    r_ccs = cached_compile_and_run("kms_ccs_512_static", src_ccs, "c", ["-O2", "-Wall", "-Wextra", "-Werror"], extra_hash="v1")
+    r_ccs = run_native("kms_ccs_512_static", src_ccs, "c", ["-O2", "-Wall", "-Wextra", "-Werror"])
     return (
         f"PASS: KMS Issue #37 XeMTL CCS retry (no one-shot latch, 32-commit cadence without give-up, undeny, 4 re-promotes, ccs_diag, failures pause instead of latch)\n"
         f"{r_ccs}"
@@ -1156,7 +1096,7 @@ int main(void) {
     return 0;
 }
 """
-    return cached_compile_and_run("kms_selfsnap_full_first", src_snap, "c", ["-O2", "-Wall", "-Wextra", "-Werror"], extra_hash="v3")
+    return run_native("kms_selfsnap_full_first", src_snap, "c", ["-O2", "-Wall", "-Wextra", "-Werror"])
 
 
 

@@ -4,18 +4,18 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 source ../platform/tools/macos-dev.sh
 
-scratch="$(mktemp -d ./.macos-dev-deploy-test.XXXXXX)"
+scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 reject() { if ( "$@" >/dev/null 2>&1 ); then fail "$* unexpectedly succeeded"; fi; }
 
-# Cache the 4 tiny signed mock Mach-O bundles by content hash so repeated runs skip clang+codesign
-CACHE_DIR="${FLMH_TEST_CACHE:-/tmp/flmh-test-cache-$(id -u)}/deploy-mocks-v1"
+# Cache the two signed Wi-Fi fixtures so repeated runs skip clang+codesign
+CACHE_DIR="${FLMH_TEST_CACHE:-/tmp/flmh-test-cache-$(id -u)}/deploy-wifi-v2"
 mkdir -p "$CACHE_DIR"
 
 build_mock_kext() {
-  local dir="$1" bid="$2" exe="$3" ver="$4" rev="$5" tag="$6" extra_c="$7" res="$8"
+  local dir="$1" bid="$2" exe="$3" ver="$4" rev="$5" tag="$6" extra_c="$7"
   [ -f "$dir/Contents/MacOS/$exe" ] && [ -f "${dir}.ready" ] && return 0
   local parent; parent="$(dirname "$dir")"
   mkdir -p "$parent"
@@ -23,7 +23,6 @@ build_mock_kext() {
   mkdir -p "$tmpd/Contents/MacOS"
   cat > "$scratch/$tag.c" <<< "$extra_c"
   xcrun clang -arch x86_64 -dynamiclib "$scratch/$tag.c" -o "$tmpd/Contents/MacOS/$exe"
-  if [ -n "$res" ]; then mkdir -p "$tmpd/Contents/Resources"; printf '%s' "$res" > "$tmpd/Contents/Resources/mtl_guc_70.bin"; fi
   cat > "$tmpd/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -47,20 +46,17 @@ EOF
 
 GOLDEN_KEXT="$CACHE_DIR/golden/AirportItlwm-Tahoe.kext"
 CAND_KEXT="$CACHE_DIR/cand/AirportItlwm-Tahoe.kext"
-XG_OLD="$CACHE_DIR/xg-old/XeGfx.kext"
-XG_NEW="$CACHE_DIR/xg-new/XeGfx.kext"
 
-build_mock_kext "$GOLDEN_KEXT" "com.zxystd.AirportItlwm" "AirportItlwm" "2.4.0" "0.1.5-flmh-ax201-tahoe" "golden" 'int flmh_dummy_golden(void) { return 22; }' "" & p1=$!
-build_mock_kext "$CAND_KEXT"   "com.zxystd.AirportItlwm" "AirportItlwm" "2.4.0" "0.1.5-flmh-ax201-tahoe" "rebuilt" 'int flmh_dummy_rebuilt(void) { return 23; }' "" & p2=$!
-build_mock_kext "$XG_OLD"      "org.watchthelight.XeGfx" "XeGfx" "0.0.48" "" "xg_old" 'const char *xg_marker_old(void) { return "xegfx_gt_min xegfx_gt_act mtl_guc_70.bin WindowServer old"; }' "mock-guc-firmware" & p3=$!
-build_mock_kext "$XG_NEW"      "org.watchthelight.XeGfx" "XeGfx" "0.0.48" "" "xg_new" 'const char *xg_marker_new(void) { return "xegfx_gt_min xegfx_gt_act mtl_guc_70.bin WindowServer new"; }' "mock-guc-firmware" & p4=$!
-wait "$p1" "$p2" "$p3" "$p4"
+build_mock_kext "$GOLDEN_KEXT" "com.zxystd.AirportItlwm" "AirportItlwm" "2.4.0" "0.1.5-flmh-ax201-tahoe" "golden" 'int flmh_dummy_golden(void) { return 22; }' & p1=$!
+build_mock_kext "$CAND_KEXT"   "com.zxystd.AirportItlwm" "AirportItlwm" "2.4.0" "0.1.5-flmh-ax201-tahoe" "rebuilt" 'int flmh_dummy_rebuilt(void) { return 23; }' & p2=$!
+wait "$p1"
+wait "$p2"
 
 # Cache hashes, UUIDs, and baseline JSONs alongside the cached mock kexts
-if [ ! -f "$CACHE_DIR/meta.env" ] || [ ! -f "$CACHE_DIR/baseline.json" ] || [ ! -f "$CACHE_DIR/baseline_xegfx_symbols.json" ]; then
-  /usr/bin/python3 - "$GOLDEN_KEXT/Contents/MacOS/AirportItlwm" "$CAND_KEXT/Contents/MacOS/AirportItlwm" "$XG_OLD/Contents/MacOS/XeGfx" "$XG_NEW/Contents/MacOS/XeGfx" "$XG_NEW/Contents/Resources/mtl_guc_70.bin" "$CACHE_DIR" <<'PY'
+if [ ! -f "$CACHE_DIR/meta.env" ] || [ ! -f "$CACHE_DIR/baseline.json" ]; then
+  /usr/bin/python3 - "$GOLDEN_KEXT/Contents/MacOS/AirportItlwm" "$CAND_KEXT/Contents/MacOS/AirportItlwm" "$CACHE_DIR" <<'PY'
 import hashlib, json, os, pathlib, re, subprocess, sys
-g, c, xo, xn, guc, td = [pathlib.Path(x) for x in sys.argv[1:7]]
+g, c, td = map(pathlib.Path, sys.argv[1:])
 def atomic_write(path: pathlib.Path, content: str) -> None:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.write_text(content, encoding="utf-8")
@@ -70,21 +66,16 @@ def info(p):
     ot = subprocess.check_output(["otool", "-l", str(p)], text=True)
     uuid = re.search(r"uuid ([0-9A-Fa-f-]+)", ot).group(1).upper()
     return sha, uuid
-gs, gu = info(g); cs, cu = info(c); xos, xou = info(xo); xns, xnu = info(xn)
-guc_sha = hashlib.sha256(guc.read_bytes()).hexdigest()
+gs, gu = info(g); cs, cu = info(c)
 def undefs(p):
     out = subprocess.check_output(["xcrun", "nm", "-u", str(p)], text=True)
     return sorted({l.strip() for l in out.splitlines() if l.strip() and not l.strip().endswith(":")})
 atomic_write(td / "baseline.json", json.dumps({"symbols": undefs(c)}))
-nm_gu = subprocess.check_output(["xcrun", "nm", "-gUm", str(xn)], text=True)
-def_non_xg = sorted({m.group(1) for m in re.finditer(r"\) external (\S+)", nm_gu) if not m.group(1).startswith("_xg_")})
-atomic_write(td / "baseline_xegfx_symbols.json", json.dumps({"guc_firmware_sha256": guc_sha, "undefined_symbols": undefs(xn), "defined_external_non_xg": def_non_xg}))
-atomic_write(td / "meta.env", "\n".join(f"{k}={v}" for k, v in [("GOLDEN_SHA", gs), ("CAND_SHA", cs), ("GOLDEN_UUID", gu), ("CAND_UUID", cu), ("XG_OLD_UUID", xou), ("XG_NEW_UUID", xnu), ("XG_NEW_SHA", xns)]) + "\n")
+atomic_write(td / "meta.env", "\n".join(f"{k}={v}" for k, v in [("GOLDEN_SHA", gs), ("CAND_SHA", cs), ("GOLDEN_UUID", gu), ("CAND_UUID", cu)]) + "\n")
 PY
 fi
 source "$CACHE_DIR/meta.env"
 cp "$CACHE_DIR/baseline.json" "$scratch/baseline.json"
-cp "$CACHE_DIR/baseline_xegfx_symbols.json" "$scratch/baseline_xegfx_symbols.json"
 [ "$GOLDEN_SHA" != "$CAND_SHA" ] && [ "$GOLDEN_UUID" != "$CAND_UUID" ] || fail "distinct binaries"
 
 REPO_ROOT="$scratch/repo"; mkdir -p "$REPO_ROOT/efi/reference"

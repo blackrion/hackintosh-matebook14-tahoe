@@ -11,7 +11,6 @@ HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent
 sys.path.insert(0, str(HERE))
 import _paths  # noqa: F401,E402
-import _paths  # noqa: F401,E402
 
 import stack_build  # noqa: E402
 import xegfx_fw_gate as gate  # noqa: E402
@@ -50,8 +49,8 @@ def test_missing_group_is_fatal() -> None:
 
 def test_vendored_scripts_are_syntax_clean_and_complete() -> None:
     assert stack_build.script_check() == []
-    for name in stack_build.SCRIPT_INSTALL:
-        assert (stack_build.SCRIPTS / name).is_file(), name
+    scripts = {p.name for p in stack_build.SCRIPTS.glob("*.sh") if p.is_file()}
+    assert scripts == set(stack_build.SCRIPT_INSTALL), "missing or unused build script"
     link = (stack_build.SCRIPTS / "link.sh").read_text(encoding="utf-8")
     assert "XEGFX_FW:?" in link, "link.sh must refuse to build without XEGFX_FW"
     assert "xegfx_fw_gate.py" in link, "link.sh must run the post-link gate"

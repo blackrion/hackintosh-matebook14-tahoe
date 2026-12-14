@@ -2,15 +2,8 @@
 """Three-tier XeMTL GPU QoS: classification, queue priority, thread-safe token bucket and real 60/s throttle."""
 from __future__ import annotations
 
-import pathlib
-import sys
-
-HERE = pathlib.Path(__file__).resolve().parent
-REPO = HERE.parent
-sys.path.insert(0, str(HERE))
-import _paths  # noqa: F401,E402
-
-from test_kms_xemtl import cached_compile_and_run  # noqa: E402
+from _native import run_native
+from _paths import REPO
 
 SLICE08 = REPO / "subsystems/display-kms/patches/slices/08-xemtl-safety-video-qos.patch"
 
@@ -92,10 +85,9 @@ int main(void) {
     return 0;
 }
 """
-    inc = str(REPO / "subsystems/graphics-metal")
-    return cached_compile_and_run("xemtl_qos", src, "c",
-                                  ["-O2", "-Wall", "-Wextra", "-Werror", "-pthread", f"-I{inc}"],
-                                  extra_hash=(REPO / "subsystems/graphics-metal/xemtl_qos_model.h").read_text(encoding="utf-8"))
+    header = REPO / "subsystems/graphics-metal/xemtl_qos_model.h"
+    return run_native("xemtl_qos", src, "c", ["-O2", "-Wall", "-Wextra", "-Werror", "-pthread"],
+                      {header.name: header.read_text(encoding="utf-8")})
 
 
 def test_qos_slice_markers() -> str:

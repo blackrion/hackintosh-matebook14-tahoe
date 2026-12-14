@@ -12,7 +12,6 @@ import tempfile
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import _paths  # noqa: F401,E402
-import _paths  # noqa: F401,E402
 
 import build_cpufriend_flmh as mod
 

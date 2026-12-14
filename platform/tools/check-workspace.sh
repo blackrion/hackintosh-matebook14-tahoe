@@ -103,6 +103,8 @@ check_upstream() {
 # Single shared Python process executes 3/6 (golden seals), 5/6 (hygiene + vendor), and 6/6 (broken symlinks) in parallel.
 check_python_checks() {
   python3 - "$ROOT" "$REPO" "$TMP" "$FULL" <<'PY'
+from __future__ import annotations
+
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os

@@ -1,88 +1,17 @@
 #!/usr/bin/env python3
-"""Unified fast parallel regression suite for all subsystem builders & patches (10 suites).
-
-Consolidates the 9 legacy shell harnesses + test_mesa_anv_zero_weak.py with 100% of assertions,
-structural checks, and C/C++ ASan/UBSan tests preserved, plus content-addressed compile caching
-(every binary executes on every run in parallel).
-"""
+"""Builder and patch regressions, including native ASan/UBSan harnesses."""
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-import hashlib
-import pathlib
-import os
 from pathlib import Path
 import re
-import shutil
-import subprocess
-import sys
 import tempfile
 
-REPO = Path(__file__).resolve().parents[1]
-import _paths  # noqa: F401,E402
+from _native import run_native
+from _paths import REPO
 import build_libdrm_flmh as libdrm_mod
 import build_mesa_anv_flmh as mesa_mod
 import build_videotoolbox_flmh as vt_mod
-
-CACHE_ROOT = Path(os.environ.get("FLMH_TEST_CACHE", f"/tmp/flmh-test-cache-{os.getuid()}"))
-CLANG = shutil.which("clang") or "clang"
-CLANGXX = shutil.which("clang++") or "clang++"
-
-
-def _cc_sig(cc: str) -> str:
-    try:
-        st = os.stat(cc)
-        return f"{cc}:{st.st_mtime_ns}:{st.st_size}"
-    except OSError:
-        return cc
-
-
-_SIG_C = _cc_sig(CLANG)
-_SIG_CXX = _cc_sig(CLANGXX)
-
-
-def run_native(tag: str, src_text: str, ext: str, flags: list[str], extra_files: dict[str, str] | None = None) -> str:
-    cc = CLANGXX if ext == "cpp" else CLANG
-    sig = _SIG_CXX if ext == "cpp" else _SIG_C
-    CACHE_ROOT.mkdir(parents=True, exist_ok=True)
-    h = hashlib.sha256(f"{sig}\0{' '.join(flags)}\0{src_text}".encode("utf-8"))
-    for k, v in sorted((extra_files or {}).items()):
-        h.update(k.encode())
-        h.update(v.encode("utf-8"))
-    exe = CACHE_ROOT / f"ci_{tag}_{h.hexdigest()[:24]}"
-    if not exe.is_file():
-        with tempfile.TemporaryDirectory(prefix=f"ci-cc-{tag}-") as td:
-            tdir = Path(td)
-            for k, v in (extra_files or {}).items():
-                (tdir / k).write_text(v, encoding="utf-8")
-            src = tdir / f"test_{tag}.{ext}"
-            tmp_exe = tdir / f"test_{tag}"
-            src.write_text(src_text, encoding="utf-8")
-            subprocess.run([cc, *flags, f"-I{tdir}", str(src), "-o", str(tmp_exe)], check=True)
-            os.replace(tmp_exe, exe)
-    p = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
-    if p.returncode != 0:
-        raise RuntimeError(f"{tag} failed (rc={p.returncode}):\n{p.stdout}\n{p.stderr}")
-    return p.stdout.strip()
-
-
-def _mock_xg_stage_cpp() -> str:
-    return (
-        "#include <mach/kmod.h>\n"
-        "static int\nxegfx_stage_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)\n{\n"
-        "\tint v = gStage, err = sysctl_handle_int(nullptr, &v, 0, req);\n\n"
-        "\tif (err || !req->newptr)\n\t\treturn err;\n"
-        "\tif (v < 0 || v > 7)\n\t\treturn EINVAL;\n"
-        "\tIOLockLock(gStageLock);\n"
-        "\twhile (gStage < v) {\n"
-        "\t\tint s = gStage + 1, rc = xg_run_stage(s);\n"
-        "\t\tgResult[s] = rc;\n"
-        "\t\tif (gResident)\n\t\t\tgResident->setProperty(\"XeGfxStage\", (unsigned long long)s, 32);\n"
-        "\t\tif (rc < 0)\n\t\t\tbreak;\n"
-        "\t\tgStage = s;\n"
-        "\t}\n"
-        "\tIOLockUnlock(gStageLock);\n\treturn 0;\n}\n"
-    )
 
 
 def test_wifi_p15() -> str:
