@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Stage and verify IntelHybridCores v0.5.0 into subsystems/cpu-pm/dist/ for the lab-hybridcores USB slot.
+"""Stage and verify IntelHybridCores v0.5.1 into subsystems/cpu-pm/dist/ for the lab-hybridcores USB slot.
 
 Verifies the upstream release archive SHA-256, extracts IntelHybridCores.kext into the gitignored
 subsystems/cpu-pm/dist/ directory, and enforces bundle ID, version, IOPCIFamily/Lilu dependencies,
-Mach-O x86_64 KEXTBUNDLE type, 0.5.0 feature markers (hc_selftest / hcboost / hcresolve), and codesign.
+Mach-O x86_64 KEXTBUNDLE type, feature markers (hc_selftest / hcboost / hcresolve), and codesign.
 Never writes to OC_ESP or /Library/Extensions.
 """
 from __future__ import annotations
@@ -26,12 +26,11 @@ from _ci_lib import macho_uuid, run, sha256_file, write_report  # noqa: E402
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[1]
 WORKSPACE_ROOT = Path(os.environ.get("HACKINTOSH_ROOT") or REPO_ROOT.parent).resolve()
-DIST = SCRIPT_DIR / "dist"
-
-TARGET_VER = "0.5.0"
+TARGET_VER = "0.5.1"
+DIST = SCRIPT_DIR / "dist" / TARGET_VER
 BUNDLE_ID = "io.github.rodgod-rr.IntelHybridCores"
-ARCHIVE_NAME = "IntelHybridCores-0.5.0-macOS-26.7.3-25G342.zip"
-EXPECTED_ZIP_SHA256 = "601fb17ea3192e88180c18e79558d402255512ecd3d5a89741e643fa5a39e207"
+ARCHIVE_NAME = "IntelHybridCores-0.5.1-macOS-26.7.3-25G342.zip"
+EXPECTED_ZIP_SHA256 = "00acf4a3d04849c5f9ef8a9db6c6bccc6b670b030a3fa905d0d3604b197d4a95"
 REQUIRED_MARKERS = (b"hc_selftest", b"hcboost", b"hc_boost", b"hcresolve")
 REQUIRED_LIBS = ("as.vit9696.Lilu", "com.apple.iokit.IOPCIFamily")
 
@@ -112,9 +111,9 @@ def stage_from_zip(zip_path: Path, out_dir: Path, *, expected_sha256: str | None
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Verify and stage IntelHybridCores v0.5.0 for the lab-hybridcores USB slot")
+    ap = argparse.ArgumentParser(description=f"Verify and stage IntelHybridCores v{TARGET_VER} for the lab-hybridcores USB slot")
     ap.add_argument("--zip", dest="zip_path", type=Path, default=None, help=f"Path to {ARCHIVE_NAME}")
-    ap.add_argument("--out", type=Path, default=DIST, help="Output directory (default: subsystems/cpu-pm/dist)")
+    ap.add_argument("--out", type=Path, default=DIST, help=f"Output directory (default: subsystems/cpu-pm/dist/{TARGET_VER})")
     ap.add_argument("--verify-only", type=Path, default=None, help="Only verify an already unpacked IntelHybridCores.kext")
     args = ap.parse_args(argv)
 

@@ -17,7 +17,8 @@ XCPM 在这台机器上用的是 **HWP 包级请求**：每个核的请求都带
 | `on=1` + `epp=64` | 4.04–4.10 GHz |
 | `on=1` + `epp=0` | **4.44–4.47 GHz**（满睿频） |
 
-- 大小核 QoS 调度（前台优先大核、后台压到小核、`hw.nperflevels=2` 与活动监视器大小核标签）由上游 `rodgod-rr/IntelHybridCores`（`0.5.0`，参考配置 `hcpower=4,4 hcboost=8 -hctput`，支持指令特征偏移解析与 `debug.hc_selftest`/`debug.hc_boost`，已锁定在 `platform/manifest.json`）负责；2026-12-13 实测混合负载下 Mode 4 + `hcboost=8` 较旧 Mode 2 降 16°C 且前台响应高 9.6%，与 `FLMHHybridPM` 零冲突共存。
+- 大小核 QoS 调度（前台优先大核、后台压到小核、`hw.nperflevels=2` 与活动监视器大小核标签）由上游 `rodgod-rr/IntelHybridCores`（`0.5.1`，参考配置 `hcpower=4,4 hcboost=8 -hctput`，支持指令特征偏移解析与 `debug.hc_selftest`/`debug.hc_boost`，已锁定在 `platform/manifest.json`）负责。上游 0.5.1 将 `schedInstall` 的三个调度钩子从 `routeFunction()` 改为 `routeMultiple()`，修复了可能导致早期启动 panic 的竞态。
+  - 2026-12-13 在 0.5.0 上实测，混合负载下 Mode 4 + `hcboost=8` 较旧 Mode 2 降 16°C 且前台响应高 9.6%，与 `FLMHHybridPM` 零冲突共存。
 - 帧率基本是 GPU 决定的：神奇效果 88.8 → 92.9 fps，稳态 102 → 104 fps，变化不大。
 - 第一次试机时 kext 根本没被加载，原因是缺 `_kmod_info`，现在 `build.sh` 会直接拦下这种构建。第二次加载上了，但改写数一直是 0，原因是没处理包级控制；靠 `calls` / `skip_*` / `last_*` 这些诊断计数才定位出来。
 

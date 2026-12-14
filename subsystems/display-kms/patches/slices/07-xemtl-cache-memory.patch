@@ -38,7 +38,7 @@ index fa211c6..0c27d6f 100644
          }
      }
 diff --git a/plugin/NVMTLLibraryLoad.m b/plugin/NVMTLLibraryLoad.m
-index b319f23..b20abe1 100644
+index b319f23..25b4fb6 100644
 --- a/plugin/NVMTLLibraryLoad.m
 +++ b/plugin/NVMTLLibraryLoad.m
 @@ -147,10 +147,17 @@ static int nvmtl_xlate_ready(void) {
@@ -62,7 +62,30 @@ index b319f23..b20abe1 100644
          snprintf(p2, sizeof p2, "%s/.xemtl-wprobe-%d", ds, getpid()) >= (int)sizeof p2)
          return NO;
      int fd = open(p1, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-@@ -1157,6 +1164,10 @@ - (id)objectForKey:(id)key {
+@@ -728,7 +735,22 @@ static BOOL nvmtl_air_unroll_wanted(NSData *air) {
+ // before it gets there: a library over the cap falls through to the out-of-process path below, where a
+ // crash costs a failed translation instead of the app.
+ #define NVMTL_AIR_MAX_BYTES (64u * 1024u * 1024u)
++// Concurrent MPSCore loads must not share the bundled LLVM reader and pass pipeline.
++static pthread_mutex_t gAirLLVMLock = PTHREAD_MUTEX_INITIALIZER;
++static NSString *nvmtl_air_in_memory_unlocked(NSData *air);
++
+ static NSString *nvmtl_air_in_memory(NSData *air) {
++    BOOL waited = pthread_mutex_trylock(&gAirLLVMLock) != 0;
++    if (waited && pthread_mutex_lock(&gAirLLVMLock) != 0) return nil;
++    @try {
++        if (waited) nvlog("library: waited for AIR bitcode reader");
++        return nvmtl_air_in_memory_unlocked(air);
++    } @finally {
++        pthread_mutex_unlock(&gAirLLVMLock);
++    }
++}
++
++static NSString *nvmtl_air_in_memory_unlocked(NSData *air) {
+     if (!nvmtl_bitcode_reader_ready()) return nil;
+     if (air.length < 4 || air.length > NVMTL_AIR_MAX_BYTES) {
+         nvlog("library: bitcode blob is %lu bytes - outside [4, %u], not read in process",
+@@ -1157,6 +1179,10 @@ - (id)objectForKey:(id)key {
  static NSDictionary *nvmtl_index_metallib_disk(NSData *lib, NSData *key, NSDictionary **stageOut, NSDictionary **airOut) {
      NSString *p = getenv("XEMTL_IDXCACHE_OFF") ? nil : nvmtl_idx_path(key);
      NSData *d = p ? [NSData dataWithContentsOfFile:p] : nil;
@@ -73,7 +96,7 @@ index b319f23..b20abe1 100644
      if (d) {
          NSDictionary *rec = [NSPropertyListSerialization propertyListWithData:d options:0 format:NULL error:NULL];
          NSDictionary *st = nil, *ai = nil; NSArray *ext = nil;
-@@ -1216,6 +1227,10 @@ int nvmtl_stat_same(const struct stat *a, const struct stat *b) {
+@@ -1216,6 +1242,10 @@ int nvmtl_stat_same(const struct stat *a, const struct stat *b) {
      NSString *rp = [nvmtl_aircache_dir() stringByAppendingPathComponent:@(name)];
      uint8_t edge[32]; nvmtl_lk1_edge(lib, edge);
      nvmtl_lk1_rec r; NSData *rd = [NSData dataWithContentsOfFile:rp];

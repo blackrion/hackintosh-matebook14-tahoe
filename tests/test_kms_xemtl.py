@@ -12,9 +12,14 @@ from __future__ import annotations
 import os
 import re
 import sys
+import unittest
 
-from _native import run_native
-from _paths import REPO
+if __package__:
+    from ._native import run_native
+    from ._paths import REPO
+else:
+    from _native import run_native
+    from _paths import REPO
 
 
 def test_kms_xemtl_opt() -> str:
@@ -35,12 +40,18 @@ def test_kms_xemtl_opt() -> str:
     assert 'nvmtl_shared_ro_sibling(rp, @"aircache")' in txt, "Missing shared RO fallback in nvmtl_libkey_for_file"
     assert "if (access(ds, W_OK) != 0) return NO;" in txt, "Missing access(W_OK) fast-skip in nvmtl_cache_probe_dir"
 
+    added_lines = "\n".join(l[1:] for l in txt.splitlines() if l.startswith("+") and not l.startswith("+++"))
+    assert re.search(
+        r"pthread_mutex_trylock\(&gAirLLVMLock\).*?pthread_mutex_lock\(&gAirLLVMLock\)"
+        r".*?nvmtl_air_in_memory_unlocked\(air\).*?pthread_mutex_unlock\(&gAirLLVMLock\)",
+        added_lines, re.S,
+    ), "AIR reader and LLVM passes must run under gAirLLVMLock"
+
     # Shared RO Mesa FOZ shader cache + XDG probe noise reduction (nvmtl_vk.c):
     assert "MESA_DISK_CACHE_READ_ONLY_FOZ_DBS" in txt, "Missing shared RO Mesa FOZ wiring in nvmtl_vk.c"
     assert '"/Library/GPUBundles/xemtl/mesa-ro/shared.foz"' in txt, "Missing shared RO FOZ existence check in nvmtl_vk.c"
     assert "XEMTL_NO_MESA_RO_FOZ" in txt, "Missing XEMTL_NO_MESA_RO_FOZ opt-out in nvmtl_vk.c"
     assert 'access("/tmp", W_OK) == 0 && mkdir(mdir, 0700) == 0' in txt, "Missing /tmp access(W_OK) pre-check before XDG_RUNTIME_DIR probe"
-    added_lines = "\n".join(l[1:] for l in txt.splitlines() if l.startswith("+") and not l.startswith("+++"))
     assert "mesa_isolated" not in added_lines, "RO Mesa FOZ must apply to non-sandboxed processes too (drop mesa_isolated guard)"
 
     ro_foz_rel = "../../../../../../../../../../../../../../../../Library/GPUBundles/xemtl/mesa-ro/shared"
@@ -1119,11 +1130,22 @@ def test_kms_xemtl_copy_from_buffer_snap_note() -> str:
     return "PASS: KMS Issue #38 selfsnap invalidation on copyFromBuffer:toTexture:"
 
 
+CASES = (
+    test_kms_xemtl_opt,
+    test_kms_xemtl_ccs_retry,
+    test_kms_xemtl_selfsnap,
+    test_kms_xemtl_copy_from_buffer_snap_note,
+)
+
+
+def load_tests(loader, tests, pattern):
+    tests.addTests(unittest.FunctionTestCase(case) for case in CASES)
+    return tests
+
+
 def main(argv: list[str]) -> int:
-    print(test_kms_xemtl_opt())
-    print(test_kms_xemtl_ccs_retry())
-    print(test_kms_xemtl_selfsnap())
-    print(test_kms_xemtl_copy_from_buffer_snap_note())
+    for case in CASES:
+        print(case())
     return 0
 
 

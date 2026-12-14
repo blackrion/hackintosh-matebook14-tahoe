@@ -135,8 +135,8 @@
     "intel_hybrid_cores": {
       "repo": "rodgod-rr/IntelHybridCores",
       "url": "https://github.com/rodgod-rr/IntelHybridCores.git",
-      "rev": "9e999c15a097f503a0d18dde9c0df60b395a1924",
-      "tag": "v0.5.0",
+      "rev": "28251a0b47f3edf652e50c9da31495fa07ed7ee8",
+      "tag": "v0.5.1",
       "license": "MIT"
     },
     "btleadvfixup": {

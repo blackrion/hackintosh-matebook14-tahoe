@@ -4,12 +4,12 @@
   "inherit_smbios": true,
   "marker": true,
   "boot_args_add": [],
-  "notes": "IntelHybridCores v0.5.0 single-variable USB lab slot: instruction-signature kernel offset resolution (debug.hc_selftest) + runtime-toggleable mode 4 starvation guard (sysctl debug.hc_boost). Verified on USB 2026-12-13 and promoted to daily OC_ESP.",
+  "notes": "IntelHybridCores v0.5.1 single-variable USB lab slot: schedInstall uses routeMultiple() to fix the early-boot panic race. The 2026-12-13 USB verification and promotion to daily OC_ESP apply to v0.5.0 only.",
   "ops": [
     {
       "kind": "kext-dir",
       "layer": "kernel",
-      "source": "subsystems/cpu-pm/dist/IntelHybridCores.kext",
+      "source": "subsystems/cpu-pm/dist/0.5.1/IntelHybridCores.kext",
       "dest": "EFI/OC/Kexts/IntelHybridCores.kext"
     }
   ]

@@ -10,7 +10,7 @@
 - `slots/lab-s0ix.json` is the S0ixStandby 0.10.0 USB lab slot (single kernel layer) and adds
   `-s0ixlpssd3` and `-s0ixecfilter` to the staged target. The reference already has `-s0ixtpmidle`. Build/stage the kext first:
   `python3 subsystems/power-s0ix/build_s0ixstandby_flmh.py --stage-dir subsystems/power-s0ix/dist`.
-- `slots/lab-hybridcores.json` is the IntelHybridCores 0.5.0 USB lab slot (single kernel layer; instruction-signature
+- `slots/lab-hybridcores.json` is the IntelHybridCores 0.5.1 USB lab slot (single kernel layer; instruction-signature
   offset resolver + `debug.hc_selftest` + runtime-toggleable `debug.hc_boost`). Stage the verified bundle first:
   `python3 subsystems/cpu-pm/stage_hybridcores.py`.
 - `slots/lab-mixed-refused.json` exists so the tests can prove a kernel+userland mixed plan is rejected.
