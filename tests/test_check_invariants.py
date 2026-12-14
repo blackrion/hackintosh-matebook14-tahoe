@@ -89,7 +89,7 @@ def main() -> int:
         c["NVRAM"]["WriteFlash"] = True
         _expect_fail(ci.check_plist(_write_plist(tmp / "wf.plist", c))[0], "WriteFlash", "WriteFlash=True")
 
-        # 3b. Missing/wrong NVRAM UIScale rejected for active configs, allowed for legacy golden
+        # 3b. Missing/wrong NVRAM UIScale rejected for every config
         c = copy.deepcopy(base_cfg)
         c["NVRAM"]["Add"][ci.NVRAM_APPLE_UI_GUID]["UIScale"] = b"\x01"
         p_uiscale = _write_plist(tmp / "uiscale.plist", c)
@@ -350,7 +350,7 @@ def main() -> int:
         (fake_vendor / "legacy/ForbiddenItlwm-0.7.0-beta.1-Tahoe.zip").write_bytes(b"x")
         _expect_fail(ci.check_vendor(fake_vendor)[0], "ForbiddenItlwm", "vendor legacy archive")
 
-        # 14. Required KMS/Wi-Fi boot-args enforced & dead pre-KMS/polling boot-args rejected; legacy golden exempts live-only rules
+        # 14. Required KMS/Wi-Fi boot-args enforced & dead pre-KMS/polling boot-args rejected
         ba = base_cfg["NVRAM"]["Add"][ci.NVRAM_BOOT_GUID]["boot-args"]
         for req_arg in ci.REQUIRED_BOOT_ARGS_PRESENT:
             c = copy.deepcopy(base_cfg)
@@ -424,7 +424,9 @@ def main() -> int:
             + "mac=" + "aa:bb:cc" + ":dd:ee:01\n",
             encoding="utf-8",
         )
+        (leak_repo / "flmh").write_bytes(b"# extensionless CLI\r\n")
         lk_errs, _ = ci.check_repo(leak_repo)
+        _expect_fail(lk_errs, "CR byte in flmh", "extensionless CLI must be scanned")
         _expect_fail(lk_errs, "GitHub token", "leaked GitHub token")
         _expect_fail(lk_errs, "private key header", "leaked private key")
         _expect_fail(lk_errs, "private Notion link", "leaked Notion link")

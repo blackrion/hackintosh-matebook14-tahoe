@@ -57,12 +57,10 @@ BANNED_KEXTS = {
     "CpuTopologyRebuild.kext": "Hangs on Meteor Lake BSP=APIC 32 topology",
     "ForbiddenItlwm.kext": "Superseded by AirportItlwm-Tahoe (stock ForbiddenItlwm lacks MTL MA-B0 API 83 MLD)",
     "AppleALC.kext": "Embedded inside SimpleHDA.kext 1.0.3+; do not duplicate",
-}
-LIVE_BANNED_KEXTS = {
     "IntelSpeedShiftEPP.kext": "Causes mp_rv_action 15/16 panics under XeGfx GuC IRQs (47ab975)",
 }
-LIVE_BANNED_BOOT_ARG_PREFIXES = ("issepp_",)
-LIVE_BANNED_BOOT_ARGS = {
+BANNED_BOOT_ARG_PREFIXES = ("issepp_",)
+DEAD_BOOT_ARG_KEYS = {
     "xegfxagdc_fbcapex": "Dead pre-KMS XeGfxAGDC boot-arg (unused under KMS -xedisp=1)",
     "xegfxaccel_gpufb": "Dead pre-KMS XeGfxAccel boot-arg (unused under KMS -xedisp=1)",
     "xegfx_gt_min": "Dead pre-KMS XeGfx SLPC boot-arg (unused under KMS XeGfx 0.0.44)",
@@ -111,8 +109,8 @@ REQUIRED_BOOT_ARGS_PRESENT = (
     "xegfx.irqoff_check=0",
     "itlwm_mtl_internal_aux=1",
     "itlwm_he=1",
+    "-xedisp=1",
 )
-LIVE_REQUIRED_BOOT_ARGS_PRESENT = ("-xedisp=1",)
 
 NVMTL_REQ_DENY = (
     "-com.apple.WebKit.GPU",
@@ -322,10 +320,6 @@ def check_plist(
     max_kexts: int = 28,
     allow_missing_kext_dir: bool = False,
 ) -> tuple[list[str], str]:
-    # Phase 2 (Issue #42): the pre-KMS quarantine / legacy-golden escape hatches are gone.  The
-    # checks they used to bypass stay on unconditionally.
-    allow_quarantined = False
-    allow_legacy_golden = False
     errors: list[str] = []
     if not cfg_path.is_file():
         return [f"Missing config.plist: {cfg_path}"], ""
@@ -339,18 +333,17 @@ def check_plist(
     if cfg.get("NVRAM", {}).get("WriteFlash") is not False:
         errors.append(f"NVRAM->WriteFlash must be False (got {cfg.get('NVRAM', {}).get('WriteFlash')!r})")
 
-    if not allow_legacy_golden:
-        ui_add = cfg.get("NVRAM", {}).get("Add", {}).get(NVRAM_APPLE_UI_GUID, {})
-        if ui_add.get("UIScale") != b"\x02":
-            errors.append(
-                f"NVRAM->Add->{NVRAM_APPLE_UI_GUID}->UIScale must be <02> (got {ui_add.get('UIScale')!r})"
-            )
-        ui_del = cfg.get("NVRAM", {}).get("Delete", {}).get(NVRAM_APPLE_UI_GUID, [])
-        if "UIScale" not in ui_del:
-            errors.append(f"NVRAM->Delete->{NVRAM_APPLE_UI_GUID} must include 'UIScale'")
-        uefi_uiscale = cfg.get("UEFI", {}).get("Output", {}).get("UIScale")
-        if uefi_uiscale != -1:
-            errors.append(f"UEFI->Output->UIScale must be -1 when NVRAM UIScale is set (got {uefi_uiscale!r})")
+    ui_add = cfg.get("NVRAM", {}).get("Add", {}).get(NVRAM_APPLE_UI_GUID, {})
+    if ui_add.get("UIScale") != b"\x02":
+        errors.append(
+            f"NVRAM->Add->{NVRAM_APPLE_UI_GUID}->UIScale must be <02> (got {ui_add.get('UIScale')!r})"
+        )
+    ui_del = cfg.get("NVRAM", {}).get("Delete", {}).get(NVRAM_APPLE_UI_GUID, [])
+    if "UIScale" not in ui_del:
+        errors.append(f"NVRAM->Delete->{NVRAM_APPLE_UI_GUID} must include 'UIScale'")
+    uefi_uiscale = cfg.get("UEFI", {}).get("Output", {}).get("UIScale")
+    if uefi_uiscale != -1:
+        errors.append(f"UEFI->Output->UIScale must be -1 when NVRAM UIScale is set (got {uefi_uiscale!r})")
 
     boot_args = str(cfg.get("NVRAM", {}).get("Add", {}).get(NVRAM_BOOT_GUID, {}).get("boot-args", ""))
     toks = boot_args.split()
@@ -411,37 +404,28 @@ def check_plist(
                     errors.append(f"Enabled kext PlistPath missing on disk: {bpath / pp}")
                 if ep and not (bpath / ep).is_file():
                     errors.append(f"Enabled kext ExecutablePath missing on disk: {bpath / ep}")
-        if (not allow_quarantined) and bp in BANNED_KEXTS:
+        if bp in BANNED_KEXTS:
             errors.append(f"Banned kext enabled ({bp}): {BANNED_KEXTS[bp]}")
-        if (not allow_quarantined) and (not allow_legacy_golden) and bp in LIVE_BANNED_KEXTS:
-            errors.append(f"Banned kext enabled ({bp}): {LIVE_BANNED_KEXTS[bp]}")
 
-    req_boot_args = (
-        REQUIRED_BOOT_ARGS_PRESENT
-        if allow_legacy_golden
-        else (*REQUIRED_BOOT_ARGS_PRESENT, *LIVE_REQUIRED_BOOT_ARGS_PRESENT)
-    )
-    for req in req_boot_args:
+    for req in REQUIRED_BOOT_ARGS_PRESENT:
         rk, rv = req.split("=", 1)
         if kv_effective.get(rk) != rv:
             errors.append(f"Missing or overridden required boot-arg '{req}'")
-    if not allow_quarantined:
-        for arg, reason in BANNED_BOOT_ARGS.items():
-            if arg in toks:
-                errors.append(f"Banned boot-arg '{arg}' present: {reason}")
-        if not allow_legacy_golden:
-            for tok in toks:
-                tkey = tok.split("=", 1)[0]
-                if any(tok.startswith(pfx) for pfx in LIVE_BANNED_BOOT_ARG_PREFIXES):
-                    errors.append(f"Banned boot-arg '{tok}' present (companion of banned kext)")
-                elif tkey in LIVE_BANNED_BOOT_ARGS:
-                    errors.append(f"Dead boot-arg '{tok}' present: {LIVE_BANNED_BOOT_ARGS[tkey]}")
+    for arg, reason in BANNED_BOOT_ARGS.items():
+        if arg in toks:
+            errors.append(f"Banned boot-arg '{arg}' present: {reason}")
+    for tok in toks:
+        tkey = tok.split("=", 1)[0]
+        if tok.startswith(BANNED_BOOT_ARG_PREFIXES):
+            errors.append(f"Banned boot-arg '{tok}' present (companion of banned kext)")
+        elif tkey in DEAD_BOOT_ARG_KEYS:
+            errors.append(f"Dead boot-arg '{tok}' present: {DEAD_BOOT_ARG_KEYS[tkey]}")
 
     acpi_enabled = {str(a.get("Path", "")) for a in cfg.get("ACPI", {}).get("Add", []) if a.get("Enabled") is True}
     if "APIC-FLMH-BSP0.aml" not in acpi_enabled:
         errors.append("Required MADT table 'APIC-FLMH-BSP0.aml' missing or disabled in ACPI->Add")
 
-    if (not allow_quarantined) and ("IntelBTPatcher.kext" in enabled_set):
+    if "IntelBTPatcher.kext" in enabled_set:
         if "BTLEAdvFixup.kext" in enabled_set:
             errors.append("IntelBTPatcher.kext and BTLEAdvFixup.kext are mutually exclusive (Tahoe double-hook panic)")
         if "-btleadv" in toks:
@@ -453,7 +437,7 @@ def check_plist(
                 if ver < (2, 5, 3):
                     errors.append(f"IntelBTPatcher.kext version {ver_str!r} < 2.5.3 unsupported on Tahoe")
 
-    if (not allow_quarantined) and ("BTLEAdvFixup.kext" in enabled_set):
+    if "BTLEAdvFixup.kext" in enabled_set:
         if "BlueToolFixup.kext" in enabled_set and enabled_list.index("BlueToolFixup.kext") > enabled_list.index("BTLEAdvFixup.kext"):
             errors.append("BTLEAdvFixup.kext must load after BlueToolFixup.kext in Kernel->Add")
         if "Lilu.kext" in enabled_set and enabled_list.index("Lilu.kext") > enabled_list.index("BTLEAdvFixup.kext"):
@@ -469,7 +453,7 @@ def check_plist(
                         f"BTLEAdvFixup.kext version {ver_str!r} < 0.9.13 lacks AX201 EP0 burst-cap & Tahoe 25G342 fixes"
                     )
 
-    if (not allow_quarantined) and ("NMTrust.kext" in enabled_set):
+    if "NMTrust.kext" in enabled_set:
         if "Lilu.kext" in enabled_set:
             i_lilu = enabled_list.index("Lilu.kext")
             i_nm = enabled_list.index("NMTrust.kext")
@@ -490,7 +474,7 @@ def check_plist(
                         f"Step-2 NMTrust config (AMFIPass.kext disabled) must not retain AMFI-disable boot-arg '{tok}'"
                     )
 
-    if (not allow_quarantined) and ("SimpleHDA.kext" in enabled_set):
+    if "SimpleHDA.kext" in enabled_set:
         if "VoodooHDA_BL.kext" in enabled_set:
             errors.append("SimpleHDA.kext and VoodooHDA_BL.kext are mutually exclusive; disable one")
         if "Lilu.kext" in enabled_set and enabled_list.index("Lilu.kext") > enabled_list.index("SimpleHDA.kext"):
@@ -499,7 +483,7 @@ def check_plist(
             errors.append("SimpleHDA.kext requires Kernel->Quirks->DisableLinkeditJettison=True")
 
     v2c_set = set(V2C_ORDERED)
-    if (not allow_quarantined) and (enabled_set & v2c_set):
+    if enabled_set & v2c_set:
         for req_ssdt in ("SSDT-FTSC-OFF.aml", "SSDT-TPDX.aml"):
             if req_ssdt not in acpi_enabled:
                 errors.append(f"VoodooI2C enabled without required {req_ssdt} in ACPI->Add")
@@ -1194,7 +1178,8 @@ def check_repo(repo_root: pathlib.Path, max_kexts: int = 28) -> tuple[list[str],
             continue
         if p.name in LEGACY_BLOCKLIST_ARCHIVES:
             errors.append(f"Quarantined legacy archive in repo: {rel}")
-        suf = p.suffix
+        # The extensionless CLI is Python and must pass the same checks.
+        suf = ".py" if rel == "flmh" else p.suffix
         if suf not in _TEXT_SCAN_EXTS:
             continue
         raw = p.read_bytes()

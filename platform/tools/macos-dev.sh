@@ -375,7 +375,7 @@ PYEOF
     fi
     ahead="$(git -C "$REPO_ROOT" log '@{u}..HEAD' --oneline)"
     if [ -n "$dirty" ] || [ -n "$ahead" ]; then
-      echo "FAIL: Repo has uncommitted or unpushed changes. Run 'git commit && git push origin main' BEFORE reboot (or pass --allow-dirty)." >&2
+      echo "FAIL: Repo has uncommitted or unpushed changes. Finish review on the topic branch before reboot." >&2
       if [ -n "$dirty" ]; then echo "$dirty" | head -10 >&2; fi
       if [ -n "$ahead" ]; then echo "Unpushed commits:" >&2; echo "$ahead" | head -5 >&2; fi
       return 1
@@ -461,8 +461,14 @@ PYEOF
   )
 }
 
+retired_xegfx() {
+  echo "ERROR: legacy Track-1 pre-KMS XeGfx deployment was removed in Phase 2 (Issue #42)." >&2
+  echo "Build the active KMS stack with ./flmh build and validate on external USB first." >&2
+}
+
 deploy_kext() {
-  local kind="$1"; shift
+  [ "$1" = wifi ] || { retired_xegfx; exit 2; }
+  shift
   local expected_run="" expected_commit="" expected_rev="" expected_uuid="" expected_sha=""
   local expected_running_uuid="" expected_disk_sha="" allow_drift=0
   while [ $# -gt 0 ]; do
@@ -476,25 +482,17 @@ deploy_kext() {
       --expected-disk-sha256)  need_val "$1" $#; expected_disk_sha="$2"; shift 2 ;;
       --allow-drift)           allow_drift=1; shift ;;
       -h|--help)               usage; exit 0 ;;
-      *)                       echo "ERROR: Unknown deploy-$kind option: $1" >&2; usage; exit 2 ;;
+      *)                       echo "ERROR: Unknown deploy-wifi option: $1" >&2; usage; exit 2 ;;
     esac
   done
 
   if [ "${FLMH_TEST_NO_ROOT:-0}" != "1" ]; then
-    [ "$(id -u)" -eq 0 ] || { echo "ERROR: deploy-$kind requires sudo: sudo bash $0 deploy-$kind" >&2; exit 1; }
+    [ "$(id -u)" -eq 0 ] || { echo "ERROR: deploy-wifi requires sudo: sudo bash $0 deploy-wifi" >&2; exit 1; }
   fi
-  local kext_name zip_name baseline bin_rel bundle_id golden_report report_json prov_json
-  case "$kind" in
-    wifi)
-      kext_name="AirportItlwm-Tahoe.kext"; zip_name="AirportItlwm-Tahoe-FLMH-AX201.zip"
-      baseline="$BASELINE_JSON"; bin_rel="Contents/MacOS/AirportItlwm"
-      bundle_id="com.zxystd.AirportItlwm"; golden_report="$REPO_ROOT/efi/reference/BUILD-REPORT-v0.1.5.json"
-      report_json="$DIST_DIR/BUILD-REPORT.json"; prov_json="$DIST_DIR/FETCH-PROVENANCE.json" ;;
-    *)
-      echo "ERROR: legacy Track-1 pre-KMS XeGfx deployment was removed in Phase 2 (Issue #42)." >&2
-      echo "  Active KMS XeGfx 0.0.44 is built and deployed through subsystems/display-kms/builders/stack_build.py." >&2
-      exit 2 ;;
-  esac
+  local kext_name="AirportItlwm-Tahoe.kext" zip_name="AirportItlwm-Tahoe-FLMH-AX201.zip"
+  local baseline="$BASELINE_JSON" bin_rel="Contents/MacOS/AirportItlwm"
+  local bundle_id="com.zxystd.AirportItlwm" golden_report="$REPO_ROOT/efi/reference/BUILD-REPORT-v0.1.5.json"
+  local report_json="$DIST_DIR/BUILD-REPORT.json" prov_json="$DIST_DIR/FETCH-PROVENANCE.json"
 
   local src_kext="$DIST_DIR/$kext_name" zip_path="$DIST_DIR/$zip_name"
   if [ -f "$zip_path" ] && { [ ! -d "$src_kext" ] || [ "$zip_path" -nt "$src_kext" ]; }; then
@@ -509,13 +507,13 @@ deploy_kext() {
   local running_uuid=""
   running_uuid="$(kextstat 2>/dev/null | awk -v bid="$bundle_id" '$6 == bid { print toupper($8); exit }' || true)"
 
-  /usr/bin/python3 - "$kind" "$src_kext" "$dst_kext" "$bin_rel" "$baseline" "$golden_report" \
+  /usr/bin/python3 - "$src_kext" "$dst_kext" "$bin_rel" "$baseline" "$golden_report" \
     "$report_json" "$prov_json" "$running_uuid" "$expected_run" "$expected_commit" "$expected_rev" \
     "$expected_uuid" "$expected_sha" "$expected_running_uuid" "$expected_disk_sha" "$allow_drift" <<'PYEOF' || exit 1
 import hashlib, json, plistlib, re, shutil, struct, subprocess, sys, uuid as _uuid
 from pathlib import Path
-(kind, src_s, dst_s, bin_rel, base_s, golden_s, rep_s, prov_s, running_uuid,
- exp_run, exp_commit, exp_rev, exp_uuid, exp_sha, exp_run_uuid, exp_disk_sha, allow_drift_s) = sys.argv[1:18]
+(src_s, dst_s, bin_rel, base_s, golden_s, rep_s, prov_s, running_uuid,
+ exp_run, exp_commit, exp_rev, exp_uuid, exp_sha, exp_run_uuid, exp_disk_sha, allow_drift_s) = sys.argv[1:17]
 src, dst, base_path = Path(src_s), Path(dst_s), Path(base_s)
 golden_path, rep_path, prov_path, allow_drift = (Path(golden_s) if golden_s else None), Path(rep_s), Path(prov_s), allow_drift_s == "1"
 NM_CMD = [shutil.which("nm")] if shutil.which("nm") else ["xcrun", "nm"]
@@ -654,21 +652,19 @@ PYEOF
   fi
   trap - ERR INT TERM; swapped=0; rm -rf "$prev_kext"
 
-  if [ "$kind" = "wifi" ]; then
-    echo "Syncing macos ops scripts -> $ESP_MNT/TahoeXeGfx/"
-    local s base
-    for s in "$SCRIPT_DIR"/*.sh "$SCRIPT_DIR/check_invariants.py" "$ALLOW_TXT"; do
-      [ -f "$s" ] || continue; base="$(basename "$s")"
-      case "$base" in test_*) continue ;; esac
-      cp -f "$s" "$ESP_MNT/TahoeXeGfx/$base"
-    done
-  fi
+  echo "Syncing macos ops scripts -> $ESP_MNT/TahoeXeGfx/"
+  local s base
+  for s in "$SCRIPT_DIR"/*.sh "$SCRIPT_DIR/check_invariants.py" "$ALLOW_TXT"; do
+    [ -f "$s" ] || continue; base="$(basename "$s")"
+    case "$base" in test_*) continue ;; esac
+    cp -f "$s" "$ESP_MNT/TahoeXeGfx/$base"
+  done
   sync
   echo "=== Live Deployed $kext_name Verification ==="
   shasum -a 256 "$dst_kext/$bin_rel"
-  if [ "$kind" = "wifi" ]; then /usr/libexec/PlistBuddy -c "Print :LatitudeAWDLPrivateRevision" "$dst_kext/Contents/Info.plist" 2>/dev/null || true; fi
+  /usr/libexec/PlistBuddy -c "Print :LatitudeAWDLPrivateRevision" "$dst_kext/Contents/Info.plist" 2>/dev/null || true
   df -h "$ESP_MNT"
-  echo "DEPLOY COMPLETE. Ensure 'git push origin main' is done BEFORE 'sudo reboot'!"
+  echo "DEPLOY COMPLETE. Review the verification output before a manual reboot."
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
@@ -686,10 +682,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     build-wifi)   cmd_build_wifi ;;
     fetch-ci)     shift; cmd_fetch_ci "$@" ;;
     deploy-wifi)          shift; deploy_kext wifi "$@" ;;
-    legacy-deploy-xegfx|deploy-xegfx)
-      echo "ERROR: legacy Track-1 pre-KMS XeGfx deployment was removed in Phase 2 (Issue #42)." >&2
-      echo "  Active KMS XeGfx 0.0.44 is built and deployed through subsystems/display-kms/builders/stack_build.py." >&2
-      exit 2 ;;
+    legacy-deploy-xegfx|deploy-xegfx) retired_xegfx; exit 2 ;;
     -h|--help)    usage; exit 0 ;;
     *)            usage; exit 2 ;;
   esac
