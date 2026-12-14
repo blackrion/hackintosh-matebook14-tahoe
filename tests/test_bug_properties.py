@@ -602,9 +602,9 @@ static inline int wit_overtaken(uint32_t v, uint32_t s) {
     return diff > 0 && (((uint32_t)diff) % 65536u) == 0;
 }
 static void proof_0008_witness_verdict(void) {
-    const uint32_t WSEQ_BLIND = 0xFFFFFFFEu, WSEQ_LOST = 0xFFFFFFFFu;
+    const uint32_t WSEQ_BLIND = 0xFFFFFFFFu, WSEQ_LOST = 0xFFFFFFFEu;
     for (int i = 0; i < 2000; i++) {
-        uint32_t s = rnd32(); if (s == 0 || s >= WSEQ_BLIND) s = 1;
+        uint32_t s = rnd32(); if (s == 0 || s >= WSEQ_LOST) s = 1;
         uint32_t laps = 1u + (rnd32() % 100u);
         uint32_t v = s + laps * 65536u;
         if (v == 0) continue;
