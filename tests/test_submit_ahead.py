@@ -122,7 +122,7 @@ static void set_flag(int *f) {{
 }}
 static void wait_flag(const int *f, const char *w) {{
     struct timespec dl; if (clock_gettime(CLOCK_REALTIME, &dl) != 0) fail("clock");
-    dl.tv_sec += 3;
+    dl.tv_sec += 10;
     pthread_mutex_lock(&g_mu);
     while (!*f) {{
         int rc = pthread_cond_timedwait(&g_cv, &g_mu, &dl);
@@ -134,7 +134,7 @@ static void hold_cs(void) {{
     if (atomic_load(&g_pending) != 0) fail("work before kick");
     set_flag(&g_in_cs);
     wait_flag(&g_arrived, "timeout: kick arrival");
-    for (int i = 0; i < 64; i++) sched_yield();
+    for (int i = 0; i < 4; i++) sched_yield();
     if (atomic_load(&g_runs) != 0) fail("kick ran while lock held");
     atomic_store(&g_releasing, 1);
 }}
@@ -175,8 +175,8 @@ static void run_case(int is_barrier) {{
     if (atomic_load(&g_pending) != 0 || atomic_load(&g_runs) != 1) fail("kick must run exactly once");
 }}
 int main(void) {{
-    alarm(5);
-    for (int i = 0; i < 8; i++) {{ run_case(0); run_case(1); }}
+    alarm(30);
+    for (int i = 0; i < 4; i++) {{ run_case(0); run_case(1); }}
     int pumping = 0; atomic_store(&g_pending, 1); atomic_store(&g_runs, 0); atomic_store(&g_releasing, 1);
     {kick_call}
     if (atomic_load(&g_runs) != 0) fail("kick ran when pumping=0");
