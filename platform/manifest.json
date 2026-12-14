@@ -336,6 +336,8 @@
       "platform/tools/frame_timeline.py",
       "platform/tools/pixel_transfer.py",
       "subsystems/media/pixel_transfer_probe.c",
+      "platform/tools/gva_services.py",
+      "subsystems/media/gva_service_probe.m",
       "platform/tools/desktop-ready-probe.sh",
       "platform/tools/desktop_ready.m",
       "platform/tools/smooth.sh",

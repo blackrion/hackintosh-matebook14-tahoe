@@ -54,3 +54,29 @@ xcrun clang -fobjc-arc -O2 -framework Foundation -framework Metal -framework IOS
 5 项独立进程各两轮反转输入均通过，检查点 5/5 见 `XeMTLDriver`、0/5 见 `AppleGVACore`（映射不证明真实执行路径）。系统默认单镜像 `--planar-only` 的 NV12 读取/CPU 更新与 P010 取样通过。测试前后 WindowServer 未更换，三类超时零增量。
 
 两种测试均未覆盖 WindowServer 的私有异步合成路径。**未复现、未证实修复**。下一步先比对同构建原生机同场景的服务能力与图层选择证据，未受控前不在工作桌面复现。
+
+### 原装 Intel GVA 属性与实机对照（`25G342`）
+
+上游 `WTLIntelGfx #19` 里，[维护者](https://github.com/watchthelight-labs/WTLIntelGfx/issues/19#issuecomment-7288089441)见过 9 份同栈，[报告者](https://github.com/watchthelight-labs/WTLIntelGfx/issues/19#issuecomment-7300977036)观察到带通知时隐藏控件未立即崩溃。最后一个覆盖层消失只是线索，不确定因果。既有历史日志对照中，较早播放与故障前均见 QuickTime `420v`，只有故障时段检出 WindowServer `PixelProcess` 关键词，日志缺失不能证明未走某路径。
+
+下表对照同一 build `25G342` 磁盘上的原装 `AppleIntelKBLGraphics.kext`、`AppleIntelICLGraphics.kext`（均为 `24.0.5`，Gen7 personality）与本机运行 B 的 `NMXAccel`，其中后两项位于 `IOAccelDisplayPipeCapabilities`。
+
+| 属性 | KBL 模板 | ICL 模板 | 本机运行 B |
+| --- | --- | --- | --- |
+| `IOGVAScaler` | `Gen95` | `Gen11` | 未公布 |
+| `IOGVACodec` | `Gen95` | `Gen11` | 未公布 |
+| `IOVARendererID` | `0x1080020` | `0x1080080` | 未公布 |
+| `IODVDBundleName` | `AppleIntelKBLGraphicsVADriver` | `AppleIntelICLGraphicsVADriver` | 未公布 |
+| `DisplayPipeSupported` | `true` | `true` | `true` |
+| `TransactionsSupported` | `true` | `true` | `true` |
+
+2020 年收录的 `MacBookPro14,1` [公开历史样本](https://github.com/khronokernel/DarwinDumped/blob/259dd5d1e48a2370c37d95d1ca27219badd32b36/MacBookPro/MacBookPro14,1/IORegistry/IOregViewer/Resources/dataFiles/IOService/data188.txt)（IOService `data188.txt`）同样见 `Gen95`、`0x1080020` 与 `AppleIntelKBLGraphicsVADriver`。旧样本不能验证 `25G342`，当前仍缺同构建真机运行对照。未证实这四个键造成崩溃，也不将旧平台值移植到 Meteor Lake。
+
+本机默认 Metal 设备的 `registryID` 精确命中唯一 `IOAccelerator` 条目 `NMXAccel`，主屏当前 GPU 也匹配（`main_display_match=true`，结果为 `false` 或 `null` 时不能认为测到主屏）。排查服务匹配时需区分 [Metal registryID 文档](https://developer.apple.com/documentation/metal/mtldevice/registryid) 对应的 `registryID`（可配合 [IORegistryEntryIDMatching 文档](https://developer.apple.com/documentation/iokit/1514880-ioregistryentryidmatching) 查找条目）和 Mach port。
+
+下面两个仓库根命令分别只列计划和实测本机服务属性，同 build Intel 原生 Mac 也可复测以获得对照，注意勿上传全量 IOReg。
+
+```sh
+python3 -B platform/tools/gva_services.py
+python3 -B platform/tools/gva_services.py --run
+```
