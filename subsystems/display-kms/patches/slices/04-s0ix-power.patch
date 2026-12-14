@@ -926,7 +926,7 @@ index 4b42399..8eaf609 100644
 +	return (off);
 +}
 diff --git a/gpu/xkpi/src/i915/xg_display_hook.c b/gpu/xkpi/src/i915/xg_display_hook.c
-index f4d48a7..dbe5c05 100644
+index 590dc84..ce868a5 100644
 --- a/gpu/xkpi/src/i915/xg_display_hook.c
 +++ b/gpu/xkpi/src/i915/xg_display_hook.c
 @@ -15,8 +15,15 @@
@@ -954,7 +954,7 @@ index f4d48a7..dbe5c05 100644
  
  int
  xg_display_disp_level(void)
-@@ -1728,8 +1737,11 @@ out:
+@@ -1734,8 +1743,11 @@ out:
  	drm_atomic_state_put(state);
  	drm_modeset_drop_locks(&ctx);
  	drm_modeset_acquire_fini(&ctx);
@@ -967,7 +967,7 @@ index f4d48a7..dbe5c05 100644
  	mutex_unlock(&gXgKmsModeLock);
  	if (us_out != NULL)
  		*us_out = (unsigned int)((ktime_get_ns() - t0) / 1000);
-@@ -1758,6 +1770,7 @@ blobs:
+@@ -1764,6 +1776,7 @@ blobs:
  static unsigned int
  xg_kms_set_mode(void *ctx, unsigned int fb_index, unsigned int mode_id)
  {
@@ -975,7 +975,7 @@ index f4d48a7..dbe5c05 100644
  	const struct drm_display_mode *m;
  	struct intel_crtc_state *cs;
  	char tag[48], line[160];
-@@ -1831,6 +1844,8 @@ xg_kms_backlight(void *ctx, int set_percent, unsigned int *percent_out)
+@@ -1837,6 +1850,8 @@ xg_kms_backlight(void *ctx, int set_percent, unsigned int *percent_out)
  	(void)ctx;
  	if (!READ_ONCE(gXgKmsModesReady) || conn == NULL)
  		return (XG_KMS_ERR_NOT_READY);
@@ -984,7 +984,7 @@ index f4d48a7..dbe5c05 100644
  	panel = &conn->panel;
  	if (!panel->backlight.present)
  		return (XG_KMS_ERR_UNSUPPORTED);
-@@ -1867,6 +1882,274 @@ xg_kms_backlight(void *ctx, int set_percent, unsigned int *percent_out)
+@@ -1873,6 +1888,274 @@ xg_kms_backlight(void *ctx, int set_percent, unsigned int *percent_out)
   * reference, vblank_disable_immediate); drm_handle_vblank() wakes the queue at every vblank, and drm_crtc_vblank_off()
   * at a modeset wakes it too and fails the next get until the pipe is back.
   */
@@ -1259,7 +1259,7 @@ index f4d48a7..dbe5c05 100644
  static unsigned int
  xg_kms_wait_vblank(void *ctx, unsigned long long last, unsigned int timeout_us, unsigned long long *count_out,
      unsigned long long *age_ns_out)
-@@ -1882,6 +2165,18 @@ xg_kms_wait_vblank(void *ctx, unsigned long long last, unsigned int timeout_us,
+@@ -1888,6 +2171,18 @@ xg_kms_wait_vblank(void *ctx, unsigned long long last, unsigned int timeout_us,
  		return (XG_KMS_ERR_BAD_ARGUMENT);
  	if (!READ_ONCE(gXgKmsModesReady) || gXgKmsCrtc == NULL)
  		return (XG_KMS_ERR_NOT_READY);
@@ -1278,7 +1278,7 @@ index f4d48a7..dbe5c05 100644
  	crtc = &gXgKmsCrtc->base;
  	if (drm_crtc_vblank_get(crtc) != 0)
  		return (XG_KMS_ERR_BUSY);
-@@ -1943,6 +2238,8 @@ out:
+@@ -1949,6 +2244,8 @@ out:
  	drm_atomic_state_put(state);
  	drm_modeset_drop_locks(&ctx);
  	drm_modeset_acquire_fini(&ctx);
@@ -1287,7 +1287,7 @@ index f4d48a7..dbe5c05 100644
  	return (ret);
  }
  
-@@ -1960,6 +2257,7 @@ xg_kms_plane_commit(struct drm_framebuffer *fb)
+@@ -1966,6 +2263,7 @@ xg_kms_plane_commit(struct drm_framebuffer *fb)
  static unsigned int
  xg_kms_set_plane(void *ctx, unsigned int width, unsigned int height, unsigned int pitch)
  {
@@ -1295,7 +1295,7 @@ index f4d48a7..dbe5c05 100644
  	struct drm_mode_fb_cmd2 cmd = {};
  	struct drm_framebuffer *fb;
  	char line[160];
-@@ -2501,6 +2799,8 @@ out:
+@@ -2542,6 +2840,8 @@ out:
  		gXgCurFb = fb;
  		gXgCurCtl[0] = intel_de_read(display, XG_CUR_CTL(0));
  		gXgCurCtl[1] = gXgKmsJoined ? intel_de_read(display, XG_CUR_CTL(1)) : 0;
@@ -1304,7 +1304,7 @@ index f4d48a7..dbe5c05 100644
  	}
  	drm_framebuffer_put(fb);	/* on success the committed plane state holds its own reference */
  	snprintf(line, sizeof(line), "kms: C1 cursor plane %s: %d in %llu us, CUR_CTL A 0x%x B 0x%x, our buffer at GGTT 0x%llx",
-@@ -2528,6 +2828,7 @@ xg_kms_cursor_scale_y(void)
+@@ -2569,6 +2869,7 @@ xg_kms_cursor_scale_y(void)
  static unsigned int
  xg_kms_cursor_image(void *ctx, const unsigned int *argb, unsigned int width, unsigned int height, unsigned int pitch)
  {
@@ -1312,7 +1312,7 @@ index f4d48a7..dbe5c05 100644
  	unsigned int sx, sy, ow, oh, ox, oy;
  	unsigned long fl;
  	unsigned int *buf;
-@@ -2616,14 +2917,25 @@ static unsigned int
+@@ -2657,14 +2958,25 @@ static unsigned int
  xg_kms_cursor_move(void *ctx, int x, int y, unsigned int visible)
  {
  	unsigned long fl;
@@ -1341,7 +1341,7 @@ index f4d48a7..dbe5c05 100644
  	gXgCurMoves++;
  	xg_kms_cursor_write_locked();
  	spin_unlock_irqrestore(&gXgCurLock, fl);
-@@ -2717,8 +3029,11 @@ retry:
+@@ -2758,8 +3070,11 @@ retry:
  
  		ret = drm_atomic_commit(state);
  		gXgKmsLastCommitRet = ret;
@@ -1354,7 +1354,7 @@ index f4d48a7..dbe5c05 100644
  		snprintf(line, sizeof(line), "kms: commit %s -> %d in %llu us", tag, ret,
  		    (unsigned long long)((ktime_get_ns() - t0) / 1000));
  		if (ret != -EDEADLK)
-@@ -2893,11 +3208,19 @@ out1a:
+@@ -2934,11 +3249,19 @@ out1a:
  		cs = intel_atomic_get_new_crtc_state(to_intel_atomic_state(state), crtc);
  		fastset_ready = !intel_crtc_needs_modeset(cs);
  		if (!fastset_ready) {
@@ -1376,7 +1376,7 @@ index f4d48a7..dbe5c05 100644
  			xg_disp_line(display, line);
  		}
  	} else {
-@@ -3030,6 +3353,57 @@ retry2:
+@@ -3071,6 +3394,57 @@ retry2:
  			goto out2;
  		}
  	}
@@ -1434,7 +1434,7 @@ index f4d48a7..dbe5c05 100644
  	ps = drm_atomic_get_plane_state(state, &primary->base);
  	if (IS_ERR(ps)) {
  		ret = PTR_ERR(ps);
-@@ -3124,6 +3498,15 @@ xg_display_kms_check(struct intel_display *display)
+@@ -3165,6 +3539,15 @@ xg_display_kms_check(struct intel_display *display)
  		return;
  	}
  	xg_kms_diag(display, edp);
@@ -1450,14 +1450,14 @@ index f4d48a7..dbe5c05 100644
  
  	/* the adapter's scanout geometry; size from the panel's preferred mode (fallback active readout / 2560x1600) */
  	{
-@@ -3345,6 +3728,7 @@ xg_display_kms_check(struct intel_display *display)
+@@ -3397,6 +3780,7 @@ xg_display_kms_check(struct intel_display *display)
  		intel_display_driver_enable_user_access(display);
  		xg_kms_update_joiner();
  		wmb();
 +		xg_dyn_psr_init(display);
  		WRITE_ONCE(gXgKmsModesReady, 1);
- 	}
- 	if (fb != NULL)
+ 		INIT_WORK(&gXgKmsPrewarmWork, xg_kms_prewarm_work_fn);
+ 		queue_work(system_unbound_wq, &gXgKmsPrewarmWork);
 diff --git a/gpu/xkpi/src/i915/xg_i915_flip.c b/gpu/xkpi/src/i915/xg_i915_flip.c
 index 13a2de6..ba5dc86 100644
 --- a/gpu/xkpi/src/i915/xg_i915_flip.c

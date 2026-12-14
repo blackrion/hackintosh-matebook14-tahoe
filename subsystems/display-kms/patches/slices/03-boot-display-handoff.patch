@@ -219,7 +219,7 @@ index e2fbb80..eac2015 100644
  {
  	int err;
 diff --git a/gpu/xkpi/src/i915/xg_display_hook.c b/gpu/xkpi/src/i915/xg_display_hook.c
-index ea43c55..f4d48a7 100644
+index ea43c55..590dc84 100644
 --- a/gpu/xkpi/src/i915/xg_display_hook.c
 +++ b/gpu/xkpi/src/i915/xg_display_hook.c
 @@ -1382,6 +1382,10 @@ static DEFINE_MUTEX(gXgKmsModeLock);
@@ -233,7 +233,26 @@ index ea43c55..f4d48a7 100644
  
  void xg_display_set_boot_mode(unsigned int refresh_mhz, unsigned int width, unsigned int height);
  void
-@@ -1776,6 +1780,7 @@ xg_kms_set_mode(void *ctx, unsigned int fb_index, unsigned int mode_id)
+@@ -1432,9 +1436,15 @@ xg_kms_boot_state(unsigned int *out13)
+ 	memset(out13, 0, XG_KMS_TIMING_BYTES);
+ 	out13[0] = XG_KMS_BOOT_STATE_TAG;
+ 	out13[1] = (unsigned int)gXgKmsModeCurrent;
+-	out13[2] = gXgKmsFb->width;
+-	out13[3] = gXgKmsFb->height;
+-	out13[4] = gXgKmsFb->pitches[0];
++	if (gXgBootSaved && gXgPendingW != 0 && gXgPendingH != 0 && gXgPendingPitch != 0) {
++		out13[2] = gXgPendingW;
++		out13[3] = gXgPendingH;
++		out13[4] = gXgPendingPitch;
++	} else {
++		out13[2] = gXgKmsFb->width;
++		out13[3] = gXgKmsFb->height;
++		out13[4] = gXgKmsFb->pitches[0];
++	}
+ 	out13[5] = (unsigned int)gXgKmsJoined;
+ 	out13[6] = (unsigned int)gXgBootSaved;
+ 	return (XG_KMS_OK);
+@@ -1776,6 +1786,7 @@ xg_kms_set_mode(void *ctx, unsigned int fb_index, unsigned int mode_id)
  		return (XG_KMS_OK);
  	}
  	gXgKmsCommitted = 2;	/* set_mode in flight; the commit below sets it back to 1 */
@@ -241,7 +260,7 @@ index ea43c55..f4d48a7 100644
  	/* J1: join when this raster or the desktop on the plane is too much for one pipe (300 Hz, HiDPI at 240) */
  	gXgKmsEdp->force_joined_pipes = xg_kms_needs_joiner(m, gXgKmsFb->width, gXgKmsFb->height) ? 2 : 0;
  	{
-@@ -1839,9 +1844,18 @@ xg_kms_backlight(void *ctx, int set_percent, unsigned int *percent_out)
+@@ -1839,9 +1850,18 @@ xg_kms_backlight(void *ctx, int set_percent, unsigned int *percent_out)
  	if (percent_out != NULL)
  		*percent_out = xg_kms_backlight_pct(panel);
  	if (set_percent >= 0) {
@@ -263,7 +282,7 @@ index ea43c55..f4d48a7 100644
  	}
  	drm_modeset_unlock(&dev->mode_config.connection_mutex);
  	return (XG_KMS_OK);
-@@ -1882,9 +1896,9 @@ xg_kms_wait_vblank(void *ctx, unsigned long long last, unsigned int timeout_us,
+@@ -1882,9 +1902,9 @@ xg_kms_wait_vblank(void *ctx, unsigned long long last, unsigned int timeout_us,
  	return (c != last ? XG_KMS_OK : XG_KMS_ERR_BUSY);
  }
  
@@ -275,7 +294,7 @@ index ea43c55..f4d48a7 100644
  {
  	struct intel_display *display = gXgKmsDisplay;
  	struct intel_crtc *crtc = gXgKmsCrtc;
-@@ -1917,7 +1931,9 @@ retry:
+@@ -1917,7 +1937,9 @@ retry:
  	ps->crtc_x = ps->crtc_y = 0;
  	ps->crtc_w = mode->hdisplay;
  	ps->crtc_h = mode->vdisplay;
@@ -285,7 +304,7 @@ index ea43c55..f4d48a7 100644
  out:
  	if (ret == -EDEADLK) {
  		drm_atomic_state_clear(state);
-@@ -1930,6 +1946,12 @@ out:
+@@ -1930,6 +1952,12 @@ out:
  	return (ret);
  }
  
@@ -298,7 +317,7 @@ index ea43c55..f4d48a7 100644
  /*
   * A1: a scaled desktop.  The adapter's scanout and WindowServer's frames are width x height at `pitch`; the plane
   * reads them at that size (the accel still writes only PLANE_SURF, and refuses a frame whose pitch is not the plane's
-@@ -1954,9 +1976,38 @@ xg_kms_set_plane(void *ctx, unsigned int width, unsigned int height, unsigned in
+@@ -1954,9 +1982,38 @@ xg_kms_set_plane(void *ctx, unsigned int width, unsigned int height, unsigned in
  	mutex_lock(&gXgKmsModeLock);
  	if (gXgKmsFb->width == width && gXgKmsFb->height == height && gXgKmsFb->pitches[0] == pitch &&
  	    gXgKmsFb->modifier == DRM_FORMAT_MOD_LINEAR) {
@@ -337,7 +356,49 @@ index ea43c55..f4d48a7 100644
  	cmd.width = width;
  	cmd.height = height;
  	cmd.pixel_format = DRM_FORMAT_XRGB8888;
-@@ -2128,6 +2179,171 @@ xg_display_kms_plane_layout(int want, int *cur)
+@@ -2023,6 +2080,41 @@ xg_kms_set_plane(void *ctx, unsigned int width, unsigned int height, unsigned in
+  */
+ static struct drm_i915_gem_object *gXgKmsCcsObj;	/* our reference; the committed fb holds its own */
+ static u64 gXgKmsCcsObjBytes;
++static struct work_struct gXgKmsPrewarmWork;
++
++static void
++xg_kms_prewarm_work_fn(struct work_struct *work)
++{
++	struct drm_i915_gem_object *obj = gXgKmsObj;
++	struct intel_display *display = gXgKmsDisplay;
++	struct drm_i915_private *i915;
++	u64 ccs_need;
++	struct drm_i915_gem_object *ccs_obj;
++
++	(void)work;
++	if (obj == NULL || display == NULL || display->drm == NULL)
++		return;
++	if (i915_gem_object_pin_pages_unlocked(obj) == 0)
++		i915_gem_object_unpin_pages(obj);
++
++	i915 = to_i915(display->drm);
++	/* Pre-allocate & populate CCS placeholder covering up to 3840x2400 + CCS to avoid 45-100ms first-frame stall */
++	ccs_need = PAGE_ALIGN((u64)XG_KMS_PLANE_MAX_W * 4ULL * XG_KMS_PLANE_MAX_H + 524288ULL);
++	ccs_obj = i915_gem_object_create_shmem(i915, ccs_need);
++	if (!IS_ERR(ccs_obj)) {
++		if (i915_gem_object_pin_pages_unlocked(ccs_obj) == 0)
++			i915_gem_object_unpin_pages(ccs_obj);
++		mutex_lock(&gXgKmsModeLock);
++		if (gXgKmsCcsObj == NULL) {
++			gXgKmsCcsObj = ccs_obj;
++			gXgKmsCcsObjBytes = ccs_need;
++			ccs_obj = NULL;
++		}
++		mutex_unlock(&gXgKmsModeLock);
++		if (ccs_obj != NULL)
++			i915_gem_object_put(ccs_obj);
++	}
++}
+ 
+ static int
+ xg_kms_layout_of(const struct drm_framebuffer *fb)
+@@ -2128,6 +2220,171 @@ xg_display_kms_plane_layout(int want, int *cur)
  	return (xg_display_kms_plane_layout2(want < 0 ? -1 : want != 0, cur, 0, 0));
  }
  
@@ -509,7 +570,7 @@ index ea43c55..f4d48a7 100644
  /*
   * C1 hardware cursor (native-display docs/32-FRAME-RATE.md §32.18).  Without one WindowServer draws the pointer into
   * every 3840x2400 composite, so it moves only as often as a whole frame completes.  The cursor plane is i915's, but
-@@ -2575,6 +2791,310 @@ xg_kms_diag(struct intel_display *display, struct intel_connector *conn)
+@@ -2575,6 +2832,310 @@ xg_kms_diag(struct intel_display *display, struct intel_connector *conn)
  	xg_disp_line(display, line);
  }
  
@@ -820,7 +881,7 @@ index ea43c55..f4d48a7 100644
  void
  xg_display_kms_check(struct intel_display *display)
  {
-@@ -2632,14 +3152,47 @@ xg_display_kms_check(struct intel_display *display)
+@@ -2632,14 +3193,47 @@ xg_display_kms_check(struct intel_display *display)
  	if (IS_ERR(obj))
  		xg_disp_line(display, "kms: placeholder fb: shmem object failed; checking with the plane off");
  	else {
@@ -876,11 +937,11 @@ index ea43c55..f4d48a7 100644
  		}
  	}
  
-@@ -2697,6 +3250,28 @@ xg_display_kms_check(struct intel_display *display)
+@@ -2697,6 +3291,39 @@ xg_display_kms_check(struct intel_display *display)
  			 * 60 Hz commit, a refresh modeset and a joiner modeset after it.  The same rules as K3/J1 (8 bpc, DSC
  			 * above 60 Hz, PSR off).  A refused commit leaves the pipe as it was; the 60 Hz commit follows.
  			 */
-+			bool k4defer = want != NULL && xg_boot_fb_preserve_enabled() &&
++			bool k4defer = want != NULL && want == m && xg_boot_fb_preserve_enabled() &&
 +			    xg_boot_fb_width == fb->width && xg_boot_fb_height == fb->height &&
 +			    xg_boot_fb_width == (unsigned int)m->hdisplay &&
 +			    xg_boot_fb_height == (unsigned int)m->vdisplay &&
@@ -895,7 +956,18 @@ index ea43c55..f4d48a7 100644
 +				 * buildK3Modes() never hits its 30 s timeout.
 +				 */
 +				if (xg_kms_try_fastset(display, active, edp, fb, m) == 0) {
-+					xg_disp_line(display, "kms: K4 skipped: fastset committed the preserved GOP boot fb; deferring 3072x2048 to the A1 handoff");
++					char k4line[160];
++					gXgKmsDisplay = display;	/* xg_kms_needs_joiner() reads its limits */
++					if (xg_atomic_handoff_enabled() && !xg_kms_needs_joiner(m, bw, bh)) {
++						gXgPendingW = bw;
++						gXgPendingH = bh;
++						gXgPendingPitch = bw * 4U;
++						gXgBootSaved = 1;
++					}
++					snprintf(k4line, sizeof(k4line),
++					    "kms: K4 deferred: fastset preserved %ux%u GOP boot fb; queued %ux%u for atomic first-frame handoff",
++					    fb->width, fb->height, bw, bh);
++					xg_disp_line(display, k4line);
 +					want = NULL;
 +					booted = m;	/* the fastset below must not run the same commit twice */
 +				} else {
@@ -905,7 +977,7 @@ index ea43c55..f4d48a7 100644
  			if (want != NULL && (want != m || bw != fb->width || bh != fb->height)) {
  				struct drm_mode_fb_cmd2 bcmd = {};
  				struct drm_framebuffer *bfb = fb;
-@@ -2736,9 +3311,27 @@ xg_display_kms_check(struct intel_display *display)
+@@ -2736,9 +3363,27 @@ xg_display_kms_check(struct intel_display *display)
  				}
  			}
  			if (booted == NULL) {
@@ -936,6 +1008,15 @@ index ea43c55..f4d48a7 100644
  			}
  		}
  	}
+@@ -2753,6 +3398,8 @@ xg_display_kms_check(struct intel_display *display)
+ 		xg_kms_update_joiner();
+ 		wmb();
+ 		WRITE_ONCE(gXgKmsModesReady, 1);
++		INIT_WORK(&gXgKmsPrewarmWork, xg_kms_prewarm_work_fn);
++		queue_work(system_unbound_wq, &gXgKmsPrewarmWork);
+ 	}
+ 	if (fb != NULL)
+ 		drm_framebuffer_put(fb);	/* a committed plane state holds its own reference */
 diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
 index ae9c257..b8fb292 100644
 --- a/kexts/NVRM/accel/nvrm-accel.cpp

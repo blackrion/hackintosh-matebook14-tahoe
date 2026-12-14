@@ -9,7 +9,7 @@ slice to the trees it touches.
 |---|---|---|
 | `01-board-identity` | `FLMH-XX-PCB` PCI IDs, board parameter header, plugin identity gate | core + plugin |
 | `02-cross-process-surfaces` | `XGDR` virtual renderD and cross-process `IOSurface` GPU fences | core |
-| `03-boot-display-handoff` | `#31/#32` boot handoff, EFI framebuffer preserve, display readiness, 120 Hz boost, bootguard | core + drm |
+| `03-boot-display-handoff` | `#31/#32/#33` boot handoff, EFI framebuffer preserve, K4 atomic first-frame desktop handoff + placeholder/CCS prewarm, display readiness, 120 Hz boost, bootguard | core + drm |
 | `04-s0ix-power` | duplicate-`WillSleep` guard, PM suspend/resume, OLED blanking, accel-ready gate, Dynamic PSR1 (`SRDENT`/`LINK_FULL_OFF`) + DMC DC5 (`xegfx.dyn_psr=1`, fastset VRR-off + `intel_crtc_vblank_on`/Pipe DMC) & `debug.xegfx_pm_diag` | core |
 | `05-kms-memory-alloc` | critical-section safe kernel allocation (`xg_mem.c`) | core |
 | `06-xemtl-buffer-pool` | graded VRAM pool, Tile4 tuple recycling, async cache I/O, video decode | plugin |

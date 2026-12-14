@@ -1077,6 +1077,10 @@
 				</data>
 				<key>run-efi-updater</key>
 				<string>No</string>
+				<key>xegfx-disp-bootmode</key>
+				<data>
+				WEJNMcDUAQAADAAAAAgAAA==
+				</data>
 			</dict>
 		</dict>
 		<key>Delete</key>
@@ -1099,6 +1103,7 @@
 				<string>prev-lang:kbd</string>
 				<string>bluetoothExternalDongleFailed</string>
 				<string>bluetoothInternalControllerInfo</string>
+				<string>xegfx-disp-bootmode</string>
 			</array>
 		</dict>
 		<key>LegacyOverwrite</key>
