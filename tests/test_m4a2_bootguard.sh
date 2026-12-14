@@ -148,6 +148,8 @@ scenario() {
     echo 210 > "$dir/pid"
     case "$1" in
         1) export M4A2_HANDOFF_GRACE_TICKS=5 ;;
+        2) # Integer-second elapsed() can cross a boundary under CI load; allow 4s so settle enters the loop.
+           export M4A2_WS_SETTLE=4 ;;
         3) echo 333 > "$dir/pid"
            export M4A2_CONSOLE_USER=testuser M4A2_HANDOFF_GRACE_TICKS=2 ;;
         4) export M4A2_SIM_HANDOFF=0 M4A2_SIM_SCENARIO=fail-ws-crash
