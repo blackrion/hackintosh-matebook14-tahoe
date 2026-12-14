@@ -1,7 +1,9 @@
-// Live GPU verification for upgraded XeMTLDriver (offline bundle):
+// Live GPU verification for XeMTLDriver:
+//   usage: planar_gl_test <XeMTLDriver> | --planar-only
 //   1. NV12 ('420v') 1920x1080 2-plane zero-copy IOSurface + CPU mutation clflushopt coherence
 //   2. P010 ('x420') 1920x1080 2-plane zero-copy IOSurface sampling
-//   3. AppleMetalOpenGLRenderer Intel provoking-vertex live patch (0x44 -> 0x4c)
+//   3. AppleMetalOpenGLRenderer Intel provoking-vertex live patch (0x44 -> 0x4c; skipped in --planar-only)
+//   (--planar-only uses MTLCreateSystemDefaultDevice() with no dlopen and verifies a single XeMTLDriver image)
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurface.h>
@@ -52,6 +54,26 @@ static IOSurfaceRef make_planar_surface(uint32_t fmt, int w, int h, int bpe0, in
     return IOSurfaceCreate((__bridge CFDictionaryRef)props);
 }
 
+static int lock_two_planes(IOSurfaceRef s, size_t min0, size_t min1,
+                           uint8_t **p0, size_t *bpr0, uint8_t **p1, size_t *bpr1) {
+    if (IOSurfaceGetPlaneCount(s) < 2 || IOSurfaceLock(s, 0, NULL) != kIOReturnSuccess) return -1;
+    *p0 = IOSurfaceGetBaseAddressOfPlane(s, 0);
+    *bpr0 = IOSurfaceGetBytesPerRowOfPlane(s, 0);
+    *p1 = IOSurfaceGetBaseAddressOfPlane(s, 1);
+    *bpr1 = IOSurfaceGetBytesPerRowOfPlane(s, 1);
+    if (!*p0 || !*p1 || *bpr0 < min0 || *bpr1 < min1) { IOSurfaceUnlock(s, 0, NULL); return -1; }
+    return 0;
+}
+
+static int fill_nv12(IOSurfaceRef s, uint8_t y, uint8_t u, uint8_t v) {
+    uint8_t *yp = NULL, *uvp = NULL;
+    size_t y_bpr = 0, uv_bpr = 0;
+    if (lock_two_planes(s, 1920, 960 * 2, &yp, &y_bpr, &uvp, &uv_bpr) != 0) return -1;
+    for (int r = 0; r < 1080; r++) memset(yp + r * y_bpr, y, 1920);
+    for (int r = 0; r < 540; r++) for (int c = 0; c < 960; c++) { uvp[r * uv_bpr + c * 2] = u; uvp[r * uv_bpr + c * 2 + 1] = v; }
+    return IOSurfaceUnlock(s, 0, NULL) == kIOReturnSuccess ? 0 : -1;
+}
+
 static uint8_t *find_local_sym(const struct mach_header_64 *mh, const char *name) {
     const struct load_command *lc = (const struct load_command *)(mh + 1);
     const struct segment_command_64 *text = NULL, *linkedit = NULL;
@@ -89,7 +111,9 @@ static int sample_two_planes(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLRen
     rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLCommandBuffer> cb = [q commandBuffer];
+    if (!cb) { fprintf(stderr, "commandBuffer nil\n"); return -1; }
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    if (!enc) { fprintf(stderr, "renderCommandEncoder nil\n"); return -1; }
     [enc setRenderPipelineState:ps];
     [enc setFragmentTexture:t0 atIndex:0];
     [enc setFragmentTexture:t1 atIndex:1];
@@ -104,18 +128,55 @@ static int sample_two_planes(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLRen
     return 0;
 }
 
+static int check_single_xemtl_image(const char *stage) {
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name) continue;
+        const char *slash = strrchr(name, '/');
+        const char *base = slash ? slash + 1 : name;
+        if (!strcmp(base, "XeMTLDriver")) count++;
+    }
+    if (count != 1) {
+        fprintf(stderr, "expected 1 XeMTLDriver image (%s), found %u\n", stage, (unsigned)count);
+        return -1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
-        if (argc < 2) { fprintf(stderr, "usage: %s <XeMTLDriver>\n", argv[0]); return 2; }
-        if (!dlopen(argv[1], RTLD_NOW | RTLD_LOCAL)) {
-            fprintf(stderr, "dlopen failed: %s\n", dlerror());
+        if (argc != 2 || !argv[1][0]) {
+            fprintf(stderr, "usage: %s <XeMTLDriver> | --planar-only\n", argv[0]);
             return 2;
         }
-        Class cls = NSClassFromString(@"XeMTLDevice");
-        io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
-        if (!cls || !svc) { fprintf(stderr, "no XeMTLDevice or IOAccelerator\n"); return 2; }
-        id<MTLDevice> dev = [[cls alloc] initWithAcceleratorPort:svc];
-        if (!dev) { fprintf(stderr, "device init failed\n"); return 2; }
+        int planar_only = !strcmp(argv[1], "--planar-only");
+        if (!planar_only && argv[1][0] == '-') {
+            fprintf(stderr, "usage: %s <XeMTLDriver> | --planar-only\n", argv[0]);
+            return 2;
+        }
+        id<MTLDevice> dev = nil;
+        if (planar_only) {
+            dev = MTLCreateSystemDefaultDevice();
+            Class cls = NSClassFromString(@"XeMTLDevice");
+            if (!dev || !cls || ![dev isKindOfClass:cls]) {
+                fprintf(stderr, "default Metal device is not XeMTLDevice (%s)\n",
+                        dev ? (NSStringFromClass([dev class]).UTF8String ?: "unknown") : "nil");
+                return 2;
+            }
+            if (check_single_xemtl_image("pre-planar") != 0) return 2;
+        } else {
+            if (!dlopen(argv[1], RTLD_NOW | RTLD_LOCAL)) {
+                fprintf(stderr, "dlopen failed: %s\n", dlerror());
+                return 2;
+            }
+            Class cls = NSClassFromString(@"XeMTLDevice");
+            io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
+            if (!cls || !svc) { if (svc) IOObjectRelease(svc); fprintf(stderr, "no XeMTLDevice or IOAccelerator\n"); return 2; }
+            dev = [[cls alloc] initWithAcceleratorPort:svc];
+            IOObjectRelease(svc);
+            if (!dev) { fprintf(stderr, "device init failed\n"); return 2; }
+        }
         printf("device: %s\n", dev.name.UTF8String);
 
         NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
@@ -136,16 +197,12 @@ int main(int argc, char **argv) {
         id<MTLRenderPipelineState> ps = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
         if (!ps) { fprintf(stderr, "pso: %s\n", err.description.UTF8String); return 3; }
         id<MTLCommandQueue> q = [dev newCommandQueue];
+        if (!q) { fprintf(stderr, "commandQueue nil\n"); return 3; }
 
         // --- Test 1: NV12 ('420v') 1920x1080 ---
         IOSurfaceRef nv12 = make_planar_surface('420v', 1920, 1080, 1, 2);
         if (!nv12) { fprintf(stderr, "NV12 IOSurfaceCreate failed\n"); return 4; }
-        IOSurfaceLock(nv12, 0, NULL);
-        memset(IOSurfaceGetBaseAddressOfPlane(nv12, 0), 0x40, IOSurfaceGetBytesPerRowOfPlane(nv12, 0) * 1080);
-        uint8_t *uvp = IOSurfaceGetBaseAddressOfPlane(nv12, 1);
-        size_t uv_bpr = IOSurfaceGetBytesPerRowOfPlane(nv12, 1);
-        for (int r = 0; r < 540; r++) for (int c = 0; c < 960; c++) { uvp[r * uv_bpr + c * 2] = 0x80; uvp[r * uv_bpr + c * 2 + 1] = 0xC0; }
-        IOSurfaceUnlock(nv12, 0, NULL);
+        if (fill_nv12(nv12, 0x40, 0x80, 0xC0) != 0) { fprintf(stderr, "NV12 fill 1 failed\n"); CFRelease(nv12); return 4; }
 
         MTLTextureDescriptor *dY = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:1920 height:1080 mipmapped:NO];
         dY.usage = MTLTextureUsageShaderRead;
@@ -160,10 +217,7 @@ int main(int argc, char **argv) {
         if (abs((int)px[0] - 0x40) > 1 || abs((int)px[1] - 0x80) > 1 || abs((int)px[2] - 0xC0) > 1) return 4;
 
         // Mutate CPU contents & bump IOSurface seed -> verifies clflushopt coherence
-        IOSurfaceLock(nv12, 0, NULL);
-        memset(IOSurfaceGetBaseAddressOfPlane(nv12, 0), 0xAA, IOSurfaceGetBytesPerRowOfPlane(nv12, 0) * 1080);
-        for (int r = 0; r < 540; r++) for (int c = 0; c < 960; c++) { uvp[r * uv_bpr + c * 2] = 0x33; uvp[r * uv_bpr + c * 2 + 1] = 0x77; }
-        IOSurfaceUnlock(nv12, 0, NULL);
+        if (fill_nv12(nv12, 0xAA, 0x33, 0x77) != 0) { fprintf(stderr, "NV12 fill 2 failed\n"); CFRelease(nv12); return 5; }
         if (sample_two_planes(dev, q, ps, tY, tUV, px) != 0) return 5;
         printf("NV12 pass 2 after CPU write (expect 0xAA 0x33 0x77): got 0x%02X 0x%02X 0x%02X\n", px[0], px[1], px[2]);
         if (abs((int)px[0] - 0xAA) > 1 || abs((int)px[1] - 0x33) > 1 || abs((int)px[2] - 0x77) > 1) return 5;
@@ -172,20 +226,18 @@ int main(int argc, char **argv) {
         // --- Test 2: P010 ('x420') 1920x1080 10-bit HDR ---
         IOSurfaceRef p010 = make_planar_surface('x420', 1920, 1080, 2, 4);
         if (!p010) { fprintf(stderr, "P010 IOSurfaceCreate failed\n"); return 6; }
-        IOSurfaceLock(p010, 0, NULL);
-        uint16_t *py16 = IOSurfaceGetBaseAddressOfPlane(p010, 0);
-        size_t py_bpr = IOSurfaceGetBytesPerRowOfPlane(p010, 0);
+        uint8_t *py16 = NULL, *puv16 = NULL;
+        size_t py_bpr = 0, puv_bpr = 0;
+        if (lock_two_planes(p010, 1920 * 2, 960 * 4, &py16, &py_bpr, &puv16, &puv_bpr) != 0) { fprintf(stderr, "P010 lock/plane invalid\n"); CFRelease(p010); return 6; }
         for (int r = 0; r < 1080; r++) {
-            uint16_t *rowp = (uint16_t *)((uint8_t *)py16 + r * py_bpr);
+            uint16_t *rowp = (uint16_t *)(py16 + r * py_bpr);
             for (int c = 0; c < 1920; c++) rowp[c] = 0x6000;
         }
-        uint16_t *puv16 = IOSurfaceGetBaseAddressOfPlane(p010, 1);
-        size_t puv_bpr = IOSurfaceGetBytesPerRowOfPlane(p010, 1);
         for (int r = 0; r < 540; r++) {
-            uint16_t *rowp = (uint16_t *)((uint8_t *)puv16 + r * puv_bpr);
+            uint16_t *rowp = (uint16_t *)(puv16 + r * puv_bpr);
             for (int c = 0; c < 960; c++) { rowp[c * 2] = 0x9000; rowp[c * 2 + 1] = 0xE000; }
         }
-        IOSurfaceUnlock(p010, 0, NULL);
+        if (IOSurfaceUnlock(p010, 0, NULL) != kIOReturnSuccess) { fprintf(stderr, "P010 IOSurfaceUnlock failed\n"); CFRelease(p010); return 6; }
 
         MTLTextureDescriptor *dY16 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Unorm width:1920 height:1080 mipmapped:NO];
         dY16.usage = MTLTextureUsageShaderRead;
@@ -198,6 +250,11 @@ int main(int argc, char **argv) {
         printf("P010 pass 1 (expect ~0x60 0x90 0xE0): got 0x%02X 0x%02X 0x%02X\n", px[0], px[1], px[2]);
         if (abs((int)px[0] - 0x60) > 2 || abs((int)px[1] - 0x90) > 2 || abs((int)px[2] - 0xE0) > 2) return 6;
         CFRelease(p010);
+        if (planar_only) {
+            if (check_single_xemtl_image("post-planar") != 0) return 2;
+            printf("PLANAR_ONLY_PASS\n");
+            return 0;
+        }
 
         // --- Test 3: Intel GL Provoking Vertex live patch ---
         const char *gl_path = "/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/MacOS/AppleMetalOpenGLRenderer";
