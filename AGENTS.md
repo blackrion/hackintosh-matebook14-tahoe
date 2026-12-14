@@ -2,6 +2,12 @@
 
 Read this file and [platform/architecture.md](platform/architecture.md) before modifying anything in this repository.
 
+## 0. 最高技术原则
+
+**我们应该坚持的是苹果原生系统的接口、语义、行为和体验，而不是坚持某个社区组件的实现。**
+
+做技术取舍时，先看目标原生行为，再定实机验收办法。现有的 kext、补丁和脚本都可以按需替换，Upstream-first 只是工程手段。所有兼容方案都要可验证、可回退，同时严格遵守下文的稳定性、隐私、安全和单变量验证要求。具体评估见 [项目实现审查](platform/reports/2026-12-14-native-macos-review.md)。
+
 ## 1. Physical Safety Red Lines (Non-Negotiable)
 
 1. **Windows 11 EFI & Dual-Boot Untouchable**: NEVER wipe, reformat, overwrite, or modify the factory Windows 11 EFI (`disk0s1` / `EFI/Microsoft`). Keep the minimal Windows 11 firmware-maintenance partition intact.
