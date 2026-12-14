@@ -547,10 +547,10 @@ echo "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  /dev/nul
     return env
 
 
-def _run_probe(args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+def _run_probe(args: list[str], env: dict[str, str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["bash", str(PROBE_SH), *args],
-        cwd=REPO,
+        cwd=REPO if cwd is None else cwd,
         env=env,
         capture_output=True,
         text=True,
@@ -580,7 +580,7 @@ def test_probe_script_offline_scenarios() -> None:
         assert len(reports) == 1
         _assert_no_tmp_leftovers(root / "tmp")
 
-    # 2. --no-quit + ready + warm switches + latch proxy: must NEVER quit before or after.
+    # 2. --no-quit + ready + warm switches + frame timeline (from non-repo cwd): must NEVER quit before or after.
     with tempfile.TemporaryDirectory(prefix="flmh-dr-ready-") as td:
         root = Path(td)
         env = _make_stub_env(
@@ -592,7 +592,7 @@ def test_probe_script_offline_scenarios() -> None:
             ],
             initially_running=True,
         )
-        res = _run_probe(["--no-quit", "--label", "okrun", "--warm-switches", "2"], env)
+        res = _run_probe(["--no-quit", "--label", "okrun", "--warm-switches", "2"], env, cwd=root)
         assert res.returncode == 0, f"rc={res.returncode}\n{res.stdout}\n{res.stderr}"
         assert not (root / "logs/osascript.log").exists(), "--no-quit must never quit System Settings before or after"
         assert not (root / "logs/open.log").exists()
@@ -601,7 +601,11 @@ def test_probe_script_offline_scenarios() -> None:
         assert "first_open (com.apple.Displays-Settings.extension): status=ready" in res.stdout
         assert "warm_switch_1 (com.apple.Appearance-Settings.extension): status=ready" in res.stdout
         assert "warm_switch_2 (com.apple.Network-Settings.extension): status=ready" in res.stdout
-        assert "latch_proxy_during_probe: p95=" in res.stdout
+        assert "latch_proxy_during_probe:" not in res.stdout
+        assert "frame_timeline_during_probe: enqueue_gap p95=8500 us max=8500 us;" in res.stdout
+        assert "latch_proxy p95=8700 us max=8700 us >50ms=0/1;" in res.stdout
+        assert "mark_p50=1300 us; signed_turn_p50=6400 us" in res.stdout
+        assert "driver latch proxy, not scanout" in res.stdout
         assert "overall_status: ok" in res.stdout
         _assert_no_tmp_leftovers(root / "tmp")
 

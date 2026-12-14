@@ -48,6 +48,10 @@ expect 'gap_p50_us=-1'
 expect 'composite_p95_us=-1'
 expect 'over_budget_pct=-1.0'
 expect 'composite_over_budget_pct=-1.0'
+expect 'latch_interval_p95_us=n/a'
+expect 'latch_pairs=0'
+expect 'turn_p50_us=n/a'
+expect 'latch_over_50ms=0'
 
 # Per-column invalid filtering (-1, negative, n/a), consistent numerator/denominator, real long frame kept, junk skipped
 tl_mixed='frames 4 (us)   gap  queued->pop  pop->mark  mark->arm  arm->latch  latch->sig  sig->next  sid e ok
@@ -95,6 +99,54 @@ expect 'gap_p90_us=19000'
 expect 'gap_p95_us=20000'
 expect 'composite_p90_us=9500'
 expect 'composite_p95_us=10000'
+
+# Bad rows must insert an invalid placeholder so adjacent valid rows are never cross-paired
+tl_bad_short='frames 2 (us)   gap  queued->pop  pop->mark  mark->arm  arm->latch  latch->sig  sig->next  sid e ok
+  8333        5       3000          2       4000          3         20    38 0 1
+too short line
+  8333        5       3000          2       4000          3         20    44 0 1'
+out="$(printf '%s\n' "$tl_bad_short" | FLMH_PANEL_HZ=120 bash ../platform/tools/smooth.sh tl-summary)"
+expect 'frames=2'
+expect 'gap_valid=2'
+expect 'latch_pairs=0'
+expect 'latch_interval_p95_us=n/a'
+expect 'turn_p50_us=n/a'
+expect 'latch_over_50ms=0'
+
+tl_bad_na='frames 3 (us)   gap  queued->pop  pop->mark  mark->arm  arm->latch  latch->sig  sig->next  sid e ok
+  8333        5       3000          2       4000          3         20    38 0 1
+  8333        5        n/a          2       4000          3         20    44 0 1
+  8333        5       3000          2       4000          3         20    38 0 1'
+out="$(printf '%s\n' "$tl_bad_na" | FLMH_PANEL_HZ=120 bash ../platform/tools/smooth.sh tl-summary)"
+expect 'frames=3'
+expect 'gap_valid=3'
+expect 'composite_valid=2'
+expect 'latch_valid=3'
+expect 'latch_pairs=0'
+expect 'latch_interval_p95_us=n/a'
+expect 'turn_p50_us=n/a'
+expect 'latch_over_50ms=0'
+
+# Adjacent valid pair: negative turn indicates overlap; latch_interval_p95_us stays distinct from arm->latch latch_p95_us
+tl_overlap='frames 2 (us)   gap  queued->pop  pop->mark  mark->arm  arm->latch  latch->sig  sig->next  sid e ok
+  8333        5       3000          2       6000          3         20    38 0 1
+  8010        5       3000          2       6000          3         20    44 0 1'
+out="$(printf '%s\n' "$tl_overlap" | FLMH_PANEL_HZ=120 bash ../platform/tools/smooth.sh tl-summary)"
+expect 'latch_p95_us=6000'
+expect 'latch_interval_p95_us=8010'
+expect 'latch_pairs=1'
+expect 'turn_p50_us=-1000'
+expect 'latch_over_50ms=0'
+
+# Adjacent valid pair exceeding 50 ms latch interval
+tl_over50='frames 2 (us)   gap  queued->pop  pop->mark  mark->arm  arm->latch  latch->sig  sig->next  sid e ok
+  8333        5       3000          2       4000          3         20    38 0 1
+ 60000        5       3000          2       4000          3         20    44 0 1'
+out="$(printf '%s\n' "$tl_over50" | FLMH_PANEL_HZ=120 bash ../platform/tools/smooth.sh tl-summary)"
+expect 'latch_interval_p95_us=60000'
+expect 'latch_pairs=1'
+expect 'turn_p50_us=52990'
+expect 'latch_over_50ms=1'
 
 # Invalid FLMH_PANEL_HZ must fail cleanly
 for bad_hz in 0 -120 abc; do
@@ -233,6 +285,10 @@ printf '400 MHz\n' > "$STUB_DIR/val.debug.xegfx_gt"
 out="$(PATH="$STUB_BIN:$PATH" STUB_DIR="$STUB_DIR" FLMH_SMOOTH_CACHE="$STUB_CACHE" FLMH_PANEL_HZ=120 \
   bash ../platform/tools/smooth.sh report)"
 expect_has 'n/a (n=0/2; host/queue span, not GPU time)'
+expect_has 'enqueue flip gap, not panel drops'
+expect_has 'arm->latch wait, not latch interval'
+expect_has 'n/a (pairs=0, >50ms=0; driver latch est., not panel frame)'
+expect_has 'n/a (negative = overlap; pairs=0)'
 expect_has 'timing budget status unavailable'
 expect_has 'frame pacing status unavailable'
 expect_not '(inside|within) budget'
@@ -252,7 +308,19 @@ expect_has 'flip gap, not panel drops'
 expect_has 'host/queue span, not GPU time'
 expect_has '200000 us p95'
 expect_has 'n=2/3'
+expect_has 'enqueue interval (gap)'
+expect_has 'vblank wait (arm->latch)'
+expect_has 'latch interval (est.)'
+expect_has '>50ms=1; driver latch est., not panel frame'
 expect_has 'current 1536x1024 pixels 3072x2048 @120'
+
+# report: negative turn is labeled as overlap and driver latch estimate stays distinct from panel frames
+printf '%s\n' "$tl_overlap" > "$STUB_DIR/tl"
+printf '1000\n1240\n1240\n' > "$STUB_DIR/seq.debug.xegfxaccel_iop_xe_flips"
+out="$(PATH="$STUB_BIN:$PATH" STUB_DIR="$STUB_DIR" FLMH_SMOOTH_CACHE="$STUB_CACHE" FLMH_PANEL_HZ=120 \
+  bash ../platform/tools/smooth.sh report)"
+expect_has '8010 us p95 (1 pairs, >50ms=0; driver latch est., not panel frame)'
+expect_has '-1000 us p50 (overlap: next enqueue before prev sig; pairs=1)'
 
 # report: low p50 but over-budget p95 must not claim within budget
 python3 -I -c '
@@ -276,6 +344,12 @@ expect_has 'steady 120.0 fps'
 expect_has 'genie  98.0 fps'
 expect_has 'composite_p95_us=12000'
 expect_has 'gap_valid=20'
+expect_has 'latch_pairs=19'
+expect_has 'turn_p50_us=2323'
+expect_has 'latch_over_50ms=0'
+grep -Eq '^latch_interval_p95_us=[0-9]+$' <<< "$out" || fail "expected numeric latch_interval_p95_us in:
+$out"
+expect_has 'driver latch est.'
 expect_has 'not GPU time'
 
 for bad_secs in 0 abc -1; do
@@ -305,5 +379,30 @@ expect_bench_fail 'steady empty output'             empty    0 ok       0
 expect_bench_fail 'genie gpu clock only'            ok       0 gpu_only 0
 expect_bench_fail 'genie invalid line'              ok       0 invalid  0
 expect_bench_fail 'genie empty output'              ok       0 empty    0
+
+# Regression: non-positive latch interval yields latch_pairs=0 while preserving negative turn and turn_pairs=1
+tl_nonpos_latch='frames 2 (us)   gap  queued->pop  pop->mark  mark->arm  arm->latch  latch->sig  sig->next  sid e ok
+  8333        5       3000          2       6000          3         20    38 0 1
+  2000        5       1000          2       1000          3         20    44 0 1'
+out="$(printf '%s\n' "$tl_nonpos_latch" | FLMH_PANEL_HZ=120 bash ../platform/tools/smooth.sh tl-summary)"
+expect 'latch_interval_p95_us=n/a'
+expect 'latch_pairs=0'
+expect 'turn_pairs=1'
+expect 'turn_p50_us=-7010'
+expect 'latch_over_50ms=0'
+
+printf '%s\n' "$tl_nonpos_latch" > "$STUB_DIR/tl"
+printf '1000\n1240\n1240\n' > "$STUB_DIR/seq.debug.xegfxaccel_iop_xe_flips"
+out="$(PATH="$STUB_BIN:$PATH" STUB_DIR="$STUB_DIR" FLMH_SMOOTH_CACHE="$STUB_CACHE" FLMH_PANEL_HZ=120 \
+  bash ../platform/tools/smooth.sh report)"
+expect_has 'n/a (pairs=0, >50ms=0; driver latch est., not panel frame)'
+expect_has '-7010 us p50 (overlap: next enqueue before prev sig; pairs=1)'
+
+out="$(PATH="$STUB_BIN:$PATH" STUB_DIR="$STUB_DIR" FLMH_SMOOTH_CACHE="$STUB_CACHE" \
+  FLMH_GENIE_SRC="$TMP/genie-fps.m" FLMH_PANEL_HZ=120 bash ../platform/tools/smooth.sh bench 2)"
+expect 'latch_interval_p95_us=n/a'
+expect 'latch_pairs=0'
+expect 'turn_pairs=1'
+expect 'turn_p50_us=-7010'
 
 echo "PASS: smooth.sh timeline parsing, rate_per_s, and offline report/bench"

@@ -333,6 +333,7 @@
       "subsystems/security/nmtrust-recover.sh",
       "subsystems/power-s0ix/stage-s0ix-usb.sh",
       "platform/tools/perf-kpi.sh",
+      "platform/tools/frame_timeline.py",
       "platform/tools/desktop-ready-probe.sh",
       "platform/tools/desktop_ready.m",
       "platform/tools/smooth.sh",

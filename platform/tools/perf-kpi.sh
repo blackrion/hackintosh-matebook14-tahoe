@@ -14,64 +14,22 @@ export LC_ALL=C
 #   bash platform/tools/perf-kpi.sh --parse-tl <tl0_file> <tl1_file>
 if [ "${1:-}" = "--parse-tl" ]; then
   shift
-  exec python3 - "$@" <<'PY'
-import math, re, sys
-
-def parse_tl(path):
-    if not path or path == "-":
-        return None, []
-    try:
-        txt = open(path, errors="replace").read()
-    except OSError:
-        return None, []
-    m = re.search(r"frames\s+(\d+)\s+\(us\)", txt)
-    if not m:
-        return None, []
-    total = int(m.group(1))
-    rows = []
-    for ln in txt.splitlines():
-        toks = ln.split()
-        if len(toks) >= 10:
-            try:
-                gap = int(toks[0])
-                ok = int(toks[9])
-            except ValueError:
-                continue
-            rows.append((gap, ok))
-    return total, rows
-
-def summarize_tl(p0, p1):
-    t0, _ = parse_tl(p0)
-    t1, rows1 = parse_tl(p1)
-    if t1 is None:
-        return "n/a (missing timeline)"
-    if t0 is not None and t1 < t0:
-        return "n/a (reset)"
-    if t0 is not None and t1 == t0:
-        return "n/a (no timeline advance)"
-    delta = (t1 - t0) if t0 is not None else len(rows1)
-    if delta <= 0 or not rows1:
-        return "n/a (empty timeline)"
-    truncated = delta > len(rows1)
-    used = rows1[-delta:] if delta < len(rows1) else rows1
-    gaps = [g for g, ok in used if g > 0 and ok == 1]
-    if not gaps:
-        note = f"truncated {len(used)}/{delta}, " if truncated else ""
-        return f"n/a ({note}no valid timestamps)"
-    gaps.sort()
-    p95_idx = min(len(gaps) - 1, max(0, math.ceil(0.95 * len(gaps)) - 1))
-    p95_us = gaps[p95_idx]
-    max_us = gaps[-1]
-    trunc_tag = f", truncated kept {len(used)}/{delta}" if truncated else f", samples={len(gaps)}/{delta}"
-    return f"p95={p95_us} us, max={max_us} us ({trunc_tag.lstrip(', ')}; driver latch proxy, not scanout)"
+  FLMH_TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  export FLMH_TOOLS_DIR
+  exec python3 -I -B - "$@" <<'PY'
+import os, sys
+sys.path.insert(0, os.environ["FLMH_TOOLS_DIR"])
+from frame_timeline import summarize_tl
 
 print(summarize_tl(sys.argv[1] if len(sys.argv) > 1 else "", sys.argv[2] if len(sys.argv) > 2 else ""))
 PY
 fi
 if [ "${1:-}" = "--parse" ]; then
   shift
-  exec python3 - "$@" <<'PY'
-import math, re, sys
+  FLMH_TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  export FLMH_TOOLS_DIR
+  exec python3 -I -B - "$@" <<'PY'
+import math, os, re, sys
 (raw, secs, label, m0, m1, f0, f1, kl, kw, ws, kt, gtmin, xeflip, flipus, src) = sys.argv[1:16]
 meta = sys.argv[16] if len(sys.argv) > 16 else "n/a"
 kms_arg = sys.argv[17] if len(sys.argv) > 17 else ""
@@ -188,27 +146,6 @@ if kms_arg.strip():
             return "reset"
         return ib - ia
 
-    def parse_tl_file(path):
-        if not path or path == "-":
-            return None, []
-        try:
-            txt = open(path, errors="replace").read()
-        except OSError:
-            return None, []
-        m = re.search(r"frames\s+(\d+)\s+\(us\)", txt)
-        if not m:
-            return None, []
-        total = int(m.group(1))
-        rows_tl = []
-        for ln in txt.splitlines():
-            toks = ln.split()
-            if len(toks) >= 10:
-                try:
-                    rows_tl.append((int(toks[0]), int(toks[9])))
-                except ValueError:
-                    continue
-        return total, rows_tl
-
     d_pipe = delta_int(kv.get("pipe0"), kv.get("pipe1"))
     d_late = delta_int(kv.get("late0"), kv.get("late1"))
     if d_pipe == "reset" or d_late == "reset":
@@ -248,29 +185,11 @@ if kms_arg.strip():
         ("SleepDisabled policy", sleep_str, "1 (disablesleep=1)"),
     ])
     if tl0_path or tl1_path:
-        t0, _ = parse_tl_file(tl0_path)
-        t1, tl_rows = parse_tl_file(tl1_path)
-        if t1 is None:
-            tl_str = "n/a (missing timeline)"
-        elif t0 is not None and t1 < t0:
-            tl_str = "n/a (reset)"
-        elif t0 is not None and t1 == t0:
-            tl_str = "n/a (no timeline advance)"
-        else:
-            delta = (t1 - t0) if t0 is not None else len(tl_rows)
-            if delta <= 0 or not tl_rows:
-                tl_str = "n/a (empty timeline)"
-            else:
-                trunc = delta > len(tl_rows)
-                used = tl_rows[-delta:] if delta < len(tl_rows) else tl_rows
-                gaps = sorted(g for g, ok in used if g > 0 and ok == 1)
-                if not gaps:
-                    tl_str = f"n/a ({'truncated ' if trunc else ''}no valid timestamps)"
-                else:
-                    p95 = gaps[min(len(gaps) - 1, max(0, math.ceil(0.95 * len(gaps)) - 1))]
-                    tag = f"truncated {len(used)}/{delta}" if trunc else f"n={len(gaps)}/{delta}"
-                    tl_str = f"p95={p95} us max={gaps[-1]} us ({tag})"
-        rows.append(("KMS latch gap proxy (nvaccel_iop_xe_tl)", tl_str, "driver latch proxy (not visible scanout)"))
+        sys.path.insert(0, os.environ["FLMH_TOOLS_DIR"])
+        from frame_timeline import summarize_tl
+
+        tl_str = summarize_tl(tl0_path, tl1_path)
+        rows.append(("KMS frame timeline (nvaccel_iop_xe_tl)", tl_str, "enqueue gap & driver latch proxy (not visible scanout)"))
 print(f"# FLMH KPI snapshot: label={label} window={secs:.0f}s power={src or 'n/a'}")
 w = max(len(r[0]) for r in rows)
 for k, v, tgt in rows:

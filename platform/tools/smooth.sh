@@ -11,7 +11,7 @@
 #     (4-5 full-screen passes, ~5 of ~7.7 ms per composite); "Reduce transparency" removes them.
 #
 # Usage:
-#   bash platform/tools/smooth.sh [report]            live desktop snapshot (mixed/idle): flip interval, pop->mark span, GPU clock, display mode
+#   bash platform/tools/smooth.sh [report]            live desktop snapshot (mixed/idle): enqueue gap, pop->mark, latch est., GPU clock, display mode
 #   bash platform/tools/smooth.sh bench [seconds]     continuous animation (steady + Genie; builds upstream genie-fps once, opens a window)
 #   bash platform/tools/smooth.sh display             list HiDPI modes and the current one
 #   bash platform/tools/smooth.sh display <points-w> [--session]
@@ -33,6 +33,14 @@ is_nonneg_int() {
   case "${1:-}" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac
 }
 
+is_signed_int() {
+  case "${1:-}" in
+    ''|'-'|*[!0-9-]*) return 1 ;;
+    -*) is_nonneg_int "${1#-}" ;;
+    *)  is_nonneg_int "$1" ;;
+  esac
+}
+
 # Percentile summary of a flip timeline dump on stdin; one "key=value" per line so callers and tests can grep it.
 # Columns (accel §37.9): gap queued->pop pop->mark mark->arm arm->latch latch->sig sig->next sid e ok (us, -1 = n/a).
 tl_summary() {
@@ -45,6 +53,9 @@ except ValueError:
 if not (math.isfinite(hz) and hz > 0.0):
     sys.stderr.write("ERROR: invalid FLMH_PANEL_HZ: %s\n" % sys.argv[1])
     sys.exit(2)
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[2])
+from frame_timeline import summarize_rows
 budget = 1e6 / hz
 
 def parse_int(tok):
@@ -53,21 +64,37 @@ def parse_int(tok):
         return int(tok)
     return None
 
+INVALID_ROW = (-1,) * 10
 rows = []
+tl_rows = []
 for line in sys.stdin:
     parts = line.split()
+    if not parts:
+        continue
+    if parts[0] == "frames" and len(parts) >= 3 and parts[2] == "(us)":
+        if tl_rows:
+            tl_rows.append(INVALID_ROW)
+        continue
     if len(parts) < 10:
+        tl_rows.append(INVALID_ROW)
         continue
     vals = [parse_int(x) for x in parts[:7]]
     meta = [parse_int(x) for x in parts[7:10]]
     if all(v is not None for v in vals) or all(m is not None for m in meta):
         rows.append(vals)
+    if len(parts) == 10 and all(v is not None for v in vals) and all(m is not None for m in meta):
+        tl_rows.append(tuple(vals + meta))
+    else:
+        tl_rows.append(INVALID_ROW)
 
 def valid_col(col):
     return sorted(r[col] for r in rows if r[col] is not None and r[col] >= 0)
 
 def pct(vals, p):
     return vals[min(len(vals) - 1, int(p * len(vals)))] if vals else -1
+
+def fmt_opt(val):
+    return "n/a" if val is None else "%d" % val
 
 cols = {k: valid_col(c) for k, c in (("gap", 0), ("composite", 2), ("latch", 4))}
 print("frames=%d" % len(rows))
@@ -81,7 +108,13 @@ gaps = cols["gap"]
 comps = cols["composite"]
 print("over_budget_pct=%.1f" % (100.0 * sum(g > budget * 1.5 for g in gaps) / len(gaps) if gaps else -1.0))
 print("composite_over_budget_pct=%.1f" % (100.0 * sum(c > budget for c in comps) / len(comps) if comps else -1.0))
-' "$PANEL_HZ"
+ft = summarize_rows(tl_rows)
+print("latch_interval_p95_us=%s" % fmt_opt(ft.get("latch_p95_us")))
+print("latch_pairs=%s" % fmt_opt(ft.get("latch_pairs")))
+print("turn_pairs=%s" % fmt_opt(ft.get("turn_pairs")))
+print("turn_p50_us=%s" % fmt_opt(ft.get("turn_p50_us")))
+print("latch_over_50ms=%s" % fmt_opt(ft.get("latch_over_50ms")))
+' "$PANEL_HZ" "$SCRIPT_DIR"
 }
 
 # Compile a small Swift helper once into the cache (CoreGraphics display modes); prints its path.
@@ -156,12 +189,15 @@ cmd_report() {
   local frames gap_valid gap_p50 gap_p90 gap_p95 over_pct
   local comp_valid comp_p50 comp_p90 comp_p95 comp_over_pct
   local latch_valid latch_p50 latch_p90 latch_p95
+  local latch_iv_p95 latch_pairs turn_pairs turn_p50 latch_over_50ms
   frames="$(kv frames)"
   gap_valid="$(kv gap_valid)"; gap_p50="$(kv gap_p50_us)"; gap_p90="$(kv gap_p90_us)"; gap_p95="$(kv gap_p95_us)"
   over_pct="$(kv over_budget_pct)"
   comp_valid="$(kv composite_valid)"; comp_p50="$(kv composite_p50_us)"; comp_p90="$(kv composite_p90_us)"; comp_p95="$(kv composite_p95_us)"
   comp_over_pct="$(kv composite_over_budget_pct)"
   latch_valid="$(kv latch_valid)"; latch_p50="$(kv latch_p50_us)"; latch_p90="$(kv latch_p90_us)"; latch_p95="$(kv latch_p95_us)"
+  latch_iv_p95="$(kv latch_interval_p95_us)"; latch_pairs="$(kv latch_pairs)"
+  turn_pairs="$(kv turn_pairs)"; turn_p50="$(kv turn_p50_us)"; latch_over_50ms="$(kv latch_over_50ms)"
 
   local scene="mixed/idle desktop (gaps include idle waits; run 'bench' for continuous animation)"
   if is_nonneg_int "$flips" && [ $(( 10#$flips * budget_us )) -ge 700000 ] \
@@ -174,10 +210,10 @@ cmd_report() {
   printf '  %-30s %s\n' "workload context" "$scene"
   printf '  %-30s %s\n' "flips/s right now" "$flips"
   if is_nonneg_int "$gap_valid" && [ $(( 10#$gap_valid )) -gt 0 ]; then
-    printf '  %-30s %s us p50, %s us p90, %s us p95 (%s%% >1.5 budget, n=%s/%s; flip gap, not panel drops)\n' \
-      "flip interval (gap)" "$gap_p50" "$gap_p90" "$gap_p95" "$over_pct" "$gap_valid" "$frames"
+    printf '  %-30s %s us p50, %s us p90, %s us p95 (%s%% >1.5 budget, n=%s/%s; enqueue flip gap, not panel drops)\n' \
+      "enqueue interval (gap)" "$gap_p50" "$gap_p90" "$gap_p95" "$over_pct" "$gap_valid" "$frames"
   else
-    printf '  %-30s n/a (n=0/%s; flip gap, not panel drops)\n' "flip interval (gap)" "${frames:-0}"
+    printf '  %-30s n/a (n=0/%s; enqueue flip gap, not panel drops)\n' "enqueue interval (gap)" "${frames:-0}"
   fi
   if is_nonneg_int "$comp_valid" && [ $(( 10#$comp_valid )) -gt 0 ]; then
     printf '  %-30s %s us p50, %s us p90, %s us p95 (%s%% over budget, n=%s/%s; host/queue span, not GPU time)\n' \
@@ -186,10 +222,30 @@ cmd_report() {
     printf '  %-30s n/a (n=0/%s; host/queue span, not GPU time)\n' "composite span (pop->mark)" "${frames:-0}"
   fi
   if is_nonneg_int "$latch_valid" && [ $(( 10#$latch_valid )) -gt 0 ]; then
-    printf '  %-30s %s us p50, %s us p90, %s us p95 (n=%s/%s)\n' \
-      "wait for vblank latch" "$latch_p50" "$latch_p90" "$latch_p95" "$latch_valid" "$frames"
+    printf '  %-30s %s us p50, %s us p90, %s us p95 (n=%s/%s; arm->latch wait, not latch interval)\n' \
+      "vblank wait (arm->latch)" "$latch_p50" "$latch_p90" "$latch_p95" "$latch_valid" "$frames"
   else
-    printf '  %-30s n/a (n=0/%s)\n' "wait for vblank latch" "${frames:-0}"
+    printf '  %-30s n/a (n=0/%s; arm->latch wait, not latch interval)\n' "vblank wait (arm->latch)" "${frames:-0}"
+  fi
+  if is_nonneg_int "$latch_pairs" && [ $(( 10#$latch_pairs )) -gt 0 ] && is_signed_int "$latch_iv_p95"; then
+    printf '  %-30s %s us p95 (%s pairs, >50ms=%s; driver latch est., not panel frame)\n' \
+      "latch interval (est.)" "$latch_iv_p95" "$latch_pairs" "${latch_over_50ms:-0}"
+  else
+    printf '  %-30s n/a (pairs=%s, >50ms=%s; driver latch est., not panel frame)\n' \
+      "latch interval (est.)" "${latch_pairs:-0}" "${latch_over_50ms:-0}"
+  fi
+  if is_nonneg_int "$turn_pairs" && [ $(( 10#$turn_pairs )) -gt 0 ] && is_signed_int "$turn_p50"; then
+    case "$turn_p50" in
+      -*[1-9]*)
+        printf '  %-30s %s us p50 (overlap: next enqueue before prev sig; pairs=%s)\n' \
+          "sig->next enqueue (turn)" "$turn_p50" "$turn_pairs" ;;
+      *)
+        printf '  %-30s %s us p50 (negative = overlap; pairs=%s)\n' \
+          "sig->next enqueue (turn)" "$turn_p50" "$turn_pairs" ;;
+    esac
+  else
+    printf '  %-30s n/a (negative = overlap; pairs=%s)\n' \
+      "sig->next enqueue (turn)" "${turn_pairs:-0}"
   fi
   printf '  %-30s %s / %s\n' "late frames (cumulative)" "${late:-n/a}" "${total_flips:-n/a}"
   printf '  %-30s %s\n' "GPU clock" "${gpu_gt:-n/a}"
@@ -248,8 +304,8 @@ cmd_bench() {
   local tl; tl="$(sysctl_n debug.nvaccel_iop_xe_tl)"
   if [ -n "$tl" ]; then
     local summary; summary="$(printf '%s\n' "$tl" | tl_summary)"
-    printf '%s\n' "$summary" | grep -E '^(frames|gap_(valid|p50_us|p90_us|p95_us)|over_budget_pct|composite_(valid|p50_us|p90_us|p95_us|over_budget_pct))='
-    echo "# note: continuous-animation flip intervals != panel drops; composite pop->mark is host/queue span, not GPU time"
+    printf '%s\n' "$summary" | grep -E '^(frames|gap_(valid|p50_us|p90_us|p95_us)|over_budget_pct|composite_(valid|p50_us|p90_us|p95_us|over_budget_pct)|latch_interval_p95_us|latch_pairs|turn_pairs|turn_p50_us|latch_over_50ms)='
+    echo "# note: gap is enqueue interval, latch_interval_p95_us is driver latch est. (not panel frame/drops), turn_p50_us < 0 means overlap; composite pop->mark is host/queue span, not GPU time"
   else
     echo "# note: accel flip timeline unavailable (debug.nvaccel_iop_xe_tl)"
   fi

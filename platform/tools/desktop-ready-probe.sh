@@ -5,7 +5,7 @@
 #   - Runtime XeMTL build ID, display mode, and /private/tmp/xemtl-ws-nowait state
 #   - Native System Settings pane readiness via standalone desktop_ready.m (ARC / AppKit / ApplicationServices)
 #     using pre-open baseline, monotonic clock, and pane-specific AX content controls (not visual scanout)
-#   - Warm in-session pane switches + driver latch proxy delta (debug.nvaccel_iop_xe_tl)
+#   - Warm in-session pane switches + driver frame timeline delta (debug.nvaccel_iop_xe_tl)
 set -euo pipefail
 
 LABEL="check"
@@ -327,18 +327,18 @@ capture_tl() {
     return 1
 }
 
-report_latch_proxy() {
+report_frame_timeline() {
     local has_tl0="$1" tl0_file="$2" tl1_file="$3" tl_summary="" tl_rc=0
     if [ "$has_tl0" = "1" ] && capture_tl "$tl1_file" && [ -f "$SCRIPT_DIR/perf-kpi.sh" ]; then
         if tl_summary="$(bash "$SCRIPT_DIR/perf-kpi.sh" --parse-tl "$tl0_file" "$tl1_file" 2>&1)"; then
-            echo "latch_proxy_during_probe: ${tl_summary}"
+            echo "frame_timeline_during_probe: ${tl_summary}"
         else
             tl_rc=$?
-            echo "latch_proxy_during_probe: parse_failed (rc=${tl_rc}; ${tl_summary})"
+            echo "frame_timeline_during_probe: parse_failed (rc=${tl_rc}; ${tl_summary})"
             record_rc "$tl_rc"
         fi
     else
-        echo "latch_proxy_during_probe: unavailable"
+        echo "frame_timeline_during_probe: unavailable"
     fi
 }
 
@@ -431,7 +431,7 @@ run_probe_report() {
         esac
     fi
 
-    report_latch_proxy "$has_tl0" "$tl0_file" "$tl1_file"
+    report_frame_timeline "$has_tl0" "$tl0_file" "$tl1_file"
     maybe_quit_system_settings "post_quit" || record_rc 1
 
     print_overall_status "$OVERALL_RC"

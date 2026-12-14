@@ -75,6 +75,18 @@ python3 subsystems/graphics-metal/foz_bake.py plan shared.fozpack
 ./flmh foz verify shared.fozpack
 ```
 
+## Submit-ahead sync and frame-pacing observation (slice 06)
+
+- **Concurrency fix**: Slice 06 fixes XeMTL submit-ahead races (pre-submit request lost between final check and unlock;
+  `inflight` published before counting). Dedicated serial-queue waits run outside the class lock while preserving
+  synchronous flush and the in-flight cap.
+- **Comparison**: Under one display mode without mixing screen capture, run >=3 rounds each of Safari scroll -> open
+  Preview PDF -> hide -> unhide -> hide again and QuickTime 1080p60 windowed -> fullscreen -> windowed with shared
+  `platform/tools/frame_timeline.py`, `smooth.sh report`, and `perf-kpi.sh --parse-tl`; separate `enqueue`, `pop->mark`,
+  `arm->latch`, `latch` interval, signed `turn` (negative = overlap), `>50ms` frames, mark-timeout deltas, and switch-back recovery.
+- **Boundary & rollback**: Driver timeline proxies are neither physical-screen nor hardware-decode evidence, and live
+  hardware is unverified. Rollback follows [docs/runbooks/recovery.md](../../../docs/runbooks/recovery.md).
+
 ## Deployment, switches and observation
 
 - **Swap the Metal plugin**: `sudo bash subsystems/graphics-metal/xemtl-swap.sh install <XeMTLDriver>`; it backs up

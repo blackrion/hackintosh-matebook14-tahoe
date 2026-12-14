@@ -139,11 +139,15 @@ frames 102 (us)   gap  queued->pop  pop->mark  mark->arm  arm->latch  latch->sig
     -1        4       1114          2       7191          2         26     6 0 1
 EOF
   t_ok="$(bash ../platform/tools/perf-kpi.sh --parse-tl "$scratch/tl0.txt" "$scratch/tl1.txt")"
-  printf '%s\n' "$t_ok" | grep -Fq 'p95=16700 us, max=16700 us' || fail "case9a tl valid: $t_ok"
+  printf '%s\n' "$t_ok" | grep -Fq 'enqueue_gap p95=16700 us max=16700 us' || fail "case9a tl enqueue gap: $t_ok"
+  printf '%s\n' "$t_ok" | grep -Fq 'latch_proxy p95=16661 us max=16661 us >50ms=0/2' || fail "case9a tl latch proxy: $t_ok"
+  printf '%s\n' "$t_ok" | grep -Fq 'mark_p50=1118 us' || fail "case9a tl mark_p50: $t_ok"
+  printf '%s\n' "$t_ok" | grep -Fq 'signed_turn_p50=37 us' || fail "case9a tl signed_turn_p50: $t_ok"
   printf '%s\n' "$t_ok" | grep -Fq 'driver latch proxy, not scanout' || fail "case9a tl proxy label: $t_ok"
 
   t_tr="$(bash ../platform/tools/perf-kpi.sh --parse-tl "$scratch/tl0.txt" "$scratch/tl1_trunc.txt")"
   printf '%s\n' "$t_tr" | grep -Fq 'truncated kept 2/400' || fail "case9b tl truncated: $t_tr"
+  printf '%s\n' "$t_tr" | grep -Fq 'latch_proxy p95=8437 us max=8437 us >50ms=0/1' || fail "case9b tl truncated latch: $t_tr"
 
   t_st="$(bash ../platform/tools/perf-kpi.sh --parse-tl "$scratch/tl0.txt" "$scratch/tl0.txt")"
   printf '%s\n' "$t_st" | grep -Fq 'n/a (no timeline advance)' || fail "case9c tl stalled: $t_st"
@@ -153,9 +157,97 @@ EOF
 
   t_ng="$(bash ../platform/tools/perf-kpi.sh --parse-tl "$scratch/tl0.txt" "$scratch/tl1_neg.txt")"
   printf '%s\n' "$t_ng" | grep -Fq 'no valid timestamps' || fail "case9e tl invalid timestamps: $t_ng"
+
+  t_rs="$(bash ../platform/tools/perf-kpi.sh --parse-tl "$scratch/tl1.txt" "$scratch/tl0.txt")"
+  printf '%s\n' "$t_rs" | grep -Fq 'n/a (reset)' || fail "case9f tl reset: $t_rs"
+) & PIDS+=($!)
+
+# 10. Frame timeline semantics: gap vs latch divergence, negative turn, bad/ok=0/truncated isolation, both CLIs & cwd independence
+(
+  repo_root="$(cd .. && pwd)"
+  perf_kpi="$repo_root/platform/tools/perf-kpi.sh"
+
+  cat > "$scratch/tl_div0.txt" <<'EOF'
+frames 200 (us)   gap  queued->pop  pop->mark  mark->arm  arm->latch  latch->sig  sig->next  sid e ok
+  8000      100       1000        100       7000        300          0     1 0 1
+EOF
+  cat > "$scratch/tl_div1.txt" <<'EOF'
+frames 203 (us)   gap  queued->pop  pop->mark  mark->arm  arm->latch  latch->sig  sig->next  sid e ok
+  8000      100       1000        100       7000        300          0     1 0 1
+  8000      100       2000        100      50000        300          0     2 0 1
+ 10000      100       1500        100      52000        300          0     3 0 1
+EOF
+  cat > "$scratch/tl_bad.txt" <<'EOF'
+frames 203 (us)   gap  queued->pop  pop->mark  mark->arm  arm->latch  latch->sig  sig->next  sid e ok
+  8000      100       1000        100       7000        300          0     1 0 1
+  corrupted bad line
+ 10000      100       1500        100      52000        300          0     3 0 1
+EOF
+  cat > "$scratch/tl_ok0.txt" <<'EOF'
+frames 203 (us)   gap  queued->pop  pop->mark  mark->arm  arm->latch  latch->sig  sig->next  sid e ok
+  8000      100       1000        100       7000        300          0     1 0 1
+  8000      100       2000        100      50000        300          0     2 0 0
+ 10000      100       1500        100      52000        300          0     3 0 1
+EOF
+  cat > "$scratch/tl_trunc1.txt" <<'EOF'
+frames 250 (us)   gap  queued->pop  pop->mark  mark->arm  arm->latch  latch->sig  sig->next  sid e ok
+ 10000      100       1500        100      52000        300          0     3 0 1
+EOF
+
+  t_div="$(cd "$scratch" && bash "$perf_kpi" --parse-tl "$scratch/tl_div0.txt" "$scratch/tl_div1.txt")"
+  printf '%s\n' "$t_div" | grep -Fq 'enqueue_gap p95=10000 us max=10000 us' || fail "case10a enqueue gap: $t_div"
+  printf '%s\n' "$t_div" | grep -Fq 'latch_proxy p95=52000 us max=52000 us >50ms=1/2' || fail "case10a latch divergence/>50ms: $t_div"
+  printf '%s\n' "$t_div" | grep -Fq 'mark_p50=1500 us' || fail "case10a mark_p50: $t_div"
+  printf '%s\n' "$t_div" | grep -Fq 'signed_turn_p50=-42500 us' || fail "case10a negative turn: $t_div"
+
+  out_parse="$(cd "$scratch" && bash "$perf_kpi" --parse "$scratch/explicit-zero.txt" 10 kms-tl 0 0 100 200 0 0 1.0 1.0 800 1 1200 "'AC Power'" "repo=abc1234" "pipe0=100 pipe1=200 late0=5 late1=5 boosts0=0 boosts1=0 mark_us=1200 ccs=10 to=0 wired_gib=3.0 sleep_dis=1" "$scratch/tl_div0.txt" "$scratch/tl_div1.txt")"
+  printf '%s\n' "$out_parse" | grep -Fq 'KMS frame timeline (nvaccel_iop_xe_tl)' || fail "case10a --parse label missing:\n$out_parse"
+  printf '%s\n' "$out_parse" | grep -Fq "$t_div" || fail "case10a --parse summary mismatch:\n$out_parse"
+
+  t_bad="$(cd "$scratch" && bash "$perf_kpi" --parse-tl "$scratch/tl_div0.txt" "$scratch/tl_bad.txt")"
+  printf '%s\n' "$t_bad" | grep -Fq 'enqueue_gap p95=10000 us max=10000 us' || fail "case10b bad-line gap: $t_bad"
+  printf '%s\n' "$t_bad" | grep -Fq 'latch_proxy n/a >50ms=0/0' || fail "case10b bridged across bad line: $t_bad"
+  printf '%s\n' "$t_bad" | grep -Fq 'signed_turn_p50=n/a' || fail "case10b turn bridged bad line: $t_bad"
+  printf '%s\n' "$t_bad" | grep -Fq 'latch_pairs=0' || fail "case10b latch_pairs nonzero: $t_bad"
+
+  t_ok0="$(cd "$scratch" && bash "$perf_kpi" --parse-tl "$scratch/tl_div0.txt" "$scratch/tl_ok0.txt")"
+  printf '%s\n' "$t_ok0" | grep -Fq 'latch_proxy n/a >50ms=0/0' || fail "case10c bridged across ok=0: $t_ok0"
+  printf '%s\n' "$t_ok0" | grep -Fq 'signed_turn_p50=n/a' || fail "case10c turn bridged ok=0: $t_ok0"
+  printf '%s\n' "$t_ok0" | grep -Fq 'gap_n=2/3, latch_pairs=0' || fail "case10c ok=0 scope mismatch: $t_ok0"
+
+  t_tr1="$(cd "$scratch" && bash "$perf_kpi" --parse-tl "$scratch/tl_div0.txt" "$scratch/tl_trunc1.txt")"
+  printf '%s\n' "$t_tr1" | grep -Fq 'truncated kept 1/50' || fail "case10d single-row trunc: $t_tr1"
+  printf '%s\n' "$t_tr1" | grep -Fq 'latch_proxy n/a >50ms=0/0' || fail "case10d bridged across trunc gap: $t_tr1"
+
+  python3 - "$repo_root/platform/tools" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from frame_timeline import summarize_rows
+
+empty = summarize_rows([])
+assert empty["latch_p95_us"] is None and empty["latch_pairs"] == 0
+assert empty["mark_p50_us"] is None and empty["turn_p50_us"] is None
+assert empty["latch_over_50ms"] == 0
+
+nonpos = summarize_rows([
+    (8000, 100, 1000, 100, 20000, 100, 0, 1, 0, 1),
+    (1000, 100, 1000, 100, 1000, 100, 0, 2, 0, 1),
+])
+assert nonpos["latch_pairs"] == 0 and nonpos["latch_p95_us"] is None
+assert nonpos["latch_over_50ms"] == 0 and nonpos["turn_p50_us"] == -20300
+
+gap_reset = summarize_rows([
+    (8000, 100, 1000, 100, 7000, 100, 0, 1, 0, 1),
+    (-1, 100, 1200, 100, 7000, 100, 0, 2, 0, 1),
+    (8500, 100, 1300, 100, 7200, 100, 0, 3, 0, 1),
+])
+assert gap_reset["latch_pairs"] == 1 and gap_reset["latch_p95_us"] == 8800
+assert gap_reset["mark_p50_us"] == 1200 and gap_reset["turn_p50_us"] == 0
+assert gap_reset["latch_over_50ms"] == 0
+PY
 ) & PIDS+=($!)
 
 rc=0
 for pid in "${PIDS[@]}"; do wait "$pid" || rc=1; done
 [ "$rc" -eq 0 ] || exit 1
-echo "PASS: perf-kpi.sh missing-vs-zero, counter-reset, empty-window & KMS timeline tests (9 scenarios)"
+echo "PASS: perf-kpi.sh missing-vs-zero, counter-reset, empty-window & KMS timeline tests (10 scenarios)"
