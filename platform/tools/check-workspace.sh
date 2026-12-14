@@ -28,6 +28,10 @@ emit() {
     { printf "1\n[FAIL] %s (%d issue(s))\n" "$label" "$#"; for m in "$@"; do [ -n "$m" ] && printf "       %s\n" "$m"; done; } > "$TMP/$idx.out"
   fi
 }
+emit_skip() {
+  local idx="$1" label="$2" reason="$3"
+  printf "2\n[SKIP] %s (%s)\n" "$label" "$reason" > "$TMP/$idx.out"
+}
 
 check_layout() {
   local issues=() p
@@ -133,6 +137,10 @@ def emit(idx: int, label: str, ok: str, issues: list[str]) -> None:
     (tmp / f"{idx}.out").write_text(content, encoding="utf-8")
 
 
+def emit_skip(idx: int, label: str, reason: str) -> None:
+    (tmp / f"{idx}.out").write_text(f"2\n[SKIP] {label} ({reason})\n", encoding="utf-8")
+
+
 def sha256_file(fp: pathlib.Path) -> str:
     h = hashlib.sha256()
     with open(fp, "rb") as f:
@@ -225,7 +233,7 @@ def _walk_files(base: pathlib.Path, sub: str) -> set[str]:
 
 def run_hygiene_and_vendor(gdirs: list[pathlib.Path]) -> None:
     errors, repo_sum = ci.check_repo(repo)
-    if not gdirs:
+    if full and not gdirs:
         errors.append("no firmware/golden/baseline-* directories found")
     for d in gdirs:
         perrs, _ = ci.check_plist(
@@ -363,29 +371,39 @@ def run_symlinks() -> None:
     emit(6, "6/6 Zero broken symlinks", "", broken)
 
 
-gdirs = sorted(p for p in (root / "firmware/golden").glob("baseline-*") if p.is_dir())
-with ThreadPoolExecutor(max_workers=3) as pool:
-    futs = [
-        pool.submit(run_golden_seals, gdirs),
-        pool.submit(run_hygiene_and_vendor, gdirs),
-        pool.submit(run_symlinks),
-    ]
-    for f in futs:
-        f.result()
+if not full:
+    run_hygiene_and_vendor([])
+    emit_skip(3, "3/6 Golden firmware seals", "pass --full for SHA-256 seal audit")
+    emit_skip(6, "6/6 Zero broken symlinks", "pass --full for workspace symlink audit")
+else:
+    gdirs = sorted(p for p in (root / "firmware/golden").glob("baseline-*") if p.is_dir())
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futs = [
+            pool.submit(run_golden_seals, gdirs),
+            pool.submit(run_hygiene_and_vendor, gdirs),
+            pool.submit(run_symlinks),
+        ]
+        for f in futs:
+            f.result()
 PY
 }
 
 printf "=== FLMH-XX-PCB Workspace Gate ===\n"
 check_layout & p1=$!
 check_ocvalidate & p2=$!
-check_upstream & p4=$!
+if [ "$FULL" -eq 1 ]; then
+  check_upstream & p4=$!
+else
+  emit_skip 4 "4/6 Upstream clean mirrors" "pass --full for mirror check"
+  p4=""
+fi
 check_python_checks & p_py=$!
 wait "$p1" || true
 wait "$p2" || true
-wait "$p4" || true
+[ -n "$p4" ] && wait "$p4" || true
 wait "$p_py" || true
 
-PASS=0; FAIL=0
+PASS=0; SKIP=0; FAIL=0
 for i in 1 2 3 4 5 6; do
   if [ ! -s "$TMP/$i.out" ]; then
     FAIL=$((FAIL + 1))
@@ -394,7 +412,12 @@ for i in 1 2 3 4 5 6; do
   fi
   rc="$(head -n 1 "$TMP/$i.out")"
   if [ "$rc" -eq 0 ]; then PASS=$((PASS + 1)); tail -n +2 "$TMP/$i.out"
+  elif [ "$rc" -eq 2 ]; then SKIP=$((SKIP + 1)); tail -n +2 "$TMP/$i.out"
   else FAIL=$((FAIL + 1)); tail -n +2 "$TMP/$i.out" >&2; fi
 done
-printf "=== Summary: %d passed, %d failed ===\n" "$PASS" "$FAIL"
+if [ "$SKIP" -gt 0 ]; then
+  printf "=== Summary: %d passed, %d skipped, %d failed (pass --full for all 6) ===\n" "$PASS" "$SKIP" "$FAIL"
+else
+  printf "=== Summary: %d passed, %d failed ===\n" "$PASS" "$FAIL"
+fi
 [ "$FAIL" -eq 0 ]

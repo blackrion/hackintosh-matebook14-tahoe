@@ -24,9 +24,16 @@ SHARED = {".github/workflows/lint-and-test.yml", "platform/tools/_ci_lib.py", "p
 
 
 def inputs(manifest, key):
-    script = manifest["components"]["active_builders"][key]["script"]
-    pins = {name: (up.get("url"), up["rev"]) for name, up in manifest["upstreams"].items()
-            if any(pin["file"] == script for pin in up.get("builder_pins", []))}
+    meta = manifest["components"]["active_builders"][key]
+    script = meta["script"]
+    upstreams = manifest["upstreams"]
+    declared = meta.get("upstreams")
+    if isinstance(declared, list):
+        pins = {name: (upstreams[name].get("url"), upstreams[name]["rev"])
+                for name in declared if name in upstreams}
+    else:
+        pins = {name: (up.get("url"), up["rev"]) for name, up in upstreams.items()
+                if any(pin["file"] == script for pin in up.get("builder_pins", []))}
     group = "touchpad" if key == "touchpad_voodooi2c" else key
     return script, pins, manifest["patches"].get(group, [])
 

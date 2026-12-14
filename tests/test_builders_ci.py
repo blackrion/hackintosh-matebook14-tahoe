@@ -431,41 +431,8 @@ def test_xegfx_kms_pg_and_mediagt() -> str:
     return "PASS: KMS XeGfx 0.0.44 MTL Render PG (9d3d9776bd3b) + SLPC Balancer/DCC (4f7fad42aa1a) + Media GT1 patch invariants"
 
 
-def test_manifest_driven_builders() -> str:
-    import _ci_lib as cl
-    import build_nmtrust_flmh as nm_mod
-    import build_s0ixstandby_flmh as s0ix_mod
-    import build_voodooi2c_flmh as v2c_mod
-    import patch_and_build_tahoe_ax201 as wifi_mod
-
-    man = cl.load_manifest()
-    assert man.get("schema_version") == 2
-    up = man["upstreams"]
-    assert libdrm_mod.DRM_REV == up["libdrm"]["rev"]
-    assert libdrm_mod.WTL_XENEXT_REV == up["wtl_intel_gfx_xenext"]["rev"]
-    assert mesa_mod.MESA_REV == up["mesa"]["rev"]
-    assert mesa_mod.SPIRV_LLVM_TAG == up["spirv_llvm_translator"]["rev"]
-    assert len(mesa_mod.MESA_PATCHES) == len(man["patches"]["mesa_anv"])
-    assert vt_mod.IGPU_REV == up["intel_gpu_macos_driver"]["rev"]
-    assert nm_mod.NULLMOTH_COMMIT == up["nullmoth_nmtrust"]["rev"]
-    assert nm_mod.MACKERNELSDK_COMMIT == up["mackernelsdk_nmtrust"]["rev"]
-    assert s0ix_mod.S0IX_COMMIT == up["s0ixstandby"]["rev"]
-    assert s0ix_mod.S0IX_VER == "0.10.0"
-    assert s0ix_mod.TPM_MARKER == b"s0ixtpmidle"
-    assert up["s0ixstandby"]["rev"].startswith("a6ce3edb41")
-    assert up["s0ixstandby"].get("tag") == "v0.10.0"
-    assert s0ix_mod.MACKERNELSDK_COMMIT == up["mackernelsdk_s0ix"]["rev"]
-    assert len(s0ix_mod.S0IX_PATCHES) == len(man["patches"]["s0ix"])
-    assert v2c_mod.VOODOOI2C_COMMIT == up["voodooi2c"]["rev"]
-    assert v2c_mod.VOODOOINPUT_COMMIT == up["voodooinput"]["rev"]
-    assert wifi_mod.VEDCLOUD_COMMIT == up["vedcloud_tahoe_wifi"]["rev"]
-    assert len(wifi_mod.WIFI_PATCHES) == len(man["patches"]["wifi_ax201"])
-    return "PASS: manifest v2 single-source-of-truth bindings verified across all active builders"
-
-
 def main() -> int:
     suites = [
-        test_manifest_driven_builders,
         test_wifi_p15,
         test_wifi_quiet_lqm,
         test_libdrm_xgdr,

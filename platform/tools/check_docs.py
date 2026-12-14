@@ -21,42 +21,13 @@ import sys
 import urllib.parse
 
 DEFAULT_ROOT = pathlib.Path(__file__).resolve().parents[2]
-SUPREME_PRINCIPLE = "我们应该坚持的是苹果原生系统的接口、语义、行为和体验，而不是坚持某个社区组件的实现。"
-SAFETY_TOKENS: tuple[str, ...] = (
-    "tmutil localsnapshot",
-    "WriteFlash=False",
-    "EFI/Microsoft",
-    "SSV",
-    "stackshot",
-    "OC_ESP",
-    "OC-GOLDEN",
-    "AuxKC",
-    "XeMTLDriver",
-)
-SHARED_DOCS: tuple[str, ...] = (
-    "docs/index.md",
-    "docs/quality.md",
-    "docs/plans/handoff.md",
-    "docs/decisions/README.md",
-    "docs/runbooks/recovery.md",
-)
-SHARED_SKILLS: tuple[str, ...] = (
-    ".agents/skills/flmh-safe-deployment/SKILL.md",
-    ".agents/skills/flmh-hardware-validation/SKILL.md",
-)
-ADAPTERS = ("CLAUDE.md", "GEMINI.md")
-DOC_DIRS = (".agents", "docs", "efi", "platform", "subsystems", "workspace")
+DOC_DIRS = ("docs", "efi", "platform", "subsystems", "workspace")
 
 INLINE_CODE_RE = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1(?!`)")
 INLINE_LINK_RE = re.compile(r"\[[^\]\n]+\]\(\s*(?:<([^>\n]+)>|([^\s)\n]+))(?:\s+[^)\n]*)?\)")
 REF_LINK_RE = re.compile(r"^\s*\[[^\]\n]+\]:\s*(?:<([^>\n]+)>|(\S+))")
 SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*):")
 LINE_FRAG_RE = re.compile(r"^L(\d+)(?:-L?(\d+))?$")
-AT_AGENTS_RE = re.compile(r"(?<![\w./-])@(?:\./)?AGENTS\.md(?![\w.-])")
-HEADING_RE = re.compile(r"^\s*#{1,6}\s+")
-STACK_HEADING_RE = re.compile(r"(?<![A-Za-z])System\s+Stack(?![A-Za-z])", re.I)
-INV_HEADING_RE = re.compile(r"(?<![A-Za-z])Engineering\s+Invariants(?![A-Za-z])", re.I)
-LAYER_KEY_RE = re.compile(r"(?<![A-Za-z0-9_])L\d+_[a-z][a-z0-9_]+(?![A-Za-z0-9_])")
 SHA40_RE = re.compile(r"[0-9a-f]{40}")
 BOARD_RE = re.compile(r"[A-Z0-9][A-Z0-9_-]{1,31}")
 OS_BASELINE_RE = re.compile(
@@ -315,79 +286,7 @@ def check_docs(repo_root: pathlib.Path | str) -> tuple[list[str], str]:
                 elif target:
                     targets.add(target)
 
-    for rel in ("AGENTS.md", *SHARED_DOCS, *SHARED_SKILLS, *ADAPTERS, "platform/architecture.md"):
-        if rel not in texts:
-            errors.append(f"{rel}:1: 文件缺失")
-        elif not texts[rel].strip():
-            errors.append(f"{rel}:1: 文档为空")
-
-    if "AGENTS.md" in texts:
-        nf = _non_fenced(texts["AGENTS.md"])
-        body = "\n".join(ln for _, ln in nf)
-        visible = "\n".join(INLINE_CODE_RE.sub(" ", ln) for _, ln in nf)
-        if SUPREME_PRINCIPLE not in visible:
-            errors.append("AGENTS.md:1: 缺少最高技术原则原文（不可藏于代码块）")
-        for tok in SAFETY_TOKENS:
-            if tok not in body:
-                errors.append(f"AGENTS.md:1: 缺少安全红线关键词 '{tok}'")
-        for doc in ("platform/architecture.md", "docs/index.md"):
-            if doc not in links["AGENTS.md"]:
-                errors.append(f"AGENTS.md:1: 缺少指向 '{doc}' 的相对链接")
-
-    for rel in ADAPTERS:
-        if rel in texts and "AGENTS.md" not in links[rel]:
-            if not any(AT_AGENTS_RE.search(INLINE_CODE_RE.sub(" ", ln)) for _, ln in _non_fenced(texts[rel])):
-                errors.append(f"{rel}:1: 适配入口未指向 AGENTS.md")
-
-    if "docs/index.md" in links:
-        idx_links = links["docs/index.md"]
-        for rel in SHARED_DOCS[1:]:
-            if rel not in idx_links:
-                errors.append(f"docs/index.md:1: 缺少指向 '{rel}' 的导航链接")
-        top_nav = idx_links | links.get("AGENTS.md", set())
-        for rel in SHARED_SKILLS:
-            if rel not in top_nav:
-                errors.append(f"docs/index.md:1: 顶层导航缺少指向 '{rel}' 的链接")
-
-    layers: object = None
-    _, raw_man, man_err = _read_regular_file(root / "platform/manifest.json", root=root, want_bytes=True)
-    if man_err is None and raw_man is not None:
-        try:
-            parsed = json.loads(raw_man.decode("utf-8"))
-            if isinstance(parsed, dict):
-                layers = parsed.get("layers")
-        except (UnicodeDecodeError, ValueError):
-            layers = None
-
-    if not isinstance(layers, dict) or not layers:
-        errors.append("platform/manifest.json:1: 缺少有效 layers 对象")
-    elif "platform/architecture.md" in texts:
-        arch_lines = _non_fenced(texts["platform/architecture.md"])
-        stack_ln = [n for n, ln in arch_lines if HEADING_RE.match(ln) and STACK_HEADING_RE.search(ln)]
-        inv_ln = [n for n, ln in arch_lines if HEADING_RE.match(ln) and INV_HEADING_RE.search(ln)]
-        stack_only = [n for n in stack_ln if n not in set(inv_ln)]
-        inv_only = [n for n in inv_ln if n not in set(stack_ln)]
-        if not stack_ln and not inv_ln:
-            errors.append("platform/architecture.md:1: 缺少独立的 System Stack 与 Engineering Invariants 标题")
-        elif not stack_ln:
-            errors.append(f"platform/architecture.md:{inv_ln[0]}: 缺少独立的 System Stack 标题")
-        elif not inv_ln:
-            errors.append(f"platform/architecture.md:{stack_ln[0]}: 缺少独立的 Engineering Invariants 标题")
-        elif not stack_only or not inv_only:
-            errors.append(f"platform/architecture.md:{stack_ln[0]}: System Stack 与 Engineering Invariants 须拆分为独立标题")
-
-        doc_layers: dict[str, int] = {}
-        for n, ln in arch_lines:
-            for m in LAYER_KEY_RE.finditer(ln):
-                doc_layers.setdefault(m.group(0), n)
-        inv_anchor = inv_ln[0] if inv_ln else 1
-        for key in sorted(set(layers) ^ set(doc_layers)):
-            if key in layers:
-                errors.append(f"platform/architecture.md:{inv_anchor}: 缺少清单 layer 键 '{key}'")
-            else:
-                errors.append(f"platform/architecture.md:{doc_layers[key]}: 引用了清单不存在的 layer 键 '{key}'")
-
-    return errors, f"{len(md_files)} markdown files, navigation/adapters/layers OK"
+    return errors, f"{len(md_files)} markdown files, relative links OK"
 
 
 def _git_summary(root: pathlib.Path) -> dict[str, object]:

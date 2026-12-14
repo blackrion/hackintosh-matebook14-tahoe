@@ -1,14 +1,14 @@
 # 故障恢复与写前保护手册
 
-本文是本仓库唯一的写前核验、受控写盘与故障恢复手册，覆盖 APFS 快照、独立 EFI 备份、`OC-GOLDEN` 边界及 `m4a2-bootguard` KMS 人工特批恢复。所有写盘与恢复操作均须机主明确授权并由机主手动重启，红线见 [AGENTS.md](../../AGENTS.md) 与 [flmh-safe-deployment](../../.agents/skills/flmh-safe-deployment/SKILL.md)。
+本文是本仓库唯一的写前核验、受控写盘与故障恢复手册，覆盖 APFS 快照、独立 EFI 备份、`OC-GOLDEN` 边界及 `m4a2-bootguard` KMS 人工特批恢复。所有写盘与恢复操作均须机主明确授权并由机主手动重启，红线见 [AGENTS.md](../../AGENTS.md)。
 
 ## 1. 现状与目标边界
 
-以下区分当前工具已实现能力与目标状态，不把计划当成现有自动保护，源码依据见 [项目实现审查](../../platform/reports/2026-12-14-native-macos-review.md)。
+以下区分当前工具已实现能力与目标状态，不把计划当成现有自动保护。
 
 | 保护项 | 当前已实现 | 目标状态（尚未全自动） |
 | --- | --- | --- |
-| APFS 本地快照 | `./flmh deploy` 拒绝混装内核与用户态、要求显式 `--yes`，写前调用快照命令但仅查退出码。`xemtl-swap.sh` 自身不建快照 | 在写盘工具内建写前快照与前后增量核验，未核验通过则中止写入 |
+| APFS 本地快照 | `./flmh deploy` 拒绝混装内核与用户态、要求显式 `--yes`，写前调用快照命令并核验前后快照列表新增条目。`xemtl-swap.sh` 自身不建快照 | 所有写盘路径统一内建写前快照增量核验 |
 | 内置 `OC_ESP` 独立 EFI 备份 | 工作区 `seal-golden.sh` 与人工流程支持备份到本机 `firmware/` 或独立介质，`./flmh usb` 与 `./flmh golden` 拒绝写入 `/Volumes/OC_ESP` | 修改内置 `OC_ESP` 前自动核验 APFS 新快照与独立 FAT32 EFI 备份，缺一则阻断 |
 | `OC-GOLDEN` 救援入口 | `./flmh golden stage\|seal\|verify\|picker` 可在外部目录生成并核验 `EFI/OC-GOLDEN` 的 `SHA256SUMS` | 内置 `OC_ESP` 实际落盘并经实机冷启验证可用后，才将其作为可选救援项 |
 | 用户态 GPU 插件回退 | `subsystems/graphics-metal/xemtl-swap.sh` 在 `/Library/GPUBundles/.xemtl-backup` 留存最近 3 份旧二进制并同步 `NMTrust`，支持 `rollback` | 配合写前核验的 APFS 快照形成双层回退 |
@@ -90,4 +90,4 @@ tmutil listlocalsnapshots /
 sudo nvram xegfx-disp-phase=%02%00%00%00 xegfx-disp-trial=%01%00%00%00 xegfx-disp-starts=%00%00%00%00 xegfx-disp-fail=%00%00%00%00
 ```
 
-若重启后再次回退到 `XeGfxIntelFB`，停止重试该命令，转入可启动外部 U 盘单变量排查。严禁将本机原始日志直接贴入公共交接文件 [docs/plans/handoff.md](../plans/handoff.md)，仅可在脱敏去除个人路径、序列号、MAC 地址与主机标识后记录排查结论。
+若重启后再次回退到 `XeGfxIntelFB`，停止重试该命令，转入可启动外部 U 盘单变量排查。严禁将本机原始日志直接贴入公共文档，仅可在脱敏去除个人路径、序列号、MAC 地址与主机标识后记录排查结论。

@@ -309,27 +309,27 @@ def test_recover_watchdog(tmp: pathlib.Path) -> None:
 
     # 5. Trigger A1: hooks not routed
     out = run_rec("routed0", armed=True, sysctls={"debug.nmtrust_routed": 0, "debug.nmtrust_hashes": 0, "debug.nmtrust_allowed": 0})
-    assert "TRIGGER: nmtrust_routed=0" in out and "would execute /sbin/shutdown -r now" in out, out
+    assert "TRIGGER: nmtrust_routed=0" in out and "owner manual reboot required" in out and "shutdown -r" not in out, out
 
     # 6. Trigger A2: hashes missing
     out = run_rec("hashes0", armed=True, sysctls={"debug.nmtrust_routed": 2, "debug.nmtrust_hashes": 0, "debug.nmtrust_allowed": 0})
-    assert "TRIGGER: nmtrust_hashes=0" in out and "would execute /sbin/shutdown -r now" in out, out
+    assert "TRIGGER: nmtrust_hashes=0" in out and "owner manual reboot required" in out and "shutdown -r" not in out, out
 
     # 7. Trigger B1: CDHash drift (allowed=0 after grace)
     out = run_rec("drift", armed=True, sysctls={"debug.nmtrust_routed": 2, "debug.nmtrust_hashes": 24, "debug.nmtrust_allowed": 0})
-    assert "TRIGGER: nmtrust_allowed=0" in out and "would execute /sbin/shutdown -r now" in out, out
+    assert "TRIGGER: nmtrust_allowed=0" in out and "owner manual reboot required" in out and "shutdown -r" not in out, out
 
     # 8. Trigger B2: WindowServer crash loop at login screen
     out = run_rec("wscrash", armed=True, sysctls={"debug.nmtrust_routed": 2, "debug.nmtrust_hashes": 24, "debug.nmtrust_allowed": 1}, crashes=3, cuser="root")
-    assert "TRIGGER: windowserver_crash_loop" in out and "would execute /sbin/shutdown -r now" in out, out
+    assert "TRIGGER: windowserver_crash_loop" in out and "owner manual reboot required" in out and "shutdown -r" not in out, out
 
     # 9. Loop guard: failing ctl off across all retries refuses to reboot
     out = run_rec("ctlfail", armed=True, sysctls={"debug.nmtrust_routed": 0}, bad_ctl=True, ctl_retries=3)
-    assert "failed after 3 attempts" in out and "refusing to reboot" in out and "would execute /sbin/shutdown" not in out, out
+    assert "failed after 3 attempts" in out and "refusing to reboot" in out and "shutdown -r" not in out, out
 
     # 10. Early-boot mount race: ctl fails twice then succeeds on 3rd attempt
     out = run_rec("ctlretry", armed=True, sysctls={"debug.nmtrust_routed": 0}, flaky_fails=2, ctl_retries=3)
-    assert "attempt 1/3 failed" in out and "attempt 2/3 failed" in out and "would execute /sbin/shutdown -r now" in out, out
+    assert "attempt 1/3 failed" in out and "attempt 2/3 failed" in out and "owner manual reboot required" in out and "shutdown -r" not in out, out
 
 
 def main() -> int:

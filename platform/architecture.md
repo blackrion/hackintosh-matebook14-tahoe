@@ -37,7 +37,7 @@
 
 ## 4. 板级硬件事实与约束（`FLMH-XX-PCB`）
 
-下表仅记录本机固定硬件事实与物理边界，具体启用驱动与 boot-args 参数统一见 [efi/reference/OC/config.plist](../efi/reference/OC/config.plist) 与 [manifest.json](manifest.json)。早期硬件审计见 [Meteor Lake 与 OLED 审计](reports/2026-12-08-kms-staging/mtl-oled-audit.md) 及 [内核 ABI 与 USB 审计](reports/2026-12-08-kms-staging/abi-and-usb-audit.md)。
+下表仅记录本机固定硬件事实与物理边界，具体启用驱动与 boot-args 参数统一见 [efi/reference/OC/config.plist](../efi/reference/OC/config.plist) 与 [manifest.json](manifest.json)。
 
 | 子系统 | 板级硬件事实与约束 |
 | --- | --- |
@@ -53,4 +53,4 @@
 
 - **离线门禁与只读检查**，仓库根目录支持 `./flmh check`、`./flmh docs`、`./flmh evidence [--artifact FILE]` 与 `./flmh preflight --target DIR [--backup DIR]`，工作区单测与质量口径见 [workspace/README.md](../workspace/README.md) 与 [docs/quality.md](../docs/quality.md)。
 - **槽位与恢复手册**，槽位定义见 [efi/README.md](../efi/README.md)，写前核验、备份与救援流程统一见 [docs/runbooks/recovery.md](../docs/runbooks/recovery.md)。
-- **历史归档**，架构审查见 [项目实现审查](reports/2026-12-14-native-macos-review.md)，早期 KMS 迁移资料见 [KMS 迁移记录](reports/2026-12-08-kms-staging/README.md)，旧四阶段重构路线留在 [Git 历史](https://github.com/blackrion/hackintosh-matebook14-tahoe/blob/60fa06a07109629f1453e710d6fae0ac12fa5a1e/platform/architecture.md#4-four-phase-refactoring-roadmap)。
+- **历史归档**，旧四阶段重构路线与早期 KMS 迁移记录保留在 [Git 历史](https://github.com/blackrion/hackintosh-matebook14-tahoe/blob/60fa06a07109629f1453e710d6fae0ac12fa5a1e/platform/architecture.md#4-four-phase-refactoring-roadmap)。

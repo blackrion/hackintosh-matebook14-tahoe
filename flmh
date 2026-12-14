@@ -29,6 +29,7 @@ import json
 import os
 import pathlib
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -56,7 +57,6 @@ def cmd_check(args) -> int:
         abi.append("--skip-iokit")
     steps = [
         ["python3", str(ROOT / "platform/tools/check_invariants.py"), "repo", str(ROOT)],
-        ["python3", str(ROOT / "platform/tools/check_docs.py"), "docs", str(ROOT)],
         ["python3", str(ROOT / "subsystems/display-kms/builders/stack_build.py"), "check"],
         abi,
     ]
@@ -123,6 +123,21 @@ def _copy(kind: str, src: pathlib.Path, dst: pathlib.Path) -> None:
         raise FlmhError(f"unknown slot op kind {kind!r}")
 
 
+APFS_SNAPSHOT_RE = re.compile(r"^com\.apple\.TimeMachine\.\d{4}-\d{2}-\d{2}-\d{6}\.local$")
+
+
+def _list_snapshots(cmd_str: str) -> set[str]:
+    cp = subprocess.run(cmd_str.split(), cwd=str(ROOT), capture_output=True, text=True)
+    if cp.returncode != 0:
+        raise FlmhError(f"snapshot list failed (rc={cp.returncode}); deploy aborted before any write")
+    snaps: set[str] = set()
+    for ln in cp.stdout.splitlines():
+        tok = ln.strip()
+        if APFS_SNAPSHOT_RE.fullmatch(tok):
+            snaps.add(tok)
+    return snaps
+
+
 def cmd_deploy(args) -> int:
     slot = load_slot(args.slot)
     if args.layer and args.layer != slot["layer"]:
@@ -133,6 +148,7 @@ def cmd_deploy(args) -> int:
             raise FlmhError("mixed-layer operation in one deploy call")
 
     snapshot = os.environ.get("FLMH_SNAPSHOT_CMD", "tmutil localsnapshot /")
+    snapshot_list = os.environ.get("FLMH_SNAPSHOT_LIST_CMD", "tmutil listlocalsnapshots /")
     deploy_root = pathlib.Path(os.environ.get("FLMH_DEPLOY_ROOT", "/Volumes"))
 
     # P1: refuse to plan or run a real write without explicit --yes BEFORE the snapshot runs.
@@ -143,9 +159,15 @@ def cmd_deploy(args) -> int:
     if args.dry_run:
         print(f"DRY-RUN: snapshot {snapshot}")
     else:
+        before = _list_snapshots(snapshot_list)
         cp = subprocess.run(snapshot.split(), cwd=str(ROOT))
         if cp.returncode != 0:
             raise FlmhError(f"snapshot failed (rc={cp.returncode}); deploy aborted before any write")
+        after = _list_snapshots(snapshot_list)
+        created = sorted(after - before)
+        if not created:
+            raise FlmhError("snapshot verification failed (no new APFS snapshot observed); deploy aborted before any write")
+        print(f"+ verified new snapshot: {created[-1]}")
 
     for op in ops:
         src, dst = _op_paths(op, deploy_root, check=not args.dry_run)

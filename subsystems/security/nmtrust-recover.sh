@@ -214,16 +214,14 @@ if [ "$ctl_ok" -ne 1 ]; then
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
-  log_msg "DRY-RUN: rollback succeeded; would execute /sbin/shutdown -r now once"
+  log_msg "DRY-RUN: rollback succeeded; owner manual reboot required (auto-reboot disabled)"
   exit 0
 fi
 
-# Reboot ONLY if armed marker is confirmed deleted (guarantees at-most-once reboot)
+# Never auto-reboot; leave reboot to the owner per AGENTS.md red line.
 if [ ! -f "$ARMED_FILE" ]; then
-  log_msg "ROLLBACK_OK: armed marker cleared; executing single reboot"
-  sleep 2
-  /sbin/shutdown -r now
+  log_msg "ROLLBACK_OK: armed marker cleared; owner manual reboot required (auto-reboot disabled)"
 else
-  log_msg "ERROR: armed marker still present after rollback; refusing to reboot"
+  log_msg "ERROR: armed marker still present after rollback; manual inspection required"
 fi
 exit 0

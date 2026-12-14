@@ -44,23 +44,11 @@ def _nearest_rank(sorted_vals: Sequence[int], pct: int) -> int | None:
     return sorted_vals[idx]
 
 
-def parse_tl(path: str) -> tuple[int | None, list[tuple[int, ...] | None]]:
-    """Parse a debug.nvaccel_iop_xe_tl snapshot into (total_frames, raw_rows).
-
-    Malformed or truncated body lines are preserved as None sentinels so slice
-    alignment is kept and adjacent-row pairing never bridges across bad lines.
-    """
-    if not path or path == "-":
-        return None, []
-    try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            txt = fh.read()
-    except OSError:
-        return None, []
-
+def parse_tl_lines(lines: Sequence[str]) -> tuple[int | None, list[tuple[int, ...] | None]]:
+    """Parse debug.nvaccel_iop_xe_tl lines into (total_frames, raw_rows)."""
     total: int | None = None
     rows: list[tuple[int, ...] | None] = []
-    for ln in txt.splitlines():
+    for ln in lines:
         if total is None:
             m = _HEADER_RE.search(ln)
             if m:
@@ -83,6 +71,22 @@ def parse_tl(path: str) -> tuple[int | None, list[tuple[int, ...] | None]]:
     if total is None:
         return None, []
     return total, rows
+
+
+def parse_tl(path: str) -> tuple[int | None, list[tuple[int, ...] | None]]:
+    """Parse a debug.nvaccel_iop_xe_tl snapshot into (total_frames, raw_rows).
+
+    Malformed or truncated body lines are preserved as None sentinels so slice
+    alignment is kept and adjacent-row pairing never bridges across bad lines.
+    """
+    if not path or path == "-":
+        return None, []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            txt = fh.read()
+    except OSError:
+        return None, []
+    return parse_tl_lines(txt.splitlines())
 
 
 def summarize_rows(rows: Sequence[Sequence[int] | None]) -> dict[str, int | None]:

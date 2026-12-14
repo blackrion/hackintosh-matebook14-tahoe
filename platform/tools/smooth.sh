@@ -44,8 +44,17 @@ is_signed_int() {
 # Percentile summary of a flip timeline dump on stdin; one "key=value" per line so callers and tests can grep it.
 # Columns (accel §37.9): gap queued->pop pop->mark mark->arm arm->latch latch->sig sig->next sid e ok (us, -1 = n/a).
 tl_summary() {
+  # parse_tl expects a snapshot header. Also accept raw rows on stdin.
+  awk '
+    /frames.*\(us\)/ { started = 1 }
+    !started && ($1 == "gap" || $1 ~ /^[+-]?[0-9]+$/) {
+      print "frames 0 (us)"
+      started = 1
+    }
+    { print }
+  ' |
   python3 -I -c '
-import math, sys
+import io, math, sys
 try:
     hz = float(sys.argv[1])
 except ValueError:
@@ -55,60 +64,70 @@ if not (math.isfinite(hz) and hz > 0.0):
     sys.exit(2)
 sys.dont_write_bytecode = True
 sys.path.insert(0, sys.argv[2])
-from frame_timeline import summarize_rows
+from frame_timeline import _nearest_rank, parse_tl_lines, summarize_rows
+
+raw_lines = sys.stdin.read().splitlines()
 budget = 1e6 / hz
+_, rows = parse_tl_lines(raw_lines)
+ft = summarize_rows(rows)
 
-def parse_int(tok):
-    s = tok[1:] if tok[:1] in "+-" else tok
-    if s and all("0" <= ch <= "9" for ch in s):
+def _int_or_none(tok):
+    try:
         return int(tok)
-    return None
+    except ValueError:
+        return None
 
-INVALID_ROW = (-1,) * 10
-rows = []
-tl_rows = []
-for line in sys.stdin:
-    parts = line.split()
-    if not parts:
+# Parse per-column valid values independently so a single n/a column (e.g. missing
+# composite timestamp) never drops a real long gap from the percentile summary,
+# while summarize_rows(rows) still treats malformed rows as pairing barriers.
+frame_count = 0
+gaps, comps, latches = [], [], []
+in_rows = False
+for ln in raw_lines:
+    s = ln.strip()
+    if not s:
         continue
-    if parts[0] == "frames" and len(parts) >= 3 and parts[2] == "(us)":
-        if tl_rows:
-            tl_rows.append(INVALID_ROW)
+    if "frames" in s and "(us)" in s:
+        in_rows = True
         continue
-    if len(parts) < 10:
-        tl_rows.append(INVALID_ROW)
+    if not in_rows or s.startswith("gap"):
         continue
-    vals = [parse_int(x) for x in parts[:7]]
-    meta = [parse_int(x) for x in parts[7:10]]
-    if all(v is not None for v in vals) or all(m is not None for m in meta):
-        rows.append(vals)
-    if len(parts) == 10 and all(v is not None for v in vals) and all(m is not None for m in meta):
-        tl_rows.append(tuple(vals + meta))
-    else:
-        tl_rows.append(INVALID_ROW)
+    toks = s.split()
+    if len(toks) < 10:
+        continue
+    ok = _int_or_none(toks[9])
+    if ok is None:
+        continue
+    frame_count += 1
+    if ok != 1:
+        continue
+    g = _int_or_none(toks[0])
+    c = _int_or_none(toks[2])
+    l = _int_or_none(toks[4])
+    if g is not None and g > 0:
+        gaps.append(g)
+    if c is not None and c >= 0:
+        comps.append(c)
+    if l is not None and l >= 0:
+        latches.append(l)
 
-def valid_col(col):
-    return sorted(r[col] for r in rows if r[col] is not None and r[col] >= 0)
-
-def pct(vals, p):
-    return vals[min(len(vals) - 1, int(p * len(vals)))] if vals else -1
+cols = {
+    "gap": sorted(gaps),
+    "composite": sorted(comps),
+    "latch": sorted(latches),
+}
 
 def fmt_opt(val):
     return "n/a" if val is None else "%d" % val
 
-cols = {k: valid_col(c) for k, c in (("gap", 0), ("composite", 2), ("latch", 4))}
-print("frames=%d" % len(rows))
-for k in ("gap", "composite", "latch"):
-    v = cols[k]
-    print("%s_valid=%d" % (k, len(v)))
-    print("%s_p50_us=%d" % (k, pct(v, 0.5)))
-    print("%s_p90_us=%d" % (k, pct(v, 0.9)))
-    print("%s_p95_us=%d" % (k, pct(v, 0.95)))
-gaps = cols["gap"]
-comps = cols["composite"]
-print("over_budget_pct=%.1f" % (100.0 * sum(g > budget * 1.5 for g in gaps) / len(gaps) if gaps else -1.0))
-print("composite_over_budget_pct=%.1f" % (100.0 * sum(c > budget for c in comps) / len(comps) if comps else -1.0))
-ft = summarize_rows(tl_rows)
+print("frames=%d" % frame_count)
+for k, values in cols.items():
+    print("%s_valid=%d" % (k, len(values)))
+    for p in (50, 90, 95, 99):
+        value = _nearest_rank(values, p)
+        print("%s_p%d_us=%d" % (k, p, -1 if value is None else value))
+print("over_budget_pct=%.1f" % (100.0 * sum(g > budget * 1.5 for g in cols["gap"]) / len(cols["gap"]) if cols["gap"] else -1.0))
+print("composite_over_budget_pct=%.1f" % (100.0 * sum(c > budget for c in cols["composite"]) / len(cols["composite"]) if cols["composite"] else -1.0))
 print("latch_interval_p95_us=%s" % fmt_opt(ft.get("latch_p95_us")))
 print("latch_pairs=%s" % fmt_opt(ft.get("latch_pairs")))
 print("turn_pairs=%s" % fmt_opt(ft.get("turn_pairs")))

@@ -33,15 +33,7 @@ The dry-run lists the three staged trees; a real run only writes under the expli
 
 实机 `NMXAccel` 的 `IOAccelDisplayPipeCapabilities` 仅公布 `DisplayPipeSupported` 与 `TransactionsSupported`。[06 切片](../display-kms/patches/slices/06-xemtl-buffer-pool.patch) 与 [08 切片](../display-kms/patches/slices/08-xemtl-safety-video-qos.patch) 中 IntelXe 两个 VT 注册均跳过 WindowServer，勿把解码注册或媒体 GT 标志当作私有像素转换能力。参考 Apple 文档 [CFRelease](https://developer.apple.com/documentation/corefoundation/cfrelease) 与 [Pixel Transfer Properties](https://developer.apple.com/documentation/videotoolbox/pixel-transfer-properties)。
 
-独立测试使用 [pixel_transfer.py](../../platform/tools/pixel_transfer.py) 与 [pixel_transfer_probe.c](pixel_transfer_probe.c)，默认只列计划。加 `--run` 后依次在独立进程执行 `bgra-copy`、`bgra-scale`、`nv12-scale`、`p010-scale`、`nv12-upscale`（`1920x1080` → `3072x1728` 仅为模拟尺寸）。每项须返回 0、单行 JSON 通过（`ok=true`、`status=0` 、`stage=done` 和两轮反转像素校验）且前后 WindowServer PID 及三个 GPU 超时计数保持不变，否则中止。
-
-```sh
-python3 -B platform/tools/pixel_transfer.py
-python3 -B platform/tools/pixel_transfer.py --run --case nv12-scale
-python3 -B platform/tools/pixel_transfer.py --run
-```
-
-[planar_gl_test.m](../graphics-metal/planar_gl_test.m) 的 `--planar-only` 只使用系统默认 XeMTL。它检查 NV12 读取、CPU 写入后的刷新和 P010 取样，跳过 OpenGL 测试。混载插件副本会产生同名类警告，相关样本已排除。这个独立命令不包含 Python 工具的会话与超时检查。
+[planar_gl_test.m](../graphics-metal/planar_gl_test.m) 的 `--planar-only` 只使用系统默认 XeMTL，用于检查 NV12 读取、CPU 写入刷新和 P010 取样。此前 5 项独立进程 VideoToolbox 像素传输实验（已归档在 Git 历史）虽全数通过，但 `0/5` 加载 `AppleGVACore`，未触及 WindowServer 私有异步合成路径。
 
 ```sh
 probe_dir=$(mktemp -d) &&
@@ -74,9 +66,4 @@ xcrun clang -fobjc-arc -O2 -framework Foundation -framework Metal -framework IOS
 
 本机默认 Metal 设备的 `registryID` 精确命中唯一 `IOAccelerator` 条目 `NMXAccel`，主屏当前 GPU 也匹配（`main_display_match=true`，结果为 `false` 或 `null` 时不能认为测到主屏）。排查服务匹配时需区分 [Metal registryID 文档](https://developer.apple.com/documentation/metal/mtldevice/registryid) 对应的 `registryID`（可配合 [IORegistryEntryIDMatching 文档](https://developer.apple.com/documentation/iokit/1514880-ioregistryentryidmatching) 查找条目）和 Mach port。
 
-下面两个仓库根命令分别只列计划和实测本机服务属性，同 build Intel 原生 Mac 也可复测以获得对照，注意勿上传全量 IOReg。
-
-```sh
-python3 -B platform/tools/gva_services.py
-python3 -B platform/tools/gva_services.py --run
-```
+原始采集探针源码见 [gva_service_probe.m](gva_service_probe.m)（按需手动编译采集主屏服务属性，切勿上传全量 IOReg）。

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Offline scenario tests for subsystems/display-kms/patches/slices/03-boot-display-handoff.patch (#31 / #33):
 # Static checks run everywhere. With a compatible installed base, run seven
-# isolated dry-run scenarios in parallel, each with its own log and ticket.
+# isolated dry-run scenarios with a virtual clock, each with its own log and ticket.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -92,6 +92,29 @@ else
     exit 1
 fi
 
+# Advance the guard's own elapsed() clock only on a poll. Keep real stage
+# transitions, deadlines and signal handling independent of host scheduling.
+grep -qx 'DATE=/bin/date' "$TEST_SCRIPT" || { echo "Missing bootguard clock hook" >&2; exit 1; }
+cat > "$TMP/sim.sh" <<'EOF'
+ticks=0
+sim_date() {
+    if [ "$1" = +%s ]; then echo "$((ticks / 10))"; else /bin/date "$@"; fi
+}
+sleep() {
+    if [ "$SCENARIO" = 7 ] && [ -n "${SETTLE_POLL:-}" ]; then
+        # Deliver a real TERM to this guard at its first settle poll.
+        kill -TERM "$$"
+        exit 1  # on_term must exit 0
+    fi
+    case "$1" in
+        1)   ticks=$((ticks + 10)) ;;
+        0.1) ticks=$((ticks + 1)) ;;
+        *) echo "Unexpected poll interval: $1" >&2; exit 1 ;;
+    esac
+}
+EOF
+sed 's|^DATE=/bin/date$|DATE=sim_date|' "$TEST_SCRIPT" >> "$TMP/sim.sh"
+
 # All simulated boots use the same mock commands. Only the per-boot state varies.
 cat > "$TMP/sysctl" <<'EOF'
 #!/bin/bash
@@ -143,37 +166,27 @@ scenario() {
     export M4A2_SIM=1 M4A2_SIM_HANDOFF=1 M4A2_SIM_DIAG=0
     export M4A2_LOGBASE="$logs" M4A2_MOCK_STATE="$dir" M4A2_WS_NOWAIT_FILE="$dir/nowait"
     export M4A2_SYSCTL="$TMP/sysctl" M4A2_WS_PID_CMD="$TMP/pid" M4A2_SIM_KILL_HOOK="$TMP/sim-kill"
-    export M4A2_POLL=0.1 M4A2_STAGE_POLL=0.05 M4A2_HANDOFF_POLL=0.05
+    export M4A2_POLL=1 M4A2_STAGE_POLL=1 M4A2_HANDOFF_POLL=0.1
     export M4A2_CONSOLE_USER="_windowserver" M4A2_HANDOFF_GRACE_TICKS=3 M4A2_WS_SETTLE=1
     echo 210 > "$dir/pid"
     case "$1" in
         1) export M4A2_HANDOFF_GRACE_TICKS=5 ;;
-        2) # Integer-second elapsed() can cross a boundary under CI load; allow 4s so settle enters the loop.
-           export M4A2_WS_SETTLE=4 ;;
+        2) export M4A2_WS_SETTLE=4 ;;
         3) echo 333 > "$dir/pid"
            export M4A2_CONSOLE_USER=testuser M4A2_HANDOFF_GRACE_TICKS=2 ;;
         4) export M4A2_SIM_HANDOFF=0 M4A2_SIM_SCENARIO=fail-ws-crash
-           export M4A2_POLL=0.05 M4A2_WS_MAX_CRASH=2 M4A2_WS_SETTLE=2 ;;
+           export M4A2_WS_MAX_CRASH=2 M4A2_WS_SETTLE=2 ;;
         5|6) printf 'boot_uuid=OLD-BOOT\nstamp=x\nws_ok=1\n' > "$ticket"
              if [ "$1" = 5 ]; then echo shutdown=clean >> "$ticket"; fi ;;
         7) export M4A2_WS_SETTLE=30 ;;
     esac
 
-    # Signal only the child we started, never processes matched by command line.
-    bash "$TEST_SCRIPT" --dry-run --logdir "$logs" &
-    local guard=$!
-    if [ "$1" = 7 ]; then
-        for ((i=0; i<150; i++)); do
-            grep -qx 'ws_ok=1' "$ticket" 2>/dev/null && break
-            kill -0 "$guard" 2>/dev/null || break
-            sleep 0.1
-        done
-        kill -TERM "$guard"
-    fi
-    # on_term must write the ticket and exit 0. A signal exit means the trap failed.
-    wait "$guard" || { echo "Scenario $1: unexpected bootguard exit $?" >&2; return 1; }
+    bash "$TMP/sim.sh" --dry-run --logdir "$logs" || {
+        echo "Scenario $1: unexpected bootguard exit $?" >&2; return 1;
+    }
 
-    local ok=("$logs"/m4a2-ok-*.log) log=("$logs"/m4a2-run-*/bootguard.log)
+    local ok_files=("$logs"/m4a2-ok-*.log) log_files=("$logs"/m4a2-run-*/bootguard.log)
+    local ok="${ok_files[0]}" log="${log_files[0]}"
     case "$1" in
         1) # A delayed first present within grace requires no rescue.
            [ ! -e "$dir/killed" ]
@@ -208,11 +221,10 @@ scenario() {
     esac
 }
 
-for n in {1..7}; do
-    scenario "$n" > "$TMP/$n.out" 2>&1 &
-    jobs[$n]=$!
-done
-for n in {1..7}; do
+# Limit nested parallelism to two guards. Keep each scenario in its own
+# subshell so an if condition cannot suppress errexit on its assertions.
+collect() {
+    local n="$1"
     if wait "${jobs[$n]}"; then
         pass "Scenario $n"
     else
@@ -220,6 +232,13 @@ for n in {1..7}; do
         cat "$TMP/$n.out" >&2
         tail -n 20 "$TMP/s$n/logs"/m4a2-run-*/bootguard.log >&2 || true
     fi
+}
+for n in {1..7}; do
+    if (( n > 2 )); then collect "$((n - 2))"; fi
+    scenario "$n" > "$TMP/$n.out" 2>&1 &
+    jobs[$n]=$!
 done
+collect 6
+collect 7
 echo "Summary: $PASS passed, $FAIL failed (mode=$MODE)"
 [ "$FAIL" -eq 0 ]

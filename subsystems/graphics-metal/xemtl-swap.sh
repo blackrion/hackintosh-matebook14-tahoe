@@ -12,14 +12,17 @@
 set -euo pipefail
 export LC_ALL=C
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GB="${XEMTL_GPUBUNDLES:-/Library/GPUBundles}"
 LIVE="$GB/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver"
 BK="$GB/.xemtl-backup"
 KEEP=3
 
 die() { echo "xemtl-swap: $*" >&2; exit 1; }
-sha() { shasum -a 256 "$1" | awk '{print $1}'; }
+sha() {
+  local digest
+  digest="$(/usr/bin/openssl dgst -sha256 < "$1")" || return 1
+  echo "${digest##* }"
+}
 need_root() { [ "${XEMTL_GPUBUNDLES:-}" ] || [ "$(id -u)" -eq 0 ] || die "needs root (sudo)"; }
 
 check_binary() {
@@ -32,7 +35,9 @@ check_binary() {
 
 sync_trust() {
   if [ "${XEMTL_SWAP_NO_SYNC:-0}" = 1 ]; then echo "  (NMTrust sync skipped: XEMTL_SWAP_NO_SYNC=1)"; return 0; fi
-  bash "$SCRIPT_DIR/../security/nmtrust-sync.sh" || die "nmtrust-sync failed -- run 'sudo bash subsystems/graphics-metal/xemtl-swap.sh rollback' before restarting"
+  local dir
+  dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  bash "$dir/../security/nmtrust-sync.sh" || die "nmtrust-sync failed -- run 'sudo bash subsystems/graphics-metal/xemtl-swap.sh rollback' before restarting"
 }
 
 install_atomic() {  # src -> live, same directory rename so a reader never sees half a file
@@ -43,12 +48,42 @@ install_atomic() {  # src -> live, same directory rename so a reader never sees 
   mv -f "$tmp" "$LIVE"
 }
 
+# cp -p retains the source mtime. Order by timestamp and sequence instead.
+# "v" sorts after the hex digest in legacy names from the same second.
+shopt -s nullglob
+load_backups() {
+  backups=("$BK"/*.XeMTLDriver)
+  count=${#backups[@]}
+  last=""
+  if (( count )); then last=${backups[count-1]}; fi
+}
+
+backup_live() {
+  local stamp seq=0 name dest
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  load_backups
+  name=${last##*/}
+  # Continue from the newest remaining file even after a clock adjustment.
+  if [[ "$name" =~ ^([0-9]{8}-[0-9]{6})- ]] && [[ "${BASH_REMATCH[1]}" > "$stamp" ]]; then
+    stamp=${BASH_REMATCH[1]}
+  fi
+  if [[ "$name" =~ ^${stamp}-v([0-9]{6})- ]]; then
+    seq=$((10#${BASH_REMATCH[1]} + 1))
+  fi
+  (( seq < 1000000 )) || die "backup sequence exhausted for $stamp"
+  printf -v dest '%s/%s-v%06d-%s.XeMTLDriver' "$BK" "$stamp" "$seq" "$1"
+  (set -C; : > "$dest") || die "backup path already in use: $dest"
+  cp -p "$LIVE" "$dest" || { rm -f "$dest"; die "could not back up $LIVE"; }
+  if (( count >= KEEP )); then
+    rm -f "${backups[@]:0:count-KEEP+1}"
+  fi
+}
+
 cmd_install() {
   need_root; check_binary "$1"; [ -f "$LIVE" ] || die "no live plugin at $LIVE"
   local new old; new="$(sha "$1")"; old="$(sha "$LIVE")"
   mkdir -p "$BK"
-  cp -p "$LIVE" "$BK/$(date +%Y%m%d-%H%M%S)-${old:0:12}.XeMTLDriver"
-  ls -1t "$BK"/*.XeMTLDriver 2>/dev/null | tail -n +$((KEEP + 1)) | while read -r f; do rm -f "$f"; done
+  backup_live "${old:0:12}"
   install_atomic "$1"
   echo "installed ${new:0:12} (was ${old:0:12}); backup in $BK"
   sync_trust
@@ -57,7 +92,7 @@ cmd_install() {
 
 cmd_rollback() {
   need_root
-  local last; last="$(ls -1t "$BK"/*.XeMTLDriver 2>/dev/null | head -1 || true)"
+  load_backups
   [ -n "$last" ] || die "no backup in $BK"
   check_binary "$last"; install_atomic "$last"
   echo "restored $(basename "$last")"
@@ -67,7 +102,9 @@ cmd_rollback() {
 
 cmd_status() {
   [ -f "$LIVE" ] && echo "live   $(sha "$LIVE" | cut -c1-12)  $LIVE" || echo "live   (missing) $LIVE"
-  ls -1t "$BK"/*.XeMTLDriver 2>/dev/null | sed 's/^/backup /' || true
+  local i
+  load_backups
+  for ((i=count-1; i>=0; i--)); do echo "backup ${backups[i]}"; done
 }
 
 case "${1:-}" in

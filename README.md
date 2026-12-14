@@ -2,7 +2,7 @@
 
 华为 MateBook 14 2024（`FLMH-XX-PCB`，Core Ultra 5 125H / Arc Xe-LPG `8086:7D55` / `2880×1920@120Hz` OLED / AX201 `8086:7E40`）× macOS 26.7.3 Tahoe（`25G342`）与 Windows 11 双系统的配置与源码仓库。
 
-- 最高原则、协作分工与安全红线见 [AGENTS.md](AGENTS.md)，完整文档地图见 [docs/index.md](docs/index.md)
+- 最高原则、协作分工与安全红线见 [AGENTS.md](AGENTS.md)，质量与验证矩阵见 [docs/quality.md](docs/quality.md)
 - 系统运行路径、清单约束与硬件边界见 [platform/architecture.md](platform/architecture.md)，版本与补丁真源见 [platform/manifest.json](platform/manifest.json)
 - 写前快照核验、EFI 备份、带写权限的部署回滚与故障恢复统一见 [docs/runbooks/recovery.md](docs/runbooks/recovery.md)
 - 显卡栈补丁顺序与运行时开关见 [subsystems/display-kms/patches/README.md](subsystems/display-kms/patches/README.md)
@@ -16,7 +16,7 @@
 
 | 功能 | 状态 | 说明 |
 | --- | --- | --- |
-| 显卡加速（Metal / Vulkan，i915 KMS） | ✅ | `XeGfx 0.0.44`（动态 PSR1 `SRDENT`/`LINK_FULL_OFF` + DMC DC5 实测跑通、`debug.xegfx_pm_diag`）+ `XeGfxAccel`（120 Hz `boost_us=5800`）+ XeMTL 插件，支持启动画面接管，K4 无闪黑仍待冷启验证，异常时由开机保护兜底回退 IntelFB，分场景状态见 [质量与验证矩阵](docs/quality.md) 与 [实验交接](docs/plans/handoff.md) |
+| 显卡加速（Metal / Vulkan，i915 KMS） | ✅ | `XeGfx 0.0.44`（动态 PSR1 `SRDENT`/`LINK_FULL_OFF` + DMC DC5 实测跑通、`debug.xegfx_pm_diag`）+ `XeGfxAccel`（120 Hz `boost_us=5800`）+ XeMTL 插件，支持启动画面接管，K4 无闪黑仍待冷启验证，异常时由开机保护兜底回退 IntelFB，分场景状态见 [质量与验证矩阵](docs/quality.md) |
 | 120 Hz OLED、DPCD 背光、3:2 HiDPI | ✅ | 流畅度建议见下文 |
 | 视频硬解（H.264 / HEVC 8&10-bit / AV1 / VP9） | ✅ | VideoToolbox 零拷贝 |
 | 视频硬编（HEVC） | ✅ | 0 错误，122.5 fps |

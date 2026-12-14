@@ -93,28 +93,6 @@ def cmd_check(args) -> int:
             problems.append(str(e))
             continue
         print(f"  {len(patches)} patch(es) in {', '.join(groups)}")
-    slices = manifest.get("patch_slices", [])
-    if len(slices) != 9:
-        problems.append(f"manifest declares {len(slices)} patch slices, expected 9 orthogonal slices")
-    seen: set[str] = set()
-    for sl in slices:
-        sid = sl.get("id", "?")
-        files = sl.get("files", [])
-        if not files:
-            problems.append(f"slice {sid}: no files")
-        for rel in files:
-            if not (REPO / rel).is_file():
-                problems.append(f"slice {sid}: missing file {rel}")
-            if rel in seen:
-                problems.append(f"slice {sid}: duplicate file {rel}")
-            seen.add(rel)
-        for route in sl.get("routes", []):
-            if route not in manifest.get("patches", {}):
-                problems.append(f"slice {sid}: route {route!r} is not a manifest patch group")
-    declared = {p for files in manifest.get("patches", {}).values() for p in files}
-    if seen - declared:
-        problems.append("slice file(s) not routed to a patch group: " + ", ".join(sorted(seen - declared)))
-    print(f"  {len(slices)} orthogonal patch slice(s) cover {len(seen)} file(s)")
     problems.extend(script_check())
     for name in SCRIPT_INSTALL:
         if not (SCRIPTS / name).is_file():

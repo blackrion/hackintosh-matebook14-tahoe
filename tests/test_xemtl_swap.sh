@@ -5,30 +5,60 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 s="$(mktemp -d)"; trap 'rm -rf "$s"' EXIT
 export XEMTL_GPUBUNDLES="$s/GPUBundles" XEMTL_SWAP_NO_SYNC=1
-mkdir -p "$XEMTL_GPUBUNDLES/XeMTLDriver.bundle/Contents/MacOS"
-mk() { printf '#import <Foundation/Foundation.h>\n@interface XeMTLDevice : NSObject @end\n@implementation XeMTLDevice\n- (const char *)v { return "marker_%s"; }\n@end\n' "$1" > "$s/p$1.m"
-       xcrun clang -arch x86_64 -bundle -fobjc-arc -framework Foundation "$s/p$1.m" -o "$s/p$1" || fail "fixture build"; }
-mk 1; mk 2
-cp "$s/p1" "$XEMTL_GPUBUNDLES/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver"
 live="$XEMTL_GPUBUNDLES/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver"
-bash ../subsystems/graphics-metal/xemtl-swap.sh install "$s/p2" >/dev/null
-strings -a "$live" | grep -q marker_2 || fail "install did not put the new binary live"
-[ "$(ls "$XEMTL_GPUBUNDLES/.xemtl-backup" | wc -l | tr -d ' ')" = 1 ] || fail "no backup kept"
-bash ../subsystems/graphics-metal/xemtl-swap.sh rollback >/dev/null
-strings -a "$live" | grep -q marker_1 || fail "rollback did not restore the old binary"
-# refuses a file that is not an XeMTL plugin bundle, live binary untouched
+bk="$XEMTL_GPUBUNDLES/.xemtl-backup"
+mkdir -p "${live%/*}"
+# Freeze the backup timestamp even if the test straddles a second boundary.
+printf '#!/bin/bash\necho 20261214-120000\n' > "$s/date"
+chmod +x "$s/date"
+swap() { PATH="$s:$PATH" bash ../subsystems/graphics-metal/xemtl-swap.sh "$@" >/dev/null; }
+
+# Real x86_64 Objective-C bundles without Foundation headers.
+mk() {
+  local name="$1"; shift
+  xcrun clang -arch x86_64 -bundle -lobjc -x objective-c - "$@" -o "$s/$name" <<EOF || fail "fixture build: $name"
+__attribute__((objc_root_class)) @interface XeMTLDevice @end
+@implementation XeMTLDevice
+- (const char *)v { return "marker_$name"; }
+@end
+EOF
+}
+mk p1 &
+build=$!
+mk p2
+wait "$build"
+
+# Put >1.5 MB of strings after the class name without compiling 60,000 literals.
+(
+  awk 'BEGIN { for (i = 0; i < 60000; i++) printf "padding string number %08d%c", i, 0 }' > "$s/pad"
+  mk big -Wl,-sectcreate,__DATA,__pad,"$s/pad"
+) &
+build=$!
+cp "$s/p1" "$live"
+swap install "$s/p2"
+grep -aq marker_p2 "$live" || fail "install did not put the new binary live"
+first=("$bk"/*.XeMTLDriver)
+[ "${#first[@]}" = 1 ] && cmp -s "${first[0]}" "$s/p1" || fail "original backup missing"
+swap rollback
+grep -aq marker_p1 "$live" || fail "rollback did not restore the old binary"
 echo 'not a plugin' > "$s/bogus"
-bash ../subsystems/graphics-metal/xemtl-swap.sh install "$s/bogus" >/dev/null 2>&1 && fail "accepted a non-Mach-O file"
-strings -a "$live" | grep -q marker_1 || fail "a refused install changed the live binary"
-# keeps at most 3 backups
-for i in 1 2 3 4; do bash ../subsystems/graphics-metal/xemtl-swap.sh install "$s/p2" >/dev/null; sleep 1; done
-[ "$(ls "$XEMTL_GPUBUNDLES/.xemtl-backup" | wc -l | tr -d ' ')" -le 3 ] || fail "backup rotation"
-# a large real-size binary must pass the class check too (pipefail + early-exit grep regression)
-# the class name early in the string table, then ~1.5 MB of printable strings after it, as in the real plugin
-{ printf '#import <Foundation/Foundation.h>\n@interface XeMTLDevice : NSObject @end\n@implementation XeMTLDevice @end\n'
-  printf 'const char *const early = "XeMTLDevice early marker";\nconst char *const pad[] = {\n'
-  awk 'BEGIN { for (i = 0; i < 60000; i++) printf "\"padding string number %08d\",\n", i }'
-  printf '};\n'; } > "$s/big.m"
-xcrun clang -arch x86_64 -bundle -fobjc-arc -framework Foundation "$s/big.m" -o "$s/big" || fail "fixture build (big)"
-bash ../subsystems/graphics-metal/xemtl-swap.sh install "$s/big" >/dev/null || fail "large plugin binary refused"
+swap install "$s/bogus" 2>/dev/null && fail "accepted a non-Mach-O file"
+grep -aq marker_p1 "$live" || fail "a refused install changed the live binary"
+
+# Consecutive installs of the same binary must preserve both identical preimages.
+swap install "$s/p2"
+cp "$live" "$s/signed"
+swap install "$s/p2"
+before=("$bk"/*.XeMTLDriver)
+[ "${#before[@]}" = 3 ] && [ -e "${first[0]}" ] || fail "backup rotation"
+swap install "$s/p1"
+after=("$bk"/*.XeMTLDriver)
+[ "${#after[@]}" = 3 ] && [ ! -e "${before[0]}" ] || fail "same-second rotation"
+cmp -s "${after[1]}" "$s/signed" && cmp -s "${after[2]}" "$s/signed" || fail "same-second backups"
+wait "$build"
+# The newest backup must win even when the live file has an older mtime.
+touch -t 200001010000 "$live"
+swap install "$s/big" || fail "large plugin binary refused"
+swap rollback
+grep -aq marker_p1 "$live" || fail "rollback did not select newest backup"
 echo "PASS: xemtl-swap.sh install / rollback / refusal / rotation"

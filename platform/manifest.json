@@ -64,17 +64,7 @@
     "wtl_intel_gfx_xenext": {
       "repo": "watchthelight-labs/WTLIntelGfx",
       "url": "https://github.com/watchthelight-labs/WTLIntelGfx.git",
-      "rev": "380043070b2a34c25f336b416832d3f0f89ac61d",
-      "builder_pins": [
-        {
-          "file": "subsystems/graphics-metal/build_libdrm_flmh.py",
-          "var": "WTL_XENEXT_REV"
-        },
-        {
-          "file": "subsystems/graphics-metal/build_mesa_anv_flmh.py",
-          "var": "WTL_XENEXT_REV"
-        }
-      ]
+      "rev": "380043070b2a34c25f336b416832d3f0f89ac61d"
     },
     "drm_kmod": {
       "repo": "freebsd/drm-kmod",
@@ -84,143 +74,63 @@
     "libdrm": {
       "repo": "mesa/drm",
       "url": "https://gitlab.freedesktop.org/mesa/libdrm.git",
-      "rev": "b97cbde15c5c3abfe44d78e8f57139e50f612fec",
-      "builder_pins": [
-        {
-          "file": "subsystems/graphics-metal/build_libdrm_flmh.py",
-          "var": "DRM_REV"
-        },
-        {
-          "file": "subsystems/graphics-metal/build_mesa_anv_flmh.py",
-          "var": "DRM_REV"
-        }
-      ]
+      "rev": "b97cbde15c5c3abfe44d78e8f57139e50f612fec"
     },
     "mesa": {
       "repo": "mesa/mesa",
       "url": "https://gitlab.freedesktop.org/mesa/mesa.git",
-      "rev": "bffd91947efc1932da99aca69fc540d6d4201b0c",
-      "builder_pins": [
-        {
-          "file": "subsystems/graphics-metal/build_mesa_anv_flmh.py",
-          "var": "MESA_REV"
-        },
-        {
-          "file": "subsystems/media/build_videotoolbox_flmh.py",
-          "var": "MESA_REV"
-        }
-      ]
+      "rev": "bffd91947efc1932da99aca69fc540d6d4201b0c"
     },
     "spirv_llvm_translator": {
       "repo": "KhronosGroup/SPIRV-LLVM-Translator",
       "url": "https://github.com/KhronosGroup/SPIRV-LLVM-Translator.git",
-      "rev": "v20.1.19",
-      "builder_pins": [
-        {
-          "file": "subsystems/graphics-metal/build_mesa_anv_flmh.py",
-          "var": "SPIRV_LLVM_TAG"
-        }
-      ]
+      "rev": "v20.1.19"
     },
     "intel_gpu_macos_driver": {
       "repo": "yusufklncc/intel-gpu-macos-driver",
       "url": "https://github.com/yusufklncc/intel-gpu-macos-driver.git",
-      "rev": "990b650315b1727f825ab37186be9d1142c97bf7",
-      "builder_pins": [
-        {
-          "file": "subsystems/media/build_videotoolbox_flmh.py",
-          "var": "IGPU_REV"
-        }
-      ]
+      "rev": "990b650315b1727f825ab37186be9d1142c97bf7"
     },
     "nullmoth_nmtrust": {
       "repo": "nullmoth/nvidia-macos-driver",
       "url": "https://github.com/nullmoth/nvidia-macos-driver.git",
-      "rev": "8e5351e1367fa00663312415f3a371cf7aebfa05",
-      "builder_pins": [
-        {
-          "file": "subsystems/security/build_nmtrust_flmh.py",
-          "var": "NULLMOTH_COMMIT"
-        }
-      ]
+      "rev": "8e5351e1367fa00663312415f3a371cf7aebfa05"
     },
     "mackernelsdk_nmtrust": {
       "repo": "acidanthera/MacKernelSDK",
       "url": "https://github.com/acidanthera/MacKernelSDK.git",
-      "rev": "3f750085caa17ec3a7880f11c11bf4f48cd6a164",
-      "builder_pins": [
-        {
-          "file": "subsystems/security/build_nmtrust_flmh.py",
-          "var": "MACKERNELSDK_COMMIT"
-        }
-      ]
+      "rev": "3f750085caa17ec3a7880f11c11bf4f48cd6a164"
     },
     "s0ixstandby": {
       "repo": "labrouss/S0ixStandby",
       "url": "https://github.com/labrouss/S0ixStandby.git",
       "rev": "a6ce3edb41720cbc324f0c08cc4a2602e8d834e1",
-      "builder_pins": [
-        {
-          "file": "subsystems/power-s0ix/build_s0ixstandby_flmh.py",
-          "var": "S0IX_COMMIT"
-        }
-      ],
       "tag": "v0.10.0"
     },
     "mackernelsdk_s0ix": {
       "repo": "acidanthera/MacKernelSDK",
       "url": "https://github.com/acidanthera/MacKernelSDK.git",
-      "rev": "3f750085caa17ec3a7880f11c11bf4f48cd6a164",
-      "builder_pins": [
-        {
-          "file": "subsystems/power-s0ix/build_s0ixstandby_flmh.py",
-          "var": "MACKERNELSDK_COMMIT"
-        }
-      ]
+      "rev": "3f750085caa17ec3a7880f11c11bf4f48cd6a164"
     },
     "voodooi2c": {
       "repo": "VoodooI2C/VoodooI2C",
       "url": "https://github.com/VoodooI2C/VoodooI2C.git",
-      "rev": "1b660b65a9d82965c07df7be49c9ab468fb666b9",
-      "builder_pins": [
-        {
-          "file": "subsystems/input/touchpad/build_voodooi2c_flmh.py",
-          "var": "VOODOOI2C_COMMIT"
-        }
-      ]
+      "rev": "1b660b65a9d82965c07df7be49c9ab468fb666b9"
     },
     "mackernelsdk_voodooi2c": {
       "repo": "acidanthera/MacKernelSDK",
       "url": "https://github.com/acidanthera/MacKernelSDK.git",
-      "rev": "a2ba595133100d5d3bba02c54819b46b792ed6aa",
-      "builder_pins": [
-        {
-          "file": "subsystems/input/touchpad/build_voodooi2c_flmh.py",
-          "var": "MACKERNELSDK_COMMIT"
-        }
-      ]
+      "rev": "a2ba595133100d5d3bba02c54819b46b792ed6aa"
     },
     "voodooinput": {
       "repo": "acidanthera/VoodooInput",
       "url": "https://github.com/acidanthera/VoodooInput.git",
-      "rev": "d897813718c2ef9ad143b6a86240fe52dcb1693e",
-      "builder_pins": [
-        {
-          "file": "subsystems/input/touchpad/build_voodooi2c_flmh.py",
-          "var": "VOODOOINPUT_COMMIT"
-        }
-      ]
+      "rev": "d897813718c2ef9ad143b6a86240fe52dcb1693e"
     },
     "vedcloud_tahoe_wifi": {
       "repo": "VedCloud/Meteor-Lake-Xe-LPG-Metal-Graphics",
       "url": "https://github.com/VedCloud/Meteor-Lake-Xe-LPG-Metal-Graphics.git",
-      "rev": "62de794b8a810c51369901a5b98579a4dfb17db9",
-      "builder_pins": [
-        {
-          "file": "subsystems/wireless/patch_and_build_tahoe_ax201.py",
-          "var": "VEDCLOUD_COMMIT"
-        }
-      ]
+      "rev": "62de794b8a810c51369901a5b98579a4dfb17db9"
     },
     "intel_hybrid_cores": {
       "repo": "rodgod-rr/IntelHybridCores",
@@ -289,31 +199,61 @@
     "active_builders": {
       "nmtrust": {
         "layer": "L1",
-        "script": "subsystems/security/build_nmtrust_flmh.py"
+        "script": "subsystems/security/build_nmtrust_flmh.py",
+        "upstreams": [
+          "nullmoth_nmtrust",
+          "mackernelsdk_nmtrust"
+        ]
       },
       "libdrm": {
         "layer": "L2",
-        "script": "subsystems/graphics-metal/build_libdrm_flmh.py"
+        "script": "subsystems/graphics-metal/build_libdrm_flmh.py",
+        "upstreams": [
+          "wtl_intel_gfx_xenext",
+          "libdrm"
+        ]
       },
       "mesa_anv": {
         "layer": "L2",
-        "script": "subsystems/graphics-metal/build_mesa_anv_flmh.py"
+        "script": "subsystems/graphics-metal/build_mesa_anv_flmh.py",
+        "upstreams": [
+          "wtl_intel_gfx_xenext",
+          "libdrm",
+          "mesa",
+          "spirv_llvm_translator"
+        ]
       },
       "videotoolbox": {
         "layer": "L2",
-        "script": "subsystems/media/build_videotoolbox_flmh.py"
+        "script": "subsystems/media/build_videotoolbox_flmh.py",
+        "upstreams": [
+          "mesa",
+          "intel_gpu_macos_driver"
+        ]
       },
       "wifi_ax201": {
         "layer": "L3",
-        "script": "subsystems/wireless/patch_and_build_tahoe_ax201.py"
+        "script": "subsystems/wireless/patch_and_build_tahoe_ax201.py",
+        "upstreams": [
+          "vedcloud_tahoe_wifi"
+        ]
       },
       "touchpad_voodooi2c": {
         "layer": "L3",
-        "script": "subsystems/input/touchpad/build_voodooi2c_flmh.py"
+        "script": "subsystems/input/touchpad/build_voodooi2c_flmh.py",
+        "upstreams": [
+          "voodooi2c",
+          "mackernelsdk_voodooi2c",
+          "voodooinput"
+        ]
       },
       "s0ixstandby": {
         "layer": "L3",
-        "script": "subsystems/power-s0ix/build_s0ixstandby_flmh.py"
+        "script": "subsystems/power-s0ix/build_s0ixstandby_flmh.py",
+        "upstreams": [
+          "s0ixstandby",
+          "mackernelsdk_s0ix"
+        ]
       },
       "cpufriend_madt": {
         "layer": "L3",
@@ -324,204 +264,11 @@
         "script": "subsystems/display-kms/builders/stack_build.py"
       }
     },
-    "active_ops": [
-      "platform/tools/_lib.sh",
-      "platform/tools/macos-dev.sh",
-      "platform/tools/check_invariants.py",
-      "subsystems/security/nmtrust-sync.sh",
-      "subsystems/security/nmtrust-ctl.sh",
-      "subsystems/security/nmtrust-recover.sh",
-      "subsystems/power-s0ix/stage-s0ix-usb.sh",
-      "platform/tools/perf-kpi.sh",
-      "platform/tools/frame_timeline.py",
-      "platform/tools/indexed_draw.py",
-      "subsystems/graphics-metal/indexed_draw_probe.c",
-      "platform/tools/pixel_transfer.py",
-      "subsystems/media/pixel_transfer_probe.c",
-      "platform/tools/gva_services.py",
-      "subsystems/media/gva_service_probe.m",
-      "platform/tools/desktop-ready-probe.sh",
-      "platform/tools/desktop_ready.m",
-      "platform/tools/smooth.sh",
-      "platform/tools/sleep_evidence.py",
-      "platform/tools/check_tahoe_abi.py",
-      "platform/tools/upstream_canary.py",
-      "flmh",
-      "efi/slots/daily-lts.json",
-      "efi/slots/lab-graphics.json",
-      "efi/slots/lab-wireless.json",
-      "efi/slots/lab-s0ix.json",
-      "subsystems/display-kms/oled_guard.py",
-      "subsystems/display-kms/edo142_icc.py",
-      "subsystems/platform-ec/huawei_wmi.py",
-      "subsystems/platform-ec/dual_boot_sync.py",
-      "efi/slots/lab-x2apic-nmi.json",
-      "efi/slots/lab-security-tighten.json",
-      "efi/slots/lab-media-vt.json",
-      "efi/slots/lab-audio-sof.json",
-      "efi/slots/lab-awdl.json",
-      "efi/slots/lab-ridgekey.json",
-      "subsystems/acpi/x2apic_madt.py",
-      "subsystems/display-kms/irq_spin_audit.py",
-      "efi/slots/lab-sec-csr.json",
-      "efi/slots/lab-sec-exitbs.json",
-      "efi/slots/lab-sec-advise.json",
-      "efi/slots/lab-hybridcores.json",
-      "subsystems/cpu-pm/stage_hybridcores.py"
-    ],
     "abi_baseline": {
       "script": "platform/tools/check_tahoe_abi.py",
       "baseline": "platform/abi/tahoe-25G342.json"
     }
   },
-  "opencore": {
-    "acpi_active": [
-      "DSDT-FLMH-SCOPE.aml",
-      "APIC-FLMH-BSP0.aml",
-      "SSDT-PLUG-ALT.aml",
-      "SSDT-EC-USBX.aml",
-      "SSDT-RTCAWAC.aml",
-      "SSDT-PS2VIS.aml",
-      "SSDT-PNLF.aml",
-      "SSDT-BAT0.aml",
-      "SSDT-FTSC-OFF.aml",
-      "SSDT-TPDX.aml",
-      "SSDT-DEEPIDLE.aml",
-      "SSDT-LIDWAKE.aml",
-      "SSDT-LID-PRW0.aml",
-      "SSDT-PWRB-PRW0.aml"
-    ],
-    "kexts_active": [
-      "Lilu.kext",
-      "NMTrust.kext",
-      "S0ixStandby.kext",
-      "SimpleHDA.kext",
-      "VirtualSMC.kext",
-      "SMCBatteryManager.kext",
-      "CPUFriend.kext",
-      "CPUFriendDataProvider.kext",
-      "CpuTscSync.kext",
-      "RestrictEvents.kext",
-      "NVMeFix.kext",
-      "MCEReporterDisabler.kext",
-      "VoodooPS2Controller.kext",
-      "VoodooPS2Controller.kext/Contents/PlugIns/VoodooInput.kext",
-      "VoodooPS2Controller.kext/Contents/PlugIns/VoodooPS2Keyboard.kext",
-      "VoodooI2C.kext/Contents/PlugIns/VoodooI2CServices.kext",
-      "VoodooI2C.kext/Contents/PlugIns/VoodooGPIO.kext",
-      "VoodooI2C.kext",
-      "VoodooI2CHID.kext",
-      "USBMap.kext",
-      "IntelBluetoothFirmware.kext",
-      "BlueToolFixup.kext",
-      "BTLEAdvFixup.kext",
-      "AirportItlwm-Tahoe.kext",
-      "XeGfx.kext",
-      "FLMHHybridPM.kext",
-      "IntelHybridCores.kext"
-    ],
-    "kexts_rollback": [
-      "ECEnabler.kext",
-      "UEFIGraphicsFB.kext",
-      "IntelBTPatcher.kext",
-      "AMFIPass.kext",
-      "VoodooHDA_BL.kext"
-    ]
-  },
-  "patch_slices": [
-    {
-      "id": "01-board-identity",
-      "topic": "FLMH board identity, PCI IDs and board parameter header",
-      "routes": [
-        "kms_core",
-        "kms_plugin"
-      ],
-      "files": [
-        "subsystems/display-kms/patches/slices/01-board-identity.patch"
-      ]
-    },
-    {
-      "id": "02-cross-process-surfaces",
-      "topic": "XGDR virtual renderD and cross-process IOSurface GPU fences",
-      "routes": [
-        "kms_core"
-      ],
-      "files": [
-        "subsystems/display-kms/patches/slices/02-cross-process-surfaces.patch"
-      ]
-    },
-    {
-      "id": "03-boot-display-handoff",
-      "topic": "#31/#32 boot handoff, EFI framebuffer preserve, display readiness, 120 Hz boost, bootguard",
-      "routes": [
-        "kms_core",
-        "kms_drm"
-      ],
-      "files": [
-        "subsystems/display-kms/patches/slices/03-boot-display-handoff.patch"
-      ]
-    },
-    {
-      "id": "04-s0ix-power",
-      "topic": "S0ix duplicate-WillSleep guard, PM suspend/resume, OLED blanking, Dynamic PSR1/DMC DC5 and debug.xegfx_pm_diag",
-      "routes": [
-        "kms_core"
-      ],
-      "files": [
-        "subsystems/display-kms/patches/slices/04-s0ix-power.patch"
-      ]
-    },
-    {
-      "id": "05-kms-memory-alloc",
-      "topic": "critical-section safe kernel allocation",
-      "routes": [
-        "kms_core"
-      ],
-      "files": [
-        "subsystems/display-kms/patches/slices/05-kms-memory-alloc.patch"
-      ]
-    },
-    {
-      "id": "06-xemtl-buffer-pool",
-      "topic": "graded VRAM pool, Tile4 tuple recycling, async cache I/O and video decode registration",
-      "routes": [
-        "kms_plugin"
-      ],
-      "files": [
-        "subsystems/display-kms/patches/slices/06-xemtl-buffer-pool.patch"
-      ]
-    },
-    {
-      "id": "07-xemtl-cache-memory",
-      "topic": "texture suballocator, fence reuse, IOSurface caches and shared RO Mesa FOZ",
-      "routes": [
-        "kms_plugin"
-      ],
-      "files": [
-        "subsystems/display-kms/patches/slices/07-xemtl-cache-memory.patch"
-      ]
-    },
-    {
-      "id": "08-xemtl-safety-video-qos",
-      "topic": "ObjC whitelist safety, HEVC encode registration and three-tier GPU QoS",
-      "routes": [
-        "kms_plugin"
-      ],
-      "files": [
-        "subsystems/display-kms/patches/slices/08-xemtl-safety-video-qos.patch"
-      ]
-    },
-    {
-      "id": "09-xemtl-render-correctness",
-      "topic": "#38 lazy scissor-local self-sampling snapshot and #37 CCS retry",
-      "routes": [
-        "kms_plugin"
-      ],
-      "files": [
-        "subsystems/display-kms/patches/slices/09-xemtl-render-correctness.patch"
-      ]
-    }
-  ],
   "board": {
     "config": "platform/board/flmh_board_mtl.json",
     "header": "subsystems/display-kms/board/flmh_board_mtl.h"

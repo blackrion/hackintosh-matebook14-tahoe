@@ -1,6 +1,6 @@
 # 质量等级与场景验证矩阵
 
-本页统一 `FLMH-XX-PCB`（macOS Tahoe `26.7.3` `25G342`）的证据深度与场景状态口径，避免把源码设计、静态检查、历史说明或他机结果直接当作本机当前通过。相关入口见 [文档总览](index.md)、[关键技术决策](decisions/README.md)、[实验交接](plans/handoff.md) 与 [恢复手册](runbooks/recovery.md)。文档一致性由 `./flmh docs` 校验，`./flmh evidence` 仅输出仓库参考配置与可选构建文件哈希，绝非系统运行数据，主机实际加载版本与构建号须另行核验，原始日志不公开。
+本页统一 `FLMH-XX-PCB`（macOS Tahoe `26.7.3` `25G342`）的证据深度与场景状态口径，避免把源码设计、静态检查、历史说明或他机结果直接当作本机当前通过。相关入口见 [README](../README.md)、[架构说明](../platform/architecture.md) 与 [恢复手册](runbooks/recovery.md)。`./flmh docs` 用于按需检查文档相对链接，`./flmh evidence` 仅输出仓库参考配置与可选构建文件哈希，绝非系统运行数据，主机实际加载版本与构建号须另行核验，原始日志不公开。
 
 ## 成熟度等级与状态口径
 
@@ -22,17 +22,17 @@
 | 场景 | 等级 | 当前状态 | 依据 | 下一步 |
 | --- | --- | --- | --- | --- |
 | 120 Hz OLED / 背光 / HiDPI | `M4` | 历史通过待复测 | [README](../README.md)、[architecture.md](../platform/architecture.md) | 复核 `1536×1024` 与 `1440×960` 120 Hz 及 DPCD 背光 |
-| K4 开机桌面交接 | `M1` | 待验证 | [03 切片](../subsystems/display-kms/patches/slices/03-boot-display-handoff.patch)、[原生体验审查](../platform/reports/2026-12-14-native-macos-review.md)、[desktop-ready-probe.sh](../platform/tools/desktop-ready-probe.sh)、[desktop_ready.m](../platform/tools/desktop_ready.m) | 工具变更基于 `main c0a2803` 待实机验证，不等于整机验收，需至少 3 次同条件冷启分项观察桌面出现、Dock/Finder 首次可操作、设置页控件首次响应与首次滚动，热切换另测，区分 AX 控件就绪与屏幕呈现且不由探针自动断言 K4 |
+| K4 开机桌面交接 | `M1` | 待验证 | [03 切片](../subsystems/display-kms/patches/slices/03-boot-display-handoff.patch)、[desktop-ready-probe.sh](../platform/tools/desktop-ready-probe.sh)、[desktop_ready.m](../platform/tools/desktop_ready.m) | 工具变更待实机验证，不等于整机验收，需至少 3 次同条件冷启分项观察桌面出现、Dock/Finder 首次可操作、设置页控件首次响应与首次滚动，热切换另测，区分 AX 控件就绪与屏幕呈现且不由探针自动断言 K4 |
 | 四类硬解与 HEVC 硬编 | `M4` | 历史通过待复测 | [README](../README.md)、[media README](../subsystems/media/README.md) | 逐类核对 VideoToolbox 硬件会话与画面，不看 `media-gt-on` |
 | QuickTime 全屏切换与视频层合成 | `M3` | 已知失败 | [故障记录与隔离测试](../subsystems/media/README.md) | 旧版 A 在全屏时段发生 WindowServer 崩溃。B 已通过独立像素测试，全屏仍待验证。暂不在日用桌面复现。 |
-| 图形 QoS 调度 | `M1` | 待验证 | [08 切片](../subsystems/display-kms/patches/slices/08-xemtl-safety-video-qos.patch)、[原生体验审查](../platform/reports/2026-12-14-native-macos-review.md)、[smooth.sh](../platform/tools/smooth.sh) | 工具变更待实机验证，先以 `bash platform/tools/smooth.sh report` 核对 `p95` 与有效样本并分开静止与连续动画，后续改写 QoS 信号再测后台负载下前台 `p95` 与后台进度 |
-| WPS PDF 渲染 | `M3` | 已知失败 | [图形补丁切片说明](../subsystems/display-kms/patches/README.md)、[06 切片](../subsystems/display-kms/patches/slices/06-xemtl-buffer-pool.patch)、[indexed_draw.py](../platform/tools/indexed_draw.py)、[indexed_draw_probe.c](../subsystems/graphics-metal/indexed_draw_probe.c) | 旧版 A（对应 `18f2134`）打开 WPS `12.1.30313` PDF 实测崩溃，本机当前 B 版 `25G342` 仅通过四项无窗口 OpenGL 合成用例，B 版与候选驱动均未做真实 WPS 验收，后续须按补丁说明仅用合成 PDF 单变量验收并在出现一次异常时立即停止 |
+| 图形 QoS 调度 | `M1` | 待验证 | [08 切片](../subsystems/display-kms/patches/slices/08-xemtl-safety-video-qos.patch)、[smooth.sh](../platform/tools/smooth.sh) | 工具变更待实机验证，先以 `bash platform/tools/smooth.sh report` 核对 `p95` 与有效样本并分开静止与连续动画，后续改写 QoS 信号再测后台负载下前台 `p95` 与后台进度 |
+| WPS PDF 渲染 | `M3` | 已知失败 | [图形补丁切片说明](../subsystems/display-kms/patches/README.md)、[06 切片](../subsystems/display-kms/patches/slices/06-xemtl-buffer-pool.patch)、[indexed_draw_probe.c](../subsystems/graphics-metal/indexed_draw_probe.c) | 旧版 A（对应 `18f2134`）打开 WPS `12.1.30313` PDF 实测崩溃，#70 已合入命令池隔离修复待装机实测，后续须按补丁说明单变量验收并在出现一次异常时立即停止 |
 | CPU 混合调度与功耗散热 | `M4` | 历史通过待复测 | [README](../README.md)、[FLMHHybridPM.cpp](../subsystems/cpu-pm/hybridpm/FLMHHybridPM.cpp) | 将 `FLMHHybridPM` 补登 `active_builders` 并复测低负载功耗与风扇 |
 | CPU 0 NMI 汇合稳定性（现行 Type 0 实测失败，Type 9 假说为 `M1`） | `M3` | 已知失败 | [CPU 0 排查报告](../platform/reports/2026-12-10-cpu0-rendezvous-panics.md)、[lab-x2apic-nmi.json](../efi/slots/lab-x2apic-nmi.json) | 现行配置有本机实测失败，Type 9 x2APIC 对照仅为 `M1` 待验证假说，根因查明且修复前禁用 stackshot 工具并在 U 盘单变量排查 |
 | 触控板（INTC1083 GPIO） | `M4` | 历史通过待复测 | [README](../README.md)、[触控板补丁](../subsystems/input/touchpad/VoodooI2CHID-glitch-guard.patch) | 实测冷启与唤醒后首触即响、无跳指针及多指手势 |
-| 顶部功能键（亮度/音量/静音） | `M0` | 待验证 | [原生体验审查](../platform/reports/2026-12-14-native-macos-review.md) | 本机逐键复核冷启与唤醒后的响应 |
+| 顶部功能键（亮度/音量/静音） | `M0` | 待验证 | [architecture.md](../platform/architecture.md) | 本机逐键复核冷启与唤醒后的响应 |
 | 扬声器输出（ALC256） | `M4` | 历史通过待复测 | [audio README](../subsystems/audio/README.md)、[README](../README.md) | 复核唤醒后无静音失联且维持 SSV 封存 |
-| 有线与蓝牙耳机切换 | `M0` | 待验证 | [原生体验审查](../platform/reports/2026-12-14-native-macos-review.md) | 实测扬声器、有线与蓝牙耳机热切换及唤醒恢复 |
+| 有线与蓝牙耳机切换 | `M0` | 待验证 | [audio README](../subsystems/audio/README.md) | 实测扬声器、有线与蓝牙耳机热切换及唤醒恢复 |
 | 内置麦克风（ACE 1.5 DMIC） | `M3` | 已知失败 | [audio README](../subsystems/audio/README.md) | 历史记录 DSP 已引导但收音仅悬空噪声且 Win11 同无声，待硬件恢复再测 `#30` |
 | 摄像头与通话（USB UVC） | `M0` | 待验证 | [architecture.md](../platform/architecture.md) | 实测长时预览、唤醒重连及配合耳机通话 |
 | Wi-Fi 6（AX201 160 MHz） | `M4` | 历史通过待复测 | [README](../README.md)、[AX201 构建脚本](../subsystems/wireless/patch_and_build_tahoe_ax201.py) | 补齐唤醒重连、长时吞吐与漫游复测 |

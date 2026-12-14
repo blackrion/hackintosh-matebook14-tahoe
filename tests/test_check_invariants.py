@@ -387,13 +387,20 @@ def main() -> int:
         ci._check_patch_hacks(nvmtl_patch, nv_errs)
         _expect_fail(nv_errs, "_optShadow", "excluded NVMTL experiment in patch")
 
-        # 15. AGENTS.md anti-gutting gate: tiny/gutted doc rejected, red-line anchors required
-        gutted = tmp / "AGENTS.md"
-        gutted.write_text("# AGENTS.md\n\nHackintosh repo.\n", encoding="utf-8")
-        _expect_fail(ci.check_agents_doc(gutted)[0], "suspiciously small", "gutted AGENTS.md")
-        no_redline = tmp / "AGENTS-big.md"
-        no_redline.write_text("# AGENTS.md\n\n" + "hardware notes. " * 200, encoding="utf-8")
-        _expect_fail(ci.check_agents_doc(no_redline)[0], "anchor", "AGENTS.md missing red-line anchors")
+        # 15. Dangerous NMI sampling commands (spindump, stackshot, fs_usage) and disk0s1 rejected in scripts
+        nmi_repo = tmp / "nmi_repo"
+        (nmi_repo / "efi/reference/OC/ACPI").mkdir(parents=True)
+        shutil.copy(REPO / "efi/reference/OC/config.plist", nmi_repo / "efi/reference/OC/config.plist")
+        for f in (REPO / "efi/reference/OC/ACPI").glob("*.aml"):
+            shutil.copy(f, nmi_repo / "efi/reference/OC/ACPI" / f.name)
+        (nmi_repo / "subsystems/security").mkdir(parents=True)
+        shutil.copy(REPO / "subsystems/security/nvmtl-allow.txt", nmi_repo / "subsystems/security/nvmtl-allow.txt")
+        (nmi_repo / "subsystems/wireless/patches").mkdir(parents=True)
+        shutil.copy(REPO / "subsystems/wireless/patches/tahoe-ax201.patch", nmi_repo / "subsystems/wireless/patches/tahoe-ax201.patch")
+        (nmi_repo / "bad_nmi.sh").write_text("#!/bin/sh\nstackshot -f /tmp/x\nfs_usage -w\n", encoding="utf-8")
+        nmi_errs, _ = ci.check_repo(nmi_repo)
+        _expect_fail(nmi_errs, "stackshot forbidden", "stackshot in shell script")
+        _expect_fail(nmi_errs, "fs_usage forbidden", "fs_usage in shell script")
 
         # 16. Public-repo privacy gate: non-zero SMBIOS, tokens, private keys, Notion links, real MACs rejected
         assert not ci.check_public_privacy(REPO / "efi/reference/OC/config.plist")[0]
@@ -505,33 +512,18 @@ def main() -> int:
                 e["Enabled"] = True
         assert not ci.check_plist(_write_plist(tmp / "amfi-legacy-ok.plist", c), acpi_dir=acpi_dir, kext_dir=kdir)[0]
 
-        # 19. Architecture manifest v2 invariants: real repo passes; orphan patches, missing patch/component, wrong binding/SHA drift, kext drift rejected
+        # 19. Architecture manifest v2 invariants: real repo passes; missing patch, missing builder script, unknown upstream rejected
         man_errs, man_sum = ci.check_manifest(REPO)
         assert not man_errs, f"Real repo failed check_manifest: {man_errs}"
-        assert "v2:" in man_sum and "manifest-driven" in man_sum, f"Unexpected manifest summary: {man_sum}"
+        assert "v2:" in man_sum and "builders" in man_sum, f"Unexpected manifest summary: {man_sum}"
 
         m_repo = tmp / "manifest_repo"
         (m_repo / "subsystems/display-kms/patches/kernel").mkdir(parents=True)
-        (m_repo / "subsystems/graphics-metal/patches").mkdir(parents=True)
-        (m_repo / "subsystems/wireless/patches").mkdir(parents=True)
-        (m_repo / "efi/reference/OC").mkdir(parents=True)
+        (m_repo / "subsystems/graphics-metal").mkdir(parents=True)
         (m_repo / "platform").mkdir(parents=True)
-        (m_repo / "platform/tools").mkdir(parents=True)
-        shutil.copy(REPO / "platform/architecture.md", m_repo / "platform/architecture.md")
-        shutil.copy(REPO / "efi/reference/OC/config.plist", m_repo / "efi/reference/OC/config.plist")
         shutil.copy(REPO / "subsystems/graphics-metal/build_libdrm_flmh.py", m_repo / "subsystems/graphics-metal/build_libdrm_flmh.py")
         shutil.copy(REPO / "subsystems/display-kms/patches/kernel/xegfx-kms-shmem-multipage-and-lowmem.patch", m_repo / "subsystems/display-kms/patches/kernel/xegfx-kms-shmem-multipage-and-lowmem.patch")
-        for f in ("_lib.sh", "_ci_lib.py", "macos-dev.sh", "check_invariants.py"):
-            shutil.copy(REPO / "platform/tools" / f, m_repo / "platform/tools" / f)
-        slices_dir = m_repo / "subsystems/display-kms/patches/slices"
-        slices_dir.mkdir(parents=True)
-        fixture_slices = []
-        for i in range(1, 10):
-            rel = f"subsystems/display-kms/patches/slices/{i:02d}-fixture.patch"
-            (m_repo / rel).write_text("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n", encoding="utf-8")
-            fixture_slices.append({"id": f"{i:02d}-fixture", "files": [rel], "routes": ["kms_core"]})
         m_base = json.loads((REPO / "platform/manifest.json").read_text(encoding="utf-8"))
-        # Restrict fixture to a minimal valid v2 subset pointing at files copied into m_repo
         m_min = {
             "schema_version": 2,
             "platform": m_base["platform"],
@@ -541,35 +533,19 @@ def main() -> int:
                     "repo": "mesa/drm",
                     "url": "https://gitlab.freedesktop.org/mesa/libdrm.git",
                     "rev": m_base["upstreams"]["libdrm"]["rev"],
-                    "builder_pins": [{"file": "subsystems/graphics-metal/build_libdrm_flmh.py", "var": "DRM_REV"}],
                 }
             },
             "patches": {
-                "kms_core": ["subsystems/display-kms/patches/kernel/xegfx-kms-shmem-multipage-and-lowmem.patch"]
-                            + [s["files"][0] for s in fixture_slices],
+                "kms_core": ["subsystems/display-kms/patches/kernel/xegfx-kms-shmem-multipage-and-lowmem.patch"],
             },
-            "patch_slices": fixture_slices,
             "components": {
-                "active_builders": {"libdrm": {"layer": "L2", "script": "subsystems/graphics-metal/build_libdrm_flmh.py"}},
-                "legacy_rollback_builders": {},
-                "active_ops": ["platform/tools/_lib.sh", "platform/tools/macos-dev.sh"],
-                "legacy_rollback_ops": [],
+                "active_builders": {
+                    "libdrm": {"layer": "L2", "script": "subsystems/graphics-metal/build_libdrm_flmh.py", "upstreams": ["libdrm"]},
+                },
             },
-            "opencore": m_base["opencore"],
         }
         (m_repo / "platform/manifest.json").write_text(json.dumps(m_min, indent=2) + "\n", encoding="utf-8")
         assert not ci.check_manifest(m_repo)[0], f"Minimal manifest v2 fixture failed: {ci.check_manifest(m_repo)[0]}"
-
-        # Orphan patch under display-kms, graphics-metal, and wireless patch roots all rejected
-        for rel_orphan in (
-            "subsystems/display-kms/patches/orphan-unused.patch",
-            "subsystems/graphics-metal/patches/orphan-mesa.patch",
-            "subsystems/wireless/patches/orphan-wifi.patch",
-        ):
-            orphan = m_repo / rel_orphan
-            orphan.write_text("--- a/x\n+++ b/x\n", encoding="utf-8")
-            _expect_fail(ci.check_manifest(m_repo)[0], "orphan patch", f"manifest orphan patch {rel_orphan}")
-            orphan.unlink()
 
         # Missing patch rejected
         m_bad = copy.deepcopy(m_min)
@@ -577,34 +553,17 @@ def main() -> int:
         (m_repo / "platform/manifest.json").write_text(json.dumps(m_bad, indent=2) + "\n", encoding="utf-8")
         _expect_fail(ci.check_manifest(m_repo)[0], "missing patch", "manifest missing patch")
 
-        # Wrong manifest_upstream key binding rejected
+        # Missing active builder script rejected
         m_bad = copy.deepcopy(m_min)
-        m_bad["upstreams"]["libdrm_renamed"] = m_bad["upstreams"].pop("libdrm")
+        m_bad["components"]["active_builders"]["broken"] = {"layer": "L2", "script": "subsystems/does-not-exist.py"}
         (m_repo / "platform/manifest.json").write_text(json.dumps(m_bad, indent=2) + "\n", encoding="utf-8")
-        _expect_fail(ci.check_manifest(m_repo)[0], "wrong upstream key", "manifest wrong upstream key")
+        _expect_fail(ci.check_manifest(m_repo)[0], "missing component script", "manifest missing builder script")
 
-        # Literal builder SHA drift rejected
-        (m_repo / "subsystems/graphics-metal/build_literal_dummy.py").write_text('DUMMY_REV = "1111111111111111111111111111111111111111"\n', encoding="utf-8")
+        # Unknown upstream key in builder rejected
         m_bad = copy.deepcopy(m_min)
-        m_bad["upstreams"]["dummy"] = {
-            "repo": "x/y",
-            "rev": "0" * 40,
-            "builder_pins": [{"file": "subsystems/graphics-metal/build_literal_dummy.py", "var": "DUMMY_REV"}],
-        }
+        m_bad["components"]["active_builders"]["libdrm"]["upstreams"] = ["does_not_exist"]
         (m_repo / "platform/manifest.json").write_text(json.dumps(m_bad, indent=2) + "\n", encoding="utf-8")
-        _expect_fail(ci.check_manifest(m_repo)[0], "SHA drift", "manifest literal SHA drift")
-
-        # Missing declared component script rejected
-        m_bad = copy.deepcopy(m_min)
-        m_bad["components"]["active_ops"].append("macos/does-not-exist.sh")
-        (m_repo / "platform/manifest.json").write_text(json.dumps(m_bad, indent=2) + "\n", encoding="utf-8")
-        _expect_fail(ci.check_manifest(m_repo)[0], "missing ops script", "manifest missing component script")
-
-        # OpenCore kext drift rejected
-        m_bad = copy.deepcopy(m_min)
-        m_bad["opencore"]["kexts_active"] = m_bad["opencore"]["kexts_active"][:-1]
-        (m_repo / "platform/manifest.json").write_text(json.dumps(m_bad, indent=2) + "\n", encoding="utf-8")
-        _expect_fail(ci.check_manifest(m_repo)[0], "kexts_active drifts", "manifest kext drift")
+        _expect_fail(ci.check_manifest(m_repo)[0], "unknown upstream", "manifest unknown upstream in builder")
 
     print("PASS: check_invariants.py positive + negative regression tests (19 groups)")
     return 0

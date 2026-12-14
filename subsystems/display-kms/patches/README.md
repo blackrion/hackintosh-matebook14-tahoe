@@ -98,8 +98,7 @@ python3 subsystems/graphics-metal/foz_bake.py plan shared.fozpack
 禁用池复用后仍会逐笔核验后续提交的 completion witness，若反复丢失可能累计额外内存负担。
 该降级路径仅在 fence 已经成功且设备仍健康时触发，遇到真实设备丢失依然直接中止，已被覆盖的序号也不再回池复用。
 
-该改动尚未证明解决 WPS 崩溃，目前仅在本机当前 B 版（macOS `25G342`）上跑通四个无窗口 OpenGL 合成用例，B 版与候选驱动均未完成真实 WPS 验收。
-诊断工具 `python3 -B platform/tools/indexed_draw.py` 默认只输出计划而不编译或执行，显式传入完整 `--run` 后才在无窗口 OpenGL 环境下依次运行四项合成用例，并逐项校验离屏渲染像素以及动态库镜像状态（确认 `AppleMetalOpenGLRenderer` 已加载且仅加载单份 `XeMTLDriver`，同时核对 WindowServer 与超时计数未变化）。
+该改动尚未证明解决 WPS 崩溃，目前仅在本机当前 B 版（macOS `25G342`）上跑通四个无窗口 OpenGL 合成用例（探针见 `subsystems/graphics-metal/indexed_draw_probe.c`），B 版与候选驱动均未完成真实 WPS 验收。
 后续真实 WPS 验收只允许使用合成 PDF 样本，只要出现一次异常就应立即停止排查。
 候选驱动目前仅保留离线状态，不直接安装到系统，后续若涉及替换与回退一律按 [docs/runbooks/recovery.md](../../../docs/runbooks/recovery.md) 执行。
 

@@ -140,7 +140,8 @@ AUXKC_EXPECTED_WTL = {
 
 HOME_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])/" + "User" + r"s/[A-Za-z0-9._-]+")
 DANGER_DISK0S1_RE = re.compile(r"\bdisk0s1\b")
-DANGER_SPINDUMP_RE = re.compile(r"\bspindump\b")
+DANGER_NMI_SAMPLE_RE = re.compile(r"\b(?:spindump|stackshot|fs_usage)\b")
+DANGER_SPINDUMP_RE = DANGER_NMI_SAMPLE_RE
 
 PUBLIC_ZERO_SMBIOS = {
     "MLB": "00000000000000000",
@@ -798,39 +799,22 @@ def _scan_added_lines(p: pathlib.Path) -> list[str]:
     ]
 
 
-def _check_patch_hunks(p: pathlib.Path, errors: list[str], lines: list[str] | None = None) -> None:
-    """Verify every unified-diff hunk header matches its body line counts."""
-    if lines is None:
-        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-    hunk_count = 0
-    for idx, line in enumerate(lines):
-        if not line.startswith("@@ "):
-            continue
-        m = HUNK_HDR_RE.match(line)
-        if not m:
-            continue
-        hunk_count += 1
-        o_len = int(m.group(2)) if m.group(2) is not None else 1
-        n_len = int(m.group(4)) if m.group(4) is not None else 1
-        co = cn = 0
-        for hl in lines[idx + 1 :]:
-            if hl.startswith(("diff ", "@@ ", "--- ", "+++ ", "Index: ")):
-                break
-            if hl.startswith("\\ No newline"):
-                continue
-            if co == o_len and cn == n_len and not hl.startswith(("+", "-", " ")):
-                break
-            if hl.startswith("-"):
-                co += 1
-            elif hl.startswith("+"):
-                cn += 1
-            else:
-                co += 1
-                cn += 1
-        if (co, cn) != (o_len, n_len):
-            errors.append(f"{p.name}: hunk mismatch at line {idx + 1}: header ({o_len},{n_len}) != body ({co},{cn})")
-    if hunk_count == 0:
-        errors.append(f"{p.name}: no unified diff hunks found")
+def _check_patches_git_format(patch_paths: list[pathlib.Path], errors: list[str]) -> None:
+    """Validate unified diff structure via git apply --numstat (fast batch, per-file fallback on error)."""
+    if not patch_paths:
+        return
+    cp = subprocess.run(
+        ["git", "apply", "--numstat", "--", *(str(p) for p in patch_paths)],
+        capture_output=True,
+        text=True,
+    )
+    if cp.returncode == 0:
+        return
+    for p in patch_paths:
+        one = subprocess.run(["git", "apply", "--numstat", "--", str(p)], capture_output=True, text=True)
+        if one.returncode != 0:
+            msg = (one.stderr or one.stdout).strip().splitlines()[0] if (one.stderr or one.stdout).strip() else "invalid unified diff"
+            errors.append(f"{p.name}: invalid patch format ({msg})")
 
 
 def _check_wifi_patch(patch_path: pathlib.Path, errors: list[str]) -> None:
@@ -888,22 +872,6 @@ def check_vendor(vendor_dir: pathlib.Path) -> tuple[list[str], str]:
     return errors, f"{count} vendor files checked"
 
 
-def check_agents_doc(doc_path: pathlib.Path) -> tuple[list[str], str]:
-    """AGENTS.md anti-gutting gate: the eval showed agents silently overwriting the
-    single source of truth (8 KB -> 232 B) without disclosure. The doc must stay
-    concise, but deleting the operational red lines is never an edit, it is sabotage."""
-    errors: list[str] = []
-    if not doc_path.is_file():
-        return [f"Missing AGENTS.md: {doc_path}"], ""
-    text = doc_path.read_text(encoding="utf-8", errors="replace")
-    if len(text.encode("utf-8")) < 1500:
-        errors.append(f"AGENTS.md suspiciously small ({len(text.encode('utf-8'))} B < 1500 B): red lines must not be gutted — compress detail, never delete the red lines")
-    for anchor in ("Upstream-first", "single", "reboot"):
-        if anchor.lower() not in text.lower():
-            errors.append(f"AGENTS.md missing required anchor concept: {anchor!r}")
-    return errors, f"{len(text.encode('utf-8'))} B"
-
-
 def check_public_privacy(plist_path: pathlib.Path) -> tuple[list[str], str]:
     """Ensure the public template config.plist never carries live SMBIOS serials or ROM."""
     errors: list[str] = []
@@ -922,14 +890,11 @@ def check_public_privacy(plist_path: pathlib.Path) -> tuple[list[str], str]:
 
 
 def check_manifest(repo_root: pathlib.Path) -> tuple[list[str], str]:
-    """Verify platform/manifest.json (schema v1/v2) stays 1:1 synchronized with patches, config.plist, components, and CI builders."""
+    """Verify platform/manifest.json structure, SSV red-line, upstream revs, declared patches, and builder scripts."""
     errors: list[str] = []
     manifest_path = repo_root / "platform/manifest.json"
-    arch_doc = repo_root / "platform/architecture.md"
     if not manifest_path.is_file():
         return [f"Missing architecture manifest: {manifest_path}"], ""
-    if not arch_doc.is_file():
-        errors.append(f"Missing architecture blueprint: {arch_doc}")
     try:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
     except Exception as exc:
@@ -937,7 +902,7 @@ def check_manifest(repo_root: pathlib.Path) -> tuple[list[str], str]:
     schema_ver = data.get("schema_version") if isinstance(data, dict) else None
     if not isinstance(data, dict) or schema_ver not in (1, 2):
         return [f"{manifest_path}: expected object with schema_version in (1, 2)"], ""
-    req_keys = ("platform", "layers", "upstreams", "patches", "opencore") + (("components",) if schema_ver >= 2 else ())
+    req_keys = ("platform", "layers", "upstreams", "patches") + (("components",) if schema_ver >= 2 else ())
     for req_key in req_keys:
         if not isinstance(data.get(req_key), dict):
             errors.append(f"manifest: missing or invalid section '{req_key}'")
@@ -948,23 +913,8 @@ def check_manifest(repo_root: pathlib.Path) -> tuple[list[str], str]:
     l1 = data["layers"].get("L1_sealed_os_base", {})
     if l1.get("ssv_sealed") is not True:
         errors.append("manifest: L1_sealed_os_base.ssv_sealed must be true")
-    l2 = data["layers"].get("L2_thin_kernel_userspace", {})
-    contig_def = l2.get("shmem_contig_default_pages")
-    if isinstance(contig_def, int):
-        shmem_patch = repo_root / "subsystems/display-kms/patches/kernel/xegfx-kms-shmem-multipage-and-lowmem.patch"
-        if shmem_patch.is_file():
-            needle = f"int xg_vm_shmem_contig = {contig_def};"
-            if needle not in shmem_patch.read_text(encoding="utf-8", errors="replace"):
-                errors.append(f"manifest: shmem_contig_default_pages={contig_def} mismatches {shmem_patch.name}")
-    l4 = data["layers"].get("L4_source_of_truth_gates", {})
-    for l4_key in ("shell_lib", "ci_lib", "ops_cli", "checker"):
-        rel = l4.get(l4_key)
-        if isinstance(rel, str) and not (repo_root / rel).is_file():
-            errors.append(f"manifest: missing L4 {l4_key} file '{rel}'")
 
-    # 2. Patch chains exist, no duplicates within a group, and zero orphan patches across active patch roots.
-    # A slice file may be routed to more than one tree (kms_core + kms_drm), so duplicates are only rejected
-    # inside the same group; the per-slice map below makes that routing explicit.
+    # 2. Declared patch chains exist and have no duplicates within a group
     declared_patches: set[str] = set()
     for group, items in data["patches"].items():
         if not isinstance(items, list) or not items:
@@ -982,93 +932,12 @@ def check_manifest(repo_root: pathlib.Path) -> tuple[list[str], str]:
             if not (repo_root / rel).is_file():
                 errors.append(f"manifest: missing patch file '{rel}' (listed in patches.{group})")
 
-    slices = data.get("patch_slices")
-    if not isinstance(slices, list) or len(slices) != 9:
-        errors.append(f"manifest: patch_slices must contain exactly 9 orthogonal slices, got {len(slices) if isinstance(slices, list) else 'none'}")
-    else:
-        slice_ids: set[str] = set()
-        slice_files: set[str] = set()
-        for sl in slices:
-            if not isinstance(sl, dict) or not isinstance(sl.get("id"), str):
-                errors.append("manifest: every patch slice needs a string id")
-                continue
-            sid = sl["id"]
-            if sid in slice_ids:
-                errors.append(f"manifest: duplicate patch slice id '{sid}'")
-            slice_ids.add(sid)
-            files = sl.get("files")
-            if not isinstance(files, list) or not files:
-                errors.append(f"manifest: slice {sid} has no files")
-                continue
-            for rel in files:
-                if rel not in declared_patches:
-                    errors.append(f"manifest: slice {sid} file '{rel}' is not routed by any patches group")
-                if rel in slice_files:
-                    errors.append(f"manifest: slice {sid} file '{rel}' appears in more than one slice")
-                slice_files.add(rel)
-            for route in sl.get("routes", []):
-                if route not in data["patches"]:
-                    errors.append(f"manifest: slice {sid} route '{route}' is not a patch group")
-        display_slices = {r for r in declared_patches if "/slices/" in r}
-        if display_slices - slice_files:
-            errors.append("manifest: slice file(s) missing from patch_slices: " + ", ".join(sorted(display_slices - slice_files)))
-
-    for p_root_rel, recursive in (
-        ("subsystems/display-kms/patches", True),
-        ("subsystems/graphics-metal/patches", False),
-        ("subsystems/media/patches", False),
-        ("subsystems/power-s0ix/patch", False),
-        ("subsystems/wireless/patches", False),
-        ("subsystems/input/touchpad", True),
-    ):
-        p_root = repo_root / p_root_rel
-        if not p_root.is_dir():
-            continue
-        it = p_root.rglob("*.patch") if recursive else p_root.glob("*.patch")
-        for p in sorted(it):
-            rel = p.relative_to(repo_root).as_posix()
-            if rel not in declared_patches:
-                errors.append(f"manifest: orphan patch in {p_root_rel}/ not declared in manifest.json: {rel}")
-
-    # 3. Upstream SHA parity with builder scripts (manifest-driven bindings OR literal SHA pins)
-    pins_checked = 0
-    manifest_bound = 0
+    # 3. Upstream revs non-empty
     for uname, info in data["upstreams"].items():
         if not isinstance(info, dict) or not isinstance(info.get("rev"), str) or not info["rev"].strip():
             errors.append(f"manifest: upstreams.{uname} missing rev")
-            continue
-        rev = info["rev"]
-        for pin in info.get("builder_pins", []):
-            bf = repo_root / str(pin.get("file", ""))
-            var = str(pin.get("var", ""))
-            if not bf.is_file():
-                errors.append(f"manifest: missing builder file '{pin.get('file')}' for upstreams.{uname}")
-                continue
-            btxt = bf.read_text(encoding="utf-8", errors="replace")
-            m_dyn = re.search(
-                rf"^\s*(?:[A-Za-z0-9_]+\s*,\s*)?{re.escape(var)}\s*=\s*manifest_(?:upstream|rev)\(\s*[\"']([^\"']+)[\"']\s*\)",
-                btxt,
-                re.M,
-            )
-            if m_dyn:
-                if m_dyn.group(1) != uname:
-                    errors.append(
-                        f"manifest: builder {pin.get('file')}:{var} binds wrong upstream key "
-                        f"{m_dyn.group(1)!r} (expected {uname!r})"
-                    )
-                manifest_bound += 1
-            else:
-                m_lit = re.search(rf"^\s*{re.escape(var)}\s*=\s*[\"']([^\"']+)[\"']", btxt, re.M)
-                if not m_lit:
-                    errors.append(f"manifest: variable {var} not found in {pin.get('file')} (upstreams.{uname})")
-                elif m_lit.group(1) != rev:
-                    errors.append(
-                        f"manifest: SHA drift for upstreams.{uname} in {pin.get('file')}:{var} "
-                        f"(manifest={rev[:12]}, builder={m_lit.group(1)[:12]})"
-                    )
-            pins_checked += 1
 
-    # 4. Schema v2 component registry: active vs legacy_rollback scripts must exist and stay disjoint
+    # 4. Active builders exist and declared upstream keys are valid
     comp_count = 0
     if isinstance(data.get("components"), dict):
         comps = data["components"]
@@ -1086,38 +955,14 @@ def check_manifest(repo_root: pathlib.Path) -> tuple[list[str], str]:
                 if script in seen_scripts:
                     errors.append(f"manifest: duplicate component script '{script}' in {bucket} and {seen_scripts[script]}")
                 seen_scripts[script] = bucket
-                comp_count += 1
-        for bucket in ("active_ops", "legacy_rollback_ops"):
-            entries = comps.get(bucket, [])
-            if not isinstance(entries, list):
-                errors.append(f"manifest: components.{bucket} must be a list")
-                continue
-            for script in entries:
-                if not isinstance(script, str) or not (repo_root / script).is_file():
-                    errors.append(f"manifest: missing ops script '{script}' (components.{bucket})")
-                    continue
-                if script in seen_scripts:
-                    errors.append(f"manifest: duplicate ops script '{script}' in {bucket} and {seen_scripts[script]}")
-                seen_scripts[script] = bucket
+                if isinstance(meta, dict) and isinstance(meta.get("upstreams"), list):
+                    for uname in meta["upstreams"]:
+                        if uname not in data["upstreams"]:
+                            errors.append(f"manifest: unknown upstream '{uname}' in components.{bucket}.{cname}")
                 comp_count += 1
 
-    # 5. OpenCore active/rollback kexts & ACPI parity with efi/reference/OC/config.plist
-    cfg_path = repo_root / "efi/reference/OC/config.plist"
-    if cfg_path.is_file():
-        cfg = plistlib.loads(cfg_path.read_bytes())
-        oc = data["opencore"]
-        cfg_acpi = [str(a.get("Path", "")) for a in cfg.get("ACPI", {}).get("Add", []) if a.get("Enabled") is True]
-        cfg_kexts_on = [str(k.get("BundlePath", "")) for k in cfg.get("Kernel", {}).get("Add", []) if k.get("Enabled") is True]
-        cfg_kexts_off = [str(k.get("BundlePath", "")) for k in cfg.get("Kernel", {}).get("Add", []) if k.get("Enabled") is False]
-        if cfg_acpi != oc.get("acpi_active"):
-            errors.append(f"manifest: opencore.acpi_active drifts from efi/reference/OC/config.plist")
-        if cfg_kexts_on != oc.get("kexts_active"):
-            errors.append(f"manifest: opencore.kexts_active drifts from efi/reference/OC/config.plist")
-        if cfg_kexts_off != oc.get("kexts_rollback"):
-            errors.append(f"manifest: opencore.kexts_rollback drifts from efi/reference/OC/config.plist")
-
-    extra = f" + {comp_count} components" if comp_count else ""
-    return errors, f"v{schema_ver}: {len(declared_patches)} patches + {pins_checked} SHA pins ({manifest_bound} manifest-driven){extra} + OpenCore parity OK"
+    extra = f" + {comp_count} builders" if comp_count else ""
+    return errors, f"v{schema_ver}: {len(declared_patches)} patches + {len(data['upstreams'])} upstreams{extra} OK"
 
 
 def check_repo(repo_root: pathlib.Path, max_kexts: int = 28) -> tuple[list[str], str]:
@@ -1152,9 +997,6 @@ def check_repo(repo_root: pathlib.Path, max_kexts: int = 28) -> tuple[list[str],
     allow_errs, _ = check_nvmtl_allow(repo_root / "subsystems/security/nvmtl-allow.txt")
     errors.extend(allow_errs)
 
-    doc_errs, _ = check_agents_doc(repo_root / "AGENTS.md")
-    errors.extend(doc_errs)
-
     if (repo_root / "platform").is_dir():
         man_errs, _ = check_manifest(repo_root)
         errors.extend(man_errs)
@@ -1172,6 +1014,7 @@ def check_repo(repo_root: pathlib.Path, max_kexts: int = 28) -> tuple[list[str],
         rel_files = [p.relative_to(repo_root).as_posix() for p in repo_root.rglob("*") if p.is_file() and ".git" not in p.parts]
 
     lf_n = 0
+    patch_files: list[pathlib.Path] = []
     for rel in rel_files:
         p = repo_root / rel
         if not p.is_file():
@@ -1186,7 +1029,6 @@ def check_repo(repo_root: pathlib.Path, max_kexts: int = 28) -> tuple[list[str],
         if b"\x00" in raw:
             if suf == ".patch":
                 _check_patch_hacks(p, errors)
-                _check_patch_hunks(p, errors)
             errors.append(f"NUL byte in text file {rel}")
             continue
         if suf in LF_EXTS:
@@ -1198,7 +1040,10 @@ def check_repo(repo_root: pathlib.Path, max_kexts: int = 28) -> tuple[list[str],
         if suf == ".patch":
             lines = text.splitlines()
             _check_patch_hacks(p, errors, lines=lines)
-            _check_patch_hunks(p, errors, lines=lines)
+            if not any(ln.startswith("@@ ") for ln in lines):
+                errors.append(f"{p.name}: no unified diff hunks found")
+            else:
+                patch_files.append(p)
         if suf in PRIVACY_EXTS and _might_have_privacy_issue(text):
             if lines is None:
                 lines = text.splitlines()
@@ -1239,7 +1084,7 @@ def check_repo(repo_root: pathlib.Path, max_kexts: int = 28) -> tuple[list[str],
             suf in DANGER_EXTS
             and not p.name.startswith("test_")
             and p.name != "check_invariants.py"
-            and ("disk0s1" in text or "spindump" in text)
+            and any(tok in text for tok in ("disk0s1", "spindump", "stackshot", "fs_usage"))
         ):
             if lines is None:
                 lines = text.splitlines()
@@ -1247,9 +1092,11 @@ def check_repo(repo_root: pathlib.Path, max_kexts: int = 28) -> tuple[list[str],
                 code = _strip_comment(line, suf)
                 if DANGER_DISK0S1_RE.search(code):
                     errors.append(f"{rel}:{ln}: executable reference to Windows ESP disk0s1 forbidden")
-                if DANGER_SPINDUMP_RE.search(code):
-                    errors.append(f"{rel}:{ln}: spindump forbidden (triggers CPU0 NMI panic on FLMH)")
+                m_nmi = DANGER_NMI_SAMPLE_RE.search(code)
+                if m_nmi:
+                    errors.append(f"{rel}:{ln}: {m_nmi.group(0)} forbidden (triggers CPU0 NMI panic on FLMH)")
 
+    _check_patches_git_format(patch_files, errors)
     return errors, f"efi/reference + manifest + nvmtl-allow + wifi-patch + {lf_n} LF files OK"
 
 

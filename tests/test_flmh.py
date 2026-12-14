@@ -133,10 +133,50 @@ def test_deploy_snapshot_failure_aborts_before_ops() -> None:
         fail = root / "fail.sh"
         fail.write_text("#!/bin/sh\nexit 3\n", encoding="utf-8")
         fail.chmod(fail.stat().st_mode | stat.S_IEXEC)
+        snap_list = root / "list.sh"
+        snap_list.write_text("#!/bin/sh\necho com.apple.TimeMachine.2026-12-14-100000.local\n", encoding="utf-8")
+        snap_list.chmod(snap_list.stat().st_mode | stat.S_IEXEC)
         r = run(["deploy", "--slot", "lab-test", "--yes"],
-                env={"FLMH_SLOTS_DIR": str(slots), "FLMH_DEPLOY_ROOT": str(root), "FLMH_SNAPSHOT_CMD": str(fail)})
+                env={"FLMH_SLOTS_DIR": str(slots), "FLMH_DEPLOY_ROOT": str(root),
+                     "FLMH_SNAPSHOT_CMD": str(fail), "FLMH_SNAPSHOT_LIST_CMD": str(snap_list)})
         assert r.returncode == 2 and "snapshot failed" in r.stderr
         assert not (root / "OUT" / "copied").exists(), "no op may run after a failed snapshot"
+
+
+def test_deploy_aborts_when_snapshot_not_created() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        slots = root / "slots"
+        src = root / "srcfile"
+        src.write_text("x", encoding="utf-8")
+        write_slot(slots, "lab-test", {"name": "lab-test", "layer": "kernel", "ops": [
+            {"kind": "file", "layer": "kernel", "source": str(src), "dest": "OUT/copied"}]})
+        noop_snap = root / "noop.sh"
+        noop_snap.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        noop_snap.chmod(noop_snap.stat().st_mode | stat.S_IEXEC)
+        snap_list = root / "list.sh"
+        snap_list.write_text("#!/bin/sh\necho com.apple.TimeMachine.2026-12-14-100000.local\n", encoding="utf-8")
+        snap_list.chmod(snap_list.stat().st_mode | stat.S_IEXEC)
+        r = run(["deploy", "--slot", "lab-test", "--yes"],
+                env={"FLMH_SLOTS_DIR": str(slots), "FLMH_DEPLOY_ROOT": str(root),
+                     "FLMH_SNAPSHOT_CMD": str(noop_snap), "FLMH_SNAPSHOT_LIST_CMD": str(snap_list)})
+        assert r.returncode == 2 and "no new APFS snapshot observed" in r.stderr
+        assert not (root / "OUT" / "copied").exists(), "no op may run when snapshot list did not grow"
+
+        # Output changes with non-snapshot noise must still be rejected.
+        snaps_file = root / "noisy.txt"
+        snaps_file.write_text("Snapshots for disk /:\ncom.apple.TimeMachine.2026-12-14-100000.local\n", encoding="utf-8")
+        noisy_snap = root / "noisy_snap.sh"
+        noisy_snap.write_text(f"#!/bin/sh\necho 'NOTE: something happened' >> '{snaps_file}'\n", encoding="utf-8")
+        noisy_snap.chmod(noisy_snap.stat().st_mode | stat.S_IEXEC)
+        noisy_list = root / "noisy_list.sh"
+        noisy_list.write_text(f"#!/bin/sh\ncat '{snaps_file}'\n", encoding="utf-8")
+        noisy_list.chmod(noisy_list.stat().st_mode | stat.S_IEXEC)
+        r = run(["deploy", "--slot", "lab-test", "--yes"],
+                env={"FLMH_SLOTS_DIR": str(slots), "FLMH_DEPLOY_ROOT": str(root),
+                     "FLMH_SNAPSHOT_CMD": str(noisy_snap), "FLMH_SNAPSHOT_LIST_CMD": str(noisy_list)})
+        assert r.returncode == 2 and "no new APFS snapshot observed" in r.stderr
+        assert not (root / "OUT" / "copied").exists(), "non-snapshot output noise must never pass verification"
 
 
 def test_deploy_executes_ops_with_yes() -> None:
@@ -148,13 +188,20 @@ def test_deploy_executes_ops_with_yes() -> None:
         (srcdir / "Info.plist").write_text("x", encoding="utf-8")
         write_slot(slots, "lab-test", {"name": "lab-test", "layer": "kernel", "ops": [
             {"kind": "kext-dir", "layer": "kernel", "source": str(root / "src" / "Kext"), "dest": "OUT/Kext"}]})
+        snaps_file = root / "snaps.txt"
+        snaps_file.write_text("com.apple.TimeMachine.2026-12-14-100000.local\n", encoding="utf-8")
         snap = root / "snap.sh"
-        snap.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        snap.write_text(f"#!/bin/sh\necho com.apple.TimeMachine.2026-12-14-160000.local >> '{snaps_file}'\n", encoding="utf-8")
         snap.chmod(snap.stat().st_mode | stat.S_IEXEC)
+        snap_list = root / "list.sh"
+        snap_list.write_text(f"#!/bin/sh\ncat '{snaps_file}'\n", encoding="utf-8")
+        snap_list.chmod(snap_list.stat().st_mode | stat.S_IEXEC)
         r = run(["deploy", "--slot", "lab-test", "--yes"],
-                env={"FLMH_SLOTS_DIR": str(slots), "FLMH_DEPLOY_ROOT": str(root), "FLMH_SNAPSHOT_CMD": str(snap)})
+                env={"FLMH_SLOTS_DIR": str(slots), "FLMH_DEPLOY_ROOT": str(root),
+                     "FLMH_SNAPSHOT_CMD": str(snap), "FLMH_SNAPSHOT_LIST_CMD": str(snap_list)})
         assert r.returncode == 0, r.stderr
         assert (root / "OUT" / "Kext" / "Info.plist").is_file()
+        assert "verified new snapshot:" in r.stdout
         assert "PASS: deploy completed" in r.stdout
 
 
@@ -282,6 +329,29 @@ def test_daily_lts_slot_sources_exist_and_avoid_auxkc_to_esp() -> None:
         src = REPO / op["source"]
         assert src.exists(), f"daily-lts op source missing in repo: {op['source']}"
         assert "Library/Extensions" not in op["source"], "must never copy AuxKC /Library/Extensions into OC_ESP"
+
+
+def test_single_variable_security_slots_preserve_reference_plist() -> None:
+    ref = REPO / "efi/reference/OC/config.plist"
+    before = ref.read_bytes()
+    cases = {
+        "lab-sec-csr": ("NVRAM/Add/7C436110-AB2A-4BBB-A880-FE41995C9F82/csr-active-config", bytes.fromhex("43020000")),
+        "lab-sec-exitbs": ("Booter/Quirks/ForceExitBootServices", False),
+        "lab-sec-advise": ("PlatformInfo/Generic/AdviseFeatures", True),
+    }
+    with tempfile.TemporaryDirectory() as td:
+        for name, (path, want) in cases.items():
+            d = json.loads((REPO / "efi/slots" / f"{name}.json").read_text(encoding="utf-8"))
+            assert len(d["plist_overrides"]) == 1, f"{name} must change exactly one switch"
+            target = pathlib.Path(td) / name
+            r = run(["usb", "--slot", name, "--target", str(target), "--no-inherit"])
+            assert r.returncode == 0, r.stderr
+            cfg = plistlib.loads((target / "EFI/OC/config.plist").read_bytes())
+            node = cfg
+            for key in path.split("/"):
+                node = node[key]
+            assert node == want
+    assert ref.read_bytes() == before, "reference plist must stay byte-identical"
 
 
 if __name__ == "__main__":
