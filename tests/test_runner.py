@@ -1,16 +1,30 @@
 #!/usr/bin/env python3
 """Exercise both runner modes with isolated fixture scripts, including failing children."""
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
+
+from _native import cache_dir
 
 
 def main():
     repo = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="runner test ") as tmp:
         root = Path(tmp).resolve()
+        cache = root / "native"
+        with patch.dict(os.environ, FLMH_TEST_CACHE=str(cache)):
+            assert cache_dir() == cache and cache.stat().st_mode & 0o077 == 0
+            cache.chmod(0o755)
+            try:
+                cache_dir()
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError("a shared native test cache should be rejected")
         tests, tools = root / "tests", root / "platform/tools"
         tests.mkdir()
         tools.mkdir(parents=True)

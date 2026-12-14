@@ -34,6 +34,17 @@ jobs:
           persist-credentials: false
       - name: Check repository, builders and Tahoe ABI
         run: ./flmh check --skip-plugin
+      - name: Prepare pinned bootguard for dry-run scenarios
+        run: |
+          rev=$(python3 -c 'import json; print(json.load(open("platform/manifest.json"))["upstreams"]["arrow_whatever"]["rev"])')
+          mkdir "$RUNNER_TEMP/bootguard"
+          cd "$RUNNER_TEMP/bootguard"
+          for patch in 0016-tools-native-display-bringup.patch 0027-tools-frame-rate-and-pageoff-measurement.patch; do
+            curl --fail --silent --show-error --retry 3 --max-time 30 \
+              "https://raw.githubusercontent.com/Mountainatic/ArrowWhatever/$rev/patches/$patch" -o "$patch"
+            git apply --whitespace=nowarn --include=tools/m4a2-bootguard.sh "$patch"
+          done
+          echo "M4A2_BASE=$PWD/tools/m4a2-bootguard.sh" >> "$GITHUB_ENV"
       - name: Run all Python and shell suites
         run: python3 platform/tools/run-tests.py --ci
       - name: Select affected components

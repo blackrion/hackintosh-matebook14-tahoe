@@ -4,8 +4,10 @@ set -euo pipefail
 export LC_ALL=C
 
 HERE="$(cd "$(dirname "$0")/../subsystems/input/touchpad" && pwd)"
+cd "$(dirname "$0")"
 python3 - "$HERE/VoodooI2CHID-glitch-guard.patch" <<'PY'
-import hashlib, os, pathlib, re, shutil, subprocess, sys, tempfile
+import pathlib, re, sys
+from _native import run_native
 
 patch = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 def extract_added(target):
@@ -222,15 +224,5 @@ int main() {{
     puts("PASS: 30B (GXTP7863) + 40B (GXTP5100) PTP layout, glitch-guard, GPIO-IRQ vote fastpath & idle-backoff");
     return 0;
 }}"""
-cache = pathlib.Path(os.environ.get("FLMH_TEST_CACHE", f"/tmp/flmh-test-cache-{os.getuid()}"))
-cache.mkdir(parents=True, exist_ok=True)
-cxx = shutil.which("clang++") or "clang++"
-exe = cache / f"ptp_{hashlib.sha256(src_text.encode()).hexdigest()[:24]}"
-if not exe.is_file():
-    with tempfile.TemporaryDirectory(prefix="vi2c-ptp-") as td:
-        cpp, tmp_exe = pathlib.Path(td) / "t.cpp", pathlib.Path(td) / "t"
-        cpp.write_text(src_text, encoding="utf-8")
-        subprocess.run([cxx, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", str(cpp), "-o", str(tmp_exe)], check=True)
-        os.replace(tmp_exe, exe)
-subprocess.run([str(exe)], check=True)
+print(run_native("ptp", src_text, "cpp", ["-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror"]))
 PY

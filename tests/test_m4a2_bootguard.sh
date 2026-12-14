@@ -46,6 +46,19 @@ fi
 build_test_script() {
     local out="$1"
     local installed=/usr/local/xegfx/m4a2-bootguard.sh
+    # The hosted runner reconstructs the unpatched script from ArrowWhatever 0016 + 0027.
+    if [ -n "${M4A2_BASE:-}" ]; then
+        local expected=1c43ff168b6580522592b3e3f74696186ea10d0d8cdc2005e502bd78f6c2e030
+        cp "$M4A2_BASE" "$out" || return 1
+        echo "$expected  $out" | shasum -a 256 --check >&2 || return 1
+        patch -p1 --batch --forward "$out" < "$PATCH" >&2 || return 1
+        echo full
+        return
+    fi
+    if [ "${GITHUB_ACTIONS:-}" = true ]; then
+        echo "Missing pinned bootguard base in CI" >&2
+        return 1
+    fi
     if [ "${M4A2_FORCE_HARNESS:-0}" = 1 ] || [ ! -f "$installed" ]; then
         echo skip
         return
@@ -155,7 +168,8 @@ scenario() {
         done
         kill -TERM "$guard"
     fi
-    wait "$guard"
+    # on_term must write the ticket and exit 0. A signal exit means the trap failed.
+    wait "$guard" || { echo "Scenario $1: unexpected bootguard exit $?" >&2; return 1; }
 
     local ok=("$logs"/m4a2-ok-*.log) log=("$logs"/m4a2-run-*/bootguard.log)
     case "$1" in

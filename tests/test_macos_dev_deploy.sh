@@ -10,16 +10,9 @@ trap 'rm -rf "$scratch"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 reject() { if ( "$@" >/dev/null 2>&1 ); then fail "$* unexpectedly succeeded"; fi; }
 
-# Cache the two signed Wi-Fi fixtures so repeated runs skip clang+codesign
-CACHE_DIR="${FLMH_TEST_CACHE:-/tmp/flmh-test-cache-$(id -u)}/deploy-wifi-v2"
-mkdir -p "$CACHE_DIR"
-
+# Rebuild the two signed Wi-Fi fixtures inside this run's private directory.
 build_mock_kext() {
-  local dir="$1" bid="$2" exe="$3" ver="$4" rev="$5" tag="$6" extra_c="$7"
-  [ -f "$dir/Contents/MacOS/$exe" ] && [ -f "${dir}.ready" ] && return 0
-  local parent; parent="$(dirname "$dir")"
-  mkdir -p "$parent"
-  local tmpd; tmpd="$(mktemp -d "${parent}/.tmp-${tag}.XXXXXX")"
+  local tmpd="$1" bid="$2" exe="$3" ver="$4" rev="$5" tag="$6" extra_c="$7"
   mkdir -p "$tmpd/Contents/MacOS"
   cat > "$scratch/$tag.c" <<< "$extra_c"
   xcrun clang -arch x86_64 -dynamiclib "$scratch/$tag.c" -o "$tmpd/Contents/MacOS/$exe"
@@ -34,33 +27,19 @@ build_mock_kext() {
 </dict></plist>
 EOF
   codesign --force --sign - "$tmpd" >/dev/null 2>&1
-  if mv -n "$tmpd" "$dir" 2>/dev/null && [ -f "$dir/Contents/MacOS/$exe" ]; then
-    touch "${dir}.ready"
-  else
-    rm -rf "$tmpd"
-    # Wait briefly if a concurrent test run is finishing the same cache entry
-    local tries=0
-    while [ ! -f "${dir}.ready" ] && [ "$tries" -lt 50 ]; do sleep 0.05; tries=$((tries + 1)); done
-  fi
 }
 
-GOLDEN_KEXT="$CACHE_DIR/golden/AirportItlwm-Tahoe.kext"
-CAND_KEXT="$CACHE_DIR/cand/AirportItlwm-Tahoe.kext"
+GOLDEN_KEXT="$scratch/golden/AirportItlwm-Tahoe.kext"
+CAND_KEXT="$scratch/cand/AirportItlwm-Tahoe.kext"
 
 build_mock_kext "$GOLDEN_KEXT" "com.zxystd.AirportItlwm" "AirportItlwm" "2.4.0" "0.1.5-flmh-ax201-tahoe" "golden" 'int flmh_dummy_golden(void) { return 22; }' & p1=$!
 build_mock_kext "$CAND_KEXT"   "com.zxystd.AirportItlwm" "AirportItlwm" "2.4.0" "0.1.5-flmh-ax201-tahoe" "rebuilt" 'int flmh_dummy_rebuilt(void) { return 23; }' & p2=$!
 wait "$p1"
 wait "$p2"
 
-# Cache hashes, UUIDs, and baseline JSONs alongside the cached mock kexts
-if [ ! -f "$CACHE_DIR/meta.env" ] || [ ! -f "$CACHE_DIR/baseline.json" ]; then
-  /usr/bin/python3 - "$GOLDEN_KEXT/Contents/MacOS/AirportItlwm" "$CAND_KEXT/Contents/MacOS/AirportItlwm" "$CACHE_DIR" <<'PY'
-import hashlib, json, os, pathlib, re, subprocess, sys
+/usr/bin/python3 - "$GOLDEN_KEXT/Contents/MacOS/AirportItlwm" "$CAND_KEXT/Contents/MacOS/AirportItlwm" "$scratch" <<'PY'
+import hashlib, json, pathlib, re, subprocess, sys
 g, c, td = map(pathlib.Path, sys.argv[1:])
-def atomic_write(path: pathlib.Path, content: str) -> None:
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(content, encoding="utf-8")
-    os.replace(tmp, path)
 def info(p):
     sha = hashlib.sha256(p.read_bytes()).hexdigest()
     ot = subprocess.check_output(["otool", "-l", str(p)], text=True)
@@ -70,12 +49,10 @@ gs, gu = info(g); cs, cu = info(c)
 def undefs(p):
     out = subprocess.check_output(["xcrun", "nm", "-u", str(p)], text=True)
     return sorted({l.strip() for l in out.splitlines() if l.strip() and not l.strip().endswith(":")})
-atomic_write(td / "baseline.json", json.dumps({"symbols": undefs(c)}))
-atomic_write(td / "meta.env", "\n".join(f"{k}={v}" for k, v in [("GOLDEN_SHA", gs), ("CAND_SHA", cs), ("GOLDEN_UUID", gu), ("CAND_UUID", cu)]) + "\n")
+(td / "baseline.json").write_text(json.dumps({"symbols": undefs(c)}))
+(td / "identity").write_text(f"{gs} {cs} {gu} {cu}\n")
 PY
-fi
-source "$CACHE_DIR/meta.env"
-cp "$CACHE_DIR/baseline.json" "$scratch/baseline.json"
+read -r GOLDEN_SHA CAND_SHA GOLDEN_UUID CAND_UUID < "$scratch/identity"
 [ "$GOLDEN_SHA" != "$CAND_SHA" ] && [ "$GOLDEN_UUID" != "$CAND_UUID" ] || fail "distinct binaries"
 
 REPO_ROOT="$scratch/repo"; mkdir -p "$REPO_ROOT/efi/reference"

@@ -29,13 +29,14 @@ def main() -> int:
     # Sharing a label must never give the bot permission to overwrite another issue.
     issues = [{"number": 99, "title": "manual", "body": "preserve"},
               {"number": 36, "title": uw.ISSUE_TITLE, "body": md}]
-    with patch.object(uw, "run", side_effect=["owner/repo", json.dumps(issues)]) as invoke:
+    with patch.object(uw, "run", side_effect=["owner/repo", json.dumps([issues[:1], issues[1:]])]) as invoke:
         uw.upsert_issue(md)
         assert invoke.call_count == 2
-    with patch.object(uw, "run", side_effect=["owner/repo", json.dumps(issues), ""]) as invoke:
+        assert "--paginate" in invoke.call_args.args[0]
+    with patch.object(uw, "run", side_effect=["owner/repo", json.dumps([issues[:1], issues[1:]]), ""]) as invoke:
         uw.upsert_issue("updated")
         assert invoke.call_args.args[0][:4] == ["gh", "issue", "edit", "36"]
-    with patch.object(uw, "run", side_effect=["owner/repo", json.dumps(issues[:1])]):
+    with patch.object(uw, "run", side_effect=["owner/repo", json.dumps([issues[:1]])]):
         try:
             uw.upsert_issue(md)
         except RuntimeError:

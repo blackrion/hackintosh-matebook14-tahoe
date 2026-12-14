@@ -142,12 +142,13 @@ def render(rows: list[dict]) -> str:
 
 def upsert_issue(body: str) -> None:
     repo = run(["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"]).strip()
-    issues = json.loads(run(["gh", "issue", "list", "-R", repo, "--label", ISSUE_LABEL,
-                             "--state", "open", "--json", "number,title,body", "--limit", "100"]))
+    pages = json.loads(run(["gh", "api", "--paginate", "--slurp",
+                            f"repos/{repo}/issues?state=open&labels={ISSUE_LABEL}&per_page=100"]))
+    issues = [item for page in pages for item in page if "pull_request" not in item]
     target = next((i for i in issues if i["title"] == ISSUE_TITLE), None)
     if target:
         number = str(target["number"])
-        if target["body"].strip() == body.strip():
+        if (target["body"] or "").strip() == body.strip():
             print(f"unchanged issue #{number}")
             return
         run(["gh", "issue", "edit", number, "-R", repo, "--body", body])
