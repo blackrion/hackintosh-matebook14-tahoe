@@ -472,6 +472,122 @@ def test_realistic_pmset_layouts_and_counterexamples() -> None:
         assert data["rejected_categories"]["ambiguous"] >= 1
 
 
+def test_fullwake_and_maintenance_sleep_cycles() -> None:
+    assert sleep_evidence._classify_event(
+        "Wake", "DarkWake to FullWake from Deep Idle [CDNVA] : due to EC.LidOpen Using BATT (Charge:85%)"
+    ) == "wake"
+    assert sleep_evidence._classify_event(
+        "Wake", "FullWake promotion (reason 1) 150 ms Using Batt (Charge:88%)"
+    ) == "other"
+
+    overnight = "\n".join([
+        "2026-12-14 00:00:00 +0800 Sleep                 Entering Sleep state due to 'Clamshell Sleep':TCPKeepAlive=active Using Batt (Charge:90%) \t7200 secs",
+        "2026-12-14 02:00:00 +0800 DarkWake              DarkWake from Deep Idle [CDNP] : due to EC.RTC/Maintenance Using BATT (Charge:89%)\t30 secs",
+        "2026-12-14 02:00:30 +0800 Sleep                 Entering Sleep state due to 'Maintenance Sleep':TCPKeepAlive=active Using Batt (Charge:89%)\t10770 secs",
+        "2026-12-14 05:00:00 +0800 DarkWake              DarkWake from Deep Idle [CDNP] : due to EC.RTC/Maintenance Using BATT (Charge:87%)\t45 secs",
+        "2026-12-14 05:00:45 +0800 Sleep                 Entering Sleep state due to 'Maintenance Sleep': Using Batt (Charge:87%)\t10755 secs",
+        "2026-12-14 08:00:00 +0800 Wake                  DarkWake to FullWake from Deep Idle [CDNVA] : due to EC.LidOpen/Lid Open Using BATT (Charge:85%)\t10 secs",
+    ]) + "\n"
+    rc, data, _, err = _parse_cli_json(overnight)
+    assert rc == 0 and err == "", (rc, err, data)
+    assert data["counts"]["valid_sessions"] == 1
+    assert data["counts"]["rejected_sessions"] == 0
+    assert data["counts"]["sleep_events"] == 3
+    assert data["counts"]["dark_wake_events"] == 2
+    assert data["counts"]["wake_events"] == 1
+    assert all(v == 0 for v in data["rejected_categories"].values()), data["rejected_categories"]
+    assert data["sessions"] == [
+        {"duration_seconds": 28800, "dark_wake_count": 2, "battery_drain_pct": 5, "drain_pct_per_hour": 0.625}
+    ]
+    assert data["summary"] == {
+        "total_duration_seconds": 28800,
+        "total_dark_wake_count": 2,
+        "total_battery_drain_pct": 5,
+        "weighted_drain_pct_per_hour": 0.625,
+    }
+
+    neg_cases: tuple[tuple[str, str, str], ...] = (
+        (
+            "maintenance_sleep_without_darkwake",
+            "\n".join([
+                "2026-12-14 00:00:00 +0800 Sleep \tEntering Sleep state due to 'Clamshell Sleep': Using Batt (Charge:90%)",
+                "2026-12-14 00:30:00 +0800 Sleep \tEntering Sleep state due to 'Maintenance Sleep': Using Batt (Charge:89%)",
+                "2026-12-14 01:00:00 +0800 Wake  \tDarkWake to FullWake from Deep Idle: Using Batt (Charge:88%)",
+            ]),
+            "duplicate_sleep",
+        ),
+        (
+            "repeated_maintenance_sleep_without_second_darkwake",
+            "\n".join([
+                "2026-12-14 00:00:00 +0800 Sleep    \tEntering Sleep state due to 'Clamshell Sleep': Using Batt (Charge:90%)",
+                "2026-12-14 00:30:00 +0800 DarkWake \tDarkWake from Deep Idle: Using BATT (Charge:89%)",
+                "2026-12-14 00:31:00 +0800 Sleep    \tEntering Sleep state due to 'Maintenance Sleep': Using Batt (Charge:89%)",
+                "2026-12-14 00:45:00 +0800 Sleep    \tEntering Sleep state due to 'Maintenance Sleep': Using Batt (Charge:88%)",
+                "2026-12-14 01:00:00 +0800 Wake     \tWake from Deep Idle: Using Batt (Charge:88%)",
+            ]),
+            "duplicate_sleep",
+        ),
+        (
+            "non_maintenance_sleep_after_darkwake",
+            "\n".join([
+                "2026-12-14 00:00:00 +0800 Sleep    \tEntering Sleep state due to 'Clamshell Sleep': Using Batt (Charge:90%)",
+                "2026-12-14 00:30:00 +0800 DarkWake \tDarkWake from Deep Idle: Using BATT (Charge:89%)",
+                "2026-12-14 00:31:00 +0800 Sleep    \tEntering Sleep state due to 'Idle Sleep': Using Batt (Charge:89%)",
+                "2026-12-14 01:00:00 +0800 Wake     \tWake from Deep Idle: Using Batt (Charge:88%)",
+            ]),
+            "duplicate_sleep",
+        ),
+        (
+            "maintenance_sleep_ac_power",
+            "\n".join([
+                "2026-12-14 00:00:00 +0800 Sleep    \tEntering Sleep state due to 'Clamshell Sleep': Using Batt (Charge:90%)",
+                "2026-12-14 00:30:00 +0800 DarkWake \tDarkWake from Deep Idle: Using BATT (Charge:89%)",
+                "2026-12-14 00:31:00 +0800 Sleep    \tEntering Sleep state due to 'Maintenance Sleep': Using AC (Charge:89%)",
+                "2026-12-14 01:00:00 +0800 Wake     \tWake from Deep Idle: Using Batt (Charge:88%)",
+            ]),
+            "ac_power",
+        ),
+        (
+            "maintenance_sleep_charge_increase",
+            "\n".join([
+                "2026-12-14 00:00:00 +0800 Sleep    \tEntering Sleep state due to 'Clamshell Sleep': Using Batt (Charge:90%)",
+                "2026-12-14 00:30:00 +0800 DarkWake \tDarkWake from Deep Idle: Using BATT (Charge:89%)",
+                "2026-12-14 00:31:00 +0800 Sleep    \tEntering Sleep state due to 'Maintenance Sleep': Using Batt (Charge:90%)",
+                "2026-12-14 01:00:00 +0800 Wake     \tWake from Deep Idle: Using Batt (Charge:88%)",
+            ]),
+            "charge_increase",
+        ),
+        (
+            "maintenance_sleep_last_charge_rebound",
+            "\n".join([
+                "2026-12-14 00:00:00 +0800 Sleep    \tEntering Sleep state due to 'Clamshell Sleep': Using Batt (Charge:90%)",
+                "2026-12-14 00:30:00 +0800 DarkWake \tDarkWake from Deep Idle: Using BATT (Charge:89%)",
+                "2026-12-14 00:31:00 +0800 Sleep    \tEntering Sleep state due to 'Maintenance Sleep': Using Batt (Charge:87%)",
+                "2026-12-14 01:00:00 +0800 Wake     \tWake from Deep Idle: Using Batt (Charge:88%)",
+            ]),
+            "charge_increase",
+        ),
+        (
+            "maintenance_sleep_time_regression",
+            "\n".join([
+                "2026-12-14 00:00:00 +0800 Sleep    \tEntering Sleep state due to 'Clamshell Sleep': Using Batt (Charge:90%)",
+                "2026-12-14 00:30:00 +0800 DarkWake \tDarkWake from Deep Idle: Using BATT (Charge:89%)",
+                "2026-12-14 00:29:00 +0800 Sleep    \tEntering Sleep state due to 'Maintenance Sleep': Using Batt (Charge:89%)",
+                "2026-12-14 01:00:00 +0800 Wake     \tWake from Deep Idle: Using Batt (Charge:88%)",
+            ]),
+            "time_anomaly",
+        ),
+    )
+    for name, payload, expected_cat in neg_cases:
+        res = sleep_evidence.analyze(payload)
+        assert res["counts"]["valid_sessions"] == 0, (name, res["counts"])
+        assert res["counts"]["rejected_sessions"] == 1, (name, res["counts"])
+        assert res["sessions"] == [], (name, res["sessions"])
+        assert res["rejected_categories"][expected_cat] == 1, (name, res["rejected_categories"])
+        if expected_cat != "duplicate_sleep":
+            assert res["rejected_categories"]["duplicate_sleep"] == 0, (name, res["rejected_categories"])
+
+
 def main() -> int:
     for fn in (
         test_cli_positive_samples,
@@ -479,6 +595,7 @@ def main() -> int:
         test_time_boundaries,
         test_redaction_and_readonly_boundaries,
         test_realistic_pmset_layouts_and_counterexamples,
+        test_fullwake_and_maintenance_sleep_cycles,
     ):
         fn()
     print("PASS: sleep_evidence CLI, negative pairing, redaction, and time boundary checks")

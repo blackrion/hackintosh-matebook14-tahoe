@@ -73,10 +73,14 @@ _USING_BATT_RE = re.compile(r"\bUsing\s+Batt\b", re.IGNORECASE)
 _USING_AC_RE = re.compile(r"\bUsing\s+AC\b", re.IGNORECASE)
 _CHARGE_RE = re.compile(r"\(\s*Charge\s*:\s*(-?[0-9]+)\s*%\s*\)", re.IGNORECASE)
 _FULL_WAKE_MSG_RE = re.compile(
-    r"^(?:(?:Full\s+)?Wake\s+from\b|DarkWake\s+to\s+Full\s+Wake\b)",
+    r"^(?:(?:Full\s*)?Wake\s+from\b|DarkWake\s+to\s+Full\s*Wake\b)",
     re.IGNORECASE,
 )
 _DARKWAKE_MSG_RE = re.compile(r"^DarkWake\b", re.IGNORECASE)
+_MAINTENANCE_SLEEP_MSG_RE = re.compile(
+    r"^Entering\s+Sleep\s+state\s+due\s+to\s+'Maintenance\s+Sleep'(?:[:\s]|$)",
+    re.IGNORECASE,
+)
 _REBOOT_MSG_RE = re.compile(
     r"\b(?:powerd process is started|Entering Shutdown state|Sleep/Wake failure)\b",
     re.IGNORECASE,
@@ -90,6 +94,7 @@ class _PendingSession:
     start_charge: int | None
     last_charge: int | None
     dark_wake_count: int = 0
+    in_dark_wake: bool = False
     reasons: set[str] = field(default_factory=set)
 
 
@@ -222,6 +227,12 @@ def analyze(text: str) -> dict[str, object]:
         else:
             sess.last_ts = ts
 
+    def record_charge(sess: _PendingSession, charge: int | None) -> None:
+        if charge is not None:
+            if sess.last_charge is not None and charge > sess.last_charge:
+                sess.reasons.add("charge_increase")
+            sess.last_charge = charge
+
     for raw_line in text.splitlines():
         counts["input_lines"] += 1
         parsed = _parse_line(raw_line)
@@ -241,7 +252,10 @@ def analyze(text: str) -> dict[str, object]:
                 if kind == "wake":
                     reject_active()
                 elif kind == "sleep":
-                    active.reasons.add("duplicate_sleep")
+                    if active.in_dark_wake and _MAINTENANCE_SLEEP_MSG_RE.match(message):
+                        active.in_dark_wake = False
+                    else:
+                        active.reasons.add("duplicate_sleep")
                 elif kind == "reboot":
                     reject_active("cross_reboot")
             else:
@@ -267,6 +281,12 @@ def analyze(text: str) -> dict[str, object]:
         power, charge, ambiguous = _parse_power(message)
         if kind == "sleep":
             if active is not None:
+                if active.in_dark_wake and _MAINTENANCE_SLEEP_MSG_RE.match(message):
+                    active.in_dark_wake = False
+                    advance_ts(active, ts)
+                    _apply_power(active.reasons, power, charge, ambiguous, require_battery=False)
+                    record_charge(active, charge)
+                    continue
                 advance_ts(active, ts)
                 active.reasons.add("duplicate_sleep")
                 _apply_power(active.reasons, power, charge, ambiguous, require_battery=False)
@@ -284,12 +304,10 @@ def analyze(text: str) -> dict[str, object]:
 
         if kind == "dark_wake":
             active.dark_wake_count += 1
+            active.in_dark_wake = True
             advance_ts(active, ts)
             _apply_power(active.reasons, power, charge, ambiguous, require_battery=False)
-            if charge is not None:
-                if active.last_charge is not None and charge > active.last_charge:
-                    active.reasons.add("charge_increase")
-                active.last_charge = charge
+            record_charge(active, charge)
             continue
 
         duration_sec = (ts - active.start_ts).total_seconds()
