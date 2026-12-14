@@ -37,8 +37,10 @@ static char g_last_log[256];
 
 static const char *mock_progname(void) { return "test_witness"; }
 #define getprogname mock_progname
+static int nvmtl_keep_on(void) { return !atomic_load(&g_keep_retired); }
 static uint32_t nvmtl_wit_read(uint32_t s) { (void)s; return g_mock_slot; }
-static int nvmtl_keep_verdict(uint32_t s) { g_verdict_calls++; g_last_wseq = s; return g_mock_verdict; }
+__VERDICT_PREFIX__g_verdict_calls++; g_last_wseq = s; return g_mock_verdict;
+}
 static void nvmtl_loss_mark_down(const char *r, int *loss, int a, int b, int c) {
     (void)r; (void)a; (void)b; (void)c;
     if (loss) *loss = 1;
@@ -93,6 +95,26 @@ int main(void) {
         assert(atomic_load(&g_keep_retired) == 0 && g_wit_lost == 0);
     }
 
+    reset(); c.wseq = 70; f.loss = 0; g_mock_verdict = -1; g_mock_slot = 0;
+    assert(run_finish_witness(&c, &f) == 0 && c.wseq == NVMTL_WSEQ_LOST && g_verdict_calls == 1 && g_last_wseq == 70);
+    assert(atomic_load(&g_keep_retired) == 1 && g_wit_lost == 1 && g_loss_calls == 0 && f.loss == 0);
+    assert(nvmtl_keep_verdict(c.wseq) < 0 && g_verdict_calls == 1);
+
+    c.wseq = 71; g_mock_verdict = -1; g_mock_slot = 0;
+    assert(run_finish_witness(&c, &f) == 0 && c.wseq == NVMTL_WSEQ_LOST && g_verdict_calls == 2 && g_last_wseq == 71);
+    assert(atomic_load(&g_keep_retired) == 1 && g_wit_lost == 2 && g_loss_calls == 0 && f.loss == 0);
+    assert(nvmtl_keep_verdict(c.wseq) < 0 && g_verdict_calls == 2);
+
+    c.wseq = 72; g_mock_verdict = 1;
+    assert(run_finish_witness(&c, &f) == 0 && c.wseq == 0 && g_verdict_calls == 3 && g_last_wseq == 72);
+    assert(atomic_load(&g_keep_retired) == 1 && g_wit_lost == 2 && g_loss_calls == 0 && f.loss == 0);
+    assert(nvmtl_keep_on() == 0 && nvmtl_keep_verdict(c.wseq) == 0 && g_verdict_calls == 3);
+
+    c.wseq = 0;                assert(run_finish_witness(&c, &f) == 0 && c.wseq == 0 && nvmtl_keep_verdict(c.wseq) == 0);
+    c.wseq = NVMTL_WSEQ_BLIND; assert(run_finish_witness(&c, &f) == 0 && c.wseq == NVMTL_WSEQ_BLIND && nvmtl_keep_verdict(c.wseq) == 0);
+    c.wseq = NVMTL_WSEQ_LOST;  assert(run_finish_witness(&c, &f) == 0 && c.wseq == NVMTL_WSEQ_LOST && nvmtl_keep_verdict(c.wseq) < 0);
+    assert(g_verdict_calls == 3 && g_loss_calls == 0 && f.loss == 0);
+
     puts("completion_witness_ok");
     return 0;
 }
@@ -122,9 +144,19 @@ def main() -> None:
     assert blind != lost and blind != "0" and lost != "0"
 
     v_start = post.index("static int nvmtl_keep_verdict(uint32_t s)")
-    v_body = post[v_start : v_start + 500]
-    assert v_body.index("if (s == NVMTL_WSEQ_LOST) return -1;") < v_body.index("if (!nvmtl_keep_on()")
-    assert "atomic_load_explicit(&g_keep_retired, memory_order_acquire)" in post
+    v_v0 = post.index("const uint32_t v0 = nvmtl_wit_read(s);", v_start)
+    verdict_prefix = post[v_start:v_v0]
+    assert "if (!nvmtl_keep_on()" not in verdict_prefix
+    assert (
+        verdict_prefix.index("if (s == NVMTL_WSEQ_LOST) return -1;")
+        < verdict_prefix.index("if (s == NVMTL_WSEQ_BLIND) return 0;")
+        < verdict_prefix.index("if (s == 0) return nvmtl_keep_on();")
+        < verdict_prefix.index("if (g_state != 1 || g_wit_state <= 0) return -1;")
+    )
+    k_start = post.index("static int nvmtl_keep_on(void)")
+    k_body = post[k_start : post.index("}", k_start) + 1]
+    assert "return nvmtl_wit_on() && !atomic_load_explicit(&g_keep_retired, memory_order_acquire);" in k_body
+    assert "const uint32_t wseq = nvmtl_wit_on() ? nvmtl_wit_record(c) : 0;" in post
     assert re.search(
         r"do\s+s\s*=\s*__atomic_add_fetch\(&g_wit_seq,\s*1,\s*__ATOMIC_RELAXED\);\s*"
         r"while\s*\(\s*s\s*==\s*0\s*\|\|\s*s\s*==\s*NVMTL_WSEQ_LOST\s*\|\|\s*s\s*==\s*NVMTL_WSEQ_BLIND\s*\);",
@@ -149,7 +181,12 @@ def main() -> None:
     branch = post[post.rindex("    if (c->wseq &&", 0, end) : end]
     assert "nvmtl_keep_verdict" in branch and "NVMTL_WSEQ_LOST" in branch
 
-    src = C_HARNESS.replace("__BLIND__", blind).replace("__LOST__", lost).replace("__BRANCH__", branch)
+    src = (
+        C_HARNESS.replace("__BLIND__", blind)
+        .replace("__LOST__", lost)
+        .replace("__VERDICT_PREFIX__", verdict_prefix)
+        .replace("__BRANCH__", branch)
+    )
     out = run_native("completion_witness", src, "c", ["-std=c11", "-Wall", "-Wextra", "-Werror"])
     assert out == "completion_witness_ok", out
     print("PASS: completion witness quarantine")

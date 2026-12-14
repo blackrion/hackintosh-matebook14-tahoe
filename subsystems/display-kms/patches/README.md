@@ -95,6 +95,7 @@ python3 subsystems/graphics-metal/foz_bake.py plan shared.fozpack
 
 切片 06 的本地保护参考了上游 [issue #322 评论](https://github.com/nullmoth/nvidia-macos-driver/issues/322#issuecomment-6327865969) 与 [commit 815bf028](https://github.com/nullmoth/nvidia-macos-driver/commit/815bf028513864f13f91c259faf71397aff422ef)，并在策略上作了本地收紧。
 本地版本在首次丢失 completion witness 时即隔离受影响的缓冲池与对应地址页，这些页要到进程退出时才释放，因此会引入额外内存成本，同时停用该进程后续池复用，可能带来一定性能下降。
+禁用池复用后仍会逐笔核验后续提交的 completion witness，若反复丢失可能累计额外内存负担。
 该降级路径仅在 fence 已经成功且设备仍健康时触发，遇到真实设备丢失依然直接中止，已被覆盖的序号也不再回池复用。
 
 该改动尚未证明解决 WPS 崩溃，目前仅在本机当前 B 版（macOS `25G342`）上跑通四个无窗口 OpenGL 合成用例，B 版与候选驱动均未完成真实 WPS 验收。
