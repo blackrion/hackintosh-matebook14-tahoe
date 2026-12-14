@@ -388,7 +388,7 @@ index 0000000..ec40097
 +    (void)nvmtl_qos_acquire(cls);   /* background blocks until its 60/s token is available */
 +}
 diff --git a/plugin/XeMTLDevice.m b/plugin/XeMTLDevice.m
-index 3218bcf..1486590 100644
+index 3218bcf..6200404 100644
 --- a/plugin/XeMTLDevice.m
 +++ b/plugin/XeMTLDevice.m
 @@ -514,6 +514,17 @@ static bool xemtl_intelxe_media_gt_ready(void)
@@ -510,6 +510,13 @@ index 3218bcf..1486590 100644
      }
      if (getenv("XEMTL_NO_NVDEC")) return;
      // off the loader's thread: the registration dlopens the decoder library
+@@ -745,5 +815,5 @@
+     k->hval = (NSUInteger)x;
+ }
+-
++static bool xemtl_ws_neutral_name(void);
+ @implementation XeMTLDevice
+ + (void)load {
 @@ -811,6 +881,7 @@ - (instancetype)initWithAcceleratorPort:(mach_port_t)port {
          nvmtl_nvencvt_register();   // last, so an opt-in external encoder registers above ours
      } else if (nvmtl_vk_vendor() == 0x8086) {
@@ -518,11 +525,34 @@ index 3218bcf..1486590 100644
      }
      SEL il = sel_registerName("initLimits");
      if ([self respondsToSelector:il]) {
-@@ -2604,6 +2675,7 @@ - (NSUInteger)gpuCoreCount { uint32_t sm = 0; nvmtl_vk_limits(NULL, NULL, NULL,
+@@ -854,8 +925,8 @@
+ - (NSString *)name {
+     static int vk = 0; if (!vk) { vk = 1; nvmtl_vk_init(); }
+-    const char *vkname = nvmtl_vk_device_name();
+-    NSString *full = [NSString stringWithUTF8String:(vkname ? vkname : "NVIDIA GPU")];
++    if (xemtl_ws_neutral_name()) return @"Xe Graphics (XeMTL)";
++    NSString *full = [NSString stringWithUTF8String:(nvmtl_vk_device_name() ?: "NVIDIA GPU")];
+     NSRange cut = [full rangeOfString:@" (NVK "];
+     NSString *marketing = (cut.location != NSNotFound) ? [full substringToIndex:cut.location] : full;
+     return [NSString stringWithFormat:@"%@ (NVMTL over %@)", marketing, full];
+ }
+@@ -2604,6 +2675,19 @@ - (NSUInteger)gpuCoreCount { uint32_t sm = 0; nvmtl_vk_limits(NULL, NULL, NULL,
  #import "NVMTLVendorCompiler.m"
  #include "nvmtl_vk.c"
  #import "NVMTLSass.m"
 +#import "NVMTLQoS.m"
++
++// SkyLight selects detached YUV via the Intel name substring. GVA requires a DVD bundle name.
++static bool xemtl_ws_neutral_name(void)
++{
++    const char *me = getprogname();
++    if (!me || strcmp(me, "WindowServer") != 0) return false;
++    const char *raw = getenv("XEMTL_WS_RAW_NAME");
++    if (raw && *raw && *raw != '0') return false;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{ nvlog("WindowServer: using neutral device name to avoid detached YUV"); });
++    return true;
++}
  
  #pragma mark - opt3 process hygiene
  /* The per-ioctl userptr tracing in libdrm writes one syslog line per import (~100/s from WindowServer)

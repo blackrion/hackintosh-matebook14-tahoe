@@ -1130,11 +1130,66 @@ def test_kms_xemtl_copy_from_buffer_snap_note() -> str:
     return "PASS: KMS Issue #38 selfsnap invalidation on copyFromBuffer:toTexture:"
 
 
+def test_kms_xemtl_ws_name() -> str:
+    """Compile the patched -name and its guard so the test exercises the actual fallback."""
+    patch = REPO / "subsystems/display-kms/patches/slices/08-xemtl-safety-video-qos.patch"
+    device = patch.read_text(encoding="utf-8").split("+++ b/plugin/XeMTLDevice.m\n", 1)[1].split("diff --git", 1)[0]
+    source = "\n".join(line[1:] for line in device.splitlines() if line.startswith((" ", "+")))
+    guard = re.search(r"static bool xemtl_ws_neutral_name\(void\)\s*\{.*?\n\}", source, re.S)
+    method = re.search(r"- \(NSString \*\)name \{.*?\n\}", source, re.S)
+    assert guard and method, "missing XeMTLDevice name override"
+    assert 'getprogname()' in guard[0] and '"WindowServer"' in guard[0]
+    assert 'getenv("XEMTL_WS_RAW_NAME")' in guard[0]
+    neutral = re.search(r'if \(xemtl_ws_neutral_name\(\)\) return @"([^"]+)";', method[0])
+    assert neutral and "intel" not in neutral[1].lower(), "SkyLight checks the entire name"
+
+    src = r"""
+#import <Foundation/Foundation.h>
+#include <assert.h>
+static int logs;
+static void nvlog(const char *message) { assert(*message); logs++; }
+static void nvmtl_vk_init(void) {}
+static const char *nvmtl_vk_device_name(void) { return "Intel GPU (NVK test)"; }
+""" + guard[0] + r"""
+@interface Device : NSObject
+@end
+@implementation Device
+""" + method[0] + r"""
+@end
+int main(void) {
+    @autoreleasepool {
+        Device *device = [Device new];
+        NSString *original = @"Intel GPU (NVMTL over Intel GPU (NVK test))";
+        unsetenv("XEMTL_WS_RAW_NAME");
+        setprogname("QuickTime Player");
+        assert([device.name isEqualToString:original] && logs == 0);
+        setprogname("WindowServer");
+        NSString *name = device.name;
+        assert([name isEqualToString:@"Xe Graphics (XeMTL)"]);
+        assert([name rangeOfString:@"Intel" options:NSCaseInsensitiveSearch].location == NSNotFound);
+        setenv("XEMTL_WS_RAW_NAME", "", 1);
+        assert([device.name isEqualToString:name]);
+        setenv("XEMTL_WS_RAW_NAME", "0", 1);
+        assert([device.name isEqualToString:name] && logs == 1);
+        setenv("XEMTL_WS_RAW_NAME", "1", 1);
+        assert([device.name isEqualToString:original] && logs == 1);
+        unsetenv("XEMTL_WS_RAW_NAME");
+        setprogname("WindowServerHelper");
+        assert([device.name isEqualToString:original] && logs == 1);
+    }
+    puts("PASS: XeMTL WindowServer neutral name, one log, raw opt-out and original app name");
+    return 0;
+}
+"""
+    return run_native("kms_ws_name", src, "m", ["-fobjc-arc", "-framework", "Foundation", "-Werror"])
+
+
 CASES = (
     test_kms_xemtl_opt,
     test_kms_xemtl_ccs_retry,
     test_kms_xemtl_selfsnap,
     test_kms_xemtl_copy_from_buffer_snap_note,
+    test_kms_xemtl_ws_name,
 )
 
 
