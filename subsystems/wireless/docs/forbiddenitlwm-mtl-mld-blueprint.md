@@ -35,7 +35,7 @@ Stock `ForbiddenItlwm v0.7.0-beta.4` **cannot** run on `8086:7E40` (`ma-b0`) via
 
 Porting `awdl0` AirDrop onto `8086:7E40` requires a dedicated MLD backend for `ForbiddenItlwm` (or porting `ForbiddenItlwm`'s `ItlAWDL` scheduler onto VedCloud's MLD `ItlIwx` base):
 
-1. **Base Wi-Fi MLD parity**: Merge VedCloud MLD API 83 + our 3 verified patches (`tahoe-ax201.patch`, `tahoe-ax201-he-and-cmd-safety.patch`, `tahoe-ax201-quiet-lqm.patch`) so normal Wi-Fi + `iwlwifi-ma-b0-hr-b0-83.ucode` boots cleanly with `-itlawdloff`.
+1. **Base Wi-Fi MLD parity**: Merge VedCloud MLD API 83 + our 4 verified patches (`tahoe-ax201.patch`, `tahoe-ax201-he-and-cmd-safety.patch`, `tahoe-ax201-quiet-lqm.patch`, `tahoe-ax201-bt-coex.patch`) so normal Wi-Fi + `iwlwifi-ma-b0-hr-b0-83.ucode` boots cleanly with `-itlawdloff`.
 2. **MLD Coexistence MAC/Link/STA**: Translate `awdlCoexMacSend`, `awdlCoexBind`, and `awdlCoexStaAdd/Del` from `MAC_CONTEXT`/`BINDING`/`ADD_STA` to secondary MLD `MAC_CONFIG_CMD` + `LINK_CONFIG_CMD` + `STA_CONFIG_CMD`.
 3. **MLD Slot Scheduler**: Map `itlawdlsched=1` time-event slots onto `SESSION_PROTECTION_CMD` (already supported on API 83 MLD firmware).
 4. **Gate**: Boot and soak on external USB EFI only with `-itllog`, verify `ITLAWDLCoexChannel = 149`, bidirectional AirDrop, and confirm S0ix CNVi D3 (`-s0ixwifipm`) has zero regression.

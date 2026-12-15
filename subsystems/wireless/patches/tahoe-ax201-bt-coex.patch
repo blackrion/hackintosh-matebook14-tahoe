@@ -1,0 +1,85 @@
+Subject: [PATCH] AX201 API83: gate native BT coexistence and silence profile notifications
+
+diff --git a/tahoe-port/Sources/Network/itlwm/hal_iwx/ItlIwx.cpp b/tahoe-port/Sources/Network/itlwm/hal_iwx/ItlIwx.cpp
+--- a/tahoe-port/Sources/Network/itlwm/hal_iwx/ItlIwx.cpp
++++ b/tahoe-port/Sources/Network/itlwm/hal_iwx/ItlIwx.cpp
+@@ -11745,17 +11745,49 @@
+     return err;
+ }
+ 
++static inline bool
++flmh_bt_coex_target(uint16_t device, const char *fwname)
++{
++    return device == 0x7e40 && fwname &&
++        !strcmp(fwname, "iwlwifi-ma-b0-hr-b0-83.ucode");
++}
++
+ int ItlIwx::
+ iwx_send_bt_init_conf(struct iwx_softc *sc)
+ {
+     XYLog("%s\n", __FUNCTION__);
+     struct iwx_bt_coex_cmd bt_cmd;
+-    
+-    bt_cmd.mode = htole32(IWX_BT_COEX_WIFI);
+-    bt_cmd.enabled_modules = 0;
+-    
+-    return iwx_send_cmd_pdu(sc, IWX_BT_CONFIG, 0, sizeof(bt_cmd),
+-                            &bt_cmd);
++    const bool target = sc->sc_pcitag && flmh_bt_coex_target(
++        sc->sc_pcitag->configRead16(kIOPCIConfigDeviceID), sc->sc_fwname);
++    const bool caps67 = target &&
++        isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_BT_MPLUT_SUPPORT);
++    uint32_t mode = IWX_BT_COEX_WIFI;
++    uint32_t modules = 0;
++    if (target) {
++        mode = IWX_BT_COEX_NW;
++        modules = IWX_BT_COEX_SYNC2SCO_ENABLED | IWX_BT_COEX_HIGH_BAND_RET;
++        if (caps67)
++            modules |= IWX_BT_COEX_MPLUT_ENABLED;
++    }
++    bt_cmd.mode = htole32(mode);
++    bt_cmd.enabled_modules = htole32(modules);
++
++    // Tag the attempt with its original generation, even if the send sleeps.
++    const UInt32 generation = (UInt32)sc->sc_generation;
++    const int result = iwx_send_cmd_pdu(sc, IWX_BT_CONFIG, 0, sizeof(bt_cmd),
++                                        &bt_cmd);
++    if (target) {
++        auto controller = getController();
++        IOService *parent = controller ? controller->getProvider() : nullptr;
++        if (parent) {
++            parent->setProperty("FLMHBTCoexMode", mode, 32);
++            parent->setProperty("FLMHBTCoexModules", modules, 32);
++            parent->setProperty("FLMHBTCoexCaps67", (UInt32)caps67, 32);
++            parent->setProperty("FLMHBTCoexSendResult", (UInt32)result, 32);
++            parent->setProperty("FLMHBTCoexGeneration", generation, 32);
++        }
++    }
++    return result;
+ }
+ 
+ int ItlIwx::
+@@ -13012,7 +13044,12 @@
+         
+         code = IWX_WIDE_ID(pkt->hdr.group_id, pkt->hdr.cmd);
+         
+-        DPRINTFN(3, ("%s gid=%d cmd=%d code=0x%02x qid=%d idx=%d packet_len=%d payload_len=%d\n", __FUNCTION__, pkt->hdr.group_id, pkt->hdr.cmd, code, qid, idx, iwx_rx_packet_len(pkt), iwx_rx_packet_payload_len(pkt)));
++        // Attach cached the PCI ID in sc_hw_id. Never read PCI config in RX.
++        const bool btProfile = pkt->hdr.cmd == IWX_BT_PROFILE_NOTIFICATION &&
++            (pkt->hdr.group_id == IWX_LEGACY_GROUP || pkt->hdr.group_id == IWX_LONG_GROUP) &&
++            flmh_bt_coex_target((uint32_t)sc->sc_hw_id >> 16, sc->sc_fwname);
++        if (!btProfile)
++            DPRINTFN(3, ("%s gid=%d cmd=%d code=0x%02x qid=%d idx=%d packet_len=%d payload_len=%d\n", __FUNCTION__, pkt->hdr.group_id, pkt->hdr.cmd, code, qid, idx, iwx_rx_packet_len(pkt), iwx_rx_packet_payload_len(pkt)));
+         
+         if (!iwx_rx_pkt_valid(pkt))
+             break;
+@@ -13430,6 +13467,9 @@
+                 
+             default:
+                 handled = 0;
++                // Notification only: no payload access, ACK, or ownership transfer.
++                if (btProfile)
++                    break;
+                 XYLog("%s: unhandled firmware response 0x%x/0x%x "
+                       "rx ring %d[%d]\n",
+                       DEVNAME(sc), code, pkt->len_n_flags,

@@ -37,6 +37,7 @@ enum : uint32_t {
     MSR_GT_PERF_LIMIT_REASONS = 0x6B0,
     MSR_PM_ENABLE = 0x770,
     MSR_HWP_CAPABILITIES = 0x771,
+    MSR_HWP_REQUEST_PKG = 0x772,
     MSR_HWP_REQUEST = 0x774,
 };
 static constexpr uint32_t kPl1MinW = 15, kPl1MaxW = 65;
@@ -50,13 +51,11 @@ static int gPl1Want = 0;         // boot-arg flmhpmpl1=W (0 = leave BIOS MSR 0x6
 static uint64_t gPowerUnitMsr = 0, gBiosPl1Msr = 0;
 static bool gHasPkgTherm = false;
 static uint64_t gRouteOff = 0;   // offset of the routed site from _xcpm_enable_pstate_ctrs
-static SInt64 gRescaled = 0;     // requests rewritten
 static int gHighestSeen = 0;     // largest HWP highest performance seen on a rescaled core
 static mach_vm_address_t gOrgSetReq = 0, gCstTablePtr = 0;
 // diagnostics: how often XCPM's routine runs and why a request was left alone
 static bool gHasHwp = false, gHasHwpPkg = false;   // CPUID.06H:EAX bits 7 / 11 (leaf 6 is not spoofed)
-static SInt64 gCalls = 0, gSkipNoHwp = 0, gSkipPkg = 0, gSkipNotHigher = 0;
-static uint64_t gLastPmEnable = 0, gLastReq = 0, gLastCap = 0, gLastPkgReq = 0;
+static uint64_t gLastPmEnable = 0;
 
 // CPU 0 investigation (2026-12-10: CPU 0 misses rendezvous and NMIs during stackshots, platform/reports/
 // 2026-12-10-cpu0-rendezvous-panics.md).  Per logical CPU, from inside XCPM's own frequent routine (no IPIs):
@@ -64,44 +63,66 @@ static uint64_t gLastPmEnable = 0, gLastReq = 0, gLastCap = 0, gLastPkgReq = 0;
 // keeps disappearing into SMM shows a fast-growing SMI count; a long gap on a busy CPU means it was not running
 // kernel code for that long.  debug.flmhpm.percpu shows them, writing debug.flmhpm.percpu_reset clears the gaps.
 static constexpr int kMaxCpu = 32;
-static uint64_t gCpuSmi[kMaxCpu], gCpuLastAbs[kMaxCpu], gCpuMaxGapAbs[kMaxCpu], gCpuMaxGapAt[kMaxCpu];
-static uint64_t gCpuCalls[kMaxCpu];
+struct alignas(64) FlmhPerCpu {
+    uint64_t smi, lastAbs, maxGapAbs, maxGapAt;
+    uint64_t calls, skipNoHwp, skipPkg, skipNotHigher, rescaled;
+    uint64_t lastReq, lastCap, lastPkgReq;
+    uint32_t hwpHighestCached, highestApplied;
+};
+static FlmhPerCpu gCpu[kMaxCpu];
 extern "C" int cpu_number(void);
-static void percpuNote()
+
+// XCPM is the sole writer on each CPU. Relaxed loads/stores let sysctl sample
+// individual fields without a locked read-modify-write on every request.
+static inline uint64_t sample(const uint64_t &v) { return __atomic_load_n(&v, __ATOMIC_RELAXED); }
+static inline void record(uint64_t &v, uint64_t n) { __atomic_store_n(&v, n, __ATOMIC_RELAXED); }
+static inline void countCall(uint64_t &v) { record(v, sample(v) + 1); }
+
+static void percpuNote(FlmhPerCpu &cpu)
 {
-    const int c = cpu_number();
-    if (c < 0 || c >= kMaxCpu) return;
-    const uint64_t now = mach_absolute_time(), last = gCpuLastAbs[c];
-    if (last && now > last && now - last > gCpuMaxGapAbs[c]) { gCpuMaxGapAbs[c] = now - last; gCpuMaxGapAt[c] = now; }
-    gCpuLastAbs[c] = now;
-    gCpuCalls[c]++;
-    if ((gCpuCalls[c] & 63) == 1) gCpuSmi[c] = rdmsr64(0x34);   // MSR_SMI_COUNT, sampled (an RDMSR is ~100 ns)
+    const uint64_t now = mach_absolute_time(), last = sample(cpu.lastAbs);
+    if (last && now > last && now - last > sample(cpu.maxGapAbs)) {
+        record(cpu.maxGapAbs, now - last);
+        record(cpu.maxGapAt, now);
+    }
+    record(cpu.lastAbs, now);
+    countCall(cpu.calls);
+    if ((sample(cpu.calls) & 63) == 1) record(cpu.smi, rdmsr64(0x34));   // MSR_SMI_COUNT
 }
 
 static uint64_t flmhSetReq(uint64_t mult, uint64_t a1, uint64_t a2, uint64_t a3)
 {
     const uint64_t r = FunctionCast(flmhSetReq, gOrgSetReq)(mult, a1, a2, a3);
-    OSIncrementAtomic64(&gCalls);
-    percpuNote();
-    if (!gHasHwp) { OSIncrementAtomic64(&gSkipNoHwp); return r; }   // no HWP MSRs at all: reading them would #GP
-    // XCPM calls this before it enables HWP; the HWP MSRs #GP until IA32_PM_ENABLE bit 0 is set.
+    const int c = cpu_number();
+    FlmhPerCpu fallback;
+    const bool tracked = c >= 0 && c < kMaxCpu;
+    FlmhPerCpu &cpu = tracked ? gCpu[c] : fallback;
+    if (tracked) percpuNote(cpu);
+    else fallback = {};   // preserve HWP handling without indexing outside the table
+    if (!gHasHwp) { countCall(cpu.skipNoHwp); return r; }
+    // A CPU reset can clear bit 0. Accessing HWP MSRs before enable causes #GP.
     const uint64_t pm = rdmsr64(MSR_PM_ENABLE);
-    gLastPmEnable = pm;
-    if (!(pm & 1)) { OSIncrementAtomic64(&gSkipNoHwp); return r; }
-    {
-        const uint64_t v0 = rdmsr64(MSR_HWP_REQUEST), cap0 = rdmsr64(MSR_HWP_CAPABILITIES);
-        gLastReq = v0; gLastCap = cap0; if (gHasHwpPkg) gLastPkgReq = rdmsr64(0x772);
-        if (v0 & FLMH_HWP_PKG_CONTROL) OSIncrementAtomic64(&gSkipPkg);
-        else if ((cap0 & 0xff) <= ((v0 >> 8) & 0xff)) OSIncrementAtomic64(&gSkipNotHigher);
+    if (!(pm & 1)) { countCall(cpu.skipNoHwp); return r; }
+    if (!sample(gLastPmEnable)) record(gLastPmEnable, pm);
+    const uint64_t v0 = rdmsr64(MSR_HWP_REQUEST);
+    if (!sample(cpu.lastCap)) {
+        const uint64_t cap = rdmsr64(MSR_HWP_CAPABILITIES);
+        cpu.hwpHighestCached = (uint32_t)(cap & 0xff);
+        record(cpu.lastCap, cap);
     }
+    const uint32_t highest = cpu.hwpHighestCached;
+    const uint64_t pkg0 = gHasHwpPkg && (v0 & FLMH_HWP_PKG_CONTROL) ? rdmsr64(MSR_HWP_REQUEST_PKG) : 0;
+    record(cpu.lastReq, v0);
+    record(cpu.lastPkgReq, pkg0);
+    if (v0 & FLMH_HWP_PKG_CONTROL) countCall(cpu.skipPkg);
+    else if (highest <= ((v0 >> 8) & 0xff)) countCall(cpu.skipNotHigher);
     if (gOn || gEpp >= 0) {
-        const uint64_t v = rdmsr64(MSR_HWP_REQUEST);
-        const uint32_t highest = (uint32_t)(rdmsr64(MSR_HWP_CAPABILITIES) & 0xff);
-        const uint64_t nv = flmh_hwp_rescale_any(v, (v & FLMH_HWP_PKG_CONTROL) && gHasHwpPkg ? rdmsr64(0x772) : 0, gOn ? highest : 0, gEpp);
-        if (nv != v) {
+        const uint64_t nv = flmh_hwp_rescale_any(v0, pkg0, gOn ? highest : 0, gEpp);
+        if (nv != v0) {
             wrmsr64(MSR_HWP_REQUEST, nv);
-            OSIncrementAtomic64(&gRescaled);
-            if (gOn && (int)highest > gHighestSeen && ((nv >> 8) & 0xff) == highest) gHighestSeen = (int)highest;
+            countCall(cpu.rescaled);
+            if (gOn && ((nv >> 8) & 0xff) == highest && highest > __atomic_load_n(&cpu.highestApplied, __ATOMIC_RELAXED))
+                __atomic_store_n(&cpu.highestApplied, highest, __ATOMIC_RELAXED);
         }
     }
     return r;
@@ -179,8 +200,8 @@ static int msrPl1Apply(int watts)
 
 static void applyProfile(thread_call_param_t, thread_call_param_t)
 {
-    cstDescribe();
     if (gCstWant) gCst = cstSet(true);
+    cstDescribe();
     if (gPl1Want >= (int)kPl1MinW && gPl1Want <= (int)kPl1MaxW) (void)msrPl1Apply(gPl1Want);
     if (gOrgSetReq) gOn = 1;   // takes effect at XCPM's next request on each CPU
     const uint32_t curPl1 = gPowerUnitMsr ? flmh_rapl_pl1_watts(gPowerUnitMsr, rdmsr64(MSR_PKG_POWER_LIMIT)) : 0;
@@ -562,7 +583,37 @@ static int sysctlCst SYSCTL_HANDLER_ARGS
     if ((err = SYSCTL_IN(req, &v, sizeof(v)))) return err;
     gCstWant = v != 0;
     gCst = cstSet(gCstWant);
+    cstDescribe();
     return gCst >= 2 ? EIO : 0;
+}
+
+template <uint64_t FlmhPerCpu::*Field>
+static int sysctlCpuSum SYSCTL_HANDLER_ARGS
+{
+    uint64_t value = 0;
+    for (const auto &cpu : gCpu) value += sample(cpu.*Field);
+    return SYSCTL_OUT(req, &value, sizeof(value));
+}
+
+template <uint64_t FlmhPerCpu::*Field>
+static int sysctlCpuLast SYSCTL_HANDLER_ARGS
+{
+    uint64_t newest = 0, value = 0;
+    for (const auto &cpu : gCpu) {
+        const uint64_t when = sample(cpu.lastAbs);
+        if (when > newest) { newest = when; value = sample(cpu.*Field); }
+    }
+    return SYSCTL_OUT(req, &value, sizeof(value));
+}
+
+static int sysctlHighest SYSCTL_HANDLER_ARGS
+{
+    // Fold maxima on read so even simultaneous first boosts never contend.
+    for (const auto &cpu : gCpu) {
+        const int highest = (int)__atomic_load_n(&cpu.highestApplied, __ATOMIC_RELAXED);
+        if (highest > gHighestSeen) gHighestSeen = highest;
+    }
+    return SYSCTL_OUT(req, &gHighestSeen, sizeof(gHighestSeen));
 }
 
 SYSCTL_NODE(_debug, OID_AUTO, flmhpm, CTLFLAG_RW, 0, "FLMH hybrid P-core HWP rescale");
@@ -570,31 +621,41 @@ SYSCTL_INT(_debug_flmhpm, OID_AUTO, on, CTLFLAG_RW, &gOn, 0, "1 = rescale P-core
 SYSCTL_INT(_debug_flmhpm, OID_AUTO, epp, CTLFLAG_RW, &gEpp, 0, "EPP override 0..255, -1 = XCPM's (root, live)");
 SYSCTL_INT(_debug_flmhpm, OID_AUTO, route, CTLFLAG_RD, &gRoute, 0, "1 routed, 2 symbol missing, 3 site not found, 4 route failed");
 SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, route_off, CTLFLAG_RD, &gRouteOff, "routed site offset from _xcpm_enable_pstate_ctrs");
-SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, rescaled, CTLFLAG_RD, &gRescaled, "HWP requests rewritten");
-SYSCTL_INT(_debug_flmhpm, OID_AUTO, highest, CTLFLAG_RD, &gHighestSeen, 0, "largest P-core HWP highest applied");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, rescaled, CTLTYPE_QUAD | CTLFLAG_RD, nullptr, 0,
+            sysctlCpuSum<&FlmhPerCpu::rescaled>, "Q", "HWP requests rewritten");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, highest, CTLTYPE_INT | CTLFLAG_RD, nullptr, 0, sysctlHighest, "I", "largest P-core HWP highest applied");
 SYSCTL_PROC(_debug_flmhpm, OID_AUTO, cst, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, sysctlCst, "I", "1 = C8/C10 on (root, live)");
 static int gHwpCaps = 0;
 SYSCTL_INT(_debug_flmhpm, OID_AUTO, hwp_caps, CTLFLAG_RD, &gHwpCaps, 0, "bit0 HWP, bit1 HWP package request (CPUID 06H)");
-SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, calls, CTLFLAG_RD, &gCalls, "XCPM request routine calls");
-SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, skip_nohwp, CTLFLAG_RD, &gSkipNoHwp, "calls with IA32_PM_ENABLE.HWP = 0");
-SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, skip_pkg, CTLFLAG_RD, &gSkipPkg, "requests under package control (bit 42)");
-SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, skip_nothigher, CTLFLAG_RD, &gSkipNotHigher, "cores whose highest <= requested max (E-cores)");
-SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, last_pm_enable, CTLFLAG_RD, &gLastPmEnable, "MSR 0x770 at the last call");
-SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, last_req, CTLFLAG_RD, &gLastReq, "MSR 0x774 at the last call (after Apple's write)");
-SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, last_cap, CTLFLAG_RD, &gLastCap, "MSR 0x771 at the last call");
-SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, last_pkg_req, CTLFLAG_RD, &gLastPkgReq, "MSR 0x772 at the last call");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, calls, CTLTYPE_QUAD | CTLFLAG_RD, nullptr, 0,
+            sysctlCpuSum<&FlmhPerCpu::calls>, "Q", "XCPM request routine calls");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, skip_nohwp, CTLTYPE_QUAD | CTLFLAG_RD, nullptr, 0,
+            sysctlCpuSum<&FlmhPerCpu::skipNoHwp>, "Q", "calls with IA32_PM_ENABLE.HWP = 0");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, skip_pkg, CTLTYPE_QUAD | CTLFLAG_RD, nullptr, 0,
+            sysctlCpuSum<&FlmhPerCpu::skipPkg>, "Q", "requests under package control (bit 42)");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, skip_nothigher, CTLTYPE_QUAD | CTLFLAG_RD, nullptr, 0,
+            sysctlCpuSum<&FlmhPerCpu::skipNotHigher>, "Q", "cores whose highest <= requested max (E-cores)");
+SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, last_pm_enable, CTLFLAG_RD, &gLastPmEnable, "MSR 0x770 at HWP enable");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, last_req, CTLTYPE_QUAD | CTLFLAG_RD, nullptr, 0,
+            sysctlCpuLast<&FlmhPerCpu::lastReq>, "Q", "MSR 0x774 at the last call (after Apple's write)");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, last_cap, CTLTYPE_QUAD | CTLFLAG_RD, nullptr, 0,
+            sysctlCpuLast<&FlmhPerCpu::lastCap>, "Q", "MSR 0x771 at the last call");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, last_pkg_req, CTLTYPE_QUAD | CTLFLAG_RD, nullptr, 0,
+            sysctlCpuLast<&FlmhPerCpu::lastPkgReq>, "Q", "MSR 0x772 at the last call, zero without package control");
 static int sysctlPercpu SYSCTL_HANDLER_ARGS
 {
     char buf[kMaxCpu * 80];
     size_t n = 0;
     const uint64_t now = mach_absolute_time();
     for (int c = 0; c < kMaxCpu && n < sizeof(buf); c++) {
-        if (!gCpuCalls[c]) continue;
+        const auto &cpu = gCpu[c];
+        const uint64_t calls = sample(cpu.calls), at = sample(cpu.maxGapAt);
+        if (!calls) continue;
         uint64_t gapNs = 0, agoNs = 0;
-        absolutetime_to_nanoseconds(gCpuMaxGapAbs[c], &gapNs);
-        if (gCpuMaxGapAt[c] && now > gCpuMaxGapAt[c]) absolutetime_to_nanoseconds(now - gCpuMaxGapAt[c], &agoNs);
+        absolutetime_to_nanoseconds(sample(cpu.maxGapAbs), &gapNs);
+        if (at && now > at) absolutetime_to_nanoseconds(now - at, &agoNs);
         const int w = snprintf(buf + n, sizeof(buf) - n, "cpu%d smi=%llu calls=%llu maxgap_ms=%llu (%llu s ago)\n", c,
-                               gCpuSmi[c], gCpuCalls[c], gapNs / 1000000ULL, agoNs / 1000000000ULL);
+                               sample(cpu.smi), calls, gapNs / 1000000ULL, agoNs / 1000000000ULL);
         if (w <= 0) break;
         n += (size_t)w;
     }
@@ -608,7 +669,7 @@ static int sysctlPercpuReset SYSCTL_HANDLER_ARGS
     int err = SYSCTL_OUT(req, &v, sizeof(v));
     if (err || !req->newptr) return err;
     if ((err = SYSCTL_IN(req, &v, sizeof(v)))) return err;
-    for (int c = 0; c < kMaxCpu; c++) { gCpuMaxGapAbs[c] = 0; gCpuMaxGapAt[c] = 0; }
+    for (auto &cpu : gCpu) { record(cpu.maxGapAbs, 0); record(cpu.maxGapAt, 0); }
     return 0;
 }
 SYSCTL_PROC(_debug_flmhpm, OID_AUTO, percpu, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, sysctlPercpu, "A",

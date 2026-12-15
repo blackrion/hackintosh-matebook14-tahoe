@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
 import tempfile
+import unittest
 
 from _native import run_native
 from _paths import REPO
@@ -82,18 +83,87 @@ int main() {{
     return run_native("wifi_p15", cpp, "cpp", ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
 
 
+def test_wifi_bt_coex() -> str:
+    """Run the actual mode selection and RX log guards without a VedCloud checkout."""
+    import patch_and_build_tahoe_ax201 as wifi
 
-
-
-
-
-
-
-
-
-
-
-
+    wifi.verify_wifi_patches()
+    assert [p.name for p in wifi.WIFI_PATCHES] == [
+        "tahoe-ax201.patch", "tahoe-ax201-he-and-cmd-safety.patch",
+        "tahoe-ax201-quiet-lqm.patch", "tahoe-ax201-bt-coex.patch",
+    ]
+    patch = wifi.BT_COEX_PATCH.read_text(encoding="ascii")
+    post = "\n".join(line[1:] for line in patch.splitlines()
+                     if line.startswith((" ", "+")) and not line.startswith("+++"))
+    target = post[post.index("static inline bool"):post.index("int ItlIwx::")]
+    select = post[post.index("const bool target"):post.index("const UInt32 generation")]
+    debug = post[post.index("const bool btProfile"):post.index("if (!iwx_rx_pkt_valid")]
+    default = post[post.index("default:"):post.index('XYLog("%s: unhandled')]
+    assert post.count("iwx_send_cmd_pdu(") == 1 and "return result;" in post
+    assert "IWX_BT_CONFIG, 0, sizeof(bt_cmd)" in post
+    assert "configRead16" not in debug + default
+    # Constants from the pinned if_iwxreg.h. Trap any log on the quiet path.
+    cpp = r"""
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+enum { IWX_BT_COEX_NW = 1, IWX_BT_COEX_WIFI = 3, IWX_BT_COEX_SYNC2SCO_ENABLED = 4,
+       IWX_BT_COEX_HIGH_BAND_RET = 16, IWX_BT_COEX_MPLUT_ENABLED = 1,
+       IWX_UCODE_TLV_CAPA_BT_MPLUT_SUPPORT = 67, kIOPCIConfigDeviceID = 2,
+       IWX_BT_PROFILE_NOTIFICATION = 0xce, IWX_LEGACY_GROUP = 0, IWX_LONG_GROUP = 1 };
+struct PCI { uint16_t id; uint16_t configRead16(int offset) { assert(offset == 2); return id; } };
+struct Device { PCI *sc_pcitag; const char *sc_fwname; uint32_t sc_hw_id; uint8_t sc_enabled_capa[9]; };
+#define isset(a,b) ((a)[(b)/8] & (1u << ((b)%8)))
+#define htole32(x) (x)
+""" + target + r"""
+static void check(Device *sc, unsigned expectedMode, unsigned expectedModules) {
+    struct { uint32_t mode, enabled_modules; } bt_cmd{};
+""" + select + r"""
+    assert(bt_cmd.mode == expectedMode && bt_cmd.enabled_modules == expectedModules);
+}
+#define DPRINTFN(...) (++logs)
+static void receive(Device *sc, unsigned group, unsigned cmd, unsigned expectedLogs) {
+    struct Packet { struct { unsigned group_id, cmd; } hdr; } packet{{group, cmd}}, *pkt = &packet;
+    unsigned logs = 0;
+    int handled = 1;
+""" + debug + r"""
+    switch (cmd) {
+""" + default + r"""
+        ++logs;
+    }
+    assert(!handled && logs == expectedLogs);
+}
+int main() {
+    PCI pci{0x7e40};
+    Device d{&pci, "iwlwifi-ma-b0-hr-b0-83.ucode", 0x7e400074, {}};
+    d.sc_enabled_capa[8] = 8;
+    check(&d, 1, 0x15);
+    d.sc_enabled_capa[8] = 0xf7;
+    check(&d, 1, 0x14);
+    d.sc_pcitag = nullptr;
+    check(&d, 3, 0);
+    receive(&d, 0, 0xce, 0);
+    receive(&d, 1, 0xce, 0);
+    receive(&d, 2, 0xce, 2);
+    receive(&d, 0, 0xcf, 2);
+    d.sc_pcitag = &pci;
+    pci.id = 0x7e41;
+    d.sc_hw_id = 0x7e410074;
+    check(&d, 3, 0);
+    receive(&d, 0, 0xce, 2);
+    pci.id = 0x7e40;
+    d.sc_hw_id = 0x7e400074;
+    d.sc_fwname = "iwlwifi-ma-b0-hr-b0-83.ucode.bak";
+    check(&d, 3, 0);
+    receive(&d, 1, 0xce, 2);
+    d.sc_fwname = nullptr;
+    check(&d, 3, 0);
+    puts("PASS: AX201 NW + 0x15/0x14, WIFI + 0 fallback and scoped silent 0xce");
+}
+"""
+    return run_native("wifi_bt_coex", cpp, "cpp", ["-std=c++17", "-Wall", "-Wextra", "-Werror",
+                                                  "-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
 
 
 def test_libdrm_xgdr() -> str:
@@ -431,17 +501,25 @@ def test_xegfx_kms_pg_and_mediagt() -> str:
     return "PASS: KMS XeGfx 0.0.44 MTL Render PG (9d3d9776bd3b) + SLPC Balancer/DCC (4f7fad42aa1a) + Media GT1 patch invariants"
 
 
+CASES = (
+    test_wifi_p15,
+    test_wifi_quiet_lqm,
+    test_wifi_bt_coex,
+    test_libdrm_xgdr,
+    test_mesa_zero_weak,
+    test_xegfx_kms_pg_and_mediagt,
+    test_mesa_video_decode_and_vt_builder,
+)
+
+
+def load_tests(loader, tests, pattern):
+    tests.addTests(unittest.FunctionTestCase(case) for case in CASES)
+    return tests
+
+
 def main() -> int:
-    suites = [
-        test_wifi_p15,
-        test_wifi_quiet_lqm,
-        test_libdrm_xgdr,
-        test_mesa_zero_weak,
-        test_xegfx_kms_pg_and_mediagt,
-        test_mesa_video_decode_and_vt_builder,
-    ]
-    with ThreadPoolExecutor(max_workers=len(suites)) as pool:
-        futs = [pool.submit(fn) for fn in suites]
+    with ThreadPoolExecutor(max_workers=len(CASES)) as pool:
+        futs = [pool.submit(fn) for fn in CASES]
         for fut in futs:
             print(fut.result())
     return 0

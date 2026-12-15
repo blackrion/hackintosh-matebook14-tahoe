@@ -25,6 +25,7 @@ from _ci_lib import (
     apply_patch_series,
     codesign_bundle,
     git_shallow_clone,
+    load_manifest,
     macho_uuid,
     manifest_patches,
     manifest_upstream,
@@ -40,7 +41,7 @@ UPSTREAM = ROOT / "upstream"
 NET_DIR = UPSTREAM / "tahoe-port" / "Sources" / "Network"
 SDK_DIR = UPSTREAM / "MacKernelSDK"
 WIFI_PATCHES = manifest_patches("wifi_ax201")
-PATCH_FILE, HE_SAFETY_PATCH, QUIET_LQM_PATCH = WIFI_PATCHES
+PATCH_FILE, HE_SAFETY_PATCH, QUIET_LQM_PATCH, BT_COEX_PATCH = WIFI_PATCHES
 FW_SRC = ROOT / "firmware" / "iwlwifi-ma-b0-hr-b0-83.ucode"
 BASELINE_SYMS_JSON = ROOT / "baseline_undef_symbols.json"
 OUT_OBJ = ROOT / "build_obj"
@@ -65,6 +66,11 @@ REQUIRED_MARKERS = (
     b"itlwm_scanlog_full",
     b"itlwm_scanlog_period",
     b"itlwm_lqm_period",
+    b"FLMHBTCoexMode",
+    b"FLMHBTCoexModules",
+    b"FLMHBTCoexCaps67",
+    b"FLMHBTCoexSendResult",
+    b"FLMHBTCoexGeneration",
 )
 
 
@@ -119,11 +125,20 @@ def stage_firmware():
     print(f"Staged verified iwlwifi-ma-b0-hr-b0-83.ucode ({len(fw_bytes)} B, {fw_sha})", flush=True)
 
 
+def verify_wifi_patches():
+    expected = load_manifest()["patch_sha256"]["wifi_ax201"]
+    actual = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in WIFI_PATCHES}
+    if actual != expected:
+        changed = sorted(k for k in actual.keys() | expected.keys() if actual.get(k) != expected.get(k))
+        raise ValueError(f"AX201 patch SHA-256 mismatch: {changed}")
+
+
 def apply_patch():
+    verify_wifi_patches()
     apply_patch_series(UPSTREAM, (PATCH_FILE, HE_SAFETY_PATCH), use_git=True)
     wcl_pre = (NET_DIR / "AirportItlwm" / "WCL" / "WCL.cpp").read_text(encoding="utf-8")
     assert "if (portAuthorized && (wclLqmBeacons % 8 == 0))" in wcl_pre, "P1.5 base patch guard: LqmUpdate % 8 must stay untouched in tahoe-ax201.patch"
-    apply_patch_series(UPSTREAM, (QUIET_LQM_PATCH,), use_git=True)
+    apply_patch_series(UPSTREAM, (QUIET_LQM_PATCH, BT_COEX_PATCH), use_git=True)
     iwx = (NET_DIR / "itlwm" / "hal_iwx" / "ItlIwx.cpp").read_text(encoding="utf-8")
     assert "if (my_resp != NULL && sc->sc_cmd_resp_pkt[idx] == my_resp)" in iwx, "Missing my_resp ownership guard in iwx_send_cmd()"
     assert "(!latitude_mld(sc) && version != 1 && version != 2)" in iwx, "Missing latitude_mld(sc) HE setup unlock in iwx_setup_he_rates()"
@@ -140,7 +155,7 @@ def apply_patch():
     assert "itlwm_scanlog_full" in wcl_cpp and "itlwm_scanlog_period" in wcl_cpp, "Missing P1.5 boot-arg escape hatches"
     assert "itlwm_lqm_period" in wcl_cpp and "AirportWCL::shouldSendLqmUpdate" in wcl_cpp, "Missing quiet-LQM RSSI/cadence gate"
     assert "getWCL_LOW_LATENCY_INFO_STATS(" in wcl_cpp and "AirportWCL::kLowLatencyStatsSize" in wcl_cpp, "Missing zeroed getWCL_LOW_LATENCY_INFO_STATS handler"
-    print(f"Applied {PATCH_FILE.name} + {HE_SAFETY_PATCH.name} + {QUIET_LQM_PATCH.name} cleanly (remaining gf-a0-83 lines: {rem})", flush=True)
+    print(f"Applied {' + '.join(p.name for p in WIFI_PATCHES)} cleanly (remaining gf-a0-83 lines: {rem})", flush=True)
 
 
 def generate_fw_binary_and_test():
