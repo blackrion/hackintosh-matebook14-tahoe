@@ -1696,7 +1696,7 @@ index 97b1bfa..a1f0945 100644
  @end
  @interface XeMTLFunction () { @public NSString *_label; } @end
 diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
-index 5e6c482..a234579 100644
+index 5e6c482..7331c96 100644
 --- a/plugin/NVMTLObjects.m
 +++ b/plugin/NVMTLObjects.m
 @@ -78,11 +78,25 @@ static void nvmtl_cw_note(uint64_t commit_us, uint64_t wait_us, int scheduled) {
@@ -2007,14 +2007,15 @@ index 5e6c482..a234579 100644
  @end
  
  static BOOL nvmtl_purge_eligible(XeMTLTexture *t) {
-@@ -852,13 +1044,41 @@ - (IOSurfaceRef)iosurface { return NULL; }
+@@ -852,13 +1044,42 @@ - (IOSurfaceRef)iosurface { return NULL; }
                                            (unsigned long)d.width, (unsigned long)d.height, (unsigned long)bpr); }
      return c;
  }
 +// Snapshot only CPU-readable bytes. contents settles Managed zeroing and resolves NoCopy.
 +static XeMTLBuffer *nvmtl_mip_snapshot(XeMTLBuffer *src, size_t off, size_t pitch, size_t row,
 +                                        size_t apitch, size_t height) {
-+    if (src->_storage == MTLStorageModePrivate || !apitch || height > SIZE_MAX / apitch) return nil;
++    if (src->_storage == MTLStorageModePrivate || !row || pitch < row || apitch < row ||
++        !height || height > SIZE_MAX / apitch || off > src->_b.size) return nil;
 +    const uint8_t *base = [src contents];
 +    if (!base) return nil;
 +    const size_t size = apitch * height;
@@ -2022,10 +2023,10 @@ index 5e6c482..a234579 100644
 +    if (!pad || !pad->_b.map) return nil;
 +    uint8_t *dst = pad->_b.map;
 +    memset(dst, 0, size);
-+    size_t left = off < src->_b.size ? src->_b.size - off : 0;
++    size_t left = src->_b.size - off;
 +    for (size_t y = 0; y < height && left; ++y) {
 +        memcpy(dst, base + off, left < row ? left : row);
-+        if (left <= pitch) break;
++        if (left <= pitch) break; // pitch < size - off guarantees off + pitch cannot wrap.
 +        left -= pitch;
 +        off += pitch;
 +        dst += apitch;
@@ -2041,8 +2042,8 @@ index 5e6c482..a234579 100644
 -        || !w || !h || w > UINT32_MAX || h > UINT32_MAX) {
 +    // WTLIntelGfx #31: WindowServer requests 108x108 mips-7 read-only linear buffer textures for blur/icon pyramids.
 +    // Refusing them drops WindowServer onto a 73-232 ms software slow path. Allow read-only 2D mipmapped views as
-+    // level-0 aliases, with a padded Shared copy for short or unaligned rows.
-+    const BOOL roMipView = (d.textureType == MTLTextureType2D && d.mipmapLevelCount > 1
++    // level-0 aliases. Single-level read-only views need the same live stand-in for short or unaligned rows.
++    const BOOL roMipView = (d.textureType == MTLTextureType2D && d.mipmapLevelCount >= 1
 +        && d.sampleCount == 1 && d.arrayLength == 1 && d.depth == 1
 +        && !(d.usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))
 +        && w && h && w <= UINT32_MAX && h <= UINT32_MAX);
@@ -2051,7 +2052,7 @@ index 5e6c482..a234579 100644
          nvlog("buffer newTextureWithDescriptor:offset:%lu bytesPerRow:%lu: type %lu %zux%zu (mips %lu, samples %lu, array %lu, depth %lu) "
                "is not built - only a 2D single-level linear view -> nil", (unsigned long)offset, (unsigned long)bpr, (unsigned long)d.textureType,
                w, h, (unsigned long)d.mipmapLevelCount, (unsigned long)d.sampleCount, (unsigned long)d.arrayLength, (unsigned long)d.depth);
-@@ -866,14 +1086,33 @@ - (IOSurfaceRef)iosurface { return NULL; }
+@@ -866,14 +1087,31 @@ - (IOSurfaceRef)iosurface { return NULL; }
      uint32_t vkf = 0, bpp = 0; int a8 = 0;
      if (nvmtl_pixfmt_public(d.pixelFormat, &vkf, &bpp, &a8)) {
          nvlog("buffer newTextureWithDescriptor: pixelFormat %lu has no VkFormat -> nil", (unsigned long)d.pixelFormat); return nil; }
@@ -2071,8 +2072,6 @@ index 5e6c482..a234579 100644
 +            if (!pad) return nil;
 +            srcBuf = pad; srcOff = 0; paddedStandin = YES; bpr = apitch;
 +        }
-+        { static int saidMip; if (!saidMip++) nvlog("buffer newTextureWithDescriptor: roMipView %zux%zu (mips %lu) -> level-0 linear %s (said once)",
-+            w, h, (unsigned long)d.mipmapLevelCount, paddedStandin ? "padded stand-in" : "direct alias"); }
 +    }
      XeMTLTexture *t = [XeMTLTexture new];
      static int noRecycle = -1; if (noRecycle < 0) { noRecycle = getenv("XEMTL_NO_BUFTEX_RECYCLE") != NULL;
@@ -2088,7 +2087,7 @@ index 5e6c482..a234579 100644
          nvlog("buffer newTextureWithDescriptor:offset:%lu bytesPerRow:%lu (%zux%zu fmt %lu, buffer %lu B, storage %lu) -> nil (reason above)",
                (unsigned long)offset, (unsigned long)bpr, w, h, (unsigned long)d.pixelFormat, (unsigned long)_b.size, (unsigned long)_storage);
          return nil; }
-@@ -883,17 +1122,38 @@ - (IOSurfaceRef)iosurface { return NULL; }
+@@ -883,17 +1121,49 @@ - (IOSurfaceRef)iosurface { return NULL; }
      t->_stex = t->_i.storage != 0;
      t->_ropt |= (MTLResourceOptions)d.storageMode << MTLResourceStorageModeShift;
      t->_usage = d.usage;
@@ -2102,6 +2101,17 @@ index 5e6c482..a234579 100644
 +        t->_mipPitch = sourcePitch; t->_mipRow = w * bpp;
 +    }
 +    t->_bparkable = !noRecycle && !paddedStandin; memcpy(t->_pkey, bkey, sizeof bkey);
++    if (paddedStandin && d.mipmapLevelCount == 1) {
++        static atomic_flag saidPad = ATOMIC_FLAG_INIT;
++        if (!atomic_flag_test_and_set(&saidPad))
++            nvlog("buffer roMipView: ro2D %s %zux%zu bpr %lu -> padded stand-in (said once)",
++                  sourcePitch % 32 ? "unaligned" : "short", w, h, (unsigned long)sourcePitch);
++    } else if (roMipView && d.mipmapLevelCount > 1) {
++        static atomic_flag saidMip = ATOMIC_FLAG_INIT;
++        if (!atomic_flag_test_and_set(&saidMip))
++            nvlog("buffer newTextureWithDescriptor: roMipView %zux%zu (mips %lu) -> level-0 linear %s (said once)",
++                  w, h, (unsigned long)d.mipmapLevelCount, paddedStandin ? "padded stand-in" : "direct alias");
++    }
      atomic_fetch_add(brec ? &gBTRecycled : &gBTNew, 1); nvmtl_buftex_census(brec ? "recycled" : "new");
      nvmtl_texture_desc_swizzle(t, d);
 -    nvlog("buffer %p newTextureWithDescriptor:offset:%lu bytesPerRow:%lu -> %p (%zux%zu fmt %lu usage 0x%lx, storage %lu)", (__bridge void *)self,
@@ -2132,7 +2142,7 @@ index 5e6c482..a234579 100644
      id buf = [d newBufferWithBytesNoCopy:bytes length:length options:MTLResourceStorageModeShared deallocator:deallocator];
      { static int said; if (!said++) nvlog("initStandin: %lu-byte client-storage stand-in -> %s (said once)", (unsigned long)length,
                                            buf ? "a no-copy buffer over the caller's pages" : "nil (newBufferWithBytesNoCopy refused, reason above)"); }
-@@ -951,6 +1211,7 @@ - (void)didModifyRange:(NSRange)r {
+@@ -951,6 +1221,7 @@ - (void)didModifyRange:(NSRange)r {
          if (n) nvmtl_managed_mark(self, r.location, r.location + n);
          return;
      }
@@ -2140,7 +2150,7 @@ index 5e6c482..a234579 100644
      nvmtl_buffer_sync_in(self); }
  - (NSString *)label { return _label; }
  - (void)setLabel:(NSString *)l { _label = [l copy]; }
-@@ -971,7 +1232,7 @@ static void nvmtl_surf_dirty(XeMTLCommandBuffer *cb, XeMTLTexture *t) {
+@@ -971,7 +1242,7 @@ static void nvmtl_surf_dirty(XeMTLCommandBuffer *cb, XeMTLTexture *t) {
  // binding fell back to the dummy image and every write vanished: HDR photos decoded black. The kernel now writes a
  // storage twin of the same VkFormat in optimal tiling, filled from the texture when this encoder first binds it and
  // copied back after every dispatch (nvmtl_storage_twins_out), the IOSurface marked dirty as for a direct write.
@@ -2149,7 +2159,7 @@ index 5e6c482..a234579 100644
  // `writes`: the shader declares a storage binding there. A texture made with MTLTextureUsageUnknown (0) may be used
  // any way Metal allows - ImageIO makes its HDR output IOSurface textures that way and writes them.
  static void *nvmtl_storage_view_for(XeMTLCommandBuffer *cb, XeMTLTexture *t, BOOL writes) {
-@@ -1027,19 +1288,23 @@ static void nvmtl_storage_twins_out(XeMTLCommandBuffer *cb) {
+@@ -1027,19 +1298,23 @@ static void nvmtl_storage_twins_out(XeMTLCommandBuffer *cb) {
          nvmtl_surf_dirty(cb, t);
      }
  }
@@ -2185,7 +2195,7 @@ index 5e6c482..a234579 100644
  }
  static int nvtrace_scope(uint32_t w, uint32_t h) { int was = g_trace_mute; g_trace_mute = 0; (void)nvmtl_trace_on();
      g_trace_mute = g_trace_bigonly && (w < 1000 || h < 100); return was; }
-@@ -1053,8 +1318,7 @@ static void nvtrace_emit(const char *fmt, ...) {
+@@ -1053,8 +1328,7 @@ static void nvtrace_emit(const char *fmt, ...) {
      b[n++] = '\n'; if (write(fd, b, (size_t)n) != n) { static int said2; if (!said2++) nvlog("G15 trace: short write (errno %d)", errno); }
      close(fd); g_trace_lines++;
  }
@@ -2195,7 +2205,7 @@ index 5e6c482..a234579 100644
      if (!map) { nvtrace("%s[%lu] off %lu (not CPU-visible)", what, idx, off); return; }
      const float *f = (const float *)((const char *)map + off); char s[420]; int k = 0;
      for (int i = 0; i < nf && k < (int)sizeof s - 16; i++) k += snprintf(s + k, sizeof s - (size_t)k, " %.3g", f[i]);
-@@ -1122,9 +1386,11 @@ static void nvmtl_census(const char *what, uint32_t w, uint32_t h, int surf) {
+@@ -1122,9 +1396,11 @@ static void nvmtl_census(const char *what, uint32_t w, uint32_t h, int surf) {
  }
  static void nvmtl_frame_dump(const char *tag, const void *base, size_t row, uint32_t w, uint32_t h);
  static void nvmtl_surface_cpu_dump(XeMTLTexture *rt) {
@@ -2210,7 +2220,7 @@ index 5e6c482..a234579 100644
      if (!on || !rt || !rt->_surf || IOSurfaceGetBytesPerElement(rt->_surf) != 4 || IOSurfaceGetPlaneCount(rt->_surf) > 1) return;
      if (IOSurfaceLock(rt->_surf, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) { static int said; if (!said++) nvlog("G16 cpu dump: IOSurfaceLock failed"); return; }
      char tag[24]; snprintf(tag, sizeof tag, "cpu%u-", (unsigned)IOSurfaceGetID(rt->_surf));
-@@ -1263,11 +1529,12 @@ - (NSUInteger)heapOffset { return _heapOffset; }
+@@ -1263,11 +1539,12 @@ - (NSUInteger)heapOffset { return _heapOffset; }
  static void nvmtl_po_gone(XeMTLTexture *r);   // <wtl> §36.12
  #include <objc/objc-sync.h>
  static id nvmtl_surface_sync(XeMTLTexture *t);   // <wtl> §37.7
@@ -2224,7 +2234,7 @@ index 5e6c482..a234579 100644
      if (_sampledDepthView) nvmtl_vk_image_view_destroy(_sampledDepthView);
      nvmtl_tex_objs_gone++;
      if (_tbView || _tbAlias) { nvmtl_vk_texel_view_destroy(_tbAlias, _tbView); _tbView = _tbAlias = NULL; }
-@@ -1275,7 +1542,7 @@ - (void)dealloc {
+@@ -1275,7 +1552,7 @@ - (void)dealloc {
      if (_ownView) nvmtl_vk_image_view_destroy(_ownView);
      if (_swzView) nvmtl_vk_image_view_destroy(_swzView);
      if (!_parent && _po && _surf) nvmtl_po_gone(self);   // <wtl> §36.12: the copy reaches the pages before the image goes
@@ -2233,7 +2243,7 @@ index 5e6c482..a234579 100644
      if (!_parent && _parkable && _subHeap && _i.img) nvmtl_heap_park(_subHeap, &_i, _pkey, _heapOffset, _pkLen);
      if (!_parent && _bparkable && _backBuf && _i.img) nvmtl_bpark_put(_backBuf, &_i, _pkey);
      if (!_parent) nvmtl_vk_image_destroy(&_i);
-@@ -1402,7 +1669,9 @@ void nvmtl_roots_add(XeMTLTexture *t)
+@@ -1402,7 +1679,9 @@ void nvmtl_roots_add(XeMTLTexture *t)
  // or the write-back could land over what the new root draws (17:28: one screenshot right, the next wrong).
  void nvmtl_surface_barrier(XeMTLTexture *t)
  {
@@ -2244,7 +2254,7 @@ index 5e6c482..a234579 100644
  }
  // live roots over s other than except
  // §37.14 diagnosis: every root of surface sid, whichever IOSurfaceRef it was made through
-@@ -1429,12 +1698,23 @@ int nvmtl_roots_others(IOSurfaceRef s, XeMTLTexture *except)
+@@ -1429,12 +1708,23 @@ int nvmtl_roots_others(IOSurfaceRef s, XeMTLTexture *except)
      pthread_mutex_unlock(&g_po_mu);
      return n;
  }
@@ -2268,7 +2278,7 @@ index 5e6c482..a234579 100644
          if (!req) continue;
          const uint32_t sid = (uint32_t)(req >> 32), seq = (uint32_t)req;
          XeMTLTexture *r = nvmtl_po_root(sid);
-@@ -1457,8 +1737,97 @@ int nvmtl_roots_others(IOSurfaceRef s, XeMTLTexture *except)
+@@ -1457,8 +1747,97 @@ int nvmtl_roots_others(IOSurfaceRef s, XeMTLTexture *except)
  // A surface whose private copy went within 2 s of being made, or was never drawn (WindowServer wraps some surfaces
  // it only samples in short-lived render-target textures: each one would be a new 36 MB copy and a full upload), is
  // not given another one: the last 64 such surfaces, by ID and surface.
@@ -2368,7 +2378,7 @@ index 5e6c482..a234579 100644
  int nvmtl_po_denied(IOSurfaceRef s)
  {
      const uint32_t sid = IOSurfaceGetID(s); int hit = 0;
-@@ -1467,20 +1836,40 @@ int nvmtl_po_denied(IOSurfaceRef s)
+@@ -1467,20 +1846,40 @@ int nvmtl_po_denied(IOSurfaceRef s)
      pthread_mutex_unlock(&g_po_mu);
      return hit;
  }
@@ -2414,7 +2424,7 @@ index 5e6c482..a234579 100644
  }
  // the surface's pages imported once, here, before the page-off thread or surface-in can race to do it; without them
  // the texture stays an ordinary private image (copied out after every write)
-@@ -1577,6 +1966,18 @@ static void nvmtl_surface_remark_later(XeMTLTexture *r, uint32_t seed) {
+@@ -1577,6 +1976,18 @@ static void nvmtl_surface_remark_later(XeMTLTexture *r, uint32_t seed) {
  // lock is free: a page-off waiting for another surface's pending GPU write holds that lock until the write is released,
  // by the same completion thread that would be blocked here. Taken, the commit's mark stands and the re-mark is retried
  // off this thread (nvmtl_surface_remark_later).
@@ -2433,7 +2443,7 @@ index 5e6c482..a234579 100644
  - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {
      XeMTLTexture *r = _parent ? _parent : self;
      if (!r->_surf) return YES;
-@@ -1585,10 +1986,12 @@ - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {
+@@ -1585,10 +1996,12 @@ - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {
      if (r->_po) {
          @synchronized (nvmtl_surface_sync(r)) {
              if (nvmtl_vk_po_current((uint32_t)IOSurfaceGetID(r->_surf))) {
@@ -2447,7 +2457,7 @@ index 5e6c482..a234579 100644
          static unsigned nf; if (nf++ < 8) nvlog("page-off: surface %u: the accelerator took no current mark -- copied out now", (unsigned)IOSurfaceGetID(r->_surf));
      }
      // </wtl>
-@@ -1613,7 +2016,7 @@ - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {
+@@ -1613,7 +2026,7 @@ - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {
            } }
  
          uint32_t seed = 0;
@@ -2456,7 +2466,7 @@ index 5e6c482..a234579 100644
          r->_surfSeed = seed ? seed : IOSurfaceGetSeed(r->_surf); r->_surfSynced = YES;
          return YES;
      }
-@@ -1632,7 +2035,7 @@ - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {
+@@ -1632,7 +2045,7 @@ - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {
          return YES;
      }
      uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
@@ -2465,7 +2475,7 @@ index 5e6c482..a234579 100644
      if (IOSurfaceLock(r->_surf, lockopt, NULL) != kIOReturnSuccess) { nvlog("G13 surface-out: IOSurfaceLock FAILED"); return NO; }
      void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
      size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
-@@ -1661,6 +2064,10 @@ - (NSUInteger)arrayLength { uint32_t l = _parent ? _viewSlices : ([self nvi]->la
+@@ -1661,6 +2074,10 @@ - (NSUInteger)arrayLength { uint32_t l = _parent ? _viewSlices : ([self nvi]->la
  - (NSUInteger)sampleCount { return [self nvi]->samples > 1 ? [self nvi]->samples : 1; }
  - (MTLTextureType)textureType { return (MTLTextureType)(_parent ? _viewType : [self nvi]->mtl_type); }
  - (MTLPixelFormat)pixelFormat { return _fmt ? _fmt : MTLPixelFormatRGBA8Unorm; }
@@ -2476,7 +2486,7 @@ index 5e6c482..a234579 100644
  - (IOSurfaceRef)iosurface { return _shareable ? NULL : _surf; }
  - (NSUInteger)iosurfacePlane { return _plane; }
  - (MTLStorageMode)storageMode { XeMTLTexture *r = _parent ? _parent : self; if (r->_shareable) return MTLStorageModePrivate;
-@@ -2945,10 +3352,11 @@ - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDisabled; }
+@@ -2945,10 +3362,11 @@ - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDisabled; }
  @end
  
  #pragma mark - encoder
@@ -2491,7 +2501,7 @@ index 5e6c482..a234579 100644
  }
  
  @implementation XeMTLCounter
-@@ -3123,20 +3531,32 @@ - (XeMTLRenderPipelineState *)nvmtlSamplerPipeline {
+@@ -3123,20 +3541,32 @@ - (XeMTLRenderPipelineState *)nvmtlSamplerPipeline {
      _svSel=selected;   // <wtl>
      return selected;
  }
@@ -2529,7 +2539,7 @@ index 5e6c482..a234579 100644
      nvmtl_vk_cmd_bind_set(&_cb->_c,&selected->_p);
      return YES;
  }
-@@ -3148,7 +3568,7 @@ - (BOOL)nvmtlSamplePositionError:(NSString *)message {
+@@ -3148,7 +3578,7 @@ - (BOOL)nvmtlSamplePositionError:(NSString *)message {
      return NO;
  }
  - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
@@ -2538,7 +2548,7 @@ index 5e6c482..a234579 100644
      memset(&_pass, 0, sizeof _pass); cb->_c.depth_view = NULL;
      MTLSamplePosition sample[8];
      NSUInteger sampleCount = [d getSamplePositions:NULL count:0];
-@@ -3161,11 +3581,13 @@ - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
+@@ -3161,11 +3591,13 @@ - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
              _pass.sample_pattern.position[i] = (nvmtl_sample_position){ sample[i].x, sample[i].y };
          if (!nvmtl_sample_pattern_valid(&_pass.sample_pattern)) return [self nvmtlSamplePositionError:@"sample positions: invalid positions; pass refused"];
      }
@@ -2556,7 +2566,7 @@ index 5e6c482..a234579 100644
          return [self nvmtlSamplePositionError:@"sample positions: stencil store options are illegal"];
      if ((_pass.depth_store_options | _pass.stencil_store_options) & ~MTLStoreActionOptionCustomSamplePositions)
          return [self nvmtlSamplePositionError:@"sample positions: unknown depth/stencil store options"];
-@@ -3173,18 +3595,21 @@ - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
+@@ -3173,18 +3605,21 @@ - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
      if (!cb->_resources) cb->_resources = [XeMTLResSet new];
      uint32_t load = 0, w = UINT32_MAX, h = UINT32_MAX; BOOL any = NO;
      const uint32_t NL = d.renderTargetArrayLength > 1 ? (uint32_t)d.renderTargetArrayLength : 1u;
@@ -2587,7 +2597,7 @@ index 5e6c482..a234579 100644
          _pass.col_level[i] = t->_baseLevel + (uint32_t)ca.level; _pass.col_layer[i] = t->_baseSlice + zslice;
          if (_pass.col_level[i]) (t->_parent ?: t)->_mipsWritten = YES;
          _pass.colfmt[i] = tvk;
-@@ -3305,8 +3730,8 @@ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)ps {
+@@ -3305,8 +3740,8 @@ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)ps {
            pthread_mutex_lock(&mu); if (!seen) seen = [NSMutableSet new]; BOOL n = ![seen containsObject:lbl]; if (n) [seen addObject:lbl];
            pthread_mutex_unlock(&mu); if (n) nvlog("XEMTL_DUMP_PSO: pipeline label %s", lbl.UTF8String); }
        if (want && *want && lbl && strstr(lbl.UTF8String ?: "", want) && !atomic_exchange(&armed, 1)) { _dumpPso = YES; _dumpName = [lbl copy]; } }
@@ -2598,7 +2608,7 @@ index 5e6c482..a234579 100644
            extern int nvmtl_vk_pipeline_stats(void *pipe, char *out, size_t n);
            uint32_t hv = 0, hf = 0;
            for (int s = 0; s < 2; s++) {
-@@ -3324,16 +3749,18 @@ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)ps {
+@@ -3324,16 +3759,18 @@ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)ps {
            }
            char st[600]; nvmtl_vk_pipeline_stats(p_->_p.pipe, st, sizeof st);
            nvtrace("PSO %p %s / %s vs %08x fs %08x | %s", (__bridge void *)ps, p_->_vname.UTF8String ?: "?", p_->_fname.UTF8String ?: "?", hv, hf, st);
@@ -2621,7 +2631,7 @@ index 5e6c482..a234579 100644
          if (nvmtl_vk_cmd_begin_pass(&_cb->_c, &_pass, &p->_p)) {
              nvlog("encoder: begin render FAILED — nothing is recorded for this pipeline");
              if (_pass.sample_pattern.count) [self nvmtlSamplePositionError:@"sample positions: cannot begin requested render pass"];
-@@ -3348,7 +3775,7 @@ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)ps {
+@@ -3348,7 +3785,7 @@ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)ps {
          static int said; if (said++ < 8) nvlog("G12 setRenderPipelineState: pipeline (fmt %u depth %d) does NOT match the pass in progress "
              "(fmt %u depth %d) — NOT bound, the earlier pipeline keeps drawing", p->_p.cfmt, p->_p.has_depth, _passFmt, _passDepth);
      } else {
@@ -2630,7 +2640,7 @@ index 5e6c482..a234579 100644
          static int told; if (!told++) nvlog("G12 a second pipeline was bound inside one encoder (first time in this process)");
      }
      if (_cb->_c.pt_open && _cb->_c.pt_pool) {
-@@ -3386,10 +3813,9 @@ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)ps {
+@@ -3386,10 +3823,9 @@ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)ps {
      }
  }
  - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i {
@@ -2643,7 +2653,7 @@ index 5e6c482..a234579 100644
      if (i < NVMTL_NBUFAT) { _vbufAt[i] = nb; _vbufOff[i] = off; }
      nvtrace_floats("VB", (unsigned long)i, (unsigned long)off, nb->_b.map, 24);
      if (nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, &nb->_b, off)) nvlog("setVertexBuffer: bind FAILED");
-@@ -3401,10 +3827,9 @@ - (void)setFragmentAccelerationStructure:(id<MTLAccelerationStructure>)as atBuff
+@@ -3401,10 +3837,9 @@ - (void)setFragmentAccelerationStructure:(id<MTLAccelerationStructure>)as atBuff
      XeMTLAccelerationStructure *a = (XeMTLAccelerationStructure *)as;
      if (a && [(id)a isKindOfClass:[XeMTLAccelerationStructure class]] && a->_uid.buf && _cb) nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_FRAGMENT, 31, &a->_uid, 0); }
  - (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i {
@@ -2656,7 +2666,7 @@ index 5e6c482..a234579 100644
      if (i < NVMTL_NBUFAT) { _fbufAt[i] = nb; _fbufOff[i] = off; }
      nvtrace_floats("FB", (unsigned long)i, (unsigned long)off, nb->_b.map, 16);
      if (nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, &nb->_b, off)) nvlog("setFragmentBuffer: bind FAILED");
-@@ -3441,42 +3866,62 @@ - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
+@@ -3441,42 +3876,62 @@ - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
      nvmtl_vk_bind_storage_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, nt->_stex ? [nt nvview] : NULL);
      }
  }
@@ -2740,7 +2750,7 @@ index 5e6c482..a234579 100644
          // a fragment shader writing a texture that has no storage view writes the dummy: say which texture, once per shape
          static NSMutableSet *seen; static os_unfair_lock sl = OS_UNFAIR_LOCK_INIT;
          NSString *k = [NSString stringWithFormat:@"%lu/%lu/%lu", (unsigned long)nt.pixelFormat, (unsigned long)nt.usage, (unsigned long)nt.textureType];
-@@ -3620,44 +4065,46 @@ - (void)endEncoding {
+@@ -3620,44 +4075,46 @@ - (void)endEncoding {
      if (_dumpPso) { _dumpPso = NO; [self nvmtlDumpBoundFragmentBuffers]; }
      [self nvmtlCloseVisibility];
      if (_begun) nvmtl_vk_cmd_end_render(&_cb->_c);
@@ -2823,7 +2833,7 @@ index 5e6c482..a234579 100644
      }
      _visRecords = nil;
      if (_begun) return;
-@@ -3746,7 +4193,7 @@ - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)coun
+@@ -3746,7 +4203,7 @@ - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)coun
      if (!_begun) { nvlog("drawIndexedPrimitives with no pipeline set"); return; }
      XeMTLBuffer *b = (XeMTLBuffer *)ib;
      if (!b) { nvlog("drawIndexedPrimitives with no index buffer"); return; }
@@ -2832,7 +2842,7 @@ index 5e6c482..a234579 100644
      if (![self nvmtlBindSamplerPipeline]) return;
      nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
      if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_); }
-@@ -4456,7 +4903,7 @@ static int nvmtl_enc78_on(int row) {
+@@ -4456,7 +4913,7 @@ static int nvmtl_enc78_on(int row) {
      }
      return !(off & row);
  }
@@ -2841,7 +2851,7 @@ index 5e6c482..a234579 100644
  static void nvmtl_census_extra(char *out, size_t n) {
      uint64_t vk[4] = { 0, 0, 0, 0 };
      nvmtl_vk_frame_counts(vk);
-@@ -5328,25 +5775,39 @@ - (NSMutableDictionary *)userDictionary {
+@@ -5328,25 +5785,39 @@ - (NSMutableDictionary *)userDictionary {
      nvmtl_g79_flush(self);
      XeMTLRenderCommandEncoder *e = [XeMTLRenderCommandEncoder new];
      _nEnc++;
@@ -2897,7 +2907,7 @@ index 5e6c482..a234579 100644
      const float defaultBlend[4] = { 0, 0, 0, 0 };
      nvmtl_vk_cmd_set_blend_color(&_c, defaultBlend);
      nvmtl_vk_cmd_set_line_width(&_c, 1.0f);
-@@ -5356,9 +5817,8 @@ - (NSMutableDictionary *)userDictionary {
+@@ -5356,9 +5827,8 @@ - (NSMutableDictionary *)userDictionary {
      nvmtl_vk_cmd_set_depth_bias(&_c, 0.0f, 0.0f, 0.0f);
      nvmtl_vk_cmd_set_provoking_last(&_c, 0);
      (void)nvmtl_vk_cmd_set_depth_clip(&_c, 1);
@@ -2909,7 +2919,7 @@ index 5e6c482..a234579 100644
      e->_clear[0] = ca8 ? (float)cc.alpha : (float)cc.red; e->_clear[1] = (float)cc.green; e->_clear[2] = (float)cc.blue; e->_clear[3] = (float)cc.alpha;
      if (![e nvmtlBuildPass:d]) e->_refused = YES;
      return e;
-@@ -5444,7 +5904,7 @@ - (BOOL)commitAndWaitUntilSubmitted {
+@@ -5444,7 +5914,7 @@ - (BOOL)commitAndWaitUntilSubmitted {
      return self.status != MTLCommandBufferStatusError;
  }
  - (void)commit {
@@ -3333,7 +3343,7 @@ index 9bd86b2..b03da09 100644
       * stages the pipeline was actually built from (RenderBox's custom_fn fragments only translate once linked). */
      ps->_linkedVert = vf; ps->_linkedFrag = noFrag ? nil : ff;
 diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
-index 7650a51..4858960 100644
+index 7650a51..76c7d82 100644
 --- a/plugin/nvmtl_vk.c
 +++ b/plugin/nvmtl_vk.c
 @@ -202,7 +202,7 @@ void nvmtl_vk_counts(uint64_t *bm, uint64_t *bg, uint64_t *im, uint64_t *ig, siz
@@ -3565,7 +3575,7 @@ index 7650a51..4858960 100644
          VkMemoryAllocateFlagsInfo bf = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, NULL, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0 };
          VkMemoryAllocateInfo bi = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &bf, mr.size, (uint32_t)bt };
          VkDeviceMemory bm = VK_NULL_HANDLE; void *bp = NULL;
-@@ -1513,6 +1661,23 @@ static int nvmtl_range_writable(const void *ptr, size_t size)
+@@ -1513,6 +1661,31 @@ static int nvmtl_range_writable(const void *ptr, size_t size)
      }
      return 1;
  }
@@ -3580,7 +3590,15 @@ index 7650a51..4858960 100644
 +        if (mach_vm_region(mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS)
 +            return 0;
 +        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
-+        if (ra > a || !rs || !(info.protection & VM_PROT_READ) || (info.protection & VM_PROT_WRITE)) return 0;
++        if (ra > a || !rs || info.shared || !(info.protection & VM_PROT_READ) || (info.protection & VM_PROT_WRITE)) return 0;
++        // Another process can write a mapping that is read-only in this task.
++        vm_region_extended_info_data_t ext = {0};
++        mach_vm_address_t ea = a; mach_vm_size_t es = 0;
++        cnt = VM_REGION_EXTENDED_INFO_COUNT; obj = MACH_PORT_NULL;
++        if (mach_vm_region(mach_task_self(), &ea, &es, VM_REGION_EXTENDED_INFO, (vm_region_info_t)&ext, &cnt, &obj) != KERN_SUCCESS)
++            return 0;
++        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
++        if (ea != ra || es != rs || (ext.share_mode != SM_PRIVATE && ext.share_mode != SM_COW)) return 0;
 +        if (end - ra <= rs) break;
 +        a = ra + rs;
 +    }
@@ -3589,7 +3607,7 @@ index 7650a51..4858960 100644
  // <wtl> §32.11: every host-pointer import is a new i915 userptr object, pinned on its first submit; a 5 s summary says
  // how many there are, how big, and how many the surface cache saved (nvmtl_vk_surface_host_get).
  static _Atomic uint64_t g_hi_n, g_hi_bytes, g_hi_big, g_hi_last;
-@@ -1520,6 +1685,7 @@ static _Atomic uint64_t g_hc_hits, g_hc_misses, g_hc_evicted, g_hc_full, g_hc_sa
+@@ -1520,6 +1693,7 @@ static _Atomic uint64_t g_hc_hits, g_hc_misses, g_hc_evicted, g_hc_full, g_hc_sa
  static _Atomic uint64_t g_si_ok, g_si_fail;   // <wtl> §37.17: surface imports announced to the core, and refused
  static _Atomic uint32_t g_hc_lastid;
  static uint64_t nvmtl_xres_stat(int k);   // <wtl> §37.19
@@ -3597,7 +3615,7 @@ index 7650a51..4858960 100644
  static void nvmtl_hi_note(size_t size)
  {
      atomic_fetch_add(&g_hi_n, 1); atomic_fetch_add(&g_hi_bytes, size);
-@@ -1914,8 +2080,13 @@ static VkResult nvmtl_vk_alloc_image_mem(const VkMemoryRequirements *mr, VkDevic
+@@ -1914,8 +2088,13 @@ static VkResult nvmtl_vk_alloc_image_mem(const VkMemoryRequirements *mr, VkDevic
  // unless it is the type's last.  /Library/GPUBundles/.xemtl-no-arena or XEMTL_NO_ARENA=1 at start: one memory per image.
  typedef struct nvmtl_arena_range { uint64_t off, size; struct nvmtl_arena_range *next; } nvmtl_arena_range;
  typedef struct nvmtl_arena { VkDeviceMemory mem; uint32_t mt; uint64_t size, live_bytes; unsigned live; nvmtl_arena_range *free; struct nvmtl_arena *next; } nvmtl_arena;
@@ -3613,7 +3631,7 @@ index 7650a51..4858960 100644
  static nvmtl_arena *g_arenas;
  static pthread_mutex_t g_arena_mu = PTHREAD_MUTEX_INITIALIZER;
  static uint64_t g_arena_allocs, g_arena_frees, g_arena_blocks_made, g_arena_blocks_freed, g_arena_misses;
-@@ -1925,8 +2096,10 @@ static int nvmtl_arena_on(void)
+@@ -1925,8 +2104,10 @@ static int nvmtl_arena_on(void)
      if (on < 0) {
          const char *e = getenv("XEMTL_NO_ARENA");
          on = !(e && e[0] == '1') && access("/Library/GPUBundles/.xemtl-no-arena", F_OK) != 0;
@@ -3626,7 +3644,7 @@ index 7650a51..4858960 100644
      }
      return on;
  }
-@@ -1972,7 +2145,7 @@ static void nvmtl_arena_give_locked(nvmtl_arena *a, uint64_t off, uint64_t size)
+@@ -1972,7 +2153,7 @@ static void nvmtl_arena_give_locked(nvmtl_arena *a, uint64_t off, uint64_t size)
  // 0 and *ar, *off set: the image takes that range of that block (bound at *off to (*ar)->mem); -1: allocate it alone
  static int nvmtl_arena_alloc(const VkMemoryRequirements *mr, nvmtl_arena **ar, uint64_t *off)
  {
@@ -3635,7 +3653,7 @@ index 7650a51..4858960 100644
      const int mt = memtype(mr->memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
      if (mt < 0) return -1;
      const uint64_t align = mr->alignment ? mr->alignment : 1;
-@@ -1988,10 +2161,11 @@ static int nvmtl_arena_alloc(const VkMemoryRequirements *mr, nvmtl_arena **ar, u
+@@ -1988,10 +2169,11 @@ static int nvmtl_arena_alloc(const VkMemoryRequirements *mr, nvmtl_arena **ar, u
      nvmtl_arena *a = calloc(1, sizeof *a);
      nvmtl_arena_range *r = malloc(sizeof *r);
      if (!a || !r) { free(a); free(r); return -1; }
@@ -3650,7 +3668,7 @@ index 7650a51..4858960 100644
      pthread_mutex_lock(&g_arena_mu);
      const uint64_t at = nvmtl_arena_take_locked(a, mr->size, align);
      a->next = g_arenas; g_arenas = a; g_arena_blocks_made++;
-@@ -2008,10 +2182,10 @@ static void nvmtl_arena_free(nvmtl_arena *a, uint64_t off, uint64_t size)
+@@ -2008,10 +2190,10 @@ static void nvmtl_arena_free(nvmtl_arena *a, uint64_t off, uint64_t size)
      VkDeviceMemory drop = VK_NULL_HANDLE;
      pthread_mutex_lock(&g_arena_mu);
      nvmtl_arena_give_locked(a, off, size); g_arena_frees++;
@@ -3665,7 +3683,7 @@ index 7650a51..4858960 100644
              for (nvmtl_arena **pp = &g_arenas; *pp; pp = &(*pp)->next) if (*pp == a) { *pp = a->next; break; }
              drop = a->mem; g_arena_blocks_freed++;
              for (nvmtl_arena_range *r = a->free, *n; r; r = n) { n = r->next; free(r); }
-@@ -2121,6 +2295,16 @@ static int nvmtl_vk_image_create_ms_lifetime_body(uint32_t w, uint32_t h, uint32
+@@ -2121,6 +2303,16 @@ static int nvmtl_vk_image_create_ms_lifetime_body(uint32_t w, uint32_t h, uint32
      nvlog("image_create: %ux%u %u-sample colour target", w, h, samples);
      return 0;
  }
@@ -3682,7 +3700,7 @@ index 7650a51..4858960 100644
  static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out);
  int nvmtl_vk_image_create_typed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out)
  {
-@@ -2148,6 +2332,40 @@ static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uin
+@@ -2148,6 +2340,40 @@ static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uin
          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0),
          VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
      nvmtl_vk_image_mutable(&ici, out);
@@ -3723,7 +3741,7 @@ index 7650a51..4858960 100644
      VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage");
      VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
      VKCK(nvmtl_image_mem_bind(out, &mr, "colour"), "vkAllocateMemory/vkBindImageMemory(image)");   // <wtl> §37.17
-@@ -2247,20 +2465,54 @@ uint32_t nvmtl_vk_surface_gpu_mark(uint32_t surfaceID, int pending)
+@@ -2247,20 +2473,54 @@ uint32_t nvmtl_vk_surface_gpu_mark(uint32_t surfaceID, int pending)
  // leaves everything linear.  /private/tmp/xemtl-no-tile4 (checked every second) or XEMTL_NO_TILE4 keep it linear too.
  static _Atomic int g_t4_sel;        // 0 untried, 1 selector 2 answers, -1 it does not
  static _Atomic int g_t4_on;
@@ -3783,7 +3801,7 @@ index 7650a51..4858960 100644
      }
  }
  static _Atomic int g_seq_sel;   // <wtl> §37.30: 0 untried, 1 selector 13 answers, -1 it does not
-@@ -2296,8 +2548,7 @@ uint32_t nvmtl_vk_surface_gpu_mark2(uint32_t surfaceID, int pending, int tile4)
+@@ -2296,8 +2556,7 @@ uint32_t nvmtl_vk_surface_gpu_mark2(uint32_t surfaceID, int pending, int tile4)
      }
      return pending == 2 ? 0 : nvmtl_nmx_surface_mark(surfaceID, pending == 1);
  }
@@ -3793,7 +3811,7 @@ index 7650a51..4858960 100644
  {
      static _Atomic uint64_t checked; static _Atomic int off;
      const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-@@ -2305,16 +2556,45 @@ int nvmtl_vk_tile4_scanout(uint32_t id)
+@@ -2305,16 +2564,45 @@ int nvmtl_vk_tile4_scanout(uint32_t id)
          atomic_store(&off, getenv("XEMTL_NO_TILE4") != NULL || access("/private/tmp/xemtl-no-tile4", F_OK) == 0);
          atomic_store(&checked, now);
      }
@@ -3845,7 +3863,7 @@ index 7650a51..4858960 100644
  }
  // §36.12 page-off (native-display docs/36-APPLE-INTEL-DRIVER.md): WindowServer's full-size surfaces are drawn into a
  // private Tile4 copy; their own pages stay linear and are brought up to date only when the CPU locks them or the
-@@ -2392,13 +2672,19 @@ int nvmtl_vk_ccs_on(void)
+@@ -2392,13 +2680,19 @@ int nvmtl_vk_ccs_on(void)
      return g_ccs_init && atomic_load(&g_ccs_on) && !atomic_load(&off) && atomic_load(&g_t4_sel) == 1;
  }
  // WindowServer's DRM file (the stand-in's read-only fd whose rdev carries the instance flag) that owns this export
@@ -3866,7 +3884,7 @@ index 7650a51..4858960 100644
      return -1;
  }
  static int nvmtl_ccs_probe(VkFormat fmt, VkImageUsageFlags usage, VkImageCreateFlags flags)
-@@ -2534,21 +2820,61 @@ static void nvmtl_ccs_release(const nvk_image *img)
+@@ -2534,21 +2828,61 @@ static void nvmtl_ccs_release(const nvk_image *img)
      });
  }
  // </wtl>
@@ -3938,7 +3956,7 @@ index 7650a51..4858960 100644
  }
  // </wtl>
  /* 1 when NVAccel publishes NVAccelSurfaceWait: its page-off waits for a surface WindowServer's GPU is still writing */
-@@ -2679,7 +3005,8 @@ static int nvmtl_spirv_bmask(const void *p, size_t n, uint64_t out[4])
+@@ -2679,7 +3013,8 @@ static int nvmtl_spirv_bmask(const void *p, size_t n, uint64_t out[4])
      for (size_t i = 5; i < nw; ) {
          uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
          if (!wc || i + wc > nw) { free(heap); return 0; }
@@ -3948,7 +3966,7 @@ index 7650a51..4858960 100644
          i += wc;
      }
      int ok = 1;
-@@ -2706,18 +3033,101 @@ static int nvmtl_dirty_only_on(void)
+@@ -2706,18 +3041,101 @@ static int nvmtl_dirty_only_on(void)
          nvlog("vk: dirty-only bindings %s (NVMTL_NO_DIRTYONLY=%s)", on ? "ON - unchanged descriptors are copied, unchanged argument-buffer tables skipped" : "OFF", e ? e : "unset"); }
      return on;
  }
@@ -4051,7 +4069,7 @@ index 7650a51..4858960 100644
  static unsigned              g_peak_sets, g_peak_fbs;
  static nvk_buffer            g_dummyBuf;
  static nvk_image             g_dummyImg;
-@@ -2886,36 +3296,87 @@ static int nvmtl_table_ubo(void)
+@@ -2886,36 +3304,87 @@ static int nvmtl_table_ubo(void)
      }
      return v;
  }
@@ -4151,7 +4169,7 @@ index 7650a51..4858960 100644
      g_ndescPools++;
      if (g_ndescPools > 1)
          nvlog("vk: descriptor pool %u opened — its predecessor's %d sets were all live in one frame (%u draws)",
-@@ -3136,18 +3597,49 @@ void nvmtl_vk_bindless_drop(uint32_t slot)
+@@ -3136,18 +3605,49 @@ void nvmtl_vk_bindless_drop(uint32_t slot)
  
  int nvmtl_vk_bind_buffer_offset(nvk_cmdbuf *c, uint32_t set, uint32_t index, size_t offset);
  
@@ -4204,7 +4222,7 @@ index 7650a51..4858960 100644
          if (kind != NVMTL_SLOT_BUF || sl->kind != NVMTL_SLOT_BUF) t->texgen[set]++;
      }
      sl->kind = kind; sl->h = h; sl->off = off;
-@@ -3173,19 +3665,37 @@ int nvmtl_vk_bind_buffer_offset(nvk_cmdbuf *c, uint32_t set, uint32_t index, siz
+@@ -3173,19 +3673,37 @@ int nvmtl_vk_bind_buffer_offset(nvk_cmdbuf *c, uint32_t set, uint32_t index, siz
      nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
      if (t->s[set][index].kind != NVMTL_SLOT_BUF) return -1;
      if (offset >= t->s[set][index].size) { nvlog("buffer offset %zu exceeds buffer length %zu", offset, t->s[set][index].size); return -1; }
@@ -4246,7 +4264,7 @@ index 7650a51..4858960 100644
  {
      static int on = -1;
      if (on < 0) {
-@@ -3196,18 +3706,33 @@ static int nvmtl_keep_on(void)
+@@ -3196,18 +3714,33 @@ static int nvmtl_keep_on(void)
      }
      return on;
  }
@@ -4288,7 +4306,7 @@ index 7650a51..4858960 100644
      return kept;
  }
  static nvmtl_address_page *nvmtl_keep_page_pop(void)
-@@ -3224,11 +3749,12 @@ static int nvmtl_keep_page_push(nvmtl_address_page *p)
+@@ -3224,11 +3757,12 @@ static int nvmtl_keep_page_push(nvmtl_address_page *p)
      pthread_mutex_lock(&g_keep_lock); if (g_keep_npage < NVMTL_KEEP) { p->next = NULL; g_keep_page[g_keep_npage++] = p; kept = 1; } pthread_mutex_unlock(&g_keep_lock);
      return kept;
  }
@@ -4303,7 +4321,7 @@ index 7650a51..4858960 100644
  static int nvmtl_wit_ready(void)
  {
      int st = __atomic_load_n(&g_wit_state, __ATOMIC_ACQUIRE);
-@@ -3252,9 +3778,10 @@ static uint32_t nvmtl_wit_record(nvk_cmdbuf *c)
+@@ -3252,9 +3786,10 @@ static uint32_t nvmtl_wit_record(nvk_cmdbuf *c)
       * witness proves finished, so a kept pool could be overwritten while the GPU still reads them. */
      if (c->in_rp || c->direct_sass || !nvmtl_wit_ready()) { __atomic_add_fetch(&g_wit_blind, 1, __ATOMIC_RELAXED); return NVMTL_WSEQ_BLIND; }
      uint32_t s;
@@ -4315,7 +4333,7 @@ index 7650a51..4858960 100644
      pvkCmdFillBuffer(c->cb, (VkBuffer)g_wit.buf, (VkDeviceSize)(s % NVMTL_WIT_SLOTS) * 4, 4, s);
      VkMemoryBarrier toH = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT };
      pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toH, 0, NULL, 0, NULL);
-@@ -3263,17 +3790,33 @@ static uint32_t nvmtl_wit_record(nvk_cmdbuf *c)
+@@ -3263,17 +3798,33 @@ static uint32_t nvmtl_wit_record(nvk_cmdbuf *c)
  static void nvmtl_wit_control(uint32_t s)
  {
      static int on = -1; if (on < 0) { const char *e = getenv("XEMTL_KEEP_WITNESS_CONTROL"); on = e && e[0] == '1'; }
@@ -4353,7 +4371,7 @@ index 7650a51..4858960 100644
      static long wait_ms = -1; if (wait_ms < 0) { const char *e = getenv("XEMTL_WIT_WAIT_MS"); wait_ms = e ? atol(e) : 1000; }
      const uint64_t w0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
      for (;;) {
-@@ -3284,9 +3827,15 @@ static int nvmtl_keep_verdict(uint32_t s)
+@@ -3284,9 +3835,15 @@ static int nvmtl_keep_verdict(uint32_t s)
                  nvlog("vk: keep witness %u landed only %llu us AFTER the flush returned - the flush is not synchronous any more", s, (unsigned long long)us);
              return 1;
          }
@@ -4370,7 +4388,7 @@ index 7650a51..4858960 100644
              return -1;
          }
          if (us < 1000) sched_yield(); else usleep(50);
-@@ -3336,22 +3885,54 @@ static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBuf
+@@ -3336,22 +3893,54 @@ static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBuf
              page = calloc(1, sizeof(*page));
              if (!page) return -1;
              if (nvmtl_vk_buffer_create(NVMTL_TABLE_BYTES * NVMTL_TABLES_PER_PAGE, 1, &page->buffer)) { nvmtl_vk_buffer_destroy(&page->buffer); free(page); return -1; }
@@ -4436,7 +4454,7 @@ index 7650a51..4858960 100644
      }
      *out = (VkDescriptorBufferInfo){ page->buffer.buf, slot * NVMTL_TABLE_BYTES, NVMTL_TABLE_BYTES };
      c->address_count++;
-@@ -3395,7 +3976,7 @@ static int nvmtl_spirv_uses_set(const void *code, size_t words, uint32_t set)
+@@ -3395,7 +3984,7 @@ static int nvmtl_spirv_uses_set(const void *code, size_t words, uint32_t set)
      return 0;
  }
  
@@ -4445,7 +4463,7 @@ index 7650a51..4858960 100644
  static unsigned nvmtl_desc_batch(void)
  {
      static int n = -1;
-@@ -3416,65 +3997,97 @@ static VkDescriptorSet nvmtl_snapshot_set_t(nvk_cmdbuf *c, uint32_t which, uint3
+@@ -3416,65 +4005,97 @@ static VkDescriptorSet nvmtl_snapshot_set_t(nvk_cmdbuf *c, uint32_t which, uint3
  {
      return nvmtl_snapshot_set_m(c, which, stex_hi, NULL, tb);
  }
@@ -4575,7 +4593,7 @@ index 7650a51..4858960 100644
                  }
                  r = VK_ERROR_OUT_OF_HOST_MEMORY;
              }
-@@ -3485,39 +4098,71 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
+@@ -3485,39 +4106,71 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
          nvlog("vk: descriptor set allocation FAILED (%d) with %u pools — this draw is SKIPPED, not recorded blind", r, g_ndescPools);
          c->skipped++; return VK_NULL_HANDLE;
      }
@@ -4666,7 +4684,7 @@ index 7650a51..4858960 100644
              } else {
                  if (sl && sl->kind == NVMTL_SLOT_BUF) { static int said; if (!said++) nvlog("vk: buffer slot %u is bound at offset %zu, not a multiple of %d — reachable only through the address table", i, sl->off, NVMTL_SSBO_ALIGN); }
                  pb = &dummyB;
-@@ -3529,7 +4174,11 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
+@@ -3529,7 +4182,11 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
                  w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, NVMTL_BINDING_NUMBER(i), 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, NULL, NULL, &tv[i] };
                  continue;
              }
@@ -4679,7 +4697,7 @@ index 7650a51..4858960 100644
              // A texture slot whose sampled view could not be built is recorded with a null handle. The descriptor
              // written for it is the dummy image, never the null handle: a null view reads as zero in NVK, and a
              // debug NVK asserts on any handle that is not a live image view.
-@@ -3539,7 +4188,11 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
+@@ -3539,7 +4196,11 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
                  pi = &dummyI;
              }
          } else {
@@ -4692,7 +4710,7 @@ index 7650a51..4858960 100644
              // Same for a sampler slot: a sampler state whose VkSampler was never created binds the dummy sampler.
              if (sl && sl->kind == NVMTL_SLOT_SAMP && sl->h) { ii[i] = (VkDescriptorImageInfo){ (VkSampler)sl->h, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED }; pi = &ii[i]; }
              else {
-@@ -3548,6 +4201,7 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
+@@ -3548,6 +4209,7 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
              }
          }
          w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, NVMTL_BINDING_NUMBER(i), 0, 1, ty, pi, pb, NULL };
@@ -4700,7 +4718,7 @@ index 7650a51..4858960 100644
      }
      if (stex_hi > NVMTL_NSTEX) stex_hi = NVMTL_NSTEX;
      for (uint32_t j = 0; j < stex_hi; j++) {
-@@ -3558,7 +4212,11 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
+@@ -3558,7 +4220,11 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
              w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, NVMTL_BINDING_NUMBER(i), 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, NULL, NULL, &tv[i] };
              continue;
          }
@@ -4713,7 +4731,7 @@ index 7650a51..4858960 100644
          int bound = sl && sl->kind == NVMTL_SLOT_TEX && sl->h;
          void *view = bound ? sl->h : g_dummyStex.view;
          if (!bound) { static int said; if (!said++) nvlog("vk: storage texture %u is declared by the shader (through %u) but nothing writable is bound there — %s", j, stex_hi - 1, view ? "dummy" : "left UNWRITTEN"); }
-@@ -3567,12 +4225,201 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
+@@ -3567,12 +4233,201 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
          w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, NVMTL_BINDING_NUMBER(i), 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[i], NULL, NULL };
      }
      nvmtl_enc78_count(E78C_WRITES, nw);
@@ -4918,7 +4936,7 @@ index 7650a51..4858960 100644
  static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const nvk_pipeline *p)
  {
      NVMTL_PROF(1);
-@@ -3587,24 +4434,25 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
+@@ -3587,24 +4442,25 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
      // ~60k sets a second).
      static const uint64_t notb[4] = { 0, 0, 0, 0 };
      const uint64_t *tb = p->tbany ? p->tbm[which] : notb;
@@ -4952,7 +4970,7 @@ index 7650a51..4858960 100644
          int covered = 1;
          for (int k = 0; k < 4; k++) if (pm[k] & ~t->lastw[which][k]) covered = 0;
          const int table = NVMTL_E78_HAS(pm, NVMTL_ADDRESS_BINDING);
-@@ -3613,13 +4461,23 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
+@@ -3613,13 +4469,23 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
                                          && (void *)page->buffer.buf == t->lasttab[which]);
          VkDescriptorBufferInfo ai;
          if (covered && samePage && (!table || !nvmtl_address_snapshot(c, which, &ai))) {
@@ -4979,7 +4997,7 @@ index 7650a51..4858960 100644
      uint64_t m[4];
      for (int k = 0; k < 4; k++) m[k] = pm[k] | (live ? t->lastw[which][k] : 0);
      if (live && t->last_hi[which] > hi) hi = t->last_hi[which];
-@@ -3627,9 +4485,7 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
+@@ -3627,9 +4493,7 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
      // A dirty set: only the t->chg[which] bindings moved since the last snapshot (Apple's compositor rebinds a
      // handful of textures/samplers between draws) while the mask is usually every binding the translator knows,
      // so a rebuild writes ~190 descriptors for a draw that changed three of them. Copy the unchanged descriptors
@@ -4990,7 +5008,7 @@ index 7650a51..4858960 100644
      static int setcopy = -1;
      if (setcopy < 0) {
          setcopy = access("/private/tmp/xemtl-no-setcopy", F_OK) != 0;
-@@ -3657,13 +4513,16 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
+@@ -3657,13 +4521,16 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
          for (int k = 0; k < 4; k++) cm[k] &= ~t->chg[which][k] & m[k];
          nvmtl_enc78_count(E78C_SETCOPY, 1);
      }
@@ -5008,7 +5026,7 @@ index 7650a51..4858960 100644
      nvmtl_enc78_count(E78C_SETNEW, 1);
      return s;
  }
-@@ -3674,8 +4533,14 @@ int nvmtl_vk_bind_buffer(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_buffer
+@@ -3674,8 +4541,14 @@ int nvmtl_vk_bind_buffer(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_buffer
      if (!b || !b->buf || offset >= b->size) { nvlog("bind buffer: offset %zu outside length %zu", offset, b ? b->size : 0); return -1; }
      int r = nvmtl_bind_slot(c, set, index, NVMTL_SLOT_BUF, b->buf, offset);
      if (!r) { nvmtl_bindtable *t = (nvmtl_bindtable *)c->table; nvmtl_slot *sl = &t->s[set][index]; uint64_t a = nvmtl_vk_buffer_address(b);
@@ -5025,7 +5043,7 @@ index 7650a51..4858960 100644
      return r;
  }
  int nvmtl_vk_trace_buffers(nvk_cmdbuf *c, char *out, size_t cap)
-@@ -3698,16 +4563,36 @@ int nvmtl_vk_trace_buffers(nvk_cmdbuf *c, char *out, size_t cap)
+@@ -3698,16 +4571,36 @@ int nvmtl_vk_trace_buffers(nvk_cmdbuf *c, char *out, size_t cap)
      if (!k) snprintf(out, cap, " (none)");
      return k;
  }
@@ -5063,7 +5081,7 @@ index 7650a51..4858960 100644
  
  int nvmtl_vk_sample_positions_backend(void) { return nvmtl_vk_init() == 0 && g_sample_locations; }
  int nvmtl_vk_sample_positions_default(uint32_t count, nvmtl_sample_pattern *out)
-@@ -3777,6 +4662,51 @@ uint32_t nvmtl_spirv_fetch_mask(const void *code, size_t bytes)
+@@ -3777,6 +4670,51 @@ uint32_t nvmtl_spirv_fetch_mask(const void *code, size_t bytes)
      }
      return m;
  }
@@ -5115,7 +5133,7 @@ index 7650a51..4858960 100644
  static int nvmtl_fetch_layouts_locked(void)
  {
      if (g_fetchLayout) return 0;
-@@ -3834,10 +4764,10 @@ static VkDescriptorSet nvmtl_fetch_set_make(nvk_cmdbuf *c, uint32_t mask)   // <
+@@ -3834,10 +4772,10 @@ static VkDescriptorSet nvmtl_fetch_set_make(nvk_cmdbuf *c, uint32_t mask)   // <
      if (c->nsets == c->capsets) {
          unsigned cap = c->capsets ? c->capsets * 2 : 64;
          nvk_setref *grown = (nvk_setref *)realloc(c->sets, cap * sizeof *grown);
@@ -5128,7 +5146,7 @@ index 7650a51..4858960 100644
      VkDescriptorImageInfo ii[NVMTL_NCOL]; VkWriteDescriptorSet w[NVMTL_NCOL]; uint32_t nw = 0;
      for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
          if (!(mask & (1u << i))) continue;
-@@ -3902,7 +4832,7 @@ static void nvmtl_bind_graphics_sets(nvk_cmdbuf *c, VkPipelineLayout layout, uin
+@@ -3902,7 +4840,7 @@ static void nvmtl_bind_graphics_sets(nvk_cmdbuf *c, VkPipelineLayout layout, uin
      int same = c->graphics_layout == (void *)layout && c->graphics_set_count == count
          && c->graphics_offset_count == offset_count;
      for (uint32_t i = 0; same && i < count; i++) same = c->graphics_sets[i] == (void *)sets[i];
@@ -5137,7 +5155,7 @@ index 7650a51..4858960 100644
      if (same) return;
      pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, count, sets, offset_count, offsets);
      c->graphics_layout = (void *)layout; c->graphics_set_count = count; c->graphics_offset_count = offset_count;
-@@ -3918,19 +4848,27 @@ void nvmtl_vk_cmd_bind_set(nvk_cmdbuf *c, nvk_pipeline *p)
+@@ -3918,19 +4856,27 @@ void nvmtl_vk_cmd_bind_set(nvk_cmdbuf *c, nvk_pipeline *p)
      if (g_sample_locations && c->sample_pattern.count)
          pvkCmdPushConstants(c->cb, (VkPipelineLayout)p->layout, VK_SHADER_STAGE_FRAGMENT_BIT, NVMTL_SAMPLE_POSITION_OFFSET,
                             NVMTL_SAMPLE_POSITION_BYTES, c->sample_pattern.position);
@@ -5168,7 +5186,7 @@ index 7650a51..4858960 100644
          nvmtl_fetch_barrier(c);
          c->fetch_draw = 1;
      }
-@@ -3984,9 +4922,12 @@ static int nvmtl_vk_depth_create_full_lifetime_body(uint32_t w, uint32_t h, uint
+@@ -3984,9 +4930,12 @@ static int nvmtl_vk_depth_create_full_lifetime_body(uint32_t w, uint32_t h, uint
  
  void nvmtl_vk_cmd_set_depth(nvk_cmdbuf *c, int test, int write, int compare)
  {
@@ -5184,7 +5202,7 @@ index 7650a51..4858960 100644
      pvkCmdSetDepthCompareOp(c->cb, (VkCompareOp)compare);
  }
  
-@@ -4769,8 +5710,17 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
+@@ -4769,8 +5718,17 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
      if (ensure_descriptors()) goto pipeline_failed;
      VkDescriptorSetLayout sl2[4] = { g_setLayout, g_setLayout, g_heapLayout, VK_NULL_HANDLE };
      uint32_t nsl = g_heapSet ? 3 : 2;
@@ -5204,7 +5222,7 @@ index 7650a51..4858960 100644
      if (out->fetch_mask || out->fetch_zero) {
          pthread_mutex_lock(&g_desc_lock); const int fl = nvmtl_fetch_layouts_locked(); pthread_mutex_unlock(&g_desc_lock);
          if (fl) { nvlog("vk: framebuffer fetch layouts could not be made - pipeline refused"); return -1; }
-@@ -5136,7 +6086,7 @@ void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_
+@@ -5136,7 +6094,7 @@ void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_
          VkPipeline vp = nvmtl_compute_variant(p, local);
          if (!vp) { c->skipped++; continue; }
          pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, vp);
@@ -5213,7 +5231,7 @@ index 7650a51..4858960 100644
          // Metal allows any group count per axis; Vulkan caps it (NVK: 0x7fffffff x 65535 x 65535, the width of the QMD
          // grid fields). Geekbench's OpenCL Face Detection dispatched past 65535 on y and NAK's nak_fill_qmd aborted the
          // process. Split into chunks and advance thread_base/threadgroup_base, which the translated kernel adds to
-@@ -5173,7 +6123,7 @@ void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffe
+@@ -5173,7 +6131,7 @@ void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffe
      c->nobind = 0;
      (void)g;   // the grid is the GPU's to write: never read at record time (it was stale or 0, Eevee's light culling)
      pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, vp);
@@ -5222,7 +5240,7 @@ index 7650a51..4858960 100644
      // 0x80000000 | threadgroup size: the shader takes threads_per_grid and threadgroups_per_grid from NumWorkgroups
      // (translator stage_input/kernel_grid.rs), the grid the GPU actually dispatched
      const uint32_t F = 0x80000000u;
-@@ -5188,7 +6138,7 @@ void nvmtl_vk_cmd_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t
+@@ -5188,7 +6146,7 @@ void nvmtl_vk_cmd_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t
                               nvmtl_snapshot_set_t(c, 1, p->stex_hi[1], p->tbany ? p->tbm[1] : NULL), g_heapSet };
      if (!s[0] || !s[1]) { c->nobind = 1; return; }
      c->nobind = 0;
@@ -5231,7 +5249,7 @@ index 7650a51..4858960 100644
      // This path reads WorkgroupId raw (no base push constants), so it cannot be chunked. Past the device's group
      // count NAK aborts the whole app inside nak_fill_qmd; refuse the one dispatch loudly instead.
      if ((g_lim.maxComputeWorkGroupCount[1] && gy > g_lim.maxComputeWorkGroupCount[1]) ||
-@@ -5324,16 +6274,32 @@ int nvmtl_vk_cmd_begin(nvk_queue *q, nvk_cmdbuf *out)
+@@ -5324,16 +6282,32 @@ int nvmtl_vk_cmd_begin(nvk_queue *q, nvk_cmdbuf *out)
      if (nvmtl_vk_init()) return nvmtl_cmd_refused(NVMTL_REFUSE_BACKEND_DOWN, 0);
      const uint64_t b0 = nvmtl_perf_now();
      memset(out, 0, sizeof *out);
@@ -5274,7 +5292,7 @@ index 7650a51..4858960 100644
      VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL,
          VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL };
      result = pvkBeginCommandBuffer(out->cb, &bi);
-@@ -5462,8 +6428,25 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
+@@ -5462,8 +6436,25 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
          if (ds_s != p_s) { nvlog("begin_render: apps2 pipeline has %u samples but the depth target has %u — pass REFUSED", p_s, ds_s); return -1; }
          if (ps->ds->fmt != p->dfmt) { static int said; if (said++ < 4) nvlog("begin_render: apps2 depth: the pipeline's format %u on a format-%u texture (census)", p->dfmt, ps->ds->fmt); }
      }
@@ -5301,7 +5319,7 @@ index 7650a51..4858960 100644
          uint32_t add = 0;
          const uint32_t nl = ps->layers > 1 ? ps->layers : 1u;
          for (uint32_t i = 0; i < ncol; i++) {
-@@ -5553,22 +6536,64 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
+@@ -5553,22 +6544,64 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
          views[nviews++] = (VkImageView)ps->resview[i]; ps->res[i]->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
      }
      if (dres) { views[nviews++] = (VkImageView)ps->dresview; if (ps->dres) ps->dres->layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL; }
@@ -5381,7 +5399,7 @@ index 7650a51..4858960 100644
      }
      VkClearValue cv[2 * NVMTL_NCOL + 1]; uint32_t ncv = 0; memset(cv, 0, sizeof cv);
      for (uint32_t i = 0; i < ncol; i++) if (cf[i]) { nvmtl_clear_colour(&cv[ncv].color, cf[i], ps->clear[i]); ncv++; }
-@@ -5576,7 +6601,7 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
+@@ -5576,7 +6609,7 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
      void *rpUse = rpShape ? rpShape : nvmtl_rp_variant(p, ps->load, was);
      if (!rpUse) rpUse = p->rp;
      VkRenderPassBeginInfo rbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, NULL, (VkRenderPass)rpUse, c->fb,
@@ -5390,7 +5408,7 @@ index 7650a51..4858960 100644
      c->sample_pattern = pattern;
      VkSampleLocationEXT vkpos[8];
      VkSampleLocationsInfoEXT locations = nvmtl_sample_info(&pattern, vkpos);
-@@ -5605,9 +6630,10 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
+@@ -5605,9 +6638,10 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
      pvkCmdBeginRenderPass(c->cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
      c->in_rp = 1;
      for (uint32_t i = 0; i < NVMTL_NCOL; i++) c->fetchview[i] = (i < ncol && cf[i]) ? ps->colview[i] : NULL;
@@ -5404,7 +5422,7 @@ index 7650a51..4858960 100644
      return 0;
  }
  int nvmtl_vk_cmd_begin_render_ms(nvk_cmdbuf *c, nvk_image *img, nvk_pipeline *p, const float clear[4], uint32_t load, nvk_image *resolve)
-@@ -5619,7 +6645,9 @@ int nvmtl_vk_cmd_begin_render_ms(nvk_cmdbuf *c, nvk_image *img, nvk_pipeline *p,
+@@ -5619,7 +6653,9 @@ int nvmtl_vk_cmd_begin_render_ms(nvk_cmdbuf *c, nvk_image *img, nvk_pipeline *p,
      ps.dsview = c->depth_view; ps.clear_depth = 1.0f;
      ps.load = load | ((load & NVMTL_LOAD_DEPTH) ? NVMTL_LOAD_STENCIL : 0u);
      ps.w = img->w; ps.h = img->h;
@@ -5415,7 +5433,7 @@ index 7650a51..4858960 100644
  }
  
  int nvmtl_vk_cmd_retire_view(nvk_cmdbuf *c, void *view)
-@@ -5930,11 +6958,12 @@ int nvmtl_vk_cmd_begin_render(nvk_cmdbuf *c, nvk_image *img, nvk_pipeline *p, co
+@@ -5930,11 +6966,12 @@ int nvmtl_vk_cmd_begin_render(nvk_cmdbuf *c, nvk_image *img, nvk_pipeline *p, co
  { return nvmtl_vk_cmd_begin_render_ex(c, img, p, clear, 0); }
  void nvmtl_vk_cmd_set_viewport(nvk_cmdbuf *c, float x, float y, float w, float h, float zn, float zf)
  {
@@ -5431,7 +5449,7 @@ index 7650a51..4858960 100644
      VkViewport vp = { x, y + h, w, -h, zn, zf }; pvkCmdSetViewport(c->cb, 0, 1, &vp);
  }
  static void nvmtl_vk_zero_dummies(void)
-@@ -6104,7 +7133,12 @@ void nvmtl_vk_cmd_draw(nvk_cmdbuf *c, uint32_t first, uint32_t count, uint32_t i
+@@ -6104,7 +7141,12 @@ void nvmtl_vk_cmd_draw(nvk_cmdbuf *c, uint32_t first, uint32_t count, uint32_t i
      nvmtl_xd_time(XD_DRAW_US, _xd_draw0);
  }
  void nvmtl_vk_cmd_set_scissor(nvk_cmdbuf *c, int32_t x, int32_t y, uint32_t w, uint32_t h)
@@ -5445,7 +5463,7 @@ index 7650a51..4858960 100644
  void nvmtl_vk_cmd_bind_pipeline(nvk_cmdbuf *c, nvk_pipeline *p) {
      nvmtl_xd_add(XD_PIPE_REQ, 1);
      if (p->pipe && c->graphics_pipeline == p->pipe) { nvmtl_xd_add(XD_PIPE_HIT, 1); return; }
-@@ -6118,9 +7152,16 @@ int nvmtl_vk_cmd_set_topology(nvk_cmdbuf *c, unsigned mtlType) {
+@@ -6118,9 +7160,16 @@ int nvmtl_vk_cmd_set_topology(nvk_cmdbuf *c, unsigned mtlType) {
      if (mtlType > 4) { static int said; if (said++ < 4) nvlog("G14 draw: unknown MTLPrimitiveType %u — NOT drawn", mtlType); return -1; }
      if (mtlType < 3 && !g_topo_any) { static int said2; if (said2++ < 4) nvlog("G14 draw: point/line primitives need "
          "dynamicPrimitiveTopologyUnrestricted, which this device does not report — NOT drawn (was: rasterised as triangles)"); return -1; }
@@ -5465,7 +5483,7 @@ index 7650a51..4858960 100644
      if (mtlType != 3) { static int told[5]; if (!told[mtlType]++) nvlog("G14 first draw of MTLPrimitiveType %u in this process", mtlType); }
      return 0;
  }
-@@ -6133,7 +7174,11 @@ int nvmtl_vk_cmd_vertex_inputs(nvk_cmdbuf *c, const nvk_pipeline *p, const uint3
+@@ -6133,7 +7182,11 @@ int nvmtl_vk_cmd_vertex_inputs(nvk_cmdbuf *c, const nvk_pipeline *p, const uint3
          if (!sl || sl->kind != NVMTL_SLOT_BUF || !sl->h) { static int said; if (said++ < 8) nvlog("G16 draw: the pipeline fetches vertex "
              "attributes from buffer index %u and nothing is bound there — NOT drawn", i); return -1; }
          VkBuffer b = (VkBuffer)sl->h; VkDeviceSize off = sl->off;
@@ -5478,7 +5496,7 @@ index 7650a51..4858960 100644
          VkDeviceSize st = p->vin_stride[i];
          if (p->vin_dyn & (1u << i)) {
              if (!vstride || !(vset & (1u << i))) { static int said; if (said++ < 8) nvlog("apps-dyn draw: buffer index %u has a dynamic stride "
-@@ -6142,12 +7187,16 @@ int nvmtl_vk_cmd_vertex_inputs(nvk_cmdbuf *c, const nvk_pipeline *p, const uint3
+@@ -6142,12 +7195,16 @@ int nvmtl_vk_cmd_vertex_inputs(nvk_cmdbuf *c, const nvk_pipeline *p, const uint3
              if (st > g_lim.maxVertexInputBindingStride) { static int said; if (said++ < 8) nvlog("apps-dyn draw: attributeStride %llu at "
                  "buffer index %u is past maxVertexInputBindingStride %u — NOT drawn", (unsigned long long)st, i, g_lim.maxVertexInputBindingStride); return -1; }
          }
@@ -5495,7 +5513,7 @@ index 7650a51..4858960 100644
      int m = mode & 3;
      pvkCmdSetCullMode(c->cb, m == 1 ? VK_CULL_MODE_FRONT_BIT : m == 2 ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
      pvkCmdSetFrontFace(c->cb, (mode & 4) ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
-@@ -6169,7 +7218,11 @@ void nvmtl_vk_cmd_draw_indexed(nvk_cmdbuf *c, nvk_buffer *idx, size_t offset, ui
+@@ -6169,7 +7226,11 @@ void nvmtl_vk_cmd_draw_indexed(nvk_cmdbuf *c, nvk_buffer *idx, size_t offset, ui
      __atomic_fetch_add(&g_vk_draws, 1, __ATOMIC_RELAXED);
      c->dt_cnt = count * (instances ? instances : 1);   // <wtl> §37.19
      NVMTL_XD(XD_DRAW_US);
@@ -5508,7 +5526,7 @@ index 7650a51..4858960 100644
      if (c->nobind) return;
      const uint32_t n = instances ? instances : 1;
      if (nvmtl_fetch_split(c, count, n)) {
-@@ -6182,9 +7235,16 @@ void nvmtl_vk_cmd_draw_indexed(nvk_cmdbuf *c, nvk_buffer *idx, size_t offset, ui
+@@ -6182,9 +7243,16 @@ void nvmtl_vk_cmd_draw_indexed(nvk_cmdbuf *c, nvk_buffer *idx, size_t offset, ui
      NVMTL_SEMU_DRAW(c, pvkCmdDrawIndexed(c->cb, count, n, 0, baseVertex, baseInstance));
  }
  
@@ -5526,7 +5544,7 @@ index 7650a51..4858960 100644
      c->st_ref[0] = front; c->st_ref[1] = back;
      pvkCmdSetStencilReference(c->cb, VK_STENCIL_FACE_FRONT_BIT, front);
      pvkCmdSetStencilReference(c->cb, VK_STENCIL_FACE_BACK_BIT, back);
-@@ -6202,6 +7262,8 @@ void nvmtl_vk_cmd_set_stencil(nvk_cmdbuf *c, int enable, const uint32_t *f, cons
+@@ -6202,6 +7270,8 @@ void nvmtl_vk_cmd_set_stencil(nvk_cmdbuf *c, int enable, const uint32_t *f, cons
  }
  void nvmtl_vk_cmd_set_depth_bias(nvk_cmdbuf *c, float constant, float slope, float clamp)
  {
@@ -5535,7 +5553,7 @@ index 7650a51..4858960 100644
      pvkCmdSetDepthBiasEnable(c->cb, constant != 0.0f || slope != 0.0f);
      pvkCmdSetDepthBias(c->cb, constant, clamp, slope);
  }
-@@ -6209,6 +7271,8 @@ void nvmtl_vk_cmd_set_line_width(nvk_cmdbuf *c, float w)
+@@ -6209,6 +7279,8 @@ void nvmtl_vk_cmd_set_line_width(nvk_cmdbuf *c, float w)
  {
      if (!g_wide) return;
      float px = !(w >= 1.0f) ? 1.0f : w > 64.0f ? 64.0f : (float)(int)(w + 0.5f);
@@ -5544,7 +5562,7 @@ index 7650a51..4858960 100644
      pvkCmdSetLineWidth(c->cb, px);
  }
  
-@@ -6230,6 +7294,8 @@ void nvmtl_vk_pt_note(nvk_cmdbuf *c, uint32_t fs)
+@@ -6230,6 +7302,8 @@ void nvmtl_vk_pt_note(nvk_cmdbuf *c, uint32_t fs)
  }
  int nvmtl_pt_armed(void)
  {
@@ -5553,7 +5571,7 @@ index 7650a51..4858960 100644
      static uint64_t next; uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
      static uint64_t tcnext;
      if (now >= tcnext) { tcnext = now + 250000000ull;
-@@ -6282,6 +7348,20 @@ static void nvmtl_tc_dump(void)
+@@ -6282,6 +7356,20 @@ static void nvmtl_tc_dump(void)
          fprintf(f, "%-8s %ux%u %llu %llu %llu %.1f\n", g_tc_name[g_tc[i].kind], g_tc[i].w, g_tc[i].h, (unsigned long long)g_tc[i].made,
                  (unsigned long long)g_tc[i].passes, (unsigned long long)g_tc[i].timed, g_tc[i].us / 1000.0);
      pthread_mutex_unlock(&g_tc_mu);
@@ -5574,7 +5592,7 @@ index 7650a51..4858960 100644
      fclose(f);
  }
  // </wtl>
-@@ -6292,46 +7372,64 @@ void nvmtl_vk_cmd_end_render(nvk_cmdbuf *c) {
+@@ -6292,46 +7380,64 @@ void nvmtl_vk_cmd_end_render(nvk_cmdbuf *c) {
  
  static void nvmtl_cmd_retire(nvk_cmdbuf *c)
  {
@@ -5614,7 +5632,7 @@ index 7650a51..4858960 100644
 +        for (unsigned i = 0; i < c->ndcache; i++) {
 +            if (g_ndesc_recycle < NVMTL_DESC_RECYCLE_CAP) g_desc_recycle[g_ndesc_recycle++] = c->dcache[i];
 +            else { VkDescriptorSet s = (VkDescriptorSet)c->dcache[i].set; pvkFreeDescriptorSets(g_dev, (VkDescriptorPool)c->dcache[i].pool, 1, &s); nvmtl_desc_mark_pool_free_locked((VkDescriptorPool)c->dcache[i].pool); }
-         }
++        }
 +        c->ndcache = 0;
 +        VkDescriptorPool run_pool = VK_NULL_HANDLE;
 +        VkDescriptorSet run[256];
@@ -5632,7 +5650,7 @@ index 7650a51..4858960 100644
 +            }
 +            run_pool = p;
 +            run[nrun++] = (VkDescriptorSet)c->sets[i].set;
-+        }
+         }
 +        if (nrun) { pvkFreeDescriptorSets(g_dev, run_pool, nrun, run); nvmtl_desc_mark_pool_free_locked(run_pool); }
          pthread_mutex_unlock(&g_desc_lock);
 +    } else {
@@ -5659,7 +5677,7 @@ index 7650a51..4858960 100644
          c->cb = NULL; c->pool = NULL;
      }
  }
-@@ -6382,6 +7480,8 @@ int nvmtl_vk_pre_copy(nvk_buffer *src, size_t srcOff, nvk_buffer *dst, size_t ds
+@@ -6382,6 +7488,8 @@ int nvmtl_vk_pre_copy(nvk_buffer *src, size_t srcOff, nvk_buffer *dst, size_t ds
          VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT };
          pvkCmdPipelineBarrier(p->cb.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
      }
@@ -5668,7 +5686,7 @@ index 7650a51..4858960 100644
      VkBufferCopy bc = { srcOff, dstOff, size };
      pvkCmdCopyBuffer(p->cb.cb, (VkBuffer)src->buf, (VkBuffer)dst->buf, 1, &bc);
      p->n++; p->copies++; p->bytes += size;
-@@ -6393,6 +7493,7 @@ int nvmtl_vk_pre_fill(nvk_buffer *b, size_t offset, size_t size, uint32_t word)
+@@ -6393,6 +7501,7 @@ int nvmtl_vk_pre_fill(nvk_buffer *b, size_t offset, size_t size, uint32_t word)
      if (!p || !p->begun || !b) return -1;
      if (!size) return 0;
      if ((offset | size) & 3 || offset > b->size || size > b->size - offset) return -1;
@@ -5676,7 +5694,7 @@ index 7650a51..4858960 100644
      pvkCmdFillBuffer(p->cb.cb, (VkBuffer)b->buf, offset, size, word);
      p->n++; p->fills++; p->bytes += size;
      return 0;
-@@ -6471,7 +7572,7 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
+@@ -6471,7 +7580,7 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
      const int pro = nvmtl_prologue_on();
      if (!pro && nvmtl_pre_submit_hook) { const int k0 = g_perf_kind; g_perf_kind |= 1; nvmtl_pre_submit_hook(); g_perf_kind = k0; }
      const uint64_t sA = nvmtl_perf_now();
@@ -5685,7 +5703,7 @@ index 7650a51..4858960 100644
      /* a finished Metal command buffer's writes are visible to the CPU; Vulkan needs a dependency to HOST for that.
       * NVK gets away without one, ANV does not (N-235: stale 64-byte lines in shared buffers on the 7D67) */
      if (nvmtl_vk_vendor() == 0x8086 && !c->in_rp) {
-@@ -6495,7 +7596,10 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
+@@ -6495,7 +7604,10 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
      }
      const uint64_t sD = nvmtl_perf_now();
      VkCommandBuffer cbs[3]; uint32_t ncb = 0;
@@ -5697,7 +5715,7 @@ index 7650a51..4858960 100644
      if (pre->begun) {
          VkResult pr = VK_SUCCESS;
          if (pre->n) {
-@@ -6503,7 +7607,10 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
+@@ -6503,7 +7615,10 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
              pvkCmdPipelineBarrier(pre->cb.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
              pr = pvkEndCommandBuffer(pre->cb.cb);
          }
@@ -5709,7 +5727,7 @@ index 7650a51..4858960 100644
          else {
              if (pre->n) { g_pre_fail++; nvlog("vk: pre-submit prologue End -> %d - %u uploads/fills (%llu bytes) LOST, the GPU keeps the old bytes", pr, pre->n, pre->bytes); }
              nvmtl_cmd_retire(&pre->cb); nvmtl_pre_drop(pre); pre->begun = 0;
-@@ -6572,13 +7679,28 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
+@@ -6572,13 +7687,28 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
          nvlog("vk: fence wait -> %d after %ld ms (budget %ld ms); the device is lost, disabling backend without retiring in-flight resources", wr, waited_ms, budget_ms);
          return -2;
      }
@@ -5744,7 +5762,7 @@ index 7650a51..4858960 100644
      }
      c->timing.host_after_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
      if (c->timing_pool && c->timing.clock.valid) {
-@@ -6665,13 +7787,16 @@ static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b)
+@@ -6665,13 +7795,16 @@ static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b)
  void nvmtl_vk_buffer_retire(nvk_buffer *b)
  {
      if (g_state != 1 || !b || !b->buf) return;
@@ -5763,7 +5781,7 @@ index 7650a51..4858960 100644
          ev[nev++] = g_bpark[0]; g_bpark_bytes -= g_bpark[0].alloc;
          memmove(&g_bpark[0], &g_bpark[1], (g_bpark_n - 1) * sizeof g_bpark[0]); g_bpark_n--; }
      g_bpark[g_bpark_n++] = *b; g_bpark_bytes += b->alloc;
-@@ -6685,9 +7810,17 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b)
+@@ -6685,9 +7818,17 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b)
  }
  
  static void nvmtl_ccs_release(const nvk_image *img);
@@ -5781,7 +5799,7 @@ index 7650a51..4858960 100644
      if (i->ccs_token) { nvmtl_ccs_release(i); memset(i, 0, sizeof *i); return; }   // <wtl> §37.14: after the display lets go
      nvmtl_vk_image_upload_barrier(i);   // an async upload must finish before we free this image's memory (#96)
      g_img_gone++;
-@@ -6734,6 +7867,7 @@ int nvmtl_vk_image_reback(nvk_image *i, int to_sysmem, int a8)
+@@ -6734,6 +7875,7 @@ int nvmtl_vk_image_reback(nvk_image *i, int to_sysmem, int a8)
      VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, img, viewType,
          (VkFormat)i->fmt, swz, { VK_IMAGE_ASPECT_COLOR_BIT, 0, i->mips ? i->mips : 1, 0, t == 7 ? 1 : i->layers } };
      if (pvkCreateImageView(g_dev, &vci, NULL, &view) != VK_SUCCESS) { pvkFreeMemory(g_dev, mem, NULL); pvkDestroyImage(g_dev, img, NULL); return -1; }
@@ -5789,7 +5807,7 @@ index 7650a51..4858960 100644
      if (i->view) pvkDestroyImageView(g_dev, (VkImageView)i->view, NULL);
      pvkDestroyImage(g_dev, (VkImage)i->img, NULL);
      if (i->mem) { pvkFreeMemory(g_dev, (VkDeviceMemory)i->mem, NULL); g_alloc_bytes -= i->alloc; if (i->sysmem) { g_sys_bytes -= i->alloc; g_sys_align -= (i->alloc + 65535ull) & ~65535ull; } else { g_vram_bytes -= i->alloc; g_img_align -= (i->alloc + 65535ull) & ~65535ull; }    }
-@@ -7121,12 +8255,47 @@ static int nvmtl_xres_on(void)
+@@ -7121,12 +8263,47 @@ static int nvmtl_xres_on(void)
      atomic_store(&st, v);
      return v > 0;
  }
@@ -5837,7 +5855,7 @@ index 7650a51..4858960 100644
  void nvmtl_vk_cmd_xres_complete(nvk_cmdbuf *c)
  {
      if (c && c->cb && nvmtl_xres_on()) p_anv_xres_excl((VkCommandBuffer)c->cb);
-@@ -7173,14 +8342,24 @@ int nvmtl_vk_surface_host_import(void *base, size_t alloc, nvk_buffer *out)
+@@ -7173,14 +8350,24 @@ int nvmtl_vk_surface_host_import(void *base, size_t alloc, nvk_buffer *out)
  // that surface -- and so its ID -- alive, so the ID cannot name another surface while it is cached.  The GPU reaches
  // the pages through the import; the import's CPU view is the retained ref's mapping, which lives as long as the entry.
  #include <IOSurface/IOSurfaceRef.h>
@@ -5870,7 +5888,7 @@ index 7650a51..4858960 100644
  typedef struct { IOSurfaceRef surf; uint32_t id; void *base; size_t alloc; nvk_buffer b; int refs; uint64_t idle; } nvmtl_hc_ent;
  static nvmtl_hc_ent g_hc[NVMTL_HC_SLOTS];
  static pthread_mutex_t g_hc_lock = PTHREAD_MUTEX_INITIALIZER;
-@@ -7198,14 +8377,16 @@ static int nvmtl_hc_on(void)
+@@ -7198,14 +8385,16 @@ static int nvmtl_hc_on(void)
  // out of the table into gone[] (at most NVMTL_HC_GONE; the rest go next time).  The caller frees them unlocked.
  static unsigned nvmtl_hc_sweep(uint64_t now, nvmtl_hc_ent *gone)
  {
@@ -5889,7 +5907,7 @@ index 7650a51..4858960 100644
          nvmtl_hc_ent *old = NULL;
          for (unsigned i = 0; i < NVMTL_HC_SLOTS; i++)
              if (g_hc[i].surf && !g_hc[i].refs && (!old || g_hc[i].idle < old->idle)) old = &g_hc[i];
-@@ -7340,20 +8521,28 @@ int nvmtl_vk_surface_host_get(IOSurfaceRef surf, nvk_buffer *out)
+@@ -7340,20 +8529,28 @@ int nvmtl_vk_surface_host_get(IOSurfaceRef surf, nvk_buffer *out)
      if (nvmtl_vk_surface_host_import(base, alloc, &b)) return -1;
      atomic_fetch_add(&g_hc_misses, 1);
      nvk_buffer dup; memset(&dup, 0, sizeof dup);
@@ -5920,7 +5938,7 @@ index 7650a51..4858960 100644
      if (dup.mem) nvmtl_vk_buffer_destroy(&dup);
      return 0;
  }
-@@ -7378,6 +8567,7 @@ int nvmtl_vk_surface_host_put(nvk_buffer *b)
+@@ -7378,6 +8575,7 @@ int nvmtl_vk_surface_host_put(nvk_buffer *b)
      return mine;
  }
  // </wtl>
@@ -5928,7 +5946,7 @@ index 7650a51..4858960 100644
  // to_image: buffer -> image (surface-in), else image -> buffer (surface-out); off/row_bytes locate the plane in hb
  int nvmtl_vk_image_xfer_host(nvk_queue *q, nvk_image *img, nvk_buffer *hb, size_t off, size_t row_bytes, int to_image)
  {
-@@ -7417,6 +8607,9 @@ int nvmtl_vk_image_xfer_host(nvk_queue *q, nvk_image *img, nvk_buffer *hb, size_
+@@ -7417,6 +8615,9 @@ int nvmtl_vk_image_xfer_host(nvk_queue *q, nvk_image *img, nvk_buffer *hb, size_
              VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkBuffer)hb->buf, 0, VK_WHOLE_SIZE };
          pvkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &toHost, 0, NULL);
      }
@@ -5938,7 +5956,7 @@ index 7650a51..4858960 100644
      const int xrc = nvmtl_vk_submit_wait_at(&c, to_image ? "surface upload (host)" : "surface readback (host)");
      if (!xrc) {
          if (to_image) __atomic_fetch_add(&g_vk_host_in, 1, __ATOMIC_RELAXED);
-@@ -7440,6 +8633,8 @@ int nvmtl_vk_image_zero(nvk_queue *q, nvk_image *img)
+@@ -7440,6 +8641,8 @@ int nvmtl_vk_image_zero(nvk_queue *q, nvk_image *img)
          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
      pvkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &toRead);
      img->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -5947,7 +5965,7 @@ index 7650a51..4858960 100644
      return nvmtl_vk_submit_wait_at(&c, "surface zero (fresh private copy)");
  }
  // </wtl>
-@@ -7505,8 +8700,14 @@ static int nvmtl_async_tex_upload(void)
+@@ -7505,8 +8708,14 @@ static int nvmtl_async_tex_upload(void)
      static int on = -1;
      if (on < 0) {
          const char *e = getenv("XEMTL_ASYNC_TEX_UPLOAD");
@@ -5964,7 +5982,7 @@ index 7650a51..4858960 100644
      }
      return on;
  }
-@@ -7538,9 +8739,18 @@ static void nvmtl_asyncup_finish(uint64_t token)
+@@ -7538,9 +8747,18 @@ static void nvmtl_asyncup_finish(uint64_t token)
      if (!token) return;
      nvmtl_asyncup *au = (nvmtl_asyncup *)(uintptr_t)token;
      nvmtl_vk_submit_finish(&au->infl);
@@ -5984,7 +6002,7 @@ index 7650a51..4858960 100644
  // Public guard for the consumers (readback, surface-out, migration, destroy): finish a pending upload first.
  void nvmtl_vk_image_upload_barrier(nvk_image *img) { nvmtl_asyncup_finish(nvmtl_asyncup_take(img)); }
  
-@@ -7596,6 +8806,8 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const
+@@ -7596,6 +8814,8 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const
      snprintf(upload_context.who, sizeof upload_context.who, "%s", upload_label);
      nvmtl_loss_event("texture_upload_recorded", &upload_context, 0, 0, g_state, g_state,
          0, (uintptr_t)img->img, (uintptr_t)stageb->buf, bytes, 0);
@@ -5993,7 +6011,7 @@ index 7650a51..4858960 100644
      if (au) {
          // submit without waiting; queue order + the SHADER_READ barrier above order the copy before any later
          // draw that samples this image, and the handle is finished before a readback, destroy or re-upload.
-@@ -7978,7 +9190,13 @@ int nvmtl_vk_bind_texture_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void
+@@ -7978,7 +9198,13 @@ int nvmtl_vk_bind_texture_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void
      const nvmtl_slot *was = (c->table && set < 2) ? &((nvmtl_bindtable *)c->table)->s[set][NVMTL_NBUF + index] : NULL;
      const int same = was && was->kind == NVMTL_SLOT_TEX && was->h == view;
      int r = nvmtl_bind_slot(c, set, NVMTL_NBUF + index, NVMTL_SLOT_TEX, view, 0);
@@ -6008,7 +6026,7 @@ index 7650a51..4858960 100644
      return r;
  }
  int nvmtl_vk_bind_storage_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view)
-@@ -7991,13 +9209,19 @@ int nvmtl_vk_have_polygon_mode(void) { return g_dyn3; }
+@@ -7991,13 +9217,19 @@ int nvmtl_vk_have_polygon_mode(void) { return g_dyn3; }
  int nvmtl_vk_have_provoking_last(void) { return g_provoking; }
  void nvmtl_vk_cmd_set_provoking_last(nvk_cmdbuf *c, int last)
  {
@@ -6031,7 +6049,7 @@ index 7650a51..4858960 100644
      return 0;
  }
  
-@@ -8127,7 +9351,10 @@ int nvmtl_vk_cmd_copy_occlusion(nvk_cmdbuf *c, uint32_t first, uint32_t count, n
+@@ -8127,7 +9359,10 @@ int nvmtl_vk_cmd_copy_occlusion(nvk_cmdbuf *c, uint32_t first, uint32_t count, n
  int nvmtl_vk_cmd_set_depth_clip(nvk_cmdbuf *c, int clip)
  {
      if (!g_clip || !pvkCmdSetDepthClipEnableEXT) return -1;
@@ -6043,7 +6061,7 @@ index 7650a51..4858960 100644
      return 0;
  }
  
-@@ -8313,8 +9540,13 @@ int nvmtl_vk_gpu_timestamp(uint64_t *cpu_ns, uint64_t *gpu)
+@@ -8313,8 +9548,13 @@ int nvmtl_vk_gpu_timestamp(uint64_t *cpu_ns, uint64_t *gpu)
  uint64_t nvmtl_vk_buffer_address(nvk_buffer *b)
  {
      if (!b || !b->buf || !pvkGetBufferDeviceAddress) return 0;
@@ -6058,7 +6076,7 @@ index 7650a51..4858960 100644
  }
  
  int nvmtl_vk_cmd_fill_buffer(nvk_cmdbuf *c, nvk_buffer *b, size_t offset, size_t size, uint8_t value)
-@@ -8626,20 +9858,56 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
+@@ -8626,20 +9866,56 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
      VkFormat vfl[2] = { (VkFormat)vkfmt, (VkFormat)vp };
      VkImageFormatListCreateInfo fl = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, ici.pNext, 2, vfl };
      if (vp) {
@@ -6129,7 +6147,7 @@ index 7650a51..4858960 100644
      }
      VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(buffer texture)");
      out->layout = VK_IMAGE_LAYOUT_PREINITIALIZED;
-@@ -8779,7 +10047,7 @@ static int pool_buffer_create_in(int vram, size_t size, nvk_buffer *out)
+@@ -8779,7 +10055,7 @@ static int pool_buffer_create_in(int vram, size_t size, nvk_buffer *out)
      for (; blk; blk = blk->next) if (pool_block_take(blk, len, &off)) { got = 1; break; }
      if (!got) {
          pool_block *nb = calloc(1, sizeof *nb);
@@ -6138,7 +6156,7 @@ index 7650a51..4858960 100644
          nb->vram = vram; nb->next = *head; *head = nb; g_pool_blocks++; if (vram) g_vpool_blocks++;
          nvlog("buffer pool: block #%llu mapped (%zu MiB, %s; %llu VRAM blocks, memory type %u); %llu pooled buffers live in %llu bytes of ranges",
                (unsigned long long)g_pool_blocks, nb->heap.size >> 20, pool_place_why(vram), (unsigned long long)g_vpool_blocks,
-@@ -8810,7 +10078,7 @@ static void pool_buffer_release(nvk_buffer *b)
+@@ -8810,7 +10086,7 @@ static void pool_buffer_release(nvk_buffer *b)
      if (!blk->nlive) {
          pool_block **head = blk->vram ? &g_vpool : &g_pool;
          uint32_t empties = 0; for (pool_block *p = *head; p; p = p->next) if (!p->nlive) empties++;
