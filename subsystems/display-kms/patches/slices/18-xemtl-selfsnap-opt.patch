@@ -2164,7 +2164,7 @@ diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
      }
      free(c->fbs); c->fbs = NULL; c->nfb = c->capfb = 0; c->fb = NULL;
      if (keep >= 0) {
-@@ -7932,9 +8028,41 @@
+@@ -7932,9 +8028,42 @@
  }
  
  static pthread_mutex_t nvmtl_submit_mutex = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
@@ -2184,6 +2184,7 @@ diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
 +{
 +    // Rejected recordings must not inspect even the first borrowed image.
 +    if (__atomic_load_n(&c->encoding_error, __ATOMIC_ACQUIRE) || c->barrier_error || c->counter_error) return -1;
++    if (c->mip_uploads && nvmtl_encode_mips(c->mip_uploads, &pre->cb, &pre->begun)) return -1;
 +    for (unsigned i = 0; i < c->nimages; ++i) {
 +        nvmtl_image_state *st = &nvmtl_image_rows(c)[i];
 +        nvk_image *img = st->image;

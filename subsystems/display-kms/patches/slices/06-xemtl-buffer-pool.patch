@@ -974,7 +974,7 @@ index b96d519..2b1e5f9 100644
          else nvmtl_tile4_inplace(roots[i], [wants[i] intValue]);
      }
 diff --git a/plugin/NVMTLLibraryLoad.m b/plugin/NVMTLLibraryLoad.m
-index 5ec57b0..b319f23 100644
+index 5ec57b0..c6b19bd 100644
 --- a/plugin/NVMTLLibraryLoad.m
 +++ b/plugin/NVMTLLibraryLoad.m
 @@ -145,27 +145,110 @@ static int nvmtl_xlate_ready(void) {
@@ -1091,10 +1091,10 @@ index 5ec57b0..b319f23 100644
              }
 +            NSString *alt = [@(ucd) stringByAppendingPathComponent:@"xemtl/aircache"];
 +            if (nvmtl_cache_probe_dir(alt)) { dir = alt; return; }
-         }
++        }
 +        for (NSString *fb in nvmtl_sandbox_cache_fallbacks(@"aircache")) {
 +            if (nvmtl_cache_probe_dir(fb)) { dir = fb; return; }
-+        }
+         }
 +        dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"xemtl/aircache"];
 +        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
      });
@@ -1158,7 +1158,7 @@ index 5ec57b0..b319f23 100644
                    gSpvStored++;
                    atomic_fetch_add_explicit(&gSpvAdded, (unsigned long long)spvData.length, memory_order_relaxed);
                } else if (spvp) {
-@@ -1264,6 +1358,267 @@ int nvmtl_stat_same(const struct stat *a, const struct stat *b) {
+@@ -1264,6 +1358,323 @@ int nvmtl_stat_same(const struct stat *a, const struct stat *b) {
      return d;
  }
  
@@ -1184,7 +1184,63 @@ index 5ec57b0..b319f23 100644
 +#define NVMTL_FCWARM_MAX_RECORDS 1024
 +#define NVMTL_FCWARM_MAX_PER_KICK 8u
 +#define NVMTL_FCWARM_MAX_INFLIGHT 8u
++// Queued warm jobs can be claimed. Only actual translations occupy these slots.
++#include <pthread.h>
++#define NVMTL_FC_MAX_TRANSLATIONS 16u
 +#define NVMTL_FCWARM_JOIN_MS 15
++@interface XeMTLFcFlight : NSObject {
++@public
++    pthread_t owner;
++    dispatch_group_t group;
++}
++@end
++@implementation XeMTLFcFlight
++@end
++static NSData *nvmtl_fc_translate_once(NSString *memoKey, NSString *ll, NSString *stage,
++                                       const uint32_t *idx, const uint32_t *sizes,
++                                       const uint8_t *const *payloads, size_t n, NSString **err, BOOL *reused) {
++    static NSMutableDictionary<NSString *, XeMTLFcFlight *> *flights;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{ flights = [NSMutableDictionary dictionary]; });
++    const dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, NVMTL_FCWARM_JOIN_MS * NSEC_PER_MSEC);
++    dispatch_group_t owner = nil;
++    for (;;) {
++        XeMTLFcFlight *active;
++        @synchronized (flights) {
++            NSData *hit = [nvmtl_memo() objectForKey:memoKey];
++            if (hit) { *reused = YES; return hit; }
++            active = flights[memoKey];
++            if (!active) {
++                if (flights.count < NVMTL_FC_MAX_TRANSLATIONS) {
++                    owner = dispatch_group_create();
++                    dispatch_group_enter(owner);
++                    XeMTLFcFlight *slot = [XeMTLFcFlight new];
++                    slot->owner = pthread_self();
++                    slot->group = owner;
++                    flights[memoKey] = slot;
++                }
++                break;
++            }
++        }
++        if (pthread_equal(active->owner, pthread_self())) break;
++        if (dispatch_group_wait(active->group, deadline)) {
++            NSData *hit = [nvmtl_memo() objectForKey:memoKey];
++            if (hit) { *reused = YES; return hit; }
++            break;
++        }
++    }
++    // On timeout or saturation, fall back without disturbing another owner's slot.
++    @try {
++        NSData *spv = nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
++        if (spv && nvmtl_is_spirv(spv)) [nvmtl_memo() setObject:spv forKey:memoKey cost:spv.length];
++        return spv;
++    } @finally {
++        if (owner) {
++            @synchronized (flights) { [flights removeObjectForKey:memoKey]; }
++            dispatch_group_leave(owner);
++        }
++    }
++}
 +typedef enum {
 +    NVMTL_FCWARM_QUEUED = 0,
 +    NVMTL_FCWARM_RUNNING = 1,
@@ -1340,48 +1396,52 @@ index 5ec57b0..b319f23 100644
 +        queued++;
 +        dispatch_async(nvmtl_fcwarm_queue(), ^{
 +            @autoreleasepool {
-+                os_unfair_lock_lock(&gFcWarmLock);
-+                BOOL claimed = (task->state == NVMTL_FCWARM_CLAIMED);
-+                os_unfair_lock_unlock(&gFcWarmLock);
-+                if (!claimed) {
-+                    dispatch_semaphore_wait(nvmtl_fcwarm_slots(), DISPATCH_TIME_FOREVER);
++                dispatch_semaphore_t held = nil;
++                const uint8_t **heapPay = NULL;
++                @try {
++                    os_unfair_lock_lock(&gFcWarmLock);
++                    BOOL claimed = (task->state == NVMTL_FCWARM_CLAIMED);
++                    os_unfair_lock_unlock(&gFcWarmLock);
++                    if (claimed) return;
++                    dispatch_semaphore_t slots = nvmtl_fcwarm_slots();
++                    dispatch_semaphore_wait(slots, DISPATCH_TIME_FOREVER);
++                    held = slots;
 +                    os_unfair_lock_lock(&gFcWarmLock);
 +                    claimed = (task->state == NVMTL_FCWARM_CLAIMED);
 +                    if (!claimed) task->state = NVMTL_FCWARM_RUNNING;
 +                    os_unfair_lock_unlock(&gFcWarmLock);
-+                    if (!claimed) {
-+                        NSString *e = nil;
-+                        NSData *spv = nil;
-+                        if (!nvmtl_spvcache_exists(path)) {
-+                            __attribute__((objc_precise_lifetime)) NSData *keepPacked = packed;
-+                            const uint32_t *idx = (const uint32_t *)keepPacked.bytes;
-+                            const uint32_t *sz = idx + n;
-+                            const uint8_t (*bytes)[16] = (const uint8_t (*)[16])(sz + n);
-+                            const uint8_t *stackPay[64];
-+                            const uint8_t **pay = n <= 64 ? stackPay : (const uint8_t **)malloc(n * sizeof *pay);
-+                            if (pay) {
-+                                for (size_t k = 0; k < n; k++) pay[k] = bytes[k];
-+                                spv = nvmtl_translate_with_fc(llCopy, stage, idx, sz, pay, n, &e);
-+                                if (pay != stackPay) free(pay);
-+                            }
-+                        }
-+                        if (spv && nvmtl_is_spirv(spv)) {
-+                            [nvmtl_memo() setObject:spv forKey:path cost:spv.length];
-+                            if (nvmtl_fcwarm_write_atomic(spv, path)) gFcStored++;
-+                            os_unfair_lock_lock(&gFcWarmLock);
-+                            task->result = spv;
-+                            os_unfair_lock_unlock(&gFcWarmLock);
-+                        } else if (!spv && e) {
-+                            nvlog("fc warm-up: a recorded set no longer translates: %s", e.UTF8String);
-+                        }
++                    if (claimed || nvmtl_spvcache_exists(path)) return;
++                    __attribute__((objc_precise_lifetime)) NSData *keepPacked = packed;
++                    const uint32_t *idx = (const uint32_t *)keepPacked.bytes;
++                    const uint32_t *sz = idx + n;
++                    const uint8_t (*bytes)[16] = (const uint8_t (*)[16])(sz + n);
++                    const uint8_t *stackPay[64];
++                    if (n > 64) heapPay = malloc(n * sizeof *heapPay);
++                    const uint8_t **pay = n <= 64 ? stackPay : heapPay;
++                    if (!pay) return;
++                    for (size_t k = 0; k < n; k++) pay[k] = bytes[k];
++                    NSString *e = nil;
++                    BOOL reused = NO;
++                    NSData *spv = nvmtl_fc_translate_once(path, llCopy, stage, idx, sz, pay, n, &e, &reused);
++                    if (spv && nvmtl_is_spirv(spv)) {
++                        if (!reused && nvmtl_fcwarm_write_atomic(spv, path)) gFcStored++;
++                        os_unfair_lock_lock(&gFcWarmLock);
++                        task->result = spv;
++                        os_unfair_lock_unlock(&gFcWarmLock);
++                    } else if (!spv && e) {
++                        nvlog("fc warm-up: a recorded set no longer translates: %s", e.UTF8String);
 +                    }
-+                    dispatch_semaphore_signal(nvmtl_fcwarm_slots());
++                } @catch (NSException *exception) {
++                    nvlog("fc warm-up: translation raised %s", exception.name.UTF8String);
++                } @finally {
++                    free(heapPay);
++                    if (held) dispatch_semaphore_signal(held);
++                    os_unfair_lock_lock(&gFcWarmLock);
++                    if (task->state != NVMTL_FCWARM_CLAIMED) task->state = NVMTL_FCWARM_DONE;
++                    if (gFcWarmInFlight[path] == task) [gFcWarmInFlight removeObjectForKey:path];
++                    os_unfair_lock_unlock(&gFcWarmLock);
++                    dispatch_group_leave(task->group);
 +                }
-+                os_unfair_lock_lock(&gFcWarmLock);
-+                if (task->state != NVMTL_FCWARM_CLAIMED) task->state = NVMTL_FCWARM_DONE;
-+                if (gFcWarmInFlight[path] == task) [gFcWarmInFlight removeObjectForKey:path];
-+                os_unfair_lock_unlock(&gFcWarmLock);
-+                dispatch_group_leave(task->group);
 +            }
 +        });
 +    }
@@ -1409,12 +1469,8 @@ index 5ec57b0..b319f23 100644
 +    }
 +    dispatch_group_t g = task->group;
 +    os_unfair_lock_unlock(&gFcWarmLock);
-+    // Worker is already actively translating this exact variant: bound join to a sub-frame cap (no UI-scale wait).
-+    const long timedOut = dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, (int64_t)NVMTL_FCWARM_JOIN_MS * NSEC_PER_MSEC));
-+    if (timedOut) {
-+        nvlog("fc warm-up: background translation still running after %d ms - translating on foreground path", NVMTL_FCWARM_JOIN_MS);
-+        return nil;
-+    }
++    // Collect a finished warm job here. Active compilers join by memo key below.
++    if (dispatch_group_wait(g, DISPATCH_TIME_NOW)) return nil;
 +    os_unfair_lock_lock(&gFcWarmLock);
 +    NSData *res = task->result;
 +    os_unfair_lock_unlock(&gFcWarmLock);
@@ -1426,7 +1482,7 @@ index 5ec57b0..b319f23 100644
  NSData *nvmtl_translate_with_fc_cached(NSString *ll, NSString *stage, NSString *name, NSDictionary *constants,
                                         const uint32_t *idx, const uint32_t *sizes,
                                         const uint8_t *const *payloads, size_t n, NSString **err)
-@@ -1280,15 +1635,21 @@ int nvmtl_stat_same(const struct stat *a, const struct stat *b) {
+@@ -1280,28 +1691,45 @@ int nvmtl_stat_same(const struct stat *a, const struct stat *b) {
      uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
      const BOOL fcCacheOn = !getenv("XEMTL_FCCACHE_OFF");
      NSData *hit = fcCacheOn ? [nvmtl_memo() objectForKey:memoKey] : nil;
@@ -1451,21 +1507,27 @@ index 5ec57b0..b319f23 100644
              nvlog("fc cache: HIT %s %lu B %.1f ms [%lu hit, %lu miss, %lu stored]", name.UTF8String,
                    (unsigned long)hit.length, (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6,
                    gFcHit, gFcMiss, gFcStored);
-@@ -1297,11 +1658,19 @@ int nvmtl_stat_same(const struct stat *a, const struct stat *b) {
+             return hit;
+         }
      }
++    BOOL reused = NO;
++    NSData *result = fcCacheOn && memoKey
++        ? nvmtl_fc_translate_once(memoKey, ll, stage, idx, sizes, payloads, n, err, &reused)
++        : nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
++    if (reused) { gFcHit++; nvmtl_cache_touch(path); return result; }
      gFcMiss++;
-     NSData *result = nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
+-    NSData *result = nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
 +    const uint64_t elapsed_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0;
 +    if (result && fcCacheOn && path && nvmtl_fcwarm_on() &&
 +        elapsed_ns >= (uint64_t)NVMTL_FCWARM_RECORD_MS * 1000000ull)
 +        nvmtl_fcwarm_record(airDigest, json);
      if (result) {
 -        if (path && [result writeToFile:path atomically:YES]) gFcStored++;
+-        if (fcCacheOn && nvmtl_is_spirv(result)) [nvmtl_memo() setObject:result forKey:memoKey cost:result.length];   // <wtl>
 +        if (path) {
 +            NSData *stored = [result copy]; NSString *file = [path copy];
 +            nvmtl_cache_io(^{ if (nvmtl_fcwarm_write_atomic(stored, file)) gFcStored++; });
 +        }
-         if (fcCacheOn && nvmtl_is_spirv(result)) [nvmtl_memo() setObject:result forKey:memoKey cost:result.length];   // <wtl>
 +        if (fcCacheOn) nvmtl_fcwarm_kick(ll, airDigest, path);
          nvlog("fc cache: miss %s %lu B %.1f ms [%lu hit, %lu miss, %lu stored]", name.UTF8String,
 -              (unsigned long)result.length, (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6,
@@ -1473,7 +1535,7 @@ index 5ec57b0..b319f23 100644
                gFcHit, gFcMiss, gFcStored);
      }
      return result;
-@@ -1357,11 +1726,12 @@ static int nvmtl_reflect_air(XeMTLFunction *function, NSString *ll, NSString *st
+@@ -1357,11 +1785,12 @@ static int nvmtl_reflect_air(XeMTLFunction *function, NSString *ll, NSString *st
      const BOOL useCache = memoKey && !getenv("XEMTL_REFLCACHE_OFF") && !getenv("XEMTL_SPVCACHE_OFF");
      if (useCache) {
          NSData *mem = [nvmtl_memo() objectForKey:memoKey];
@@ -1489,7 +1551,7 @@ index 5ec57b0..b319f23 100644
              [nvmtl_memo() setObject:hit forKey:memoKey cost:hit.length];
              // </wtl>
              if (!(hn & (hn - 1))) nvlog("refl cache: HIT %s %lu B %.2f ms [%lu hit, %lu miss, %lu stored]", function ? function->_fname.UTF8String : "?",
-@@ -1401,12 +1771,13 @@ static int nvmtl_reflect_air(XeMTLFunction *function, NSString *ll, NSString *st
+@@ -1401,12 +1830,13 @@ static int nvmtl_reflect_air(XeMTLFunction *function, NSString *ll, NSString *st
      free(ord);
      NSString *path = nvmtl_spvcache_path(key, @"lk1");
      const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
@@ -1505,7 +1567,7 @@ index 5ec57b0..b319f23 100644
              if (!(hn & (hn - 1))) nvlog("link cache: HIT %lu B %.2f ms [%lu hit, %lu miss, %lu stored]", (unsigned long)hit.length,
                                          (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6, hn, (unsigned long)gLkMiss, (unsigned long)gLkStored);
              return hit;
-@@ -1838,8 +2209,8 @@ static void nvmtl_air_argbuf_walk(NSDictionary *nodes, NSString *node, NSUIntege
+@@ -1838,8 +2268,8 @@ static void nvmtl_air_argbuf_walk(NSDictionary *nodes, NSString *node, NSUIntege
      // <wtl>
      NSString *memoKey=path ?: nvmtl_spvcache_memo_key_air(airDigest,json,@"variant1");   // no cache folder: the memo still serves this process
      NSData *mem=[nvmtl_memo() objectForKey:memoKey];
@@ -1516,7 +1578,7 @@ index 5ec57b0..b319f23 100644
      if(hit.length>=20 && hit.length%4==0){memcpy(&magic,hit.bytes,4);if(magic==0x07230203){[nvmtl_memo() setObject:hit forKey:memoKey cost:hit.length];nvlog("variant cache: hit %s",fn->_fname.UTF8String);return hit;}}
      NSData *result=nvmtl_translate_variant_uncached(fn,states,tgLen,err);
      if(result){if(nvmtl_is_spirv(result))[nvmtl_memo() setObject:result forKey:memoKey cost:result.length];BOOL stored=path&&[result writeToFile:path atomically:YES];nvlog("variant cache: miss %s stored=%d",fn->_fname.UTF8String,stored);}
-@@ -1863,8 +2234,8 @@ static void nvmtl_air_argbuf_walk(NSDictionary *nodes, NSString *node, NSUIntege
+@@ -1863,8 +2293,8 @@ static void nvmtl_air_argbuf_walk(NSDictionary *nodes, NSString *node, NSUIntege
      NSString *memoKey=path ?: ((airDigest && tail)?nvmtl_spvcache_memo_key_air(airDigest,tail,@"sampler1"):nil);
      if(memoKey){
          NSData *mem=[nvmtl_memo() objectForKey:memoKey];
@@ -1528,7 +1590,7 @@ index 5ec57b0..b319f23 100644
      }
      // </wtl>
 diff --git a/plugin/NVMTLObjects.h b/plugin/NVMTLObjects.h
-index 97b1bfa..34d9e56 100644
+index 97b1bfa..a1f0945 100644
 --- a/plugin/NVMTLObjects.h
 +++ b/plugin/NVMTLObjects.h
 @@ -20,7 +20,7 @@ static inline NSMutableData *nvmtl_fc_storage(NSUInteger count) {
@@ -1540,7 +1602,7 @@ index 97b1bfa..34d9e56 100644
      NSUInteger _dirtyLo, _dirtyHi; } @end
  #include <sched.h>
  static inline void nvmtl_buf_settle(XeMTLBuffer *b) {
-@@ -53,7 +53,7 @@ static inline void *nvmtl_buf_cpu(XeMTLBuffer *b) { nvmtl_buf_settle(b); return
+@@ -53,23 +53,27 @@ static inline void *nvmtl_buf_cpu(XeMTLBuffer *b) { nvmtl_buf_settle(b); return
    BOOL _po, _poWant, _poDemote;   // <wtl> §36.12: the image is a private copy of WindowServer's surface, paged off to its pages on demand
    uint32_t _poCount; uint64_t _poWinNs;   // <wtl> §36.12: page-offs in the current one-second window
    BOOL _poDrawn; uint64_t _poBornNs;      // <wtl> §36.12: the GPU drew the copy (it must reach the pages before it goes), and when it was made
@@ -1549,7 +1611,11 @@ index 97b1bfa..34d9e56 100644
    BOOL _ccs, _ccsWant, _ccsTried;         // <wtl> §37.14: the private copy is a compressed scanout image (nvmtl_ccs_promote); make one; tried once
    BOOL _stex;
    uint64_t _resid;
-@@ -64,12 +64,15 @@ static inline void *nvmtl_buf_cpu(XeMTLBuffer *b) { nvmtl_buf_settle(b); return
+   NSUInteger _usage;
+   XeMTLBuffer *_backBuf; NSUInteger _backOff, _backBPR;
++  XeMTLBuffer *_mipSource; NSUInteger _mipOffset, _mipPitch, _mipRow;
+ }
+ - (nvk_image *)nvi;
  - (void *)nvview;
  - (void *)nvsampleview;
  - (void)nvmtlSurfaceIn;
@@ -1566,7 +1632,7 @@ index 97b1bfa..34d9e56 100644
  NSDictionary *nvmtl_function_reflection(XeMTLFunction *function);
  NSDictionary *nvmtl_air_names(XeMTLFunction *function);
  uint64_t nvmtl_resid_for_texture(id t);
-@@ -114,14 +117,14 @@ extern id gNVMTLMainDevice;
+@@ -114,14 +118,14 @@ extern id gNVMTLMainDevice;
    NSData *_raw; id _appleTwin; BOOL _twinTried; NSString *_rawPath; } @end
  @interface XeMTLRenderPipelineState : NSObject <MTLRenderPipelineState> { @public nvk_pipeline _p;
    NSString *_vname, *_fname, *_blend, *_vdesc; MTLRenderPipelineDescriptor *_descriptor; NSMutableDictionary *_samplerVariants;
@@ -1583,7 +1649,7 @@ index 97b1bfa..34d9e56 100644
    XeMTLTexture *_present;
    NSMutableArray *_presentations;
    NSMutableArray *_handlers;
-@@ -211,7 +214,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
+@@ -211,7 +215,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
    XeMTLRenderPipelineState *_svFor; NSData *_svKey; id _svSel; // <wtl> the last sampler-variant choice of this encoder
    // the buffer and offset bound at each vertex/fragment index, read by embedded argument binding; plain arrays because
    // Apple's GL rebinds buffers for every draw, and a dictionary of (buffer, offset) arrays allocated on each one
@@ -1592,7 +1658,7 @@ index 97b1bfa..34d9e56 100644
    XeMTLRenderPipelineState *_ps;
    NSMutableArray *_scratch;
    XeMTLDepthStencilState *_ds;
-@@ -221,6 +224,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
+@@ -221,6 +225,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
    BOOL _visActive, _visPending;
    NSMutableArray *_visRecords;
    nvk_pass _pass; nvk_rtsig _passSig; BOOL _hasRef, _refused;
@@ -1600,7 +1666,7 @@ index 97b1bfa..34d9e56 100644
  } @end
  @interface XeMTLRenderCommandEncoder ()
  - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d;
-@@ -229,7 +233,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
+@@ -229,7 +234,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
  @end
  
  NSArray<NSDictionary *> *nvmtl_embedded_bindings(XeMTLFunction *function);
@@ -1609,7 +1675,7 @@ index 97b1bfa..34d9e56 100644
  void nvmtl_bind_embedded_dict(XeMTLCommandBuffer *cb, uint32_t set, XeMTLFunction *fn, NSDictionary *bufferAtIndex);
  uint64_t nvmtl_resid_for_texture(id t);
  uint64_t nvmtl_resid_for_sampler(id s);
-@@ -260,7 +264,18 @@ id<MTLCounterSet> nvmtl_timestamp_counter_set(void);
+@@ -260,7 +265,18 @@ id<MTLCounterSet> nvmtl_timestamp_counter_set(void);
  } @end
  void nvmtl_texture_desc_swizzle(XeMTLTexture *t, MTLTextureDescriptor *d);
  #include <os/lock.h>
@@ -1630,7 +1696,7 @@ index 97b1bfa..34d9e56 100644
  @end
  @interface XeMTLFunction () { @public NSString *_label; } @end
 diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
-index 5e6c482..05eed99 100644
+index 5e6c482..a234579 100644
 --- a/plugin/NVMTLObjects.m
 +++ b/plugin/NVMTLObjects.m
 @@ -78,11 +78,25 @@ static void nvmtl_cw_note(uint64_t commit_us, uint64_t wait_us, int scheduled) {
@@ -1941,7 +2007,33 @@ index 5e6c482..05eed99 100644
  @end
  
  static BOOL nvmtl_purge_eligible(XeMTLTexture *t) {
-@@ -857,8 +1049,16 @@ - (IOSurfaceRef)iosurface { return NULL; }
+@@ -852,13 +1044,41 @@ - (IOSurfaceRef)iosurface { return NULL; }
+                                           (unsigned long)d.width, (unsigned long)d.height, (unsigned long)bpr); }
+     return c;
+ }
++// Snapshot only CPU-readable bytes. contents settles Managed zeroing and resolves NoCopy.
++static XeMTLBuffer *nvmtl_mip_snapshot(XeMTLBuffer *src, size_t off, size_t pitch, size_t row,
++                                        size_t apitch, size_t height) {
++    if (src->_storage == MTLStorageModePrivate || !apitch || height > SIZE_MAX / apitch) return nil;
++    const uint8_t *base = [src contents];
++    if (!base) return nil;
++    const size_t size = apitch * height;
++    XeMTLBuffer *pad = (XeMTLBuffer *)[[src device] newBufferWithLength:size options:MTLResourceStorageModeShared];
++    if (!pad || !pad->_b.map) return nil;
++    uint8_t *dst = pad->_b.map;
++    memset(dst, 0, size);
++    size_t left = off < src->_b.size ? src->_b.size - off : 0;
++    for (size_t y = 0; y < height && left; ++y) {
++        memcpy(dst, base + off, left < row ? left : row);
++        if (left <= pitch) break;
++        left -= pitch;
++        off += pitch;
++        dst += apitch;
++    }
++    return pad;
++}
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bpr {
+     extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
      if (!d) return nil;
      if (d.textureType == MTLTextureTypeTextureBuffer) return nvmtl_texbuf_make(self, d, offset);
      size_t w = d.width, h = d.height;
@@ -1949,8 +2041,7 @@ index 5e6c482..05eed99 100644
 -        || !w || !h || w > UINT32_MAX || h > UINT32_MAX) {
 +    // WTLIntelGfx #31: WindowServer requests 108x108 mips-7 read-only linear buffer textures for blur/icon pyramids.
 +    // Refusing them drops WindowServer onto a 73-232 ms software slow path. Allow read-only 2D mipmapped views as
-+    // single-level level-0 linear aliases (zero-padded stand-in if a short glyph atlas overruns the buffer), while
-+    // keeping unaligned pitches refused so small masks continue to use the software fallback.
++    // level-0 aliases, with a padded Shared copy for short or unaligned rows.
 +    const BOOL roMipView = (d.textureType == MTLTextureType2D && d.mipmapLevelCount > 1
 +        && d.sampleCount == 1 && d.arrayLength == 1 && d.depth == 1
 +        && !(d.usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))
@@ -1960,31 +2051,25 @@ index 5e6c482..05eed99 100644
          nvlog("buffer newTextureWithDescriptor:offset:%lu bytesPerRow:%lu: type %lu %zux%zu (mips %lu, samples %lu, array %lu, depth %lu) "
                "is not built - only a 2D single-level linear view -> nil", (unsigned long)offset, (unsigned long)bpr, (unsigned long)d.textureType,
                w, h, (unsigned long)d.mipmapLevelCount, (unsigned long)d.sampleCount, (unsigned long)d.arrayLength, (unsigned long)d.depth);
-@@ -866,14 +1066,39 @@ - (IOSurfaceRef)iosurface { return NULL; }
+@@ -866,14 +1086,33 @@ - (IOSurfaceRef)iosurface { return NULL; }
      uint32_t vkf = 0, bpp = 0; int a8 = 0;
      if (nvmtl_pixfmt_public(d.pixelFormat, &vkf, &bpp, &a8)) {
          nvlog("buffer newTextureWithDescriptor: pixelFormat %lu has no VkFormat -> nil", (unsigned long)d.pixelFormat); return nil; }
 +    XeMTLBuffer *srcBuf = self;
 +    NSUInteger srcOff = offset;
 +    BOOL paddedStandin = NO;
++    const NSUInteger sourcePitch = bpr;
 +    if (roMipView) {
 +        if (!bpp) bpp = 4;
-+        if (bpr < (size_t)w * bpp || (bpr % 32) != 0) {
-+            nvlog("buffer newTextureWithDescriptor: roMipView %zux%zu bpr %lu refused (unaligned)", w, h, (unsigned long)bpr);
-+            return nil;
-+        }
-+        const size_t need = (size_t)bpr * (h - 1) + (size_t)w * bpp;
-+        if (offset > _b.size || need > _b.size - offset) {
-+            const size_t padSize = (size_t)bpr * h;
-+            XeMTLBuffer *pad = (XeMTLBuffer *)[[self device] newBufferWithLength:padSize options:MTLResourceStorageModeShared];
-+            if (!pad || !pad->_b.map) return nil;
-+            memset(pad->_b.map, 0, padSize);
-+            if (_b.map && offset < _b.size) {
-+                size_t avail = _b.size - offset;
-+                if (avail > padSize) avail = padSize;
-+                memcpy(pad->_b.map, (const char *)_b.map + offset, avail);
-+            }
-+            srcBuf = pad; srcOff = 0; paddedStandin = YES;
++        if (!w || !h || w > (SIZE_MAX - 31u) / bpp) return nil;
++        const size_t row = (size_t)w * bpp;
++        if (bpr < row) return nil;
++        const size_t avail = offset < _b.size ? _b.size - offset : 0;
++        if (bpr % 32 || avail < row || h - 1 > (avail - row) / bpr) {
++            const size_t apitch = (row + 31u) & ~(size_t)31u;
++            XeMTLBuffer *pad = nvmtl_mip_snapshot(self, offset, sourcePitch, row, apitch, h);
++            if (!pad) return nil;
++            srcBuf = pad; srcOff = 0; paddedStandin = YES; bpr = apitch;
 +        }
 +        { static int saidMip; if (!saidMip++) nvlog("buffer newTextureWithDescriptor: roMipView %zux%zu (mips %lu) -> level-0 linear %s (said once)",
 +            w, h, (unsigned long)d.mipmapLevelCount, paddedStandin ? "padded stand-in" : "direct alias"); }
@@ -2003,7 +2088,7 @@ index 5e6c482..05eed99 100644
          nvlog("buffer newTextureWithDescriptor:offset:%lu bytesPerRow:%lu (%zux%zu fmt %lu, buffer %lu B, storage %lu) -> nil (reason above)",
                (unsigned long)offset, (unsigned long)bpr, w, h, (unsigned long)d.pixelFormat, (unsigned long)_b.size, (unsigned long)_storage);
          return nil; }
-@@ -883,17 +1108,34 @@ - (IOSurfaceRef)iosurface { return NULL; }
+@@ -883,17 +1122,38 @@ - (IOSurfaceRef)iosurface { return NULL; }
      t->_stex = t->_i.storage != 0;
      t->_ropt |= (MTLResourceOptions)d.storageMode << MTLResourceStorageModeShift;
      t->_usage = d.usage;
@@ -2012,6 +2097,10 @@ index 5e6c482..05eed99 100644
 -    t->_bparkable = !noRecycle; memcpy(t->_pkey, bkey, sizeof bkey);
 +    srcBuf->_texSeen = YES;
 +    t->_backBuf = srcBuf; t->_backOff = srcOff; t->_backBPR = bpr;
++    if (paddedStandin) {
++        t->_mipSource = self; t->_mipOffset = offset;
++        t->_mipPitch = sourcePitch; t->_mipRow = w * bpp;
++    }
 +    t->_bparkable = !noRecycle && !paddedStandin; memcpy(t->_pkey, bkey, sizeof bkey);
      atomic_fetch_add(brec ? &gBTRecycled : &gBTNew, 1); nvmtl_buftex_census(brec ? "recycled" : "new");
      nvmtl_texture_desc_swizzle(t, d);
@@ -2043,7 +2132,7 @@ index 5e6c482..05eed99 100644
      id buf = [d newBufferWithBytesNoCopy:bytes length:length options:MTLResourceStorageModeShared deallocator:deallocator];
      { static int said; if (!said++) nvlog("initStandin: %lu-byte client-storage stand-in -> %s (said once)", (unsigned long)length,
                                            buf ? "a no-copy buffer over the caller's pages" : "nil (newBufferWithBytesNoCopy refused, reason above)"); }
-@@ -951,6 +1193,7 @@ - (void)didModifyRange:(NSRange)r {
+@@ -951,6 +1211,7 @@ - (void)didModifyRange:(NSRange)r {
          if (n) nvmtl_managed_mark(self, r.location, r.location + n);
          return;
      }
@@ -2051,7 +2140,7 @@ index 5e6c482..05eed99 100644
      nvmtl_buffer_sync_in(self); }
  - (NSString *)label { return _label; }
  - (void)setLabel:(NSString *)l { _label = [l copy]; }
-@@ -971,7 +1214,7 @@ static void nvmtl_surf_dirty(XeMTLCommandBuffer *cb, XeMTLTexture *t) {
+@@ -971,7 +1232,7 @@ static void nvmtl_surf_dirty(XeMTLCommandBuffer *cb, XeMTLTexture *t) {
  // binding fell back to the dummy image and every write vanished: HDR photos decoded black. The kernel now writes a
  // storage twin of the same VkFormat in optimal tiling, filled from the texture when this encoder first binds it and
  // copied back after every dispatch (nvmtl_storage_twins_out), the IOSurface marked dirty as for a direct write.
@@ -2060,7 +2149,7 @@ index 5e6c482..05eed99 100644
  // `writes`: the shader declares a storage binding there. A texture made with MTLTextureUsageUnknown (0) may be used
  // any way Metal allows - ImageIO makes its HDR output IOSurface textures that way and writes them.
  static void *nvmtl_storage_view_for(XeMTLCommandBuffer *cb, XeMTLTexture *t, BOOL writes) {
-@@ -1027,19 +1270,23 @@ static void nvmtl_storage_twins_out(XeMTLCommandBuffer *cb) {
+@@ -1027,19 +1288,23 @@ static void nvmtl_storage_twins_out(XeMTLCommandBuffer *cb) {
          nvmtl_surf_dirty(cb, t);
      }
  }
@@ -2096,7 +2185,7 @@ index 5e6c482..05eed99 100644
  }
  static int nvtrace_scope(uint32_t w, uint32_t h) { int was = g_trace_mute; g_trace_mute = 0; (void)nvmtl_trace_on();
      g_trace_mute = g_trace_bigonly && (w < 1000 || h < 100); return was; }
-@@ -1053,8 +1300,7 @@ static void nvtrace_emit(const char *fmt, ...) {
+@@ -1053,8 +1318,7 @@ static void nvtrace_emit(const char *fmt, ...) {
      b[n++] = '\n'; if (write(fd, b, (size_t)n) != n) { static int said2; if (!said2++) nvlog("G15 trace: short write (errno %d)", errno); }
      close(fd); g_trace_lines++;
  }
@@ -2106,7 +2195,7 @@ index 5e6c482..05eed99 100644
      if (!map) { nvtrace("%s[%lu] off %lu (not CPU-visible)", what, idx, off); return; }
      const float *f = (const float *)((const char *)map + off); char s[420]; int k = 0;
      for (int i = 0; i < nf && k < (int)sizeof s - 16; i++) k += snprintf(s + k, sizeof s - (size_t)k, " %.3g", f[i]);
-@@ -1122,9 +1368,11 @@ static void nvmtl_census(const char *what, uint32_t w, uint32_t h, int surf) {
+@@ -1122,9 +1386,11 @@ static void nvmtl_census(const char *what, uint32_t w, uint32_t h, int surf) {
  }
  static void nvmtl_frame_dump(const char *tag, const void *base, size_t row, uint32_t w, uint32_t h);
  static void nvmtl_surface_cpu_dump(XeMTLTexture *rt) {
@@ -2121,7 +2210,7 @@ index 5e6c482..05eed99 100644
      if (!on || !rt || !rt->_surf || IOSurfaceGetBytesPerElement(rt->_surf) != 4 || IOSurfaceGetPlaneCount(rt->_surf) > 1) return;
      if (IOSurfaceLock(rt->_surf, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) { static int said; if (!said++) nvlog("G16 cpu dump: IOSurfaceLock failed"); return; }
      char tag[24]; snprintf(tag, sizeof tag, "cpu%u-", (unsigned)IOSurfaceGetID(rt->_surf));
-@@ -1263,11 +1511,12 @@ - (NSUInteger)heapOffset { return _heapOffset; }
+@@ -1263,11 +1529,12 @@ - (NSUInteger)heapOffset { return _heapOffset; }
  static void nvmtl_po_gone(XeMTLTexture *r);   // <wtl> §36.12
  #include <objc/objc-sync.h>
  static id nvmtl_surface_sync(XeMTLTexture *t);   // <wtl> §37.7
@@ -2135,7 +2224,7 @@ index 5e6c482..05eed99 100644
      if (_sampledDepthView) nvmtl_vk_image_view_destroy(_sampledDepthView);
      nvmtl_tex_objs_gone++;
      if (_tbView || _tbAlias) { nvmtl_vk_texel_view_destroy(_tbAlias, _tbView); _tbView = _tbAlias = NULL; }
-@@ -1275,7 +1524,7 @@ - (void)dealloc {
+@@ -1275,7 +1542,7 @@ - (void)dealloc {
      if (_ownView) nvmtl_vk_image_view_destroy(_ownView);
      if (_swzView) nvmtl_vk_image_view_destroy(_swzView);
      if (!_parent && _po && _surf) nvmtl_po_gone(self);   // <wtl> §36.12: the copy reaches the pages before the image goes
@@ -2144,7 +2233,7 @@ index 5e6c482..05eed99 100644
      if (!_parent && _parkable && _subHeap && _i.img) nvmtl_heap_park(_subHeap, &_i, _pkey, _heapOffset, _pkLen);
      if (!_parent && _bparkable && _backBuf && _i.img) nvmtl_bpark_put(_backBuf, &_i, _pkey);
      if (!_parent) nvmtl_vk_image_destroy(&_i);
-@@ -1402,7 +1651,9 @@ void nvmtl_roots_add(XeMTLTexture *t)
+@@ -1402,7 +1669,9 @@ void nvmtl_roots_add(XeMTLTexture *t)
  // or the write-back could land over what the new root draws (17:28: one screenshot right, the next wrong).
  void nvmtl_surface_barrier(XeMTLTexture *t)
  {
@@ -2155,7 +2244,7 @@ index 5e6c482..05eed99 100644
  }
  // live roots over s other than except
  // §37.14 diagnosis: every root of surface sid, whichever IOSurfaceRef it was made through
-@@ -1429,12 +1680,23 @@ int nvmtl_roots_others(IOSurfaceRef s, XeMTLTexture *except)
+@@ -1429,12 +1698,23 @@ int nvmtl_roots_others(IOSurfaceRef s, XeMTLTexture *except)
      pthread_mutex_unlock(&g_po_mu);
      return n;
  }
@@ -2179,7 +2268,7 @@ index 5e6c482..05eed99 100644
          if (!req) continue;
          const uint32_t sid = (uint32_t)(req >> 32), seq = (uint32_t)req;
          XeMTLTexture *r = nvmtl_po_root(sid);
-@@ -1457,8 +1719,97 @@ int nvmtl_roots_others(IOSurfaceRef s, XeMTLTexture *except)
+@@ -1457,8 +1737,97 @@ int nvmtl_roots_others(IOSurfaceRef s, XeMTLTexture *except)
  // A surface whose private copy went within 2 s of being made, or was never drawn (WindowServer wraps some surfaces
  // it only samples in short-lived render-target textures: each one would be a new 36 MB copy and a full upload), is
  // not given another one: the last 64 such surfaces, by ID and surface.
@@ -2279,7 +2368,7 @@ index 5e6c482..05eed99 100644
  int nvmtl_po_denied(IOSurfaceRef s)
  {
      const uint32_t sid = IOSurfaceGetID(s); int hit = 0;
-@@ -1467,20 +1818,40 @@ int nvmtl_po_denied(IOSurfaceRef s)
+@@ -1467,20 +1836,40 @@ int nvmtl_po_denied(IOSurfaceRef s)
      pthread_mutex_unlock(&g_po_mu);
      return hit;
  }
@@ -2325,7 +2414,7 @@ index 5e6c482..05eed99 100644
  }
  // the surface's pages imported once, here, before the page-off thread or surface-in can race to do it; without them
  // the texture stays an ordinary private image (copied out after every write)
-@@ -1577,6 +1948,18 @@ static void nvmtl_surface_remark_later(XeMTLTexture *r, uint32_t seed) {
+@@ -1577,6 +1966,18 @@ static void nvmtl_surface_remark_later(XeMTLTexture *r, uint32_t seed) {
  // lock is free: a page-off waiting for another surface's pending GPU write holds that lock until the write is released,
  // by the same completion thread that would be blocked here. Taken, the commit's mark stands and the re-mark is retried
  // off this thread (nvmtl_surface_remark_later).
@@ -2344,7 +2433,7 @@ index 5e6c482..05eed99 100644
  - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {
      XeMTLTexture *r = _parent ? _parent : self;
      if (!r->_surf) return YES;
-@@ -1585,10 +1968,12 @@ - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {
+@@ -1585,10 +1986,12 @@ - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {
      if (r->_po) {
          @synchronized (nvmtl_surface_sync(r)) {
              if (nvmtl_vk_po_current((uint32_t)IOSurfaceGetID(r->_surf))) {
@@ -2358,7 +2447,7 @@ index 5e6c482..05eed99 100644
          static unsigned nf; if (nf++ < 8) nvlog("page-off: surface %u: the accelerator took no current mark -- copied out now", (unsigned)IOSurfaceGetID(r->_surf));
      }
      // </wtl>
-@@ -1613,7 +1998,7 @@ - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {
+@@ -1613,7 +2016,7 @@ - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {
            } }
  
          uint32_t seed = 0;
@@ -2367,7 +2456,7 @@ index 5e6c482..05eed99 100644
          r->_surfSeed = seed ? seed : IOSurfaceGetSeed(r->_surf); r->_surfSynced = YES;
          return YES;
      }
-@@ -1632,7 +2017,7 @@ - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {
+@@ -1632,7 +2035,7 @@ - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {
          return YES;
      }
      uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
@@ -2376,7 +2465,7 @@ index 5e6c482..05eed99 100644
      if (IOSurfaceLock(r->_surf, lockopt, NULL) != kIOReturnSuccess) { nvlog("G13 surface-out: IOSurfaceLock FAILED"); return NO; }
      void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
      size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
-@@ -1661,6 +2046,10 @@ - (NSUInteger)arrayLength { uint32_t l = _parent ? _viewSlices : ([self nvi]->la
+@@ -1661,6 +2064,10 @@ - (NSUInteger)arrayLength { uint32_t l = _parent ? _viewSlices : ([self nvi]->la
  - (NSUInteger)sampleCount { return [self nvi]->samples > 1 ? [self nvi]->samples : 1; }
  - (MTLTextureType)textureType { return (MTLTextureType)(_parent ? _viewType : [self nvi]->mtl_type); }
  - (MTLPixelFormat)pixelFormat { return _fmt ? _fmt : MTLPixelFormatRGBA8Unorm; }
@@ -2387,7 +2476,7 @@ index 5e6c482..05eed99 100644
  - (IOSurfaceRef)iosurface { return _shareable ? NULL : _surf; }
  - (NSUInteger)iosurfacePlane { return _plane; }
  - (MTLStorageMode)storageMode { XeMTLTexture *r = _parent ? _parent : self; if (r->_shareable) return MTLStorageModePrivate;
-@@ -2945,10 +3334,11 @@ - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDisabled; }
+@@ -2945,10 +3352,11 @@ - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDisabled; }
  @end
  
  #pragma mark - encoder
@@ -2402,7 +2491,7 @@ index 5e6c482..05eed99 100644
  }
  
  @implementation XeMTLCounter
-@@ -3123,20 +3513,32 @@ - (XeMTLRenderPipelineState *)nvmtlSamplerPipeline {
+@@ -3123,20 +3531,32 @@ - (XeMTLRenderPipelineState *)nvmtlSamplerPipeline {
      _svSel=selected;   // <wtl>
      return selected;
  }
@@ -2440,7 +2529,7 @@ index 5e6c482..05eed99 100644
      nvmtl_vk_cmd_bind_set(&_cb->_c,&selected->_p);
      return YES;
  }
-@@ -3148,7 +3550,7 @@ - (BOOL)nvmtlSamplePositionError:(NSString *)message {
+@@ -3148,7 +3568,7 @@ - (BOOL)nvmtlSamplePositionError:(NSString *)message {
      return NO;
  }
  - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
@@ -2449,7 +2538,7 @@ index 5e6c482..05eed99 100644
      memset(&_pass, 0, sizeof _pass); cb->_c.depth_view = NULL;
      MTLSamplePosition sample[8];
      NSUInteger sampleCount = [d getSamplePositions:NULL count:0];
-@@ -3161,11 +3563,13 @@ - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
+@@ -3161,11 +3581,13 @@ - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
              _pass.sample_pattern.position[i] = (nvmtl_sample_position){ sample[i].x, sample[i].y };
          if (!nvmtl_sample_pattern_valid(&_pass.sample_pattern)) return [self nvmtlSamplePositionError:@"sample positions: invalid positions; pass refused"];
      }
@@ -2467,7 +2556,7 @@ index 5e6c482..05eed99 100644
          return [self nvmtlSamplePositionError:@"sample positions: stencil store options are illegal"];
      if ((_pass.depth_store_options | _pass.stencil_store_options) & ~MTLStoreActionOptionCustomSamplePositions)
          return [self nvmtlSamplePositionError:@"sample positions: unknown depth/stencil store options"];
-@@ -3173,18 +3577,21 @@ - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
+@@ -3173,18 +3595,21 @@ - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
      if (!cb->_resources) cb->_resources = [XeMTLResSet new];
      uint32_t load = 0, w = UINT32_MAX, h = UINT32_MAX; BOOL any = NO;
      const uint32_t NL = d.renderTargetArrayLength > 1 ? (uint32_t)d.renderTargetArrayLength : 1u;
@@ -2498,7 +2587,7 @@ index 5e6c482..05eed99 100644
          _pass.col_level[i] = t->_baseLevel + (uint32_t)ca.level; _pass.col_layer[i] = t->_baseSlice + zslice;
          if (_pass.col_level[i]) (t->_parent ?: t)->_mipsWritten = YES;
          _pass.colfmt[i] = tvk;
-@@ -3305,8 +3712,8 @@ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)ps {
+@@ -3305,8 +3730,8 @@ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)ps {
            pthread_mutex_lock(&mu); if (!seen) seen = [NSMutableSet new]; BOOL n = ![seen containsObject:lbl]; if (n) [seen addObject:lbl];
            pthread_mutex_unlock(&mu); if (n) nvlog("XEMTL_DUMP_PSO: pipeline label %s", lbl.UTF8String); }
        if (want && *want && lbl && strstr(lbl.UTF8String ?: "", want) && !atomic_exchange(&armed, 1)) { _dumpPso = YES; _dumpName = [lbl copy]; } }
@@ -2509,7 +2598,7 @@ index 5e6c482..05eed99 100644
            extern int nvmtl_vk_pipeline_stats(void *pipe, char *out, size_t n);
            uint32_t hv = 0, hf = 0;
            for (int s = 0; s < 2; s++) {
-@@ -3324,16 +3731,18 @@ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)ps {
+@@ -3324,16 +3749,18 @@ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)ps {
            }
            char st[600]; nvmtl_vk_pipeline_stats(p_->_p.pipe, st, sizeof st);
            nvtrace("PSO %p %s / %s vs %08x fs %08x | %s", (__bridge void *)ps, p_->_vname.UTF8String ?: "?", p_->_fname.UTF8String ?: "?", hv, hf, st);
@@ -2532,7 +2621,7 @@ index 5e6c482..05eed99 100644
          if (nvmtl_vk_cmd_begin_pass(&_cb->_c, &_pass, &p->_p)) {
              nvlog("encoder: begin render FAILED — nothing is recorded for this pipeline");
              if (_pass.sample_pattern.count) [self nvmtlSamplePositionError:@"sample positions: cannot begin requested render pass"];
-@@ -3348,7 +3757,7 @@ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)ps {
+@@ -3348,7 +3775,7 @@ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)ps {
          static int said; if (said++ < 8) nvlog("G12 setRenderPipelineState: pipeline (fmt %u depth %d) does NOT match the pass in progress "
              "(fmt %u depth %d) — NOT bound, the earlier pipeline keeps drawing", p->_p.cfmt, p->_p.has_depth, _passFmt, _passDepth);
      } else {
@@ -2541,7 +2630,7 @@ index 5e6c482..05eed99 100644
          static int told; if (!told++) nvlog("G12 a second pipeline was bound inside one encoder (first time in this process)");
      }
      if (_cb->_c.pt_open && _cb->_c.pt_pool) {
-@@ -3386,10 +3795,9 @@ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)ps {
+@@ -3386,10 +3813,9 @@ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)ps {
      }
  }
  - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i {
@@ -2554,7 +2643,7 @@ index 5e6c482..05eed99 100644
      if (i < NVMTL_NBUFAT) { _vbufAt[i] = nb; _vbufOff[i] = off; }
      nvtrace_floats("VB", (unsigned long)i, (unsigned long)off, nb->_b.map, 24);
      if (nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, &nb->_b, off)) nvlog("setVertexBuffer: bind FAILED");
-@@ -3401,10 +3809,9 @@ - (void)setFragmentAccelerationStructure:(id<MTLAccelerationStructure>)as atBuff
+@@ -3401,10 +3827,9 @@ - (void)setFragmentAccelerationStructure:(id<MTLAccelerationStructure>)as atBuff
      XeMTLAccelerationStructure *a = (XeMTLAccelerationStructure *)as;
      if (a && [(id)a isKindOfClass:[XeMTLAccelerationStructure class]] && a->_uid.buf && _cb) nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_FRAGMENT, 31, &a->_uid, 0); }
  - (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i {
@@ -2567,7 +2656,7 @@ index 5e6c482..05eed99 100644
      if (i < NVMTL_NBUFAT) { _fbufAt[i] = nb; _fbufOff[i] = off; }
      nvtrace_floats("FB", (unsigned long)i, (unsigned long)off, nb->_b.map, 16);
      if (nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, &nb->_b, off)) nvlog("setFragmentBuffer: bind FAILED");
-@@ -3441,42 +3848,62 @@ - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
+@@ -3441,42 +3866,62 @@ - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
      nvmtl_vk_bind_storage_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, nt->_stex ? [nt nvview] : NULL);
      }
  }
@@ -2651,7 +2740,7 @@ index 5e6c482..05eed99 100644
          // a fragment shader writing a texture that has no storage view writes the dummy: say which texture, once per shape
          static NSMutableSet *seen; static os_unfair_lock sl = OS_UNFAIR_LOCK_INIT;
          NSString *k = [NSString stringWithFormat:@"%lu/%lu/%lu", (unsigned long)nt.pixelFormat, (unsigned long)nt.usage, (unsigned long)nt.textureType];
-@@ -3620,44 +4047,46 @@ - (void)endEncoding {
+@@ -3620,44 +4065,46 @@ - (void)endEncoding {
      if (_dumpPso) { _dumpPso = NO; [self nvmtlDumpBoundFragmentBuffers]; }
      [self nvmtlCloseVisibility];
      if (_begun) nvmtl_vk_cmd_end_render(&_cb->_c);
@@ -2734,7 +2823,7 @@ index 5e6c482..05eed99 100644
      }
      _visRecords = nil;
      if (_begun) return;
-@@ -3746,7 +4175,7 @@ - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)coun
+@@ -3746,7 +4193,7 @@ - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)coun
      if (!_begun) { nvlog("drawIndexedPrimitives with no pipeline set"); return; }
      XeMTLBuffer *b = (XeMTLBuffer *)ib;
      if (!b) { nvlog("drawIndexedPrimitives with no index buffer"); return; }
@@ -2743,7 +2832,7 @@ index 5e6c482..05eed99 100644
      if (![self nvmtlBindSamplerPipeline]) return;
      nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
      if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_); }
-@@ -4456,7 +4885,7 @@ static int nvmtl_enc78_on(int row) {
+@@ -4456,7 +4903,7 @@ static int nvmtl_enc78_on(int row) {
      }
      return !(off & row);
  }
@@ -2752,7 +2841,7 @@ index 5e6c482..05eed99 100644
  static void nvmtl_census_extra(char *out, size_t n) {
      uint64_t vk[4] = { 0, 0, 0, 0 };
      nvmtl_vk_frame_counts(vk);
-@@ -5328,25 +5757,39 @@ - (NSMutableDictionary *)userDictionary {
+@@ -5328,25 +5775,39 @@ - (NSMutableDictionary *)userDictionary {
      nvmtl_g79_flush(self);
      XeMTLRenderCommandEncoder *e = [XeMTLRenderCommandEncoder new];
      _nEnc++;
@@ -2808,7 +2897,7 @@ index 5e6c482..05eed99 100644
      const float defaultBlend[4] = { 0, 0, 0, 0 };
      nvmtl_vk_cmd_set_blend_color(&_c, defaultBlend);
      nvmtl_vk_cmd_set_line_width(&_c, 1.0f);
-@@ -5356,9 +5799,8 @@ - (NSMutableDictionary *)userDictionary {
+@@ -5356,9 +5817,8 @@ - (NSMutableDictionary *)userDictionary {
      nvmtl_vk_cmd_set_depth_bias(&_c, 0.0f, 0.0f, 0.0f);
      nvmtl_vk_cmd_set_provoking_last(&_c, 0);
      (void)nvmtl_vk_cmd_set_depth_clip(&_c, 1);
@@ -2820,7 +2909,7 @@ index 5e6c482..05eed99 100644
      e->_clear[0] = ca8 ? (float)cc.alpha : (float)cc.red; e->_clear[1] = (float)cc.green; e->_clear[2] = (float)cc.blue; e->_clear[3] = (float)cc.alpha;
      if (![e nvmtlBuildPass:d]) e->_refused = YES;
      return e;
-@@ -5444,7 +5886,7 @@ - (BOOL)commitAndWaitUntilSubmitted {
+@@ -5444,7 +5904,7 @@ - (BOOL)commitAndWaitUntilSubmitted {
      return self.status != MTLCommandBufferStatusError;
  }
  - (void)commit {

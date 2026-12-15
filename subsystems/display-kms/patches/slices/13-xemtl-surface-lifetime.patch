@@ -1,5 +1,5 @@
 diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
-index cc32565..bb13b28 100644
+index cc32565..9435433 100644
 --- a/plugin/NVMTLEventSync.m
 +++ b/plugin/NVMTLEventSync.m
 @@ -39,6 +39,7 @@ static inline BOOL nvmtl_xres_decl_one(nvk_cmdbuf *cmd, __unsafe_unretained id o
@@ -79,7 +79,22 @@ index cc32565..bb13b28 100644
      objc_setAssociatedObject(cb, nvmtl_ws_marks_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
      (void)nvmtl_ws_publish_settled(settled, nil);
  }
-@@ -710,6 +726,15 @@ - (void)nvmtlPublishCompletion {
+@@ -541,6 +557,14 @@ - (void)nvmtlSealPartWithSignal:(id)event value:(uint64_t)value restart:(BOOL)re
+     nvmtl_g79_flush(self);
+     XeMTLSubmissionPart *part = [XeMTLSubmissionPart new];
+     part->commands = _c;
++    if (_mipUploads.count) {
++        // Event boundaries can interleave submissions. Keep one immutable CPU
++        // snapshot per CB/root and replay it for every part that can use it.
++        NSMapTable *uploads = [_mipUploads copy];
++        if (!_scratch) _scratch = [NSMutableArray new];
++        [_scratch addObject:uploads];
++        part->commands.mip_uploads = (__bridge void *)uploads;
++    }
+     memset(&_c, 0, sizeof(_c));
+     part->resources = [(XeMTLResSet *)_resources nvmtlTakeAll]; part->surfaces = [_surfDirty copy];
+     // Another process may read an IOSurface once its writer is scheduled, and nothing orders its queue after ours.
+@@ -710,6 +734,15 @@ - (void)nvmtlPublishCompletion {
          for (dispatch_block_t action in _presentations) action();
      }
      [_presentations removeAllObjects]; _present = nil;
@@ -95,7 +110,7 @@ index cc32565..bb13b28 100644
      [_completionCondition lock];
      _cbstatus = _submissionFailed ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
      NSArray *handlers = [_handlers copy]; [_handlers removeAllObjects];
-@@ -1107,7 +1132,11 @@ - (void)nvmtlSubmitWithEvents {
+@@ -1107,7 +1140,11 @@ - (void)nvmtlSubmitWithEvents {
          nvmtl_surface_register_writes(self);
          static int is_ws = -1;
          if (is_ws < 0) { const char *me = getprogname(); is_ws = (me && strcmp(me, "WindowServer") == 0); }
@@ -108,7 +123,7 @@ index cc32565..bb13b28 100644
              static int flushOn = -1, syncOn = -1;
              if (flushOn < 0) {
                  const char *ef = getenv("XEMTL_FLUSH_APP_SURFACE");
-@@ -1168,7 +1197,6 @@ - (void)nvmtlSubmitWithEvents {
+@@ -1168,7 +1205,6 @@ - (void)nvmtlSubmitWithEvents {
          while (!_executionDone) [_completionCondition wait];
          [_completionCondition unlock];
      }
@@ -116,7 +131,7 @@ index cc32565..bb13b28 100644
  }
  @end
  
-@@ -1333,13 +1361,19 @@ static BOOL nvmtl_event_wait(NSCondition *condition, uint64_t *storage, uint64_t
+@@ -1333,13 +1369,19 @@ static BOOL nvmtl_event_wait(NSCondition *condition, uint64_t *storage, uint64_t
  // too.  Once per surface and layout change.  1 on success.
  int nvmtl_tile4_relayout(id<MTLDevice> dev, XeMTLTexture *from, XeMTLTexture *to)
  {
@@ -137,7 +152,7 @@ index cc32565..bb13b28 100644
      static id<MTLCommandQueue> q; static dispatch_once_t once;
      dispatch_once(&once, ^{ q = [dev newCommandQueue]; });
      MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:from->_fmt width:from->_i.w height:from->_i.h mipmapped:NO];
-@@ -1347,14 +1381,30 @@ int nvmtl_tile4_relayout(id<MTLDevice> dev, XeMTLTexture *from, XeMTLTexture *to
+@@ -1347,14 +1389,30 @@ int nvmtl_tile4_relayout(id<MTLDevice> dev, XeMTLTexture *from, XeMTLTexture *to
      id<MTLTexture> tmp = [dev newTextureWithDescriptor:td];
      id<MTLCommandBuffer> cb = [q commandBuffer];
      if (!q || !tmp || !cb) { nvlog("Tile4: re-layout: no queue, temporary or command buffer"); return 0; }
@@ -170,7 +185,7 @@ index cc32565..bb13b28 100644
      nvlog("Tile4: re-layout of %ux%u took %.1f ms", from->_i.w, from->_i.h, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6);
      return 1;
  }
-@@ -1362,11 +1412,12 @@ int nvmtl_tile4_relayout(id<MTLDevice> dev, XeMTLTexture *from, XeMTLTexture *to
+@@ -1362,11 +1420,12 @@ int nvmtl_tile4_relayout(id<MTLDevice> dev, XeMTLTexture *from, XeMTLTexture *to
  
  // <wtl> §32.16: WindowServer keeps the textures of its scanout surfaces, so they are re-laid out where they are used:
  // after a commit that drew a surface whose layout is not the one it should have now (it became a scanout surface, or
@@ -184,7 +199,7 @@ index cc32565..bb13b28 100644
      static _Atomic int fails;
      if (atomic_load(&fails) >= 3) return;
      const uint32_t sid = IOSurfaceGetID(r->_surf);
-@@ -1381,7 +1432,7 @@ static void nvmtl_tile4_inplace(XeMTLTexture *r, int want)
+@@ -1381,7 +1440,7 @@ static void nvmtl_tile4_inplace(XeMTLTexture *r, int want)
          const nvk_image old = r->_i; r->_i = to->_i; to->_i = old;
          r->_tile4 = want ? YES : NO; to->_tile4 = want ? NO : YES;
          r->_hcImgParkable = NO; to->_hcImgParkable = NO;
@@ -193,7 +208,7 @@ index cc32565..bb13b28 100644
      }
      const uint32_t row = (uint32_t)IOSurfaceGetBytesPerRow(r->_surf);
      nvmtl_vk_tile4_content_set_dim(sid, r->_i.w, r->_i.h, row, want);
-@@ -1395,29 +1446,48 @@ static void nvmtl_tile4_inplace(XeMTLTexture *r, int want)
+@@ -1395,29 +1454,48 @@ static void nvmtl_tile4_inplace(XeMTLTexture *r, int want)
  // back to an image over its own pages: the copy is drawn into those pages (nvmtl_tile4_relayout: the earlier work is
  // waited for), the root's image is swapped for the new one as in nvmtl_tile4_inplace, and our device cache is released.
  // From then on it is an ordinary surface again (and a scanout surface may be re-laid out Tile4 in place as before).
@@ -250,7 +265,7 @@ index cc32565..bb13b28 100644
      if (wasCcs && nvmtl_vk_ccs_on() && r->_ccsDemotes < 4) { r->_ccsDemotes++; r->_ccsTried = NO; r->_ccsDefer = 0; extern void nvmtl_po_diag_inc(unsigned idx); nvmtl_po_diag_inc(22); }
      nvmtl_vk_po_detach(sid);
      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
-@@ -1425,6 +1495,7 @@ static void nvmtl_po_demote(XeMTLTexture *r)
+@@ -1425,6 +1503,7 @@ static void nvmtl_po_demote(XeMTLTexture *r)
      if (r->_poCount > 4) { extern void nvmtl_po_diag_inc(unsigned idx); nvmtl_po_diag_inc(11); }
      nvlog("page-off: surface %u %ux%u back to an image over its pages (%s)", sid, r->_i.w, r->_i.h,
            nvmtl_vk_is_scanout_dim(sid, r->_i.w, r->_i.h, (uint32_t)IOSurfaceGetBytesPerRow(r->_surf)) ? "it is scanned out" : r->_poCount > 4 ? "the CPU reads it often" : "another root needs its pages");
@@ -258,7 +273,7 @@ index cc32565..bb13b28 100644
  }
  // A WindowServer surface that would take a private copy is first drawn over its own pages, and is promoted only after
  // it has lived 3 s and been drawn by 100 commits: WindowServer's screenshot and capture surfaces live well under a second
-@@ -1433,6 +1504,7 @@ static void nvmtl_po_demote(XeMTLTexture *r)
+@@ -1433,6 +1512,7 @@ static void nvmtl_po_demote(XeMTLTexture *r)
  // the surface's pages stay imported (r->_hostBuf) for the page-off copies.
  static void nvmtl_po_promote(XeMTLTexture *r)
  {
@@ -266,7 +281,7 @@ index cc32565..bb13b28 100644
      static _Atomic int fails;
      const uint32_t sid = IOSurfaceGetID(r->_surf);
      r->_poCand = NO;
-@@ -1447,7 +1519,7 @@ static void nvmtl_po_promote(XeMTLTexture *r)
+@@ -1447,7 +1527,7 @@ static void nvmtl_po_promote(XeMTLTexture *r)
      @synchronized (nvmtl_surface_sync(r)) {
          @synchronized (r) {
              const nvk_image old = r->_i; r->_i = to->_i; to->_i = old;
@@ -275,7 +290,7 @@ index cc32565..bb13b28 100644
              nvmtl_vk_tc_made(&r->_i, NVMTL_TC_PAGEOFF);   // <wtl> §37.11
              r->_surfSeed = IOSurfaceGetSeed(r->_surf); r->_surfSynced = YES;
          }
-@@ -1475,6 +1547,7 @@ static void nvmtl_ccs_failed(XeMTLTexture *r, _Atomic int *fails, _Atomic int *t
+@@ -1475,6 +1555,7 @@ static void nvmtl_ccs_failed(XeMTLTexture *r, _Atomic int *fails, _Atomic int *t
  }
  static void nvmtl_ccs_promote(XeMTLTexture *r)
  {
@@ -283,7 +298,7 @@ index cc32565..bb13b28 100644
      // FLMH (#37): the first surfaces of a boot (the login screen's, before WindowServer's DRM file and marks are all
      // there) failed 3 times and that switched CCS off for the whole session, so the desktop's surfaces were never tried
      // (14:34 boot).  Now 3 failures pause it for 10 s and the surface is tried again later; 24 in all switch it off.
-@@ -1490,17 +1563,27 @@ static void nvmtl_ccs_promote(XeMTLTexture *r)
+@@ -1490,17 +1571,27 @@ static void nvmtl_ccs_promote(XeMTLTexture *r)
      if (atomic_load(&fails) >= 3) atomic_store(&fails, 0);   // the pause is over
      XeMTLTexture *to = [XeMTLTexture new]; to->_tile4 = NO; to->_ccsWant = YES;
      const int ccs_rc = nvmtl_surface_image_create(to, r->_surf, r->_plane, r->_i.w, r->_i.h, r->_i.fmt, r->_i.bpp, 0, r->_i.storage ? 1 : 0);
@@ -314,7 +329,7 @@ index cc32565..bb13b28 100644
              r->_surfSeed = IOSurfaceGetSeed(r->_surf); r->_surfSynced = YES;
          }
      }
-@@ -1509,6 +1592,9 @@ static void nvmtl_ccs_promote(XeMTLTexture *r)
+@@ -1509,6 +1600,9 @@ static void nvmtl_ccs_promote(XeMTLTexture *r)
      nvmtl_vk_tile4_note_dim(sid, r->_i.w, r->_i.h, row);
      (void)nvmtl_vk_surface_gpu_mark2(sid, 2, 0);	// the pages are linear from now on (page-off writes them so)
      nvmtl_po_register(r);
@@ -324,7 +339,7 @@ index cc32565..bb13b28 100644
      extern void nvmtl_po_undeny(IOSurfaceRef s); nvmtl_po_undeny(r->_surf);
      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
                     ^{ (void)to; });	// holds the image over the pages until then
-@@ -1517,82 +1603,93 @@ static void nvmtl_ccs_promote(XeMTLTexture *r)
+@@ -1517,82 +1611,93 @@ static void nvmtl_ccs_promote(XeMTLTexture *r)
  // </wtl>
  // §37.7: a second root that cannot share the private copy is about to be made over the surface: the copy goes back to
  // the pages first, so both roots then read and write the same pages
@@ -482,7 +497,7 @@ index cc32565..bb13b28 100644
  }
  // </wtl>
 diff --git a/plugin/NVMTLObjects.h b/plugin/NVMTLObjects.h
-index b52cf55..83e0ba5 100644
+index 933c08c..a1b6686 100644
 --- a/plugin/NVMTLObjects.h
 +++ b/plugin/NVMTLObjects.h
 @@ -40,6 +40,7 @@ static inline void *nvmtl_buf_cpu(XeMTLBuffer *b) { nvmtl_buf_settle(b); return
@@ -493,7 +508,7 @@ index b52cf55..83e0ba5 100644
    uint32_t _mips;
    XeMTLTexture *_viewParent;
    uint32_t _viewType, _viewSlices, _relativeLevel, _relativeSlice;
-@@ -56,13 +57,18 @@ static inline void *nvmtl_buf_cpu(XeMTLBuffer *b) { nvmtl_buf_settle(b); return
+@@ -56,7 +57,11 @@ static inline void *nvmtl_buf_cpu(XeMTLBuffer *b) { nvmtl_buf_settle(b); return
    BOOL _poDrawn; uint64_t _poBornNs;      // <wtl> §36.12: the GPU drew the copy (it must reach the pages before it goes), and when it was made
    BOOL _poCand, _poEverDrawn; uint32_t _poDraws;        // <wtl> §36.12: drawn over its pages until it proves long-lived (nvmtl_po_promote); commits drawing it
    BOOL _ccs, _ccsWant, _ccsTried;         // <wtl> §37.14: the private copy is a compressed scanout image (nvmtl_ccs_promote); make one; tried once
@@ -506,14 +521,15 @@ index b52cf55..83e0ba5 100644
    BOOL _stex;
    uint64_t _resid;
    NSUInteger _usage;
-   XeMTLBuffer *_backBuf; NSUInteger _backOff, _backBPR;
+@@ -64,6 +69,7 @@ static inline void *nvmtl_buf_cpu(XeMTLBuffer *b) { nvmtl_buf_settle(b); return
+   XeMTLBuffer *_mipSource; NSUInteger _mipOffset, _mipPitch, _mipRow;
  }
  - (nvk_image *)nvi;
 +- (BOOL)nvmtlT4Revalidate;
  - (void *)nvview;
  - (void *)nvsampleview;
  - (void)nvmtlSurfaceIn;
-@@ -127,13 +133,15 @@ extern id gNVMTLMainDevice;
+@@ -128,13 +134,16 @@ extern id gNVMTLMainDevice;
  @interface XeMTLCommandBuffer : NSObject <MTLCommandBuffer> {
    NSError *_cbError;
    NSMutableDictionary *_userDictionary;
@@ -526,11 +542,12 @@ index b52cf55..83e0ba5 100644
    NSMutableSet *_resources;
    NSMutableSet *_surfDirty;
 +  NSMutableSet<XeMTLTexture *> *_recordedRoots;
++  NSMapTable<XeMTLTexture *, XeMTLBuffer *> *_mipUploads;
 +  NSArray<NSSet *> *_layoutSets;
    BOOL _submissionFailed;    // reject pending marks, including definite pre-submit failures
    BOOL _uncertainSubmission; // quarantine only if GPU retirement is unknown
    NSMutableSet *_surfOverwrites; // contents defined by writes recorded in this command buffer
-@@ -302,9 +310,12 @@ void nvmtl_texture_desc_swizzle(XeMTLTexture *t, MTLTextureDescriptor *d);
+@@ -303,9 +312,12 @@ void nvmtl_texture_desc_swizzle(XeMTLTexture *t, MTLTextureDescriptor *d);
  @interface XeMTLIndirectCommand () - (void)nvmtlCopyFrom:(XeMTLIndirectCommand *)o; @end
  NSUInteger nvmtl_air_max_tg(XeMTLFunction *fn);
  @interface XeMTLRenderCommandEncoder () { @public NSString *_label; } @end
@@ -547,7 +564,7 @@ index b52cf55..83e0ba5 100644
  @interface XeMTLComputeCommandEncoder () { @public NSString *_label; } @end
  @interface XeMTLBlitCommandEncoder () { @public NSString *_label; } @end
 diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
-index 10b524f..207ee7b 100644
+index 10b524f..245158d 100644
 --- a/plugin/NVMTLObjects.m
 +++ b/plugin/NVMTLObjects.m
 @@ -30,7 +30,7 @@ static int nvmtl_ws_no_wait(void) {
@@ -638,7 +655,7 @@ index 10b524f..207ee7b 100644
          nvlog("%s", msg);
          {
              // <wtl> opt5: the unified-log rate limiter (NVLOG_VERBATIM) was eating the census
-@@ -1254,6 +1270,35 @@ - (void)setLabel:(NSString *)l { _label = [l copy]; }
+@@ -1254,6 +1270,69 @@ - (void)setLabel:(NSString *)l { _label = [l copy]; }
  #include <fcntl.h>
  #include <unistd.h>
  #include <errno.h>
@@ -650,6 +667,21 @@ index 10b524f..207ee7b 100644
 +    if (!cb || !t) return;
 +    XeMTLTexture *root = t;
 +    while (root->_parent || root->_viewParent) root = root->_parent ?: root->_viewParent;
++    if (root->_mipSource) {
++        @synchronized (cb) {
++            if (![cb->_mipUploads objectForKey:root]) {
++                XeMTLBuffer *stage = nvmtl_mip_snapshot(root->_mipSource, root->_mipOffset, root->_mipPitch,
++                                                        root->_mipRow, root->_backBPR, root->_i.h);
++                if (!stage) {
++                    [cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain
++                        code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:@"Cannot stage buffer texture"}]];
++                    return;
++                }
++                if (!cb->_mipUploads) cb->_mipUploads = [NSMapTable strongToStrongObjectsMapTable];
++                [cb->_mipUploads setObject:stage forKey:root];
++            }
++        }
++    }
 +    if (root->_surf && ![cb->_recordedRoots containsObject:root]) {
 +        @synchronized (nvmtl_layout_lock(root->_surf)) {
 +            if (!cb->_recordedRoots) cb->_recordedRoots = [NSMutableSet new];
@@ -663,7 +695,26 @@ index 10b524f..207ee7b 100644
 +        [cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain
 +             code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:@"Texture upload quarantined"}]];
 +}
++// Binding can occur inside a render pass. Only the submit prologue may write
++// the shared alias, ordered after previous reads and before this part's draws.
++static int nvmtl_encode_mips(void *uploads, nvk_cmdbuf *pre, unsigned *begun) {
++    if (!*begun) {
++        if (nvmtl_vk_cmd_begin(NULL, pre)) return -1;
++        *begun = 1;
++    }
++    NSMapTable *map = (__bridge NSMapTable *)uploads;
++    for (XeMTLTexture *root in map) {
++        XeMTLBuffer *stage = [map objectForKey:root];
++        nvk_buffer *src = &stage->_b, *dst = &root->_backBuf->_b;
++        nvmtl_vk_cmd_use_import(pre, src);
++        nvmtl_vk_cmd_use_import(pre, dst);
++        // cmd_copy_buffer emits ALL_COMMANDS memory barriers on both sides.
++        if (nvmtl_vk_cmd_copy_buffer(pre, src, 0, dst, 0, root->_backBPR * root->_i.h)) return -1;
++    }
++    return 0;
++}
 +static void nvmtl_recording_done(__unsafe_unretained XeMTLCommandBuffer *cb) {
++    cb->_mipUploads = nil;
 +    if (!cb->_recordedRoots) return;
 +    // A missing witness never retires the recorded handles. Keep the roots
 +    // and their pins alongside the quarantined parts, including all aliases.
@@ -674,7 +725,7 @@ index 10b524f..207ee7b 100644
  static void nvmtl_surf_dirty(XeMTLCommandBuffer *cb, XeMTLTexture *t) {
      if (!cb || !t) return;
      XeMTLTexture *r = t->_parent ? t->_parent : t;
-@@ -1318,6 +1363,7 @@ static void nvmtl_storage_twins_out(XeMTLCommandBuffer *cb) {
+@@ -1318,6 +1397,7 @@ static void nvmtl_storage_twins_out(XeMTLCommandBuffer *cb) {
          nvk_image *im = [t nvi];
          if (nvmtl_vk_cmd_copy_image_sub(&cb->_c, &t->_stTwin, 0, 0, 0, 0, im, 0, 0, 0, 0, im->w, im->h)) {
              nvlog("storage twin: copy back to the %ux%u texture FAILED", im->w, im->h); continue; }
@@ -682,7 +733,7 @@ index 10b524f..207ee7b 100644
          nvmtl_vk_cmd_prepare_sampled_image(&cb->_c, &t->_stTwin, 1);
          nvmtl_surf_dirty(cb, t);
      }
-@@ -1481,8 +1527,18 @@ - (NSUInteger)allocatedSize { nvk_image *i = [self nvi]; if (i->alloc) return (N
+@@ -1481,8 +1561,18 @@ - (NSUInteger)allocatedSize { nvk_image *i = [self nvi]; if (i->alloc) return (N
      for (NSUInteger k = 0; k < m; k++) { NSUInteger w = i->w >> k ? i->w >> k : 1, h = i->h >> k ? i->h >> k : 1; tot += ((w + bw - 1) / bw) * ((h + bh - 1) / bh) * bpp; }
      return tot * l; }
  - (MTLResourceID)gpuResourceID {
@@ -703,7 +754,7 @@ index 10b524f..207ee7b 100644
  }
  extern int nvmtl_depthfmt_public(MTLPixelFormat, uint32_t *, uint32_t *);
  - (nvk_image *)nvi { return _parent ? [_parent nvi] : &_i; }
-@@ -1495,33 +1551,48 @@ static void nvmtl_t4_view_later(void *view)
+@@ -1495,33 +1585,48 @@ static void nvmtl_t4_view_later(void *view)
      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
                     ^{ nvmtl_vk_image_view_destroy(view); });
  }
@@ -743,7 +794,7 @@ index 10b524f..207ee7b 100644
 +                ? nvmtl_vk_image_view_create_range_swz([self nvi], vkf, a8, _baseLevel, _mips, _baseSlice, _viewSlices, _viewType, s4, &nextOwn)
 +                : nvmtl_vk_image_view_create_range([self nvi], vkf, a8, _baseLevel, _mips, _baseSlice, _viewSlices, _viewType, &nextOwn);
 +            ok = !rc && nextOwn;
-         }
++        }
 +        if (ok && swz) {
 +            ok = !nvmtl_vk_image_view_create_range_swz([self nvi], vkf, a8, 0, 0, 0, 0,
 +                _viewType ? _viewType : 2u, s4, &nextSwz) && nextSwz;
@@ -757,7 +808,7 @@ index 10b524f..207ee7b 100644
 +            _retryOwnView = own; _retrySwzView = swz;
 +            nvlog("Tile4: view refresh FAILED for generation %u, refusing stale handle", root->_imgGen);
 +            return NO;
-+        }
+         }
 +        _ownView = nextOwn; _swzView = nextSwz;
 +        _retryOwnView = _retrySwzView = NO;
          _t4gen = root->_imgGen;
@@ -771,7 +822,7 @@ index 10b524f..207ee7b 100644
      nvk_image *image = [self nvi];
      if (image->fmt == VK_FORMAT_D16_UNORM_S8_UINT || image->fmt == VK_FORMAT_D24_UNORM_S8_UINT || image->fmt == VK_FORMAT_D32_SFLOAT_S8_UINT) {
          uint32_t format = 0, aspect = 0;
-@@ -1536,7 +1607,7 @@ - (void *)nvview {
+@@ -1536,7 +1641,7 @@ - (void *)nvview {
      return _ownView ? _ownView : image->view;
  }
  - (void *)nvsampleview {
@@ -780,7 +831,7 @@ index 10b524f..207ee7b 100644
      return _swzView ? _swzView : [self nvview]; }
  /* MTLTextureDescriptor.swizzle applies when the texture is sampled or read, not to attachments or shader writes, so it
   * gets a view of its own for the sampled binds and the identity view stays for everything else. IconServices hands
-@@ -1565,6 +1636,16 @@ - (NSUInteger)heapOffset { return _heapOffset; }
+@@ -1565,6 +1670,16 @@ - (NSUInteger)heapOffset { return _heapOffset; }
  static id nvmtl_surface_sync(XeMTLTexture *t);   // <wtl> §37.7
  static _Atomic uint32_t g_po_wb_inflight; /* v10: lock-free barrier skip when no PO write-back active */
  - (void)dealloc {
@@ -797,7 +848,7 @@ index 10b524f..207ee7b 100644
      // <wtl> §37.7: a private copy going away holds its surface's sync from here until its write-back is done, so a new
      // root (nvmtl_surface_barrier) cannot start drawing the pages before the old copy has landed on them
      id poSync = (!_parent && _po && _surf) ? nvmtl_surface_sync(self) : nil;
-@@ -1677,12 +1758,12 @@ static int nvmtl_surface_host_xfer(XeMTLTexture *r, size_t row, int to_image) {
+@@ -1677,12 +1792,12 @@ static int nvmtl_surface_host_xfer(XeMTLTexture *r, size_t row, int to_image) {
  static _Atomic uint64_t g_po_served, g_po_failed;
  XeMTLTexture *nvmtl_po_root(uint32_t sid)
  {
@@ -813,7 +864,7 @@ index 10b524f..207ee7b 100644
  // the pages under it (17:19 and 17:24 screenshots: the copy written back over what the other root had drawn).
  static NSMapTable *g_surf_roots;
  void nvmtl_roots_add(XeMTLTexture *t)
-@@ -1690,7 +1771,7 @@ void nvmtl_roots_add(XeMTLTexture *t)
+@@ -1690,7 +1805,7 @@ void nvmtl_roots_add(XeMTLTexture *t)
      if (!t || !t->_surf || t->_parent) return;
      pthread_mutex_lock(&g_po_mu);
      if (!g_surf_roots) g_surf_roots = [NSMapTable strongToStrongObjectsMapTable];
@@ -822,7 +873,7 @@ index 10b524f..207ee7b 100644
      NSHashTable *set = [g_surf_roots objectForKey:k];
      if (!set) { set = [NSHashTable weakObjectsHashTable]; [g_surf_roots setObject:set forKey:k]; }
      [set addObject:t];
-@@ -1728,9 +1809,10 @@ void nvmtl_roots_dump(uint32_t sid, const char *why)
+@@ -1728,9 +1843,10 @@ void nvmtl_roots_dump(uint32_t sid, const char *why)
  }
  int nvmtl_roots_others(IOSurfaceRef s, XeMTLTexture *except)
  {
@@ -834,7 +885,7 @@ index 10b524f..207ee7b 100644
      for (XeMTLTexture *r in set) if (r != except) n++;
      pthread_mutex_unlock(&g_po_mu);
      return n;
-@@ -1740,7 +1822,7 @@ int nvmtl_roots_has_tile4(IOSurfaceRef s)
+@@ -1740,7 +1856,7 @@ int nvmtl_roots_has_tile4(IOSurfaceRef s)
      if (!s) return 0;
      int hit = 0;
      pthread_mutex_lock(&g_po_mu);
@@ -843,7 +894,7 @@ index 10b524f..207ee7b 100644
      for (XeMTLTexture *r in set) if (r->_hostImg && r->_tile4) { hit = 1; break; }
      pthread_mutex_unlock(&g_po_mu);
      return hit;
-@@ -1950,13 +2032,16 @@ - (void)nvmtlSurfaceIn {
+@@ -1950,13 +2066,16 @@ - (void)nvmtlSurfaceIn {
                          while (p < end) { __asm__ volatile("clflushopt (%0)" :: "r"(p) : "memory"); p += 64; }
                          __asm__ volatile("mfence" ::: "memory");
                      }
@@ -861,15 +912,20 @@ index 10b524f..207ee7b 100644
              r->_surfSynced = YES;
          }
          return;
-@@ -1968,6 +2053,7 @@ - (void)nvmtlSurfaceIn {
+@@ -1968,9 +2087,11 @@ - (void)nvmtlSurfaceIn {
      @synchronized (nvmtl_surface_sync(r)) {
      const uint32_t vgen = r->_vramOn ? 0 : nvmtl_vram_gen(r->_surf, r->_plane);
      if (r->_surfSynced && IOSurfaceGetSeed(r->_surf) == r->_surfSeed && (r->_vramOn || vgen == r->_surfGen)) return;
 +    nvmtl_snap_note_write(r);  // seed/generation mismatch, including shared VRAM and zero-fill
      if (![r nvmtlSurfaceCopyable]) return;
      { uint32_t now = IOSurfaceGetSeed(r->_surf);
-       if (r->_vramOn && nvmtl_vram_tag_current(r->_surf, r->_plane, now)) {
-@@ -2263,6 +2349,9 @@ static void nvmtl_mip_autofill(XeMTLTexture *t, const void *bytes, size_t row, M
+-      if (r->_vramOn && nvmtl_vram_tag_current(r->_surf, r->_plane, now)) {
++      if (r->_vramOn && nvmtl_vram_tag_current(r->_surf, r->_plane, now) &&
++          IOSurfaceGetSeed(r->_surf) == now) {
+           r->_surfSeed = now; r->_surfSynced = YES; g_surfin_skip++;
+           static unsigned ns; if (ns++ < 6 || ns % 2000 == 0) nvlog("item 7: surface-in SKIPPED (shared VRAM current at seed %u): %llu skipped, %llu copied", now, g_surfin_skip, g_surfin_copy);
+           return; } }
+@@ -2263,6 +2384,9 @@ static void nvmtl_mip_autofill(XeMTLTexture *t, const void *bytes, size_t row, M
      }
      free(cur); free(nxt);
  }
@@ -879,7 +935,7 @@ index 10b524f..207ee7b 100644
  - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row {
      if (!nvmtl_region_fits(region, level, 0)) { nvlog("replaceRegion: the region does not fit the copy path — REFUSED"); return; }
      if (level >= [self mipmapLevelCount]) { nvlog("replaceRegion: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
-@@ -2275,6 +2364,7 @@ - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:
+@@ -2275,6 +2399,7 @@ - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:
              [self nvi]->w, [self nvi]->h, nvmtl_surf_id(self), nz, nn); }
        g_trace_mute = was; }
      if (!bytes || row < (size_t)_i.w * (_i.bpp ? _i.bpp : 4) || !nvmtl_surface_full_overwrite(self, region, level, 0)) [self nvmtlSurfaceIn];
@@ -887,7 +943,7 @@ index 10b524f..207ee7b 100644
      if (nvmtl_vk_image_write_region_level_layer(_q, [self nvi], (const uint8_t *)bytes, row, (uint32_t)region.origin.x, (uint32_t)region.origin.y,
                                                  (uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)level + _baseLevel, _baseSlice))
          nvlog("replaceRegion: upload FAILED");
-@@ -2283,6 +2373,7 @@ - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:
+@@ -2283,6 +2408,7 @@ - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:
  - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
              withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)img {
      if (!nvmtl_region_fits(region, level, slice)) { nvlog("replaceRegion:slice: the region does not fit the copy path — REFUSED"); return; }
@@ -895,7 +951,7 @@ index 10b524f..207ee7b 100644
      if (_tbView) {
          id<MTLBuffer> bb = (id<MTLBuffer>)_backBuf; uint8_t *dst = (uint8_t *)[bb contents];
          if (!dst || region.origin.x > _i.w || region.size.width > _i.w - region.origin.x) { nvlog("replaceRegion: texture buffer is not CPU-visible or the region is outside it"); return; }
-@@ -3439,6 +3530,7 @@ - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDisabled; }
+@@ -3439,6 +3565,7 @@ - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDisabled; }
  #pragma mark - encoder
  static inline void nvmtl_retain_resource(XeMTLCommandBuffer *cb, __unsafe_unretained id resource) {
      if (!resource) return;
@@ -903,7 +959,7 @@ index 10b524f..207ee7b 100644
      XeMTLResSet *rs = (XeMTLResSet *)cb->_resources;
      if (!rs) { rs = [XeMTLResSet new]; cb->_resources = rs; }
      nvmtl_resset_add_fast(rs, resource);
-@@ -3627,7 +3719,8 @@ static inline void nvmtl_enc_retain(XeMTLRenderCommandEncoder *enc, __unsafe_unr
+@@ -3627,7 +3754,8 @@ static inline void nvmtl_enc_retain(XeMTLRenderCommandEncoder *enc, __unsafe_unr
  - (BOOL)nvmtlBindSamplerPipeline {
      NVMTL_PROF(3);
      nvmtl_xd_add(XD_SAMP_REQ, 1);
@@ -913,7 +969,7 @@ index 10b524f..207ee7b 100644
      XeMTLRenderPipelineState *selected=_ps;
      const BOOL hasDynS = (_vertexSamplers && _vertexSamplers.count) || (_fragmentSamplers && _fragmentSamplers.count);
      if (__builtin_expect(!hasDynS, 1)) {
-@@ -3643,12 +3736,11 @@ - (BOOL)nvmtlBindSamplerPipeline {
+@@ -3643,12 +3771,11 @@ - (BOOL)nvmtlBindSamplerPipeline {
      if (__builtin_expect(_ps->_descFrag && !(_ps->_descFrag->_embeddedPlanState == 1 && _ps->_descFrag->_staticSamplersState == 1), 0))
          nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, _ps->_descFrag, _fbufAt, _fbufOff);
      nvmtl_vk_cmd_bind_set(&_cb->_c,&selected->_p);
@@ -928,7 +984,7 @@ index 10b524f..207ee7b 100644
          const uint32_t x0 = _hasSC ? _sc[0] : 0, y0 = _hasSC ? _sc[1] : 0;
          const uint32_t x1 = _hasSC ? _sc[0] + _sc[2] : _pass.w, y1 = _hasSC ? _sc[1] + _sc[3] : _pass.h;
          if (!_scUInit) { _scU[0] = x0; _scU[1] = y0; _scU[2] = x1; _scU[3] = y1; _scUInit = 1; }
-@@ -3702,6 +3794,7 @@ - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
+@@ -3702,6 +3829,7 @@ - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
          __unsafe_unretained id<MTLTexture> rx = ca.resolveTexture;
          if (__builtin_expect(![(id)tx isKindOfClass:[XeMTLTexture class]], 0)) { nvlog("encoder: apps2 colour %u is a %s, not our texture — pass REFUSED", i, object_getClassName(tx)); return NO; }
          __unsafe_unretained XeMTLTexture *t = (XeMTLTexture *)tx; uint32_t cw = 0, ch = 0;
@@ -936,7 +992,7 @@ index 10b524f..207ee7b 100644
          nvk_image *ti = [t nvi];
          uint32_t zslice = ti->mtl_type == 7 ? (uint32_t)ca.depthPlane : (uint32_t)ca.slice;
          if (__builtin_expect(ca.depthPlane && ti->mtl_type != 7, 0)) { static int said;
-@@ -3719,6 +3812,7 @@ - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
+@@ -3719,6 +3847,7 @@ - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
          if (ch < h) h = ch;
          any = YES;
          if (i) {
@@ -944,7 +1000,7 @@ index 10b524f..207ee7b 100644
              [cb->_resources addObject:t];
              XeMTLTexture *sr = t->_parent ? t->_parent : t;
              if (sr->_surf) {
-@@ -3729,7 +3823,7 @@ - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
+@@ -3729,7 +3858,7 @@ - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
          MTLStoreAction sa = ca.storeAction;
          if ((sa == MTLStoreActionMultisampleResolve || sa == MTLStoreActionStoreAndMultisampleResolve || sa == MTLStoreActionUnknown) && rx) {
              if (![(id)rx isKindOfClass:[XeMTLTexture class]]) { nvlog("encoder: apps2 resolve %u is a %s, not our texture — pass REFUSED", i, object_getClassName(rx)); return NO; }
@@ -953,7 +1009,7 @@ index 10b524f..207ee7b 100644
              int ra8 = 0; uint32_t rvk = nvmtl_tex_attach_vkfmt(r, &ra8);
              if (nvmtl_vk_cmd_attachment_view_n(&cb->_c, [r nvi], 0, r->_baseLevel + (uint32_t)ca.resolveLevel, r->_baseSlice + (uint32_t)ca.resolveSlice, NL, rvk, ra8, &_pass.resview[i], &rw, &rh)) return NO;
              _pass.res[i] = [r nvi]; _pass.resw[i] = rw; _pass.resh[i] = rh;
-@@ -3744,6 +3838,7 @@ - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
+@@ -3744,6 +3873,7 @@ - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
          if (da.texture && sa.texture && da.texture != sa.texture) { static int said; if (!said++) nvlog("encoder: apps2 separate depth and stencil textures — the stencil texture is NOT attached (one depth/stencil attachment)"); }
          MTLRenderPassAttachmentDescriptor *which = da.texture ? (MTLRenderPassAttachmentDescriptor *)da : (MTLRenderPassAttachmentDescriptor *)sa;
          XeMTLTexture *dt = (XeMTLTexture *)dtx; uint32_t dw = 0, dh = 0;
@@ -961,7 +1017,7 @@ index 10b524f..207ee7b 100644
          if (nvmtl_vk_cmd_attachment_view_n(&cb->_c, [dt nvi], 1, dt->_baseLevel + (uint32_t)which.level, dt->_baseSlice + (uint32_t)which.slice, NL, 0, 0, &_pass.dsview, &dw, &dh)) return NO;
          {
              MTLStoreAction dsa = da.storeAction, ssa = sa.storeAction;
-@@ -3752,6 +3847,7 @@ - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
+@@ -3752,6 +3882,7 @@ - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
              id<MTLTexture> drx = dr ? da.resolveTexture : sr ? sa.resolveTexture : nil;
              if (drx && [(id)drx isKindOfClass:[XeMTLTexture class]]) {
                  XeMTLTexture *r = (XeMTLTexture *)drx; uint32_t rw = 0, rh = 0;
@@ -969,7 +1025,7 @@ index 10b524f..207ee7b 100644
                  MTLRenderPassAttachmentDescriptor *rw_ = dr ? (MTLRenderPassAttachmentDescriptor *)da : (MTLRenderPassAttachmentDescriptor *)sa;
                  if (nvmtl_vk_cmd_attachment_view_n(&cb->_c, [r nvi], 1, r->_baseLevel + (uint32_t)rw_.resolveLevel, r->_baseSlice + (uint32_t)rw_.resolveSlice, NL, 0, 0, &_pass.dresview, &rw, &rh)) return NO;
                  _pass.dres = [r nvi];
-@@ -3959,6 +4055,7 @@ - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
+@@ -3959,6 +4090,7 @@ - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
      if (!nt) { nvlog("setVertexTexture: nil at index %lu", (unsigned long)i); return; }
      nvmtl_retain_resource(_cb, nt);
      nvmtl_surface_in_for_cb(_cb, nt);
@@ -977,7 +1033,7 @@ index 10b524f..207ee7b 100644
      if (nt->_tbView) nvmtl_vk_bind_texel_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, nt->_tbView, nt->_tbStorage);
      else {
      if (nvmtl_vk_bind_texture_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, [nt nvsampleview])) nvlog("setVertexTexture: bind FAILED");
-@@ -4005,35 +4102,35 @@ - (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
+@@ -4005,35 +4137,35 @@ - (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
      }
      nvtrace("FTEX[%lu] %ux%u surf %u view %d", (unsigned long)i, [nt nvi]->w, [nt nvi]->h,
          rt->_surf ? (unsigned)IOSurfaceGetID(rt->_surf) : 0u, nt->_parent != nil);
@@ -1040,7 +1096,7 @@ index 10b524f..207ee7b 100644
      }
      if (__builtin_expect(_cb->_c.pt_open && _cb->_c.pt_pool, 0)) {
          extern void nvmtl_vk_dt_tex(nvk_cmdbuf *c, uint32_t i, const nvk_image *im);
-@@ -4048,8 +4145,13 @@ - (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
+@@ -4048,8 +4180,13 @@ - (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
      } else {
          sv = [nt nvsampleview];
      }
@@ -1056,7 +1112,7 @@ index 10b524f..207ee7b 100644
      if (__builtin_expect(!nt->_stex && (nt->_usage & MTLTextureUsageShaderWrite), 0)) {
          // a fragment shader writing a texture that has no storage view writes the dummy: say which texture, once per shape
          static NSMutableSet *seen; static os_unfair_lock sl = OS_UNFAIR_LOCK_INIT;
-@@ -4430,62 +4532,67 @@ - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUI
+@@ -4430,62 +4567,67 @@ - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUI
  - (void)useHeap:(id<MTLHeap>)h {}
  - (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)st {}
  - (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { nvmtl_sample_counter(_cb, sb, i, self, b); }
@@ -1173,7 +1229,7 @@ index 10b524f..207ee7b 100644
  - (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off {
      XeMTLBuffer *nb = (XeMTLBuffer *)buf;
      if (!nb) { nvlog("drawPrimitives:indirectBuffer: nil"); return; }
-@@ -5654,6 +5761,7 @@ - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
+@@ -5654,6 +5796,7 @@ - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
  - (void)updateFence:(id<MTLFence>)f {}
  - (void)waitForFence:(id<MTLFence>)f { nvmtl_vk_cmd_barrier(&_cb->_c); }
  - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n {
@@ -1181,7 +1237,7 @@ index 10b524f..207ee7b 100644
      if (nvmtl_g79_on(NVMTL_G79_BAR)) { _g79Bar = YES; nvmtl_g79_count(G79C_BARLAZY); } else nvmtl_vk_cmd_barrier(&_cb->_c); }
  - (void)pushDebugGroup:(NSString *)g { nvtrace("GROUP %s", g.UTF8String ?: "?"); }
  - (void)popDebugGroup {}
-@@ -5705,6 +5813,7 @@ - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLev
+@@ -5705,6 +5848,7 @@ - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLev
      XeMTLTexture *s = (XeMTLTexture *)src, *d = (XeMTLTexture *)dst;
      if (d && dl + d->_baseLevel > 0) (d->_parent ?: d)->_mipsWritten = YES;
      if (!s || !d) { nvlog("blit copyFromTexture: nil"); return; }
@@ -1189,7 +1245,7 @@ index 10b524f..207ee7b 100644
      if (sl >= s.mipmapLevelCount || dl >= d.mipmapLevelCount || ss >= nvmtl_texture_slice_count(s) || ds >= nvmtl_texture_slice_count(d)) {
          nvlog("blit copyFromTexture: subresource outside view"); return;
      }
-@@ -5724,8 +5833,15 @@ - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLev
+@@ -5724,8 +5868,15 @@ - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLev
      if (nvmtl_vk_cmd_copy_image_sub3(&_cb->_c, [s nvi], (uint32_t)sl + s->_baseLevel, (uint32_t)ss + s->_baseSlice, (uint32_t)so.x, (uint32_t)so.y, (uint32_t)so.z,
                                  [d nvi], (uint32_t)dl + d->_baseLevel, (uint32_t)ds + d->_baseSlice, (uint32_t)dof.x, (uint32_t)dof.y, (uint32_t)dof.z,
                                  (uint32_t)size.width, (uint32_t)size.height, (uint32_t)(size.depth ? size.depth : 1)))
@@ -1206,7 +1262,7 @@ index 10b524f..207ee7b 100644
  }
  - (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { nvmtl_sample_counter(_cb, sb, i, self, b); }
  - (void)resolveCounters:(id)sb inRange:(NSRange)r destinationBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)off {
-@@ -5747,7 +5863,7 @@ - (void)generateMipmapsForTexture:(id<MTLTexture>)tex {
+@@ -5747,7 +5898,7 @@ - (void)generateMipmapsForTexture:(id<MTLTexture>)tex {
      XeMTLTexture *t = (XeMTLTexture *)tex;
      if (!t) { nvlog("generateMipmapsForTexture: nil"); return; }
      if (!_cb->_resources) _cb->_resources = [XeMTLResSet new];
@@ -1215,7 +1271,7 @@ index 10b524f..207ee7b 100644
      { int was = nvtrace_scope([t nvi]->w, [t nvi]->h); nvtrace("MIPS tex %ux%u surf %u", [t nvi]->w, [t nvi]->h, nvmtl_surf_id(t)); g_trace_mute = was; }
      (t->_parent ?: t)->_mipsWritten = YES;
      nvmtl_surface_in_for_cb(_cb, t); nvmtl_surf_dirty(_cb, t);
-@@ -5801,7 +5917,7 @@ - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceByte
+@@ -5801,7 +5952,7 @@ - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceByte
      if (!b || !t) { nvlog("blit copyFromBuffer:toTexture: nil"); return; }
      if (!_cb->_resources) _cb->_resources = [XeMTLResSet new];
      [_cb->_resources addObject:b];
@@ -1224,7 +1280,7 @@ index 10b524f..207ee7b 100644
      { nvk_image *ti = [t nvi]; uint32_t tl = (uint32_t)nvmtl_texture_slice_count(t), tm = (uint32_t)t.mipmapLevelCount; BOOL vol = ti->mtl_type == 7;
        if (ds >= tl || dl >= tm || (vol ? (dof.z + size.depth > MAX((NSUInteger)1, t.depth >> dl)) : (size.depth != 1 || dof.z))) {
            nvlog("blit copyFromBuffer:toTexture: slice %lu/%u level %lu/%u depth %lu@z%lu — outside this texture", (unsigned long)ds, tl, (unsigned long)dl, tm, (unsigned long)size.depth, (unsigned long)dof.z); return; } }
-@@ -5846,7 +5962,7 @@ - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLev
+@@ -5846,7 +5997,7 @@ - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLev
      XeMTLTexture *t = (XeMTLTexture *)src; XeMTLBuffer *b = (XeMTLBuffer *)dst;
      if (!t || !b) { nvlog("blit copyFromTexture:toBuffer: nil"); return; }
      if (!_cb->_resources) _cb->_resources = [XeMTLResSet new];
@@ -1233,7 +1289,7 @@ index 10b524f..207ee7b 100644
      [_cb->_resources addObject:b];
      { nvk_image *ti = [t nvi]; uint32_t tl = (uint32_t)nvmtl_texture_slice_count(t), tm = (uint32_t)t.mipmapLevelCount; BOOL vol = ti->mtl_type == 7;
        if (ss >= tl || sl >= tm || (vol ? (so.z + size.depth > MAX((NSUInteger)1, t.depth >> sl)) : (size.depth != 1 || so.z))) {
-@@ -5970,12 +6086,13 @@ - (NSMutableDictionary *)userDictionary {
+@@ -5970,12 +6121,13 @@ - (NSMutableDictionary *)userDictionary {
      MTLLoadAction la0 = ca0.loadAction;
      MTLClearColor cc = ca0.clearColor;
      e->_cb = self; e->_target = t0;
@@ -1248,7 +1304,7 @@ index 10b524f..207ee7b 100644
      }
      if (visBuf) [_resources addObject:visBuf];
      if (t0) {
-@@ -6058,6 +6175,7 @@ - (void)nvmtlRecordDrawable:(id<MTLDrawable>)drawable presentation:(dispatch_blo
+@@ -6058,6 +6210,7 @@ - (void)nvmtlRecordDrawable:(id<MTLDrawable>)drawable presentation:(dispatch_blo
      }
      if ([drawable respondsToSelector:@selector(texture)]) {
          _present = (XeMTLTexture *)[(id<CAMetalDrawable>)drawable texture];
@@ -1256,7 +1312,7 @@ index 10b524f..207ee7b 100644
          nvmtl_surf_dirty(self, _present);
      }
      if (!_presentations) _presentations = [NSMutableArray new];
-@@ -6157,6 +6275,8 @@ - (void)enqueue {
+@@ -6157,6 +6310,8 @@ - (void)enqueue {
  - (void)dealloc {
      nvmtl_res2_cb_done(self);
      if (!_committed && _c.cb) nvmtl_vk_cmd_abandon(&_c);
@@ -1265,7 +1321,7 @@ index 10b524f..207ee7b 100644
      [self nvmtlReleaseCapacity];
      // <wtl> §37.17 (native-display docs/37-RENDER-COMPRESSION.md): never the class lock here.  The submit threads hold
      // it across their execbuffers, and WindowServer releases its command buffers on its main thread: 413 ms in 10 s of
-@@ -6780,20 +6900,27 @@ static void nvmtl_buffer_sync_out(XeMTLBuffer *b)
+@@ -6780,20 +6935,27 @@ static void nvmtl_buffer_sync_out(XeMTLBuffer *b)
      memcpy(b->_hostPtr, b->_b.map, b->_hostLen);
      nvmtl_perf_note(NVP_SYNCOUT, t0, b->_hostLen);
  }
@@ -1949,7 +2005,7 @@ index a3378d1..6b1091e 100644
      if (!aspect || (aspect & ~nvmtl_barrier_aspect(&format_image))) return -1;
      const uint32_t mips = img->mips ? img->mips : 1, layers = img->layers ? img->layers : 1;
 diff --git a/plugin/nvmtl_vk.h b/plugin/nvmtl_vk.h
-index b554b7d..146418e 100644
+index b554b7d..4ae1c2e 100644
 --- a/plugin/nvmtl_vk.h
 +++ b/plugin/nvmtl_vk.h
 @@ -11,7 +11,8 @@ const char *nvmtl_image_ident(const void *addr, char *out, size_t n);
@@ -1962,16 +2018,17 @@ index b554b7d..146418e 100644
                   void *arena; uint64_t aoff; /* <wtl> §37.17: suballocated from that image arena block at that offset (mem is the block's) */
                   void *fb_cache; void *fb_view; uint32_t fb_fmt, fb_w, fb_h; /* v19 1-slot VkFramebuffer cache */
                   uint8_t host_dirty; /* reused parked host-alias image needs explicit host-write visibility barrier */ } nvk_image;
-@@ -69,7 +70,7 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
+@@ -69,7 +70,8 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                   void *address_pages; unsigned address_count;
                   unsigned nobind, skipped;
                   nvk_setref dcache[64]; unsigned ndcache;
 -                 unsigned in_rp, occlusion_reset; uint32_t wseq;
++                 void *mip_uploads; /* borrowed from the sealed part's scratch array */
 +                 unsigned in_rp, occlusion_reset; uint32_t wseq, relayout;
                   void *fetchview[NVMTL_NCOL];   /* the open pass's colour views, read by [[color(n)]] framebuffer fetch */
                   unsigned fetch_draw, topo;   /* the bound pipeline reads [[color(n)]] in this pass; last MTLPrimitiveType set */
                   unsigned self_tex;   /* FLMH (WTLIntelGfx 3d35d48): a texture bound in the open pass is also its colour attachment */
-@@ -262,6 +263,14 @@ void nvmtl_vk_fence_defer_stats(uint64_t out[3]);
+@@ -262,6 +264,14 @@ void nvmtl_vk_fence_defer_stats(uint64_t out[3]);
  void nvmtl_vk_hc_stats(uint64_t out[6]);
  void nvmtl_vk_hc_stats_ex(uint64_t out[12]);
  void nvmtl_vk_bpark_stats(uint64_t out[6]);
@@ -1986,7 +2043,7 @@ index b554b7d..146418e 100644
  void nvmtl_vk_diag_surface(nvk_image *image,uint32_t surfaceID);
  int  nvmtl_vk_image_xfer_host(nvk_queue *q, nvk_image *img, nvk_buffer *hb, size_t off, size_t row_bytes, int to_image);
  int  nvmtl_vk_image_write(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes);
-@@ -355,7 +364,11 @@ void nvmtl_vk_buffer_destroy(nvk_buffer *b);
+@@ -355,7 +365,11 @@ void nvmtl_vk_buffer_destroy(nvk_buffer *b);
  void nvmtl_vk_image_destroy(nvk_image *i);
  // Finish any in-flight asynchronous texture upload to this image (NVMTL_ASYNC_TEX_UPLOAD) before its memory
  // is read back, migrated or freed. A no-op when none is pending, which is always the case with the flag off.
@@ -1999,7 +2056,7 @@ index b554b7d..146418e 100644
  void nvmtl_vk_queue_destroy(nvk_queue *q);
  size_t nvmtl_vk_allocated_bytes(void);
  uint64_t nvmtl_vk_buffer_address(nvk_buffer *b);
-@@ -428,6 +441,8 @@ void nvmtl_vk_po_done(uint32_t surfaceID, uint32_t seq, int ok);
+@@ -428,6 +442,8 @@ void nvmtl_vk_po_done(uint32_t surfaceID, uint32_t seq, int ok);
  void nvmtl_vk_po_detach(uint32_t surfaceID);
  // <wtl> §37.14 phase 2: compressed scanout (native-display docs/37-RENDER-COMPRESSION.md)
  int nvmtl_vk_ccs_on(void);

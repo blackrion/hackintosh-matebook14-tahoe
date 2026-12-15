@@ -42,6 +42,154 @@ class PipelineCache(unittest.TestCase):
         cls.library = source(cls.files["NVMTLLibraryLoad.m"])
         cls.vk = source(cls.files["nvmtl_vk.c"])
 
+    def test_checkpoint_skips_identical_export_and_retries_race(self):
+        h = self.header
+        src = r"""
+#define _DARWIN_C_SOURCE
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/param.h>
+#include <unistd.h>
+#include <dispatch/dispatch.h>
+#include <Block.h>
+#define VK_UUID_SIZE 16
+typedef int VkResult, VkPipelineCache;
+typedef uint8_t VkPipelineCacheHeaderVersionOne[32];
+typedef VkResult (*PFN_vkGetPipelineCacheData)(int, int, size_t *, void *);
+enum { VK_SUCCESS, VK_INCOMPLETE };
+static _Atomic int g_state = 1;
+static int g_dev;
+static void nvlog(const char *fmt, ...) { (void)fmt; }
+static uint64_t now = 100, due;
+static dispatch_block_t retry;
+static uint64_t pc_now(void) { return now; }
+static void enqueue(uint64_t delay, dispatch_block_t block) {
+    assert(!retry && delay);
+    due = now + delay;
+    retry = dispatch_block_create(0, block);
+}
+#define dispatch_time(base, delay) (delay)
+#define dispatch_after(when, queue, block) enqueue(when, block)
+""" + h[h.index("#include"):h.index("static inline uint64_t pc_now")] + function(h, "pc_io") + h[
+            h.index("typedef enum {", h.index("static bool pc_io")):h.index("static void pc_checkpoint(void)\n{")
+        ] + function(h, "pc_checkpoint") + r"""
+#undef dispatch_time
+#undef dispatch_after
+static void run_retry(unsigned seconds) {
+    assert(retry && g_vkpc.pending && due == now + seconds*g_vkpc.retry_unit);
+    dispatch_block_t block = retry;
+    retry = NULL;
+    now = due;
+    block();
+    Block_release(block);
+}
+static int exports, races;
+static unsigned char content = 1;
+static VkResult snapshot(int dev, int cache, size_t *n, void *out) {
+    assert(dev == g_dev && cache == 42);
+    if (out) {
+        assert(*n >= 64);
+        memset(out, content, 64);
+        ++exports;
+        if (races) { --races; ++content; ++g_vkpc.generation; }
+    }
+    *n = 64;
+    return VK_SUCCESS;
+}
+int main(void) {
+    g_vkpc.data = snapshot;
+    g_vkpc.cache = 42;
+    g_vkpc.limit = 1024;
+    char dir[] = "/tmp/flmh-vkpc.XXXXXX";
+    assert(mkdtemp(dir));
+    g_vkpc.dir = open(dir, O_RDONLY | O_DIRECTORY);
+    assert(g_vkpc.dir >= 0);
+    struct stat first, second, changed;
+    g_vkpc.generation = 1;
+    pc_checkpoint();
+    assert(exports == 1 && g_vkpc.handled == 1);
+    int old = openat(g_vkpc.dir, PC_FILE, O_RDONLY);
+    assert(old >= 0 && !fstat(old, &first));
+    ++g_vkpc.generation;
+    pc_checkpoint();
+    assert(exports == 2 && g_vkpc.handled == 2);
+    assert(!fstatat(g_vkpc.dir, PC_FILE, &second, 0));
+    assert(first.st_ino == second.st_ino &&
+           first.st_mtimespec.tv_sec == second.st_mtimespec.tv_sec &&
+           first.st_mtimespec.tv_nsec == second.st_mtimespec.tv_nsec);
+    pc_checkpoint();
+    assert(exports == 2);
+    ++g_vkpc.generation;
+    races = 1;
+    pc_checkpoint();
+    assert(exports == 4 && g_vkpc.handled == 4);
+    int fd = openat(g_vkpc.dir, PC_FILE, O_RDONLY);
+    assert(fd >= 0 && !fstat(fd, &changed) && changed.st_ino != first.st_ino);
+    unsigned char bytes[64];
+    assert(pread(fd, bytes, 64, sizeof(pc_header)) == 64);
+    for (int i = 0; i < 64; ++i) assert(bytes[i] == 2);
+    ++g_vkpc.generation;
+    races = 2;
+    pc_checkpoint();
+    assert(exports == 6 && g_vkpc.handled == 6 && g_vkpc.generation == 7);
+    pc_checkpoint();
+    assert(exports == 7 && g_vkpc.handled == 7);
+    // Keep PC_TMP occupied by a directory so even a privileged test gets a
+    // real openat/unlinkat failure. A pending timer must coalesce new work.
+    g_vkpc.retry_unit = NSEC_PER_MSEC;
+    assert(!mkdirat(g_vkpc.dir, PC_TMP, 0700));
+    ++content;
+    ++g_vkpc.generation;
+    pc_checkpoint();
+    assert(exports == 8 && g_vkpc.failures == 1 && !g_vkpc.saved_length);
+    assert(g_vkpc.handled == 7 && !fstatat(g_vkpc.dir, PC_FILE, &second, 0));
+    ++g_vkpc.generation;
+    pc_checkpoint();
+    assert(exports == 8 && g_vkpc.pending);
+    const unsigned delays[] = {5, 15, 30, 30, 30, 300};
+    for (unsigned i = 0; i < 6; ++i) {
+        run_retry(delays[i]);
+        assert(exports == 9+(int)i && g_vkpc.handled == 7 && !g_vkpc.saved_length);
+        assert(g_vkpc.failures == (i < 4 ? i+2 : 5));
+    }
+    assert(!unlinkat(g_vkpc.dir, PC_TMP, AT_REMOVEDIR));
+    run_retry(300);
+    assert(exports == 15 && g_vkpc.handled == 9 && g_vkpc.saved_length == 64);
+    assert(!g_vkpc.pending && !retry && !g_vkpc.failures);
+    assert(!fstatat(g_vkpc.dir, PC_FILE, &changed, 0) && changed.st_ino != second.st_ino);
+    // Oversize removes both names. Returning to identical bytes must republish.
+    assert(!linkat(g_vkpc.dir, PC_FILE, g_vkpc.dir, PC_USED, 0));
+    g_vkpc.limit = 63;
+    ++g_vkpc.generation;
+    pc_checkpoint();
+    assert(exports == 15 && g_vkpc.handled == 10 && !g_vkpc.saved_length && !retry);
+    assert(fstatat(g_vkpc.dir, PC_FILE, &changed, 0) == -1 && errno == ENOENT);
+    assert(fstatat(g_vkpc.dir, PC_USED, &changed, 0) == -1 && errno == ENOENT);
+    g_vkpc.limit = 64;
+    ++g_vkpc.generation;
+    pc_checkpoint();
+    assert(exports == 16 && g_vkpc.handled == 11 && g_vkpc.saved_length == 64);
+    int restored = openat(g_vkpc.dir, PC_FILE, O_RDONLY);
+    assert(restored >= 0 && pread(restored, bytes, 64, sizeof(pc_header)) == 64);
+    for (int i = 0; i < 64; ++i) assert(bytes[i] == content);
+    close(restored);
+    close(old); close(fd);
+    assert(!unlinkat(g_vkpc.dir, PC_FILE, 0));
+    close(g_vkpc.dir);
+    assert(!rmdir(dir));
+}
+"""
+        run_native("vkpc_checkpoint", src, "c", FLAGS + ["-fblocks"])
+
     def test_manifest_and_patch(self):
         groups = json.loads((REPO / "platform/manifest.json").read_text())["patches"]
         # Slice 10 closes the production cache baseline, before subsequent plugin fixes.

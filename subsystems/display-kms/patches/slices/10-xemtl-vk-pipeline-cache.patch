@@ -179,10 +179,10 @@ index ca0ec41..889917f 100644
          else if (g_verbose_log) syslog(LOG_NOTICE, "NVMTL: %s", t);
 diff --git a/plugin/flmh_board_vkcache.h b/plugin/flmh_board_vkcache.h
 new file mode 100644
-index 0000000..7038eb9
+index 0000000..e196745
 --- /dev/null
 +++ b/plugin/flmh_board_vkcache.h
-@@ -0,0 +1,415 @@
+@@ -0,0 +1,437 @@
 +// Included once by nvmtl_vk.c. Same lifetime as g_dev (pthread_once, process lifetime).
 +#pragma once
 +#include <CommonCrypto/CommonDigest.h>
@@ -216,7 +216,9 @@ index 0000000..7038eb9
 +    dispatch_queue_t queue;
 +    dispatch_source_t changes;
 +    // Only the serial background queue touches these after startup.
-+    uint64_t earliest, deadline, handled;
++    uint64_t earliest, deadline, handled, exported_generation;
++    uint64_t saved_hash;
++    size_t saved_length;
 +    unsigned failures;
 +    bool pending, handoff;
 +} g_vkpc = { .dir = -1 };
@@ -410,6 +412,7 @@ index 0000000..7038eb9
 +static pc_save_result pc_save(uint64_t generation)
 +{
 +    uint64_t start = pc_now();
++    g_vkpc.exported_generation = generation;
 +    for (int attempt = 0; attempt <= 3; ++attempt) {
 +        size_t n = 0;
 +        if (atomic_load(&g_state) != 1) return PC_SAVE_RETRYABLE;
@@ -430,10 +433,27 @@ index 0000000..7038eb9
 +        if (!buf) return PC_SAVE_RETRYABLE;
 +        n = capacity;
 +        if (atomic_load(&g_state) != 1) { free(buf); return PC_SAVE_RETRYABLE; }
++        const uint64_t before = atomic_load(&g_vkpc.generation);
 +        r = g_vkpc.data(g_dev, g_vkpc.cache, &n, buf);
 +        if (r == VK_SUCCESS && n >= sizeof(VkPipelineCacheHeaderVersionOne) && n <= capacity) {
++            const uint64_t after = atomic_load(&g_vkpc.generation);
++            // Retry a racing snapshot once. Under continuous churn only acknowledge
++            // pipelines known to predate the snapshot; the change source covers the rest.
++            if (after != before && !attempt) { free(buf); continue; }
++            g_vkpc.exported_generation = after == before ? after : before;
 +            uint64_t exported = pc_now();
++            uint64_t hash = 14695981039346656037ull;
++            for (size_t i = 0; i < n; ++i)
++                hash = (hash ^ ((const uint8_t *)buf)[i]) * 1099511628211ull;
++            if (g_vkpc.saved_length == n && g_vkpc.saved_hash == hash) {
++                free(buf);
++                return PC_SAVE_OK;
++            }
 +            pc_save_result result = pc_write(buf, n);
++            if (result == PC_SAVE_OK) {
++                g_vkpc.saved_length = n;
++                g_vkpc.saved_hash = hash;
++            }
 +            free(buf);
 +            if (result == PC_SAVE_OK)
 +                nvlog("vkpcache: saved bytes=%zu export_us=%llu write_ms=%.3f generation=%llu",
@@ -475,6 +495,8 @@ index 0000000..7038eb9
 +        if (due > now) { pc_schedule(due - now); return; }
 +    }
 +    pc_save_result result = pc_save(generation);
++    // A failed or oversized save may already have removed the old file.
++    if (result != PC_SAVE_OK) g_vkpc.saved_length = 0;
 +    if (atomic_load(&g_state) != 1) {
 +        // Device loss is terminal for this pthread_once backend.
 +        nvlog("vkpcache: skipped_reason=backend_unhealthy");
@@ -490,7 +512,7 @@ index 0000000..7038eb9
 +        pc_schedule(delay);
 +        return;
 +    }
-+    g_vkpc.handled = generation;
++    g_vkpc.handled = g_vkpc.exported_generation;
 +    g_vkpc.handoff = false;
 +    g_vkpc.failures = 0;
 +    g_vkpc.deadline = 0;
@@ -599,7 +621,7 @@ index 0000000..7038eb9
 +    nvlog("vkpcache: disabled loaded_bytes=0 skipped_reason=%s", why);
 +}
 diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
-index 70b368e..a3378d1 100644
+index 70b368e..4be6dea 100644
 --- a/plugin/nvmtl_vk.c
 +++ b/plugin/nvmtl_vk.c
 @@ -727,6 +727,8 @@ static void nvmtl_vkmsg_arm(void)
@@ -621,17 +643,18 @@ index 70b368e..a3378d1 100644
      nvlog("vk: UP in this Metal process — \"%s\" api %u.%u.%u, queue family %u", g_name,
            VK_VERSION_MAJOR(pp.apiVersion), VK_VERSION_MINOR(pp.apiVersion), VK_VERSION_PATCH(pp.apiVersion), g_qfam);
      return 0;
-@@ -6137,7 +6141,8 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
+@@ -6137,7 +6141,9 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
          VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_FALSE, VK_FALSE, { 0 }, { 0 }, 0.0f, 1.0f };
      VkGraphicsPipelineCreateInfo gp = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, NULL, 0, nstages, stages,
          &vi, &ia, td ? &tss : NULL, &vps, &rs, &ms, hasDepth ? &ds : NULL, &cb, &dsci, out->layout, out->rp, 0, VK_NULL_HANDLE, -1 };
 -    NVMTL_PIPELINE_STAGE(nvmtl_opaque_CreateGraphicsPipelines(g_dev, VK_NULL_HANDLE, 1, &gp, NULL, &out->pipe), "vkCreateGraphicsPipelines");
++    // NVMTL_PIPELINE_STAGE jumps to pipeline_failed on any result other than VK_SUCCESS.
 +    NVMTL_PIPELINE_STAGE(nvmtl_opaque_CreateGraphicsPipelines(g_dev, g_vkpc.cache, 1, &gp, NULL, &out->pipe), "vkCreateGraphicsPipelines");
 +    pc_created();
      if (tcm) pvkDestroyShaderModule(g_dev, tcm, NULL);
      if (tvm) pvkDestroyShaderModule(g_dev, tvm, NULL);
      pvkDestroyShaderModule(g_dev, fmod, NULL);
-@@ -6251,7 +6256,8 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
+@@ -6251,7 +6257,8 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
      VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
          { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", NULL },
          out->layout, VK_NULL_HANDLE, -1 };
@@ -641,7 +664,7 @@ index 70b368e..a3378d1 100644
      out->mod = mod;
      return 0;
  }
-@@ -6323,7 +6329,8 @@ static VkPipeline nvmtl_compute_variant(nvk_pipeline *p, const uint32_t l[3])
+@@ -6323,7 +6330,8 @@ static VkPipeline nvmtl_compute_variant(nvk_pipeline *p, const uint32_t l[3])
          VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
              { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, (VkShaderModule)p->mod, "main", &si },
              (VkPipelineLayout)p->layout, VK_NULL_HANDLE, -1 };
@@ -651,7 +674,7 @@ index 70b368e..a3378d1 100644
          if (r != VK_SUCCESS) {
              if (found) pvkDestroyPipeline(g_dev, found, NULL);
              nvlog("vk: compute variant %ux%ux%u -> %d — this dispatch is SKIPPED", l[0], l[1], l[2], r); found = VK_NULL_HANDLE;
-@@ -9977,7 +9984,8 @@ static int nvmtl_visibility_sum_init(void)
+@@ -9977,7 +9985,8 @@ static int nvmtl_visibility_sum_init(void)
          VkComputePipelineCreateInfo pi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
                                            stage, layout, VK_NULL_HANDLE, -1 };
          VkPipeline pipeline = VK_NULL_HANDLE;

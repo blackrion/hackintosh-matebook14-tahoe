@@ -1,5 +1,5 @@
 diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
-index 6ee67a9..cc32565 100644
+index 6ee67a9..6fe3fce 100644
 --- a/plugin/NVMTLEventSync.m
 +++ b/plugin/NVMTLEventSync.m
 @@ -7,100 +7,133 @@
@@ -294,7 +294,8 @@ index 6ee67a9..cc32565 100644
      // Applications may retain completed command buffers. Pending overwrite
      // bookkeeping must not keep their IOSurfaces and VRAM alive indefinitely.
      [_surfOverwrites removeAllObjects]; _surfOverwrites = nil;
-     if (!error) nvmtl_res2_cb_done(self);
+-    if (!error) nvmtl_res2_cb_done(self);
++    nvmtl_res2_cb_done(self);
      [self nvmtlReleaseCapacity];
 +    return YES;
  }
@@ -979,10 +980,37 @@ index ef3b3c1..b52cf55 100644
  @interface XeMTLDepthStencilState : NSObject <MTLDepthStencilState> { @public int _write; int _compare;
    int _stencil; uint32_t _sf[6], _sb[6]; } @end
 diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
-index 73be6a6..10b524f 100644
+index 73be6a6..30f8080 100644
 --- a/plugin/NVMTLObjects.m
 +++ b/plugin/NVMTLObjects.m
-@@ -5099,33 +5099,33 @@ static void nvmtl_census_extra(char *out, size_t n) {
+@@ -576,5 +576,12 @@ static int nvmtl_res1_on(void) {
+ static _Atomic uint64_t gRes2Epoch = 1, gRes2Drained;
+ static _Atomic int gRes2EpLive[NVMTL_EPN];
+-static uint64_t nvmtl_ep_enter(void) { const uint64_t e = atomic_load(&gRes2Epoch); atomic_fetch_add(&gRes2EpLive[e % NVMTL_EPN], 1); return e; }
++static uint64_t nvmtl_ep_enter(void) {
++    for (;;) {
++        const uint64_t e = atomic_load(&gRes2Epoch);
++        atomic_fetch_add(&gRes2EpLive[e % NVMTL_EPN], 1);
++        if (atomic_load(&gRes2Epoch) == e) return e;
++        atomic_fetch_sub(&gRes2EpLive[e % NVMTL_EPN], 1);
++    }
++}
+ static _Atomic unsigned gGraveN;
+ static void nvmtl_res2_cb_done(XeMTLCommandBuffer *cb) {
+@@ -678,5 +685,12 @@ static void nvmtl_res2_pass_guarded(int from_worker) {
+     }
+     gRes2InPass = 1;
++    const uint64_t epoch = nvmtl_ep_now();
+     nvmtl_res2_pass();
++    // A completion-only pass can return before the migration scan. Close
++    // the graveyard tail here, but never advance twice for the same pass.
++    if (atomic_load(&gGraveN)) {
++        if (nvmtl_ep_now() == epoch && nvmtl_ep_room()) atomic_fetch_add(&gRes2Epoch, 1);
++        nvmtl_res2_reap();
++    }
+     gRes2InPass = 0;
+     os_unfair_lock_unlock(&gRes2PassLock);
+@@ -5099,33 +5113,33 @@ static void nvmtl_census_extra(char *out, size_t n) {
      lv[0] = vk[0]; lv[1] = vk[1]; lv[2] = vk[2]; lv[3] = vk[3];
      lsn = sn; lsr = sr; lsc = sc; lwr = wr;
  }
@@ -1017,7 +1045,7 @@ index 73be6a6..10b524f 100644
              if (strstr(e, "bar")) off |= NVMTL_G79_BAR;
              if (strstr(e, "enc")) off |= NVMTL_G79_ENC;
              if (strstr(e, "ev")) off |= NVMTL_G79_EV;
-@@ -6084,42 +6084,45 @@ - (void)encodeWaitForEvent:(id<MTLEvent>)e value:(uint64_t)v { [self nvmtlRecord
+@@ -6084,42 +6098,45 @@ - (void)encodeWaitForEvent:(id<MTLEvent>)e value:(uint64_t)v { [self nvmtlRecord
  // normal submission-only contract.
  - (BOOL)commitAndWaitUntilSubmitted {
      static int ws = -1;
@@ -1065,7 +1093,7 @@ index 73be6a6..10b524f 100644
  - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
      nvmtl_g79_flush(self);
      XeMTLBlitCommandEncoder *e = [XeMTLBlitCommandEncoder new]; e->_cb = self; _nEnc++; return e;
-@@ -6162,39 +6165,41 @@ - (void)dealloc {
+@@ -6162,39 +6179,41 @@ - (void)dealloc {
      // needed, so the buffers behind it go on, and it runs off this thread.
      if (_reservation) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{ nvmtl_pump_buffers(); });
  }

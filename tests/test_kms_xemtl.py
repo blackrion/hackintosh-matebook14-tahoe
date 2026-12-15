@@ -647,8 +647,15 @@ int main(void) {
     idx_kick = cached_body.index("nvmtl_fcwarm_kick(")
     assert idx_memo < idx_ret_memo < idx_kick, "Issue #21: memo hit must return before any nvmtl_fcwarm_kick()"
 
+    assert "nvmtl_fc_translate_once(memoKey, ll, stage, idx, sizes, payloads, n, err, &reused)" in cached_body
+    assert "nvmtl_fc_translate_once(path, llCopy, stage, idx, sz, pay, n, &e, &reused)" in fc_code
+    assert re.search(r"@finally\s*{\s*if \(owner\)\s*{\s*@synchronized \(flights\)\s*"
+                     r"{\s*\[flights removeObjectForKey:memoKey\];\s*}\s*dispatch_group_leave\(owner\);", fc_code)
+    assert "if (flights.count < NVMTL_FC_MAX_TRANSLATIONS)" in fc_code
+
     src_21 = f"""
 #import <Foundation/Foundation.h>
+#include <pthread.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <os/lock.h>
 #include <assert.h>
@@ -679,7 +686,14 @@ static _Atomic int gKickCalls = 0;
 static _Atomic int gBgXlate = 0;
 static _Atomic int gFgXlate = 0;
 static _Atomic int gHoldBg = 0;
-static _Atomic int gSlowRunningMs = 0;
+static _Atomic int gJoin = 0;
+static BOOL gThrow, throwWorker, recurse;
+static int recursiveCalls, timedWaits, timeouts, heapAllocs, heapFrees;
+static void *workerHeap;
+static dispatch_group_t observedFlight;
+static void recursiveLookup(void);
+static int slotDepth, groupsCreated;
+static void occupyNextSlot(void);
 static dispatch_semaphore_t gBgEntered = nil;
 static dispatch_semaphore_t gBgRelease = nil;
 static NSCache<NSString *, NSData *> *gMemo = nil;
@@ -728,14 +742,21 @@ static NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage,
                                        const uint8_t *const *payloads, size_t n, NSString **err) {{
     (void)ll; (void)stage; (void)idx; (void)sizes; (void)payloads; (void)err;
     assert(n > 0);
+    if (slotDepth) occupyNextSlot();
+    if (recurse) {{
+        recurse = NO;
+        recursiveLookup();
+    }}
+    if (gThrow) @throw [NSException exceptionWithName:@"translation" reason:nil userInfo:nil];
     BOOL isBg = ![NSThread isMainThread];
     if (isBg) {{
         if (atomic_load(&gHoldBg)) {{
             dispatch_semaphore_signal(gBgEntered);
             dispatch_semaphore_wait(gBgRelease, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
-        }} else if (atomic_load(&gSlowRunningMs) > 0) {{
-            dispatch_semaphore_signal(gBgEntered);
-            usleep((useconds_t)atomic_load(&gSlowRunningMs) * 1000u);
+        }}
+        if (throwWorker) {{
+            assert(n == 65 && payloads == workerHeap);
+            @throw [NSException exceptionWithName:@"worker" reason:nil userInfo:nil];
         }}
         atomic_fetch_add(&gBgXlate, 1);
     }} else {{
@@ -745,7 +766,65 @@ static NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage,
     return [NSData dataWithBytes:words length:sizeof words];
 }}
 
+/* Release the worker only once the foreground has found the active group. */
+static long observe_wait(dispatch_group_t group, dispatch_time_t deadline) {{
+    if (deadline == DISPATCH_TIME_NOW || ![NSThread isMainThread])
+        return dispatch_group_wait(group, deadline);
+    ++timedWaits;
+    observedFlight = group;
+    if (atomic_exchange(&gJoin, 0)) {{
+        assert(dispatch_group_wait(group, DISPATCH_TIME_NOW) != 0);
+        dispatch_semaphore_signal(gBgRelease);
+    }}
+    long result = dispatch_group_wait(group, deadline);
+    if (result) ++timeouts;
+    return result;
+}}
+static void *track_alloc(size_t size) {{
+    assert(size == 65 * sizeof(void *) && !workerHeap);
+    ++heapAllocs;
+    return workerHeap = malloc(size);
+}}
+static void track_free(void *ptr) {{
+    if (!ptr) return;
+    assert(ptr == workerHeap);
+    ++heapFrees;
+    workerHeap = NULL;
+    free(ptr);
+}}
+static dispatch_group_t observe_create(void) {{
+    if (slotDepth) ++groupsCreated;
+    return dispatch_group_create();
+}}
+#define dispatch_group_create observe_create
+#define dispatch_group_wait observe_wait
+#define malloc track_alloc
+#define free track_free
 {fc_code}
+#undef malloc
+#undef free
+#undef dispatch_group_wait
+#undef dispatch_group_create
+_Static_assert(NVMTL_FC_MAX_TRANSLATIONS == 16, "active translation cap");
+_Static_assert(NVMTL_FCWARM_JOIN_MS == 15, "foreground join budget");
+static void recursiveLookup(void) {{
+    BOOL reused = NO;
+    ++recursiveCalls;
+    NSData *result = nvmtl_fc_translate_once(@"recursive", @"ll", @"fragment",
+                                            NULL, NULL, NULL, 1, NULL, &reused);
+    assert(nvmtl_is_spirv(result) && !reused);
+}}
+
+/* Keep earlier owners active by nesting distinct translations. The 17th
+ * must still compile, without claiming a slot or evicting an owner. */
+static void occupyNextSlot(void) {{
+    if (slotDepth == 18) return;
+    NSString *key = [NSString stringWithFormat:@"slot-%d", slotDepth++];
+    BOOL reused = NO;
+    NSData *result = nvmtl_fc_translate_once(key, @"ll", @"fragment", NULL, NULL, NULL, 1, NULL, &reused);
+    assert(!reused && nvmtl_is_spirv(result));
+    --slotDepth;
+}}
 
 static NSData *make_key(uint8_t salt) {{
     NSDictionary *obj = @{{ @"stage": @"fragment", @"constants": @{{ @"1": @[@(salt), @(1), @(2), @(3)] }} }};
@@ -771,12 +850,13 @@ static NSData *interactive_lookup(NSString *ll, XeMTLAirDigest *ad, NSData *json
         nvmtl_fcwarm_kick(ll, ad, path);
         return hit;
     }}
-    gFcMiss++;
     uint32_t idx = 1, sz = 4; const uint8_t p[4] = {{1, 2, 3, 4}}; const uint8_t *pay = p;
     NSString *err = nil;
-    NSData *res = nvmtl_translate_with_fc(ll, @"fragment", &idx, &sz, &pay, 1, &err);
+    BOOL reused = NO;
+    NSData *res = nvmtl_fc_translate_once(path, ll, @"fragment", &idx, &sz, &pay, 1, &err, &reused);
     assert(res && nvmtl_is_spirv(res));
-    [nvmtl_memo() setObject:res forKey:path cost:res.length];
+    if (reused) {{ gFcHit++; return res; }}
+    gFcMiss++;
     atomic_fetch_add(&gKickCalls, 1);
     nvmtl_fcwarm_kick(ll, ad, path);
     return res;
@@ -869,7 +949,7 @@ int main(void) {{
         /* Background ran the remaining (inflightCount - 1) variants; claimed one was NOT re-translated */
         assert(atomic_load(&gBgXlate) == (int)(inflightCount - 1));
 
-        /* 4. Running speculative task taking 120 ms MUST NOT cause a UI-scale wait (capped at NVMTL_FCWARM_JOIN_MS=15ms) */
+        /* 4. Active translation joins by memo key. Queued claims above stay immediate. */
         XeMTLAirDigest *adSlow = [XeMTLAirDigest new];
         CC_SHA256_Init(&adSlow->_ctx);
         const char *airSlow = "air-issue21-slow-running";
@@ -877,16 +957,98 @@ int main(void) {{
         NSData *kSlow = make_key(99);
         nvmtl_fcwarm_record(adSlow, kSlow);
         gBgEntered = dispatch_semaphore_create(0);
-        atomic_store(&gSlowRunningMs, 120);
+        gBgRelease = dispatch_semaphore_create(0);
+        atomic_store(&gHoldBg, 1);
+        atomic_store(&gJoin, 1);
+        int bgBefore = gBgXlate, fgBefore = gFgXlate;
         nvmtl_fcwarm_kick(@(airSlow), adSlow, nil);
         assert(dispatch_semaphore_wait(gBgEntered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
-        uint64_t tSlow = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        NSString *path = nvmtl_spvcache_path_air(adSlow, kSlow, @"fc1");
+        os_unfair_lock_lock(&gFcWarmLock);
+        dispatch_group_t worker = gFcWarmInFlight[path]->group;
+        os_unfair_lock_unlock(&gFcWarmLock);
         NSData *fgSlow = interactive_lookup(@(airSlow), adSlow, kSlow, NULL);
-        uint64_t slowMs = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - tSlow) / 1000000ull;
-        assert(nvmtl_is_spirv(fgSlow));
-        assert(slowMs < 80); /* bounded by NVMTL_FCWARM_JOIN_MS (15ms), nowhere near 120ms or 60s */
-        usleep(150000);
-        atomic_store(&gSlowRunningMs, 0);
+        assert(!gJoin && gBgXlate == bgBefore + 1 && gFgXlate == fgBefore);
+        assert(fgSlow == [nvmtl_memo() objectForKey:path] && nvmtl_is_spirv(fgSlow));
+        assert(!dispatch_group_wait(worker, dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC)));
+
+        /* A slow owner forces the 15 ms timeout. A throwing owner must instead
+         * wake the waiter, which takes over the key without waiting for timeout. */
+        for (int throwing = 0; throwing <= 1; ++throwing) {{
+            throwWorker = throwing;
+            XeMTLAirDigest *digest = [XeMTLAirDigest new];
+            CC_SHA256_Init(&digest->_ctx);
+            CC_SHA256_Update(&digest->_ctx, &throwing, sizeof throwing);
+            NSMutableDictionary *constants = [NSMutableDictionary dictionary];
+            for (int i = 0; i < 65; ++i) constants[@(i).stringValue] = @[@(i)];
+            NSData *key = throwing ? [NSJSONSerialization dataWithJSONObject:
+                @{{@"stage":@"fragment", @"constants":constants}} options:0 error:NULL] : make_key(100);
+            NSString *p = nvmtl_spvcache_path_air(digest, key, @"fc1");
+            nvmtl_fcwarm_record(digest, key);
+            gBgEntered = dispatch_semaphore_create(0);
+            gBgRelease = dispatch_semaphore_create(0);
+            gJoin = throwing;
+            observedFlight = nil;
+            nvmtl_fcwarm_kick(@"ll", digest, nil);
+            assert(!dispatch_semaphore_wait(gBgEntered, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC)));
+            os_unfair_lock_lock(&gFcWarmLock);
+            XeMTLFcWarmTask *task = gFcWarmInFlight[p];
+            assert(task && task->state == NVMTL_FCWARM_RUNNING);
+            os_unfair_lock_unlock(&gFcWarmLock);
+            if (!throwing) {{
+                dispatch_semaphore_t release = gBgRelease;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120*NSEC_PER_MSEC),
+                    dispatch_get_global_queue(0, 0), ^{{ dispatch_semaphore_signal(release); }});
+            }}
+            int waits = timedWaits, expired = timeouts, fg = gFgXlate;
+            uint64_t tSlow = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+            NSData *result = interactive_lookup(@"ll", digest, key, NULL);
+            uint64_t slowMs = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - tSlow) / 1000000ull;
+            assert(slowMs < 80);
+            assert(nvmtl_is_spirv(result) && gFgXlate == fg+1 && timedWaits == waits+1);
+            assert(observedFlight && !gJoin && timeouts == expired + !throwing);
+            if (!throwing) {{
+                assert(slowMs >= NVMTL_FCWARM_JOIN_MS - 1);
+                assert(dispatch_group_wait(task->group, DISPATCH_TIME_NOW) != 0);
+            }}
+            assert(!dispatch_group_wait(task->group, dispatch_time(DISPATCH_TIME_NOW, 400*NSEC_PER_MSEC)));
+            assert(!dispatch_group_wait(observedFlight, DISPATCH_TIME_NOW));
+            os_unfair_lock_lock(&gFcWarmLock);
+            assert(!gFcWarmInFlight[p] && task->state == NVMTL_FCWARM_DONE);
+            os_unfair_lock_unlock(&gFcWarmLock);
+            if (throwing) {{
+                assert(!task->result && !nvmtl_spvcache_exists(p));
+                assert(heapAllocs == 1 && heapFrees == 1 && !workerHeap);
+            }}
+            dispatch_semaphore_t slots = nvmtl_fcwarm_slots();
+            assert(!dispatch_semaphore_wait(slots, DISPATCH_TIME_NOW));
+            assert(!dispatch_semaphore_wait(slots, DISPATCH_TIME_NOW));
+            assert(dispatch_semaphore_wait(slots, DISPATCH_TIME_NOW) != 0);
+            dispatch_semaphore_signal(slots); dispatch_semaphore_signal(slots);
+        }}
+        throwWorker = NO;
+        int waits = timedWaits;
+        fgBefore = gFgXlate;
+        recurse = YES;
+        recursiveLookup();
+        assert(recursiveCalls == 2 && timedWaits == waits && gFgXlate == fgBefore + 2);
+        fgBefore = gFgXlate;
+
+        /* A throwing owner must leave the same key available for a fresh compile. */
+        BOOL reused = NO;
+        gThrow = YES;
+        @try {{
+            nvmtl_fc_translate_once(@"retry", @"ll", @"fragment", NULL, NULL, NULL, 1, NULL, &reused);
+            abort();
+        }} @catch (NSException *e) {{ assert([e.name isEqualToString:@"translation"]); }}
+        gThrow = NO;
+        assert(nvmtl_is_spirv(nvmtl_fc_translate_once(@"retry", @"ll", @"fragment",
+                                                      NULL, NULL, NULL, 1, NULL, &reused)));
+        assert(!reused && gFgXlate == fgBefore + 1);
+        slotDepth = 1;
+        occupyNextSlot();
+        slotDepth = 0;
+        assert(groupsCreated == 16 && gFgXlate == fgBefore + 18);
 
         [[NSFileManager defaultManager] removeItemAtPath:gTestDir error:NULL];
         [[NSFileManager defaultManager] removeItemAtPath:gSharedRoDir error:NULL];

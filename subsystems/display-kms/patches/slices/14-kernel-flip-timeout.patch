@@ -1,5 +1,5 @@
 diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
-index 5849137..fca3dea 100644
+index 54dbfdb..2c902de 100644
 --- a/kexts/NVRM/accel/nvrm-accel.cpp
 +++ b/kexts/NVRM/accel/nvrm-accel.cpp
 @@ -332,9 +332,11 @@ class IOAccelNVRMCarrier : public IOService {
@@ -174,7 +174,7 @@ index 5849137..fca3dea 100644
  static SInt64 gXeFlipGen;		// bumped when the display pipe goes away, so a stale worker does not arm
  static IOLock *gXeFlipLock;
  static struct thread_call *gXeFlipCall;
-@@ -2021,22 +2041,19 @@ static int gIopXeMarkOnly = 1;		// debug.xegfxaccel_iop_xe_markonly: 0 = the §3
+@@ -2021,26 +2041,24 @@ static int gIopXeMarkOnly = 1;		// debug.xegfxaccel_iop_xe_markonly: 0 = the §3
  static SInt64 gCntXeMarkOnly, gCntXeMarkTimeouts;
  static volatile uint64_t gSurfMarkLastAbs;	// mach_absolute_time of the newest WindowServer mark
  static bool nvSurfWaitReady(unsigned int id);
@@ -202,7 +202,13 @@ index 5849137..fca3dea 100644
  static SInt64 gCntXeBoosts, gCntXeLate, gCntXeLateCleared;
  static int gXeBoostFloor;		// MHz the floor was raised to, 0 when it is not raised
  static int gXeBoostSaved;		// the floor before
-@@ -2525,7 +2542,7 @@ static int nvAccelXeSnapWait(void *snap, SInt64 *waitUs)
+-static uint64_t gXeBoostUntil;
++static uint64_t gXeBoostUntil, gXeBoostSince, gXeBoostCooldownTil;
++static bool gXeBoostCapped;
+ static IOLock *gXeBoostLock;
+ static thread_call_t gXeBoostCall;
+ static volatile unsigned int gSurfLateId;	// the surface a flip last gave up waiting for, until its mark clears
+@@ -2525,7 +2543,7 @@ static int nvAccelXeSnapWait(void *snap, SInt64 *waitUs)
      else OSAddAtomic64(1, &gCntXeSnapFallback);
      return result;
  }
@@ -211,7 +217,52 @@ index 5849137..fca3dea 100644
  // PLANE_SURF_1_A, and wait for the panel to latch it at a vblank (the frame before keeps scanning until then).  On
  // success the frame is on the panel and takes over the front/previous references; on failure the caller still owns it.
  // armed (E2) runs right after the arming write, before the latch wait.
-@@ -2578,8 +2595,33 @@ static void nvXeBoostLate(void)
+@@ -2543,6 +2561,12 @@ static void nvXeBoostExpire(void *, void *)
+         int now = 0;
+         (void)nvAccelResidentCall("xgGtMin", (void *)(intptr_t)gXeBoostSaved, &now, nullptr, nullptr);
+         gXeBoostFloor = 0;
++        if (gXeBoostCapped) {
++            uint64_t cooldown;
++            nanoseconds_to_absolutetime(500ull * 1000000, &cooldown);
++            gXeBoostCooldownTil = mach_absolute_time() + cooldown;
++            gXeBoostCapped = false;
++        }
+     }
+     IOLockUnlock(gXeBoostLock);
+ }
+@@ -2560,13 +2584,28 @@ static void nvXeBoostLate(void)
+     uint64_t hold = 0;
+     nanoseconds_to_absolutetime((uint64_t)(gIopXeBoostHoldMs > 0 ? gIopXeBoostHoldMs : 150) * 1000000ull, &hold);
+     IOLockLock(gXeBoostLock);
+-    gXeBoostUntil = mach_absolute_time() + hold;
++    const uint64_t now = mach_absolute_time();
++    uint64_t limit;
++    nanoseconds_to_absolutetime(2000ull * 1000000, &limit);
++    if (gXeBoostCapped || now < gXeBoostCooldownTil) {
++        IOLockUnlock(gXeBoostLock);
++        return;
++    }
++    const uint64_t cap = (gXeBoostFloor ? gXeBoostSince : now) + limit;
++    const uint64_t until = now + hold < cap ? now + hold : cap;
++    if (gXeBoostFloor) {
++        gXeBoostUntil = until;
++        if (until == cap) gXeBoostCapped = true;
++    }
+     if (!gXeBoostFloor) {
+         int cur = 0, mx = 0;
+         if (nvAccelResidentCall("xgGtMin", nullptr, &cur, &mx, nullptr) == kIOReturnSuccess && cur > 0 && mx > 0) {
+             const int want = gIopXeBoostMhz > 0 && gIopXeBoostMhz < mx ? gIopXeBoostMhz : mx;
+-            int now = 0;
+-            if (want > cur && nvAccelResidentCall("xgGtMin", (void *)(intptr_t)want, &now, nullptr, nullptr) == kIOReturnSuccess) {
++            int actual = 0;
++            if (want > cur && nvAccelResidentCall("xgGtMin", (void *)(intptr_t)want, &actual, nullptr, nullptr) == kIOReturnSuccess) {
++                gXeBoostSince = now;
++                gXeBoostUntil = until;
++                if (until == cap) gXeBoostCapped = true;
+                 gXeBoostSaved = cur; gXeBoostFloor = want;
+                 const SInt64 n = OSAddAtomic64(1, &gCntXeBoosts);
+                 if (n < 4) ALOG("iop: late frame -- GPU clock floor %d -> %d MHz for %d ms after the last late frame", cur, want,
+@@ -2578,8 +2617,33 @@ static void nvXeBoostLate(void)
      IOLockUnlock(gXeBoostLock);
  }
  static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitch, bool waitIdle,
@@ -246,7 +297,7 @@ index 5849137..fca3dea 100644
      if (gXeFlipUncertain) return false;
      if (!gDispMmio || !s) return (false);
      { static int tries; if (!gXeMmioBegin && tries < 4) { tries++;   // §37.15
-@@ -2588,7 +2630,6 @@ static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitc
+@@ -2588,7 +2652,6 @@ static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitc
              gXeMmioEnd = (NVXeMmioEnd)e; gXeMmioBegin = (NVXeMmioBegin)b;
              ALOG("iop: display register reads are recorded on the core's watchdog slots");
          } } }
@@ -254,7 +305,7 @@ index 5849137..fca3dea 100644
      // §37.14: a surface the plugin draws into a registered compressed image is scanned from that image's pages
      NVXeCcsImg ccs = {};
      bool useCcs = nvXeCcsTake(s->getSurfaceID(), &ccs) != 0;
-@@ -2597,15 +2638,96 @@ static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitc
+@@ -2597,15 +2660,96 @@ static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitc
      }
      // from here every return releases the compressed image's busy mark (the scope guard below)
      struct CcsGuard { unsigned int tok; ~CcsGuard() { if (tok) nvXeCcsGive(tok); } } ccsGuard = { useCcs ? ccs.token : 0u };
@@ -354,7 +405,7 @@ index 5849137..fca3dea 100644
      const bool useAtomic = (gXePlaneCfgSupported != 0) &&
                             ((gXePlaneTile4 >= 0 && gXePlaneW != 0 && w == gXePlaneW && h == gXePlaneH && pitch == gXePlanePitch) ||
                              nvXePlaneConfigQuery());
-@@ -2628,7 +2750,10 @@ static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitc
+@@ -2628,7 +2772,10 @@ static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitc
              tile4 = nvXePlaneLayoutEnsure(2, ccs.ccsOff, ccs.ccsPitch);
              if (tile4 != 2) {
                  nvXeCcsGive(ccsGuard.tok); ccsGuard.tok = 0; useCcs = false; OSAddAtomic64(1, &gCntXeCcsFail);
@@ -366,7 +417,7 @@ index 5849137..fca3dea 100644
              }
          }
          if (!useCcs) tile4 = nvXePlaneLayoutEnsure(gIopXeTile4 && nvSurfLayoutGet(s->getSurfaceID()) ? 1 : 0);
-@@ -2690,46 +2815,8 @@ static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitc
+@@ -2690,46 +2837,8 @@ static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitc
          return (false);
      }
      }
@@ -415,7 +466,7 @@ index 5849137..fca3dea 100644
      bool atomicLatched = false;
      if (useAtomic) {
          const bool needCfg = geomMatchesPend ||
-@@ -2757,6 +2844,7 @@ static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitc
+@@ -2757,6 +2866,7 @@ static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitc
      } else {
          const uint32_t f0 = nvXeRd(NV_DISP_FRAME_COUNTER);
          const uint32_t previousSurf = nvXeRd(NV_PLANE_SURF_A);
@@ -423,7 +474,7 @@ index 5849137..fca3dea 100644
          nvXeSurfWrite((uint32_t)gXeFlipGgtt[slot]);	/* the arming write (both halves when joined) */
          t0 = mach_absolute_time();
          nvXeTlNote(&NVXeTl::arm);	// §37.9
-@@ -2819,11 +2907,11 @@ static bool nvAccelXeFlip(IOService *fb, unsigned head, IOSurface *s, unsigned w
+@@ -2819,11 +2929,11 @@ static bool nvAccelXeFlip(IOService *fb, unsigned head, IOSurface *s, unsigned w
  }
  // True while a deferred frame is queued or in flight: WindowServer must not recycle the frame's surface yet.
  // If the worker stops making progress the display link must not hang on it (that is what got WindowServer killed by
@@ -437,7 +488,7 @@ index 5849137..fca3dea 100644
      if (__atomic_load_n(&gXeFlipUnsignaled, __ATOMIC_ACQUIRE) == 0) return (false);
      const SInt64 since = __atomic_load_n(&gXeFlipUnsignaledSince, __ATOMIC_ACQUIRE);
      if (since) {
-@@ -2835,8 +2923,17 @@ static bool nvAccelXeFlipBusy(void)
+@@ -2835,8 +2945,17 @@ static bool nvAccelXeFlipBusy(void)
              // was a WindowServer restart, every frame armed and signalled (queued 0, armed == signals): only the count
              // was left over.  A worker that really is stuck keeps its references and exclusion until it exits, and
              // further frames overflow the queue and complete at once.
@@ -456,7 +507,7 @@ index 5849137..fca3dea 100644
              __atomic_store_n(&gXeFlipUnsignaled, 0, __ATOMIC_RELEASE);
              __atomic_store_n(&gXeFlipUnsignaledSince, 0, __ATOMIC_RELEASE);
              if (gXeFlipLock) IOLockUnlock(gXeFlipLock);
-@@ -2851,17 +2948,19 @@ static bool nvAccelXeFlipBusy(void)
+@@ -2851,17 +2970,19 @@ static bool nvAccelXeFlipBusy(void)
  // E2: completes one queued transaction, once.  It is counted out of gXeFlipUnsignaled *before* the interrupt: WindowServer
  // wakes on it and calls isTransactionComplete again, and it must already see the transaction complete (the 2026-10-26
  // freeze).  A frame whose pipe went away meanwhile is not signalled (free() already zeroed the count).
@@ -481,7 +532,7 @@ index 5849137..fca3dea 100644
      }
      IOLockUnlock(gXeFlipLock);
      if (!live) return;
-@@ -2893,7 +2992,8 @@ static void nvAccelXeFlipDeferRun(void *, void *)
+@@ -2893,7 +3014,8 @@ static void nvAccelXeFlipDeferRun(void *, void *)
          const SInt64 gen = gXeFlipGen;
          IOLockUnlock(gXeFlipLock);
  
@@ -491,7 +542,7 @@ index 5849137..fca3dea 100644
              OSAddAtomic64(1, &gCntXeDeferDropped);
              nvAccelXeSnapFree(p.snap);
              ((OSObject *)p.s)->release();
-@@ -2911,12 +3011,13 @@ static void nvAccelXeFlipDeferRun(void *, void *)
+@@ -2911,12 +3033,13 @@ static void nvAccelXeFlipDeferRun(void *, void *)
          const bool early = gIopXeEarly && !gXeE2Halt && gXeFlipRingRun >= NV_XE_EARLY_RUN &&
                             mach_absolute_time() >= gXeE2HoldUntil &&
                             __atomic_load_n(&gXePresentActive, __ATOMIC_ACQUIRE) == 0;	// §37.13
@@ -507,7 +558,7 @@ index 5849137..fca3dea 100644
          gXeArmSeq = 0;
          tl->ok = ok;
          nvAccelXeSnapFree(p.snap);
-@@ -2928,7 +3029,12 @@ static void nvAccelXeFlipDeferRun(void *, void *)
+@@ -2928,7 +3051,12 @@ static void nvAccelXeFlipDeferRun(void *, void *)
              gXeFlipArmRun = 0;
          } else {
              OSAddAtomic64(1, &gCntXeDeferDropped);
@@ -521,7 +572,7 @@ index 5849137..fca3dea 100644
                  gIopXeDefer = 0;
                  ALOG("iop: 6 deferred frames in a row did not reach the panel -- debug.xegfxaccel_iop_xe_defer=0 (synchronous flip)");
              }
-@@ -2950,7 +3056,12 @@ static void nvAccelXeFlipDeferQueue(void *pipe, IOSurface *s, unsigned w, unsign
+@@ -2950,7 +3078,12 @@ static void nvAccelXeFlipDeferQueue(void *pipe, IOSurface *s, unsigned w, unsign
          if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gXeFlipLock)) IOLockFree(l);
      }
      if (!gXeFlipCall) gXeFlipCall = thread_call_allocate(nvAccelXeFlipDeferRun, nullptr);
@@ -535,7 +586,7 @@ index 5849137..fca3dea 100644
      {   // §37.13
          const uint64_t now = mach_absolute_time(), last = gXeE2LastQueue;
          uint64_t gapNs = 0; if (last && now > last) absolutetime_to_nanoseconds(now - last, &gapNs);
-@@ -2976,6 +3087,7 @@ static void nvAccelXeFlipDeferQueue(void *pipe, IOSurface *s, unsigned w, unsign
+@@ -2976,6 +3109,7 @@ static void nvAccelXeFlipDeferQueue(void *pipe, IOSurface *s, unsigned w, unsign
      } else {
          NVXeFlipPend *q = &gXeFlipQ[gXeFlipQTail % NV_XE_FLIP_QUEUE];
          q->pipe = pipe; q->s = s; q->w = w; q->h = h; q->pitch = pitch; q->snap = snap; snap = nullptr; q->tq = mach_absolute_time();
@@ -543,7 +594,7 @@ index 5849137..fca3dea 100644
          q->seq = __atomic_load_n(&gSurfPendSeqNow, __ATOMIC_ACQUIRE);	// §37.30: the marks made before this transaction
          gXeFlipQTail++;
          if (gXeFlipUnsignaled == 0) __atomic_store_n(&gXeFlipUnsignaledSince, (SInt64)mach_absolute_time(), __ATOMIC_RELEASE);
-@@ -3482,6 +3594,7 @@ void NVDisplayPipe::free()
+@@ -3482,6 +3616,7 @@ void NVDisplayPipe::free()
      if (gXeFlipLock) {
          IOLockLock(gXeFlipLock);
          __atomic_add_fetch(&gXeFlipGen, 1, __ATOMIC_ACQ_REL);
@@ -551,7 +602,7 @@ index 5849137..fca3dea 100644
          while (gXeFlipQHead != gXeFlipQTail && retiredCount < NV_XE_FLIP_QUEUE) {
              NVXeFlipPend *q = &gXeFlipQ[gXeFlipQHead % NV_XE_FLIP_QUEUE];
              retired[retiredCount++] = *q;
-@@ -3715,7 +3828,10 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
+@@ -3715,7 +3850,10 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
      }
  
  #ifdef NMX_XEGFX
@@ -563,7 +614,7 @@ index 5849137..fca3dea 100644
  #endif
      const volatile unsigned int *src = nullptr; unsigned w = 0, h = 0, pitch = 0; bool fromRes = false;
      NVResource *res = OSDynamicCast(NVResource, ro);
-@@ -3998,141 +4114,296 @@ static bool nvSurfGpuEnabled(void) { return gSurfGpuOn != 0; }
+@@ -3998,141 +4136,296 @@ static bool nvSurfGpuEnabled(void) { return gSurfGpuOn != 0; }
  #endif
  static SInt64 gCntSurfMarks, gCntSurfWaits, gCntSurfTimeouts;
  static int gSurfWaitMaxUs;
@@ -954,7 +1005,7 @@ index 5849137..fca3dea 100644
  SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfGpuOn, 0, "1 = WindowServer swaps wait for GPU completion here (same value as nvaccel_surface_gpu_on)");
  SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu_on, CTLFLAG_RW | CTLFLAG_LOCKED, &gSurfGpuOn, 0, "0 = WindowServer waits for its own composites again (the plugin re-asks every second)");
  NVACCEL_CNT(nvaccel_surface_gpu_marks,    gCntSurfMarks,    "pending/ready marks from WindowServer");
-@@ -4489,12 +4760,15 @@ static void nvaccelInstallSysctl(void)
+@@ -4489,12 +4782,15 @@ static void nvaccelInstallSysctl(void)
            sysctl__debug_nvaccel_iop_xe_defer_signals, sysctl__debug_nvaccel_iop_xe_defer_forced,
            sysctl__debug_nvaccel_iop_xe_defer_max_depth,
            sysctl__debug_nvaccel_iop_xe_idle_waits, sysctl__debug_nvaccel_iop_xe_idle_forced,
@@ -970,7 +1021,7 @@ index 5849137..fca3dea 100644
        sysctl_register_oid(&sysctl__debug_nvaccel_iop_xe_idle_waits);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_xe_idle_forced);
        sysctl_register_oid(&sysctl__debug_nvaccel_iop_xe_idle_last_us);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_xe_idle_max_us);
        sysctl_register_oid(&sysctl__debug_nvaccel_iop_xe_arm_last_us);     sysctl_register_oid(&sysctl__debug_nvaccel_iop_xe_arm_max_us); }
-@@ -4965,22 +5239,22 @@ static NVXePo *nvXePoFindLocked(unsigned int id)
+@@ -4965,22 +5261,22 @@ static NVXePo *nvXePoFindLocked(unsigned int id)
      return nullptr;
  }
  // the page-off of entry e for a CPU lock (why "lock") or a scan-out (why "flip"); the caller holds nothing
@@ -999,7 +1050,7 @@ index 5849137..fca3dea 100644
      const uint32_t seq = ++e->seqReq;
      IOLockWakeup(gXePoLock, &gXePoWork, false);
      uint64_t deadline = 0;
-@@ -4988,6 +5262,7 @@ static void nvXePoPageoff(NVXePo *e, void *cache, const char *why, unsigned int
+@@ -4988,6 +5284,7 @@ static void nvXePoPageoff(NVXePo *e, void *cache, const char *why, unsigned int
      while (e->id == id && (int32_t)(e->seqDone - seq) < 0)
          if (IOLockSleepDeadline(gXePoLock, &e->seqDone, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
      const bool done = e->id == id && (int32_t)(e->seqDone - seq) >= 0 && e->okDone;
@@ -1007,7 +1058,7 @@ index 5849137..fca3dea 100644
      if (e->id == id) { if (done) e->pageoffs++; else e->timeouts++; e->lastAbs = mach_absolute_time(); if (*why == 'f') e->flips++; }
      IOLockUnlock(gXePoLock);
      const SInt64 us = nvIopUsBetween(t0, mach_absolute_time());
-@@ -5001,6 +5276,7 @@ static void nvXePoPageoff(NVXePo *e, void *cache, const char *why, unsigned int
+@@ -5001,6 +5298,7 @@ static void nvXePoPageoff(NVXePo *e, void *cache, const char *why, unsigned int
          ALOG("page-off: surface %u for a %s by %s %s in %lld us (%lld done, %lld timed out)", id, why, nm,
               done ? "done" : "TIMED OUT", (long long)us, (long long)gCntPo, (long long)gCntPoTimeout);
      }
@@ -1015,7 +1066,7 @@ index 5849137..fca3dea 100644
  }
  static void nvXePoControl(void *key, void *cache, unsigned int op, unsigned long long, unsigned long long)
  {
-@@ -5154,14 +5430,15 @@ static void nvXePoDropClient(void *client)
+@@ -5154,14 +5452,15 @@ static void nvXePoDropClient(void *client)
      if (n) { OSAddAtomic64(n, &gCntPoDetach); ALOG("page-off: client closed, %u surface copies dropped", n); }
  }
  // the display is about to read surface id's pages: bring them up to date first if the GPU copy is newer
@@ -1034,7 +1085,7 @@ index 5849137..fca3dea 100644
  }
  static int nvXePoText(struct sysctl_oid *, void *, int, struct sysctl_req *req)
  {
-@@ -5267,12 +5544,19 @@ static bool nvAccelRestoreParkedForDirty(NVResource *res, NVVidMemory *vm, unsig
+@@ -5267,12 +5566,19 @@ static bool nvAccelRestoreParkedForDirty(NVResource *res, NVVidMemory *vm, unsig
  // WindowServer sandbox denies sysctl writes. Only WindowServer's own marks are taken, so no other process can hold a swap.
  static unsigned nvSurfGpuEscape(const struct NVRMSurfShareEsc *p)
  {
@@ -1056,7 +1107,7 @@ index 5849137..fca3dea 100644
  }
  static IOReturn nvAccelSurfVram(struct NVRMSurfShareEsc *p, task_t task, unsigned cmd)
  {
-@@ -5394,7 +5678,11 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
+@@ -5394,7 +5700,11 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
      }
      // a CPU lock that arrives while WindowServer's GPU is still writing this surface waits for that write first, as a
      // normal IOSurfaceLock does on Apple's drivers (the commit marked it pending; see nvmtl_ws_mark_pending)
@@ -1069,7 +1120,7 @@ index 5849137..fca3dea 100644
      IOMemoryDescriptor *md = (IOMemoryDescriptor *)_ZNK9IOSurface19getMemoryDescriptorEv(surf);
      if (!md || md->prepare(kIODirectionNone) != kIOReturnSuccess) {
          gNVSVPageoffFail++;
-@@ -5565,11 +5853,11 @@ static void nvAccelIopAsyncRun(void *p0, void *)
+@@ -5565,11 +5875,11 @@ static void nvAccelIopAsyncRun(void *p0, void *)
      const unsigned head = (unsigned)(e - gIopAs);
      IOSurface *s = e->s; e->s = nullptr;
    again:
@@ -1084,7 +1135,7 @@ index 5849137..fca3dea 100644
      if (outcome == kNvFlipShown) {
          gIopAsyncRefuseRun = 0;
          if (gIopFlipPrev[head]) ((OSObject *)gIopFlipPrev[head])->release();
-@@ -5691,7 +5979,7 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
+@@ -5691,7 +6001,7 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
      struct NVRMFlipRequest f; nvSVZero(&f, sizeof f);
      f.version = NVRM_FLIP_ABI_VERSION; f.kapiMemory = kmem; f.allocationCookie = vm->fAllocationCookie; f.width = (unsigned)W; f.height = (unsigned)H; f.pitch = (unsigned)P;
      if (gIopAsync && pipe) return nvAccelIopAsyncStart(pipe, fb, head, s, &f);
@@ -1093,7 +1144,7 @@ index 5849137..fca3dea 100644
      const OSSymbol *sym = OSSymbol::withCStringNoCopy("nvFlipToSurfacePure");
      IOReturn rr = sym ? fb->callPlatformFunction(sym, false, &f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
      if (sym) sym->release();
-@@ -6065,13 +6353,13 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_xe_defer, CTLFLAG_RW | CTLFLAG_LOCKED,
+@@ -6065,13 +6375,13 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_xe_defer, CTLFLAG_RW | CTLFLAG_LOCKED,
  SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_xe_wait_idle, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopXeWaitIdle, 0,
      "1 = the deferred flip waits for the GPU to be idle before the plane write (default), 0 = arm without ordering");
  SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_xe_idle_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopXeIdleMs, 0,
@@ -1109,7 +1160,7 @@ index 5849137..fca3dea 100644
  SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_iop_xe_snap_fallback, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXeSnapFallback, "snapshots unusable (overflow): the idle poll instead");
  SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_iop_xe_snap_fences, CTLFLAG_RD | CTLFLAG_LOCKED, &gXeSnapFencesLast, "fences in the last snapshot waited for");
  SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_iop_xe_mark_last_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gXeMarkWaitLastUs, "last deferred-flip wait for its surface mark, us");
-@@ -6104,7 +6392,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_xe_markonly, CTLFLAG_RW | CTLFLAG_LOCKE
+@@ -6104,7 +6414,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_xe_markonly, CTLFLAG_RW | CTLFLAG_LOCKE
      "1 = while WindowServer's surface marks are live a deferred flip waits only for its own mark (default), 0 = the fence snapshot too");
  SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_iop_xe_markonly_flips, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXeMarkOnly, "deferred flips that waited only for their surface mark");
  SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_iop_xe_mark_timeouts, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXeMarkTimeouts, "deferred flips whose surface mark was not released within mark_ms");
@@ -1118,7 +1169,7 @@ index 5849137..fca3dea 100644
  SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_xe_boost_us, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopXeBoostUs, 0, "§37.29: a composite not finished this long after its flip was taken raises the GPU clock floor (0 = never)");
  SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_xe_boost_hold_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopXeBoostHoldMs, 0, "§37.29: the floor goes back this long after the last late frame");
  SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_xe_boost_mhz, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopXeBoostMhz, 0, "§37.29: the raised floor, MHz (0 = the maximum)");
-@@ -6124,6 +6412,8 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_iop_xe_defer_signals, CTLFLAG_RD | CTLFLAG
+@@ -6124,6 +6434,8 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_iop_xe_defer_signals, CTLFLAG_RD | CTLFLAG
  SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_iop_xe_defer_forced, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXeDeferForced, "deferred flips whose busy state was dropped by the stuck-worker escape hatch");
  SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_iop_xe_defer_max_depth, CTLFLAG_RD | CTLFLAG_LOCKED, &gXeDeferQMaxDepth, "longest deferred flip queue, frames");
  SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_iop_xe_idle_waits, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXeDeferIdleWait, "deferred flips that waited for GT idle successfully");
