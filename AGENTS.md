@@ -7,7 +7,7 @@ Use [platform/architecture.md](platform/architecture.md) for subsystem boundarie
 **我们应该坚持的是苹果原生系统的接口、语义、行为和体验，而不是坚持某个社区组件的实现。**
 
 Explicit user instructions override skill guidance. Examples, roadmaps and green checks grant no permission.
-Require explicit owner approval for destructive file deletion outside git, NVRAM or `pmset` changes, and internal `OC_ESP` writes. For topic-branch PRs, squash/merge automatically once GitHub Actions is green; if CI fails, fix and re-run until green. For explicitly authorized local single-layer staging, follow §3 directly. Examples include external USB test EFI staging and userland-only `XeMTLDriver` replacement with `XEMTL_SWAP_NO_SYNC=1` (§5). Absolute physical safety bans still apply without exception.
+Require explicit owner approval for destructive file deletion outside git, NVRAM or `pmset` changes, and internal `OC_ESP` writes. For topic-branch PRs, squash/merge automatically once GitHub Actions is green; if CI fails, fix and re-run until green. For explicitly authorized local single-layer staging, follow §3 directly. Examples include external USB test EFI staging and userland `XeMTLDriver` replacement via `xemtl-swap.sh` (which syncs only the codeless `NMTrustList.kext` CDHash allowlist after APFS snapshot verification, §5). Absolute physical safety bans still apply without exception.
 
 ## 1. Physical Safety Red Lines (Non-Negotiable)
 
@@ -49,11 +49,11 @@ For pins and patch order use [platform/manifest.json](platform/manifest.json), f
 - **Snapshot first**. Approved workflows must automatically run `tmutil localsnapshot` and verify the new APFS snapshot exists before any write to `/Library` (including `/Library/Extensions` and `/Library/GPUBundles`), `/usr/local/xegfx`, `AuxKC` or `OC_ESP`. Otherwise block the write.
 - **One layer per reboot**. Never mix kernel changes (`OC_ESP`, `AuxKC`) and userland graphics changes (`XeMTLDriver`, `Mesa`). Require owner reboot and verification between layers.
 - Keep `AMFIPass.kext` and `VoodooHDA_BL.kext` disabled on disk for non-USB recovery.
-- Default `xemtl-swap.sh install` runs `nmtrust-sync.sh` to rebuild AuxKC without taking a snapshot. This mixed-layer invocation is forbidden. After snapshot verification, use `sudo env XEMTL_SWAP_NO_SYNC=1 bash subsystems/graphics-metal/xemtl-swap.sh install <bin>` for userland-only replacement. Leave AuxKC untouched.
+- On live `NMTrust` hosts, `sudo bash subsystems/graphics-metal/xemtl-swap.sh install <bin>` MUST run its codeless `NMTrustList.kext` CDHash sync so the new `XeMTLDriver` loads after reboot (`XEMTL_SWAP_NO_SYNC=1` is for offline tests only). Take and verify `tmutil localsnapshot` first; leave `OC_ESP` and kernel drivers (`XeGfx*.kext`) untouched in the same reboot.
 - Preserve `EFI/OC-GOLDEN/OpenCore.efi` in `OC_ESP`. `ShowPicker=False` (hold `Option` for Windows 11 or `OC-GOLDEN`) requires verified daily LTS stability and explicit approval.
 
 ## 6. Invariant Gate Calibration
 
 - `python3 platform/tools/check_invariants.py repo .` checks privacy, LF, script bans (`disk0s1`, `spindump`, `stackshot`, `fs_usage`), path escapes, manifest patch/builder existence and plist invariants (`WriteFlash=False`, `UIScale`, SMBIOS).
-- In scope, compare repository files offline without asking again. Complete the requested work and authorized checks. Preserve required build, test, CI and owner gates at their respective stages. Add tests only for meaningful risks. Fix regressions and rerun affected checks. Expand or repeat only for changes, failures or open concerns.
+- In scope, compare repository files offline without asking again. Complete the requested work and authorized checks. Keep PRs small (1–3 focused fixes), edit real checked-out source and regenerate `.patch` via `git diff` instead of hand-editing hunk headers, and cap reviews to real P0/P1 bugs. Never write fake standalone mock C tests disconnected from production code or brittle whitespace/comment regexes on `.patch` files. Fix regressions and rerun affected checks.
 - If blocked, try another authorized approach and finish independent work. Ask before changing the outcome. Report blockers and separate offline results from owner verification.

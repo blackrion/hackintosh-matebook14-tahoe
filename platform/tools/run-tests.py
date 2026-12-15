@@ -64,7 +64,7 @@ def main(argv: list[str]) -> int:
     jobs = list(suites(args.ci, args.full))
     start = time.perf_counter()
     failed = 0
-    with ThreadPoolExecutor(max_workers=min(6, os.cpu_count() or 4)) as pool:
+    with ThreadPoolExecutor(max_workers=min(12, os.cpu_count() or 4)) as pool:
         for name, duration, result in pool.map(run, jobs):
             if isinstance(result, subprocess.TimeoutExpired):
                 failed += 1
