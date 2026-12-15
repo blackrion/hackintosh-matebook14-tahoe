@@ -28,7 +28,7 @@ def test_board_json_and_header_match() -> str:
     assert int(hdr["FLMH_BOARD_PANEL_WIDTH"]) == cfg["panel"]["width"]
     assert int(hdr["FLMH_BOARD_PANEL_HEIGHT"]) == cfg["panel"]["height"]
     assert int(hdr["FLMH_BOARD_PANEL_REFRESH_HZ"]) == cfg["panel"]["refresh_hz"]
-    assert int(hdr["FLMH_BOARD_BOOST_US"]) == cfg["power"]["late_frame_boost_us"] == 5800
+    assert int(hdr["FLMH_BOARD_BOOST_US"]) == cfg["power"]["late_frame_boost_us"] == 8500
     assert int(hdr["FLMH_BOARD_BACKLIGHT_MIN_PCT"]) == cfg["power"]["backlight_min_percent"]
     assert int(hdr["FLMH_BOARD_OLED_BLANK_PCT"]) == cfg["power"]["oled_blank_percent"]
     return "PASS: board JSON, C header and 120 Hz boost policy agree"

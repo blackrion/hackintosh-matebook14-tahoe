@@ -195,6 +195,10 @@ int main() {
     assert(raises == 1 && gCntXeLate == 5 && mhz == 2200);
     advance(150);
     assert(restores == 1 && mhz == 350);
+    frame(kSurfFailed);
+    frame(kSurfTimeout); frame(kSurfTimeout); frame(kSurfFailed);
+    frame(kSurfTimeout); frame(kSurfTimeout);
+    assert(raises == 1 && gCntXeLate == 9 && !armed);
     capped_run(10000, 0, 150);
     capped_run(14000, 50, 150);
     capped_run(18000, 650, 150);
@@ -208,6 +212,195 @@ int main() {
 }
 """
         run_native("late_floor", src, "cpp", ["-std=c++17", "-Wall", "-Werror"])
+
+    def test_sleep_gate_and_flip_cache(self):
+        code = patched("14-kernel-flip-timeout.patch")
+        state = section(code, "static unsigned int gXeFlipSlots", "static IOSurface *gXeFlipFront")
+        gate = section(code, "IOService *resident = nvAccelResident();", "if (!gDispMmio")
+        mapping = section(code, "const uint32_t sid = s->getSurfaceID();", "bool atomicLatched")
+        latch = section(code, "nvXeFlipReleaseMapping(gXeHeldLive)", "nvXeScanoutNote")
+        # Supply IOKit and a single physical page. Run admission, mapping and
+        # the successful latch transition from the driver, without display MMIO.
+        src = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+using SInt64 = int64_t;
+using IOReturn = int;
+enum { kIOReturnSuccess, kIOReturnUnsupported, kIOReturnBusy, kIOReturnNoSpace };
+constexpr int kIODirectionNone = 0;
+#define OSAddAtomic64(n,p) (*(p) += (n))
+static bool locked, gXeFlipUncertain;
+using IOLock = bool;
+IOLock *IOLockAlloc() { return &locked; }
+void IOLockFree(IOLock *) { assert(false); }
+void IOLockLock(IOLock *l) { assert(!*l); *l = true; }
+void IOLockUnlock(IOLock *l) { assert(*l); *l = false; }
+struct OSObject {
+    int refs = 0;
+    void retain() { ++refs; }
+    void release() { assert(refs > 0); --refs; }
+};
+struct IOMemoryDescriptor : OSObject {
+    int pins = 0;
+    unsigned getLength() { return 4096; }
+    int prepare(int) { ++pins; return kIOReturnSuccess; }
+    void complete(int) { assert(pins > 0); --pins; }
+};
+struct IOSurface : OSObject {
+    unsigned id;
+    IOMemoryDescriptor md;
+    IOSurface(unsigned n): id(n) {}
+    unsigned getSurfaceID() { return id; }
+    IOMemoryDescriptor *getMemoryDescriptor() { return &md; }
+    void check(int n) { assert(refs == n && md.refs == n && md.pins == n); }
+};
+static int admission, leaves, symbols, maps, mapRc;
+static uint64_t gXeFlipEpoch = 1;
+struct OSSymbol {
+    static const OSSymbol *withCStringNoCopy(const char *name) {
+        static OSSymbol sym;
+        assert(!strcmp(name, "xgSleepGateLeave") && !symbols);
+        ++symbols;
+        return &sym;
+    }
+    void release() const { assert(symbols == 1); --symbols; }
+};
+struct IOService {
+    void callPlatformFunction(const OSSymbol *sym, bool, void*, void*, void*, void*) {
+        assert(locked && sym && symbols && admission == kIOReturnSuccess);
+        ++leaves;
+    }
+};
+IOService *nvAccelResident() { static IOService service; return &service; }
+int nvAccelResidentCall(const char *name, void*, void*, void*, void*) {
+    assert(locked);
+    if (!strcmp(name, "xgSleepGateEnter")) return admission;
+    assert(!strcmp(name, "xgFlipMap"));
+    ++maps;
+    return mapRc;
+}
+""" + state + r"""
+static int gCntXeFlipMiss, gCntXeCcsFail, gCntXeFlipFail;
+static bool flip(IOSurface *s, bool *kept, unsigned bytes = 4096, bool useCcs = false,
+                 uint64_t epoch = 1) {
+    struct { void *phys; unsigned npages; } ccs = {nullptr, 1};
+    void *phys = nullptr;
+    unsigned npages = 1, need = 1;
+""" + gate + mapping + latch + r"""
+    return true;
+}
+int main() {
+    static_assert(NV_XE_FLIP_SLOTS == 3);
+    gXeFlipSlots = NV_XE_FLIP_SLOTS;
+    IOSurface a(1), b(2), alias(1);
+    bool kept = true;
+    admission = kIOReturnUnsupported;
+    assert(flip(&a, &kept) && !kept && !leaves && !symbols && !locked);
+    admission = kIOReturnSuccess;
+    assert(!flip(&b, &kept, 4096, false, 2) && kept && leaves == 1 && !symbols);
+    assert(flip(&b, &kept) && flip(&a, &kept));
+    assert(!kept && leaves == 3 && maps == 2 && gXeFlipLive == 0);
+    assert(gCntXeFlipMapHits == 1 && gCntXeFlipMapMisses == 2);
+    a.check(1); b.check(1);
+    assert(flip(&a, &kept) && maps == 3 && gXeFlipLive == 1); // live slot excluded
+    b.check(0); a.check(2);
+    assert(flip(&alias, &kept) && maps == 4);
+    assert(flip(&a, &kept, 2048) && maps == 5);
+    a.id = 3;
+    assert(flip(&a, &kept) && maps == 6);
+    a.id = 1;
+    assert(flip(&a, &kept, 2048, true) && maps == 7);
+    alias.check(0);
+    mapRc = kIOReturnNoSpace;
+    assert(!flip(&b, &kept) && !kept && !gXeFlipCache[0].valid);
+    b.check(0); a.check(1);
+    mapRc = 0;
+    assert(flip(&a, &kept));
+    assert(flip(&b, &kept));
+    unsigned previous = gXeFlipLive;
+    assert(flip(&alias, &kept));
+    gXeUncertainSlot = previous;
+    a.check(1); b.check(1); alias.check(1);
+    gXeLateStreak = 2;
+    admission = kIOReturnBusy;
+    int before = leaves;
+    assert(!flip(&a, &kept) && kept && leaves == before && !symbols && !locked);
+    for (auto &m : gXeFlipCache) assert(!m.valid);
+    assert(!gXeLateStreak && gXeHeldLive.surf == &alias && gXeHeldUncertain.surf == &b);
+    a.check(0); b.check(1); alias.check(1);
+    admission = kIOReturnSuccess;
+    assert(flip(&a, &kept));
+    alias.check(0); b.check(1);
+}
+"""
+        run_native("flip_cache", src, "cpp", ["-std=c++17"])
+
+    def test_submitter_buckets(self):
+        code = patched("16-kernel-rq-stats.patch")
+        table = section(code, "extern void xg_fd_xnu_proc_name", "static inline unsigned int xg_rq_slot")
+        track = section(code, "r->proc_idx =", "r->guc_seen")
+        finish = section(code, "const u64 dep =", "xg_duration_add(c, XG_TOTAL")
+        report = section(code[code.index("if (n < max)", code.index("r->proc_idx =")):],
+                         "if (n < max)", "\n};")
+        src = r"""
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+typedef unsigned char u8;
+typedef unsigned long long u64;
+typedef long long s64, atomic64_t;
+#define NSEC_PER_MSEC 1000000ULL
+#define atomic64_add(v,p) (*(p) += (v))
+#define atomic64_inc(p) (++*(p))
+#define atomic64_read(p) (*(p))
+#define DEFINE_SPINLOCK(name) int name
+#define spin_lock_irqsave(p,f) ((f) = ++*(p))
+#define spin_unlock_irqrestore(p,f) do { assert((f) == 1); --*(p); } while (0)
+static const char *caller;
+void xg_fd_xnu_proc_name(char *out, int size) { snprintf(out, size, "%s", caller); }
+""" + table + r"""
+struct record { u8 proc_idx; u64 t_add, t_ready; };
+static void submit(struct record *r, const char *name) {
+    caller = name;
+""" + track + r"""
+}
+static void complete(struct record *r, u64 now) {
+""" + finish + r"""
+}
+static int dump(char *out, int max) {
+    int n = 0;
+""" + report + r"""
+int main(void) {
+    _Static_assert(XG_RQ_PROCS == 16, "process slots");
+    struct record a = {0, 0, 10000000}, b = {0}, next = {0};
+    submit(&a, "A"); submit(&b, "B"); submit(&next, "A");
+    assert(a.proc_idx == next.proc_idx && a.proc_idx != b.proc_idx);
+    char buf[2048];
+    for (int i = 2; i < 15; ++i) {
+        snprintf(buf, sizeof(buf), "job%d", i);
+        submit(&next, buf);
+        assert(next.proc_idx == i);
+    }
+    submit(&next, "overflow");
+    assert(next.proc_idx == 15);
+    complete(&next, 2000);
+    submit(&next, "");
+    assert(next.proc_idx == 15);
+    complete(&next, 4000);
+    complete(&a, 50000000);
+    complete(&b, 1000);
+    submit(&next, "A");
+    assert(next.proc_idx == a.proc_idx);
+    complete(&next, 50000001);
+    const int n = dump(buf, sizeof(buf));
+    assert(n == strlen(buf));
+    assert(!strcmp(buf, "by proc:\nA n=2 run_avg=45000us >50ms=1\n"
+                        "B n=1 run_avg=1us >50ms=0\n<other> n=2 run_avg=3us >50ms=0\n"));
+    assert(dump(buf, 12) == 11 && !buf[11]);
+}
+"""
+        run_native("submitter_buckets", src, "c", ["-std=c11"])
 
     def test_submit_epoch_retry_and_tail(self):
         code = patched("12-xemtl-submit-tickets.patch")
