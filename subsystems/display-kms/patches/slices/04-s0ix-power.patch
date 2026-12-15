@@ -243,7 +243,7 @@ index 3d20d47..49d0c1f 100644
  	}
  	if (error == 0 && (cmd & IOC_OUT) && len != 0)
 diff --git a/gpu/xegfx/shim/src/xnu/xg_kext.cpp b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
-index 41d7097..223f878 100644
+index 66bf25a..0230882 100644
 --- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
 +++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
 @@ -245,6 +245,7 @@ class XeGfxResident : public IOService {
@@ -454,7 +454,7 @@ index 41d7097..223f878 100644
  
  bool
  XeGfxResident::start(IOService *provider)
-@@ -359,11 +553,13 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
+@@ -359,11 +553,18 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
  	 * phys page array, npages, surface bytes) / "xgFlipUnmap" (slot, surface bytes): zero-copy scanout.  The
  	 * accelerator writes PLANE_SURF itself; this side owns the GGTT slots and the PTEs. */
  	if (name && name->isEqualTo("xgFlipInit") && p3 && p4) {
@@ -463,12 +463,17 @@ index 41d7097..223f878 100644
  		    (unsigned long long *)p3, (unsigned int *)p4);
  		return (err == 0 ? kIOReturnSuccess : kIOReturnError);
  	}
++	/* A cached flip reuses its PTEs but still needs to leave panel self refresh. */
++	if (name && name->isEqualTo("xgFlipKick")) {
++		xg_dyn_psr_kick_src(1);
++		return kIOReturnSuccess;
++	}
  	if (name && name->isEqualTo("xgFlipMap") && p2) {
 +		xg_dyn_psr_kick_src(1);
  		int err = xg_flip_map((unsigned int)(uintptr_t)p1, (unsigned long long)(uintptr_t)p4,
  		    (const unsigned long long *)p2, (unsigned int)(uintptr_t)p3);
  		return (err == 0 ? kIOReturnSuccess : kIOReturnError);
-@@ -403,9 +599,21 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
+@@ -403,9 +604,21 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
  		int err = xg_display_kms_joiner_info((unsigned int *)p1, (unsigned int *)p2, (unsigned int *)p3);
  		return (err == 0 ? kIOReturnSuccess : kIOReturnNotReady);
  	}
@@ -490,7 +495,7 @@ index 41d7097..223f878 100644
  		int err = xg_display_kms_plane_layout((int)(intptr_t)p1, (int *)p2);
  		return (err == 0 ? kIOReturnSuccess : err == -EAGAIN ? kIOReturnNotReady : kIOReturnError);
  	}
-@@ -413,18 +621,28 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
+@@ -413,18 +626,28 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
  	 * WindowServer's display transactions committed to the pipe's degamma LUT, CSC and gamma LUT (xg_display_hook.c).
  	 * Thread context, sleeps (an atomic commit). */
  	if (name && name->isEqualTo("xgPipeColour") && p1 && p3) {
@@ -519,7 +524,7 @@ index 41d7097..223f878 100644
  		int err = xg_display_kms_plane_config(p1);
  		return (err == 0 ? kIOReturnSuccess : err == -EAGAIN ? kIOReturnNotReady : kIOReturnError);
  	}
-@@ -451,6 +669,8 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
+@@ -451,6 +674,8 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
  	/* "xgGtMin" (int set_mhz or 0 to read, int *min out, int *max out): §37.29 -- XeGfxAccel raises the GPU clock floor
  	 * while compositor frames miss their vblank and puts it back after.  Thread context, sleeps (an SLPC request). */
  	if (name && name->isEqualTo("xgGtMin") && p2) {
@@ -528,7 +533,7 @@ index 41d7097..223f878 100644
  		const int r = xg_i915_gt_min_mhz((int)(intptr_t)p1);
  		*(int *)p2 = r;
  		if (p3)
-@@ -1727,6 +1947,8 @@ xg_run_stage(int s)
+@@ -1743,6 +1968,8 @@ xg_run_stage(int s, bool boot = false)
  				if (err == -28 && gBootSurf < 0xfee00000u)
  					rc = -28;	/* something else sits there: compositing into it would overwrite it */
  			}
@@ -537,7 +542,7 @@ index 41d7097..223f878 100644
  		}
  	}
  	if (s == 5)
-@@ -1965,6 +2187,10 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_disp, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_
+@@ -1981,6 +2208,10 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_disp, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_
  static int
  xegfx_gt_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
  {
@@ -548,7 +553,7 @@ index 41d7097..223f878 100644
  	char b[256];
  	int n = xg_i915_gt_text(b, sizeof(b));
  
-@@ -1979,7 +2205,7 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LO
+@@ -1995,7 +2226,7 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LO
  static int
  xegfx_gt_act_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
  {
@@ -557,7 +562,7 @@ index 41d7097..223f878 100644
  
  	return SYSCTL_OUT(req, &v, sizeof(v));
  }
-@@ -1988,17 +2214,79 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt_act, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_L
+@@ -2004,17 +2235,79 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt_act, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_L
  static int
  xegfx_gt_min_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
  {
@@ -637,7 +642,7 @@ index 41d7097..223f878 100644
  /* §32.10: per-stage i915 execbuffer timing (i915_gem_execbuffer.c overlay); the maxes restart at every read */
  extern "C" int xg_eb_stats_text(char *out, int max);
  static int
-@@ -2201,6 +2489,9 @@ static struct sysctl_oid *const gOids[] = {
+@@ -2217,6 +2510,9 @@ static struct sysctl_oid *const gOids[] = {
  	&sysctl__debug_xegfx_gt,
  	&sysctl__debug_xegfx_gt_act,
  	&sysctl__debug_xegfx_gt_min,
@@ -647,7 +652,7 @@ index 41d7097..223f878 100644
  };
  
  /* Linux's struct va_format, the argument of "%pV" */
-@@ -2761,11 +3052,15 @@ _start(kmod_info_t *ki, void *)
+@@ -2837,11 +3133,15 @@ _start(kmod_info_t *ki, void *)
  	gStageLock = IOLockAlloc();
  	gLogLock = IOSimpleLockAlloc();
  	gSnapLock = IOLockAlloc();
@@ -664,7 +669,7 @@ index 41d7097..223f878 100644
  		return KERN_FAILURE;
  	/*
  	 * i915 stays off the display until XeGfx owns it, and gets the GuC explicitly: drm-kmod leaves enable_guc at -1 on
-@@ -2816,10 +3111,14 @@ _start(kmod_info_t *ki, void *)
+@@ -2892,10 +3192,14 @@ _start(kmod_info_t *ki, void *)
  					 * FLMH OLED (EDO142): DisplayID 2.0 EDID lacks CTA-861 HDR static metadata and
  					 * drm_panel_backlight_quirks.c is excluded, so force Intel HDR DPCD 0x340 backlight (=3).
  					 */
@@ -680,7 +685,7 @@ index 41d7097..223f878 100644
  					strlcat(xg_env, kv, sizeof(xg_env));
  					IOLog("XeGfx: staged eDP takeover armed by NVRAM xegfx-disp-kms=%u (%s)\n", kms,
  					    kms == 1 ? "K1 read-only adoption" : kms == 2 ? "K2a read-only adoption + atomic check" :
-@@ -2882,5 +3181,6 @@ _stop(kmod_info_t *, void *)
+@@ -2958,5 +3262,6 @@ _stop(kmod_info_t *, void *)
  	IOLockFree(gStageLock);
  	IOSimpleLockFree(gLogLock);
  	IOLockFree(gSnapLock);
@@ -964,7 +969,7 @@ index 4b42399..8eaf609 100644
 +	return (off);
 +}
 diff --git a/gpu/xkpi/src/i915/xg_display_hook.c b/gpu/xkpi/src/i915/xg_display_hook.c
-index 590dc84..ce868a5 100644
+index 08a0c1e..d023fe2 100644
 --- a/gpu/xkpi/src/i915/xg_display_hook.c
 +++ b/gpu/xkpi/src/i915/xg_display_hook.c
 @@ -15,8 +15,15 @@
@@ -1333,7 +1338,7 @@ index 590dc84..ce868a5 100644
  	struct drm_mode_fb_cmd2 cmd = {};
  	struct drm_framebuffer *fb;
  	char line[160];
-@@ -2542,6 +2840,8 @@ out:
+@@ -2551,6 +2849,8 @@ out:
  		gXgCurFb = fb;
  		gXgCurCtl[0] = intel_de_read(display, XG_CUR_CTL(0));
  		gXgCurCtl[1] = gXgKmsJoined ? intel_de_read(display, XG_CUR_CTL(1)) : 0;
@@ -1342,7 +1347,7 @@ index 590dc84..ce868a5 100644
  	}
  	drm_framebuffer_put(fb);	/* on success the committed plane state holds its own reference */
  	snprintf(line, sizeof(line), "kms: C1 cursor plane %s: %d in %llu us, CUR_CTL A 0x%x B 0x%x, our buffer at GGTT 0x%llx",
-@@ -2569,6 +2869,7 @@ xg_kms_cursor_scale_y(void)
+@@ -2578,6 +2878,7 @@ xg_kms_cursor_scale_y(void)
  static unsigned int
  xg_kms_cursor_image(void *ctx, const unsigned int *argb, unsigned int width, unsigned int height, unsigned int pitch)
  {
@@ -1350,7 +1355,7 @@ index 590dc84..ce868a5 100644
  	unsigned int sx, sy, ow, oh, ox, oy;
  	unsigned long fl;
  	unsigned int *buf;
-@@ -2657,14 +2958,25 @@ static unsigned int
+@@ -2666,14 +2967,25 @@ static unsigned int
  xg_kms_cursor_move(void *ctx, int x, int y, unsigned int visible)
  {
  	unsigned long fl;
@@ -1379,7 +1384,7 @@ index 590dc84..ce868a5 100644
  	gXgCurMoves++;
  	xg_kms_cursor_write_locked();
  	spin_unlock_irqrestore(&gXgCurLock, fl);
-@@ -2758,8 +3070,11 @@ retry:
+@@ -2767,8 +3079,11 @@ retry:
  
  		ret = drm_atomic_commit(state);
  		gXgKmsLastCommitRet = ret;
@@ -1392,7 +1397,7 @@ index 590dc84..ce868a5 100644
  		snprintf(line, sizeof(line), "kms: commit %s -> %d in %llu us", tag, ret,
  		    (unsigned long long)((ktime_get_ns() - t0) / 1000));
  		if (ret != -EDEADLK)
-@@ -2934,11 +3249,19 @@ out1a:
+@@ -2943,11 +3258,19 @@ out1a:
  		cs = intel_atomic_get_new_crtc_state(to_intel_atomic_state(state), crtc);
  		fastset_ready = !intel_crtc_needs_modeset(cs);
  		if (!fastset_ready) {
@@ -1414,7 +1419,7 @@ index 590dc84..ce868a5 100644
  			xg_disp_line(display, line);
  		}
  	} else {
-@@ -3071,6 +3394,57 @@ retry2:
+@@ -3080,6 +3403,57 @@ retry2:
  			goto out2;
  		}
  	}
@@ -1472,7 +1477,7 @@ index 590dc84..ce868a5 100644
  	ps = drm_atomic_get_plane_state(state, &primary->base);
  	if (IS_ERR(ps)) {
  		ret = PTR_ERR(ps);
-@@ -3165,6 +3539,15 @@ xg_display_kms_check(struct intel_display *display)
+@@ -3174,6 +3548,15 @@ xg_display_kms_check(struct intel_display *display)
  		return;
  	}
  	xg_kms_diag(display, edp);
@@ -1488,7 +1493,7 @@ index 590dc84..ce868a5 100644
  
  	/* the adapter's scanout geometry; size from the panel's preferred mode (fallback active readout / 2560x1600) */
  	{
-@@ -3397,6 +3780,7 @@ xg_display_kms_check(struct intel_display *display)
+@@ -3415,6 +3798,7 @@ xg_display_kms_check(struct intel_display *display)
  		intel_display_driver_enable_user_access(display);
  		xg_kms_update_joiner();
  		wmb();
@@ -1592,7 +1597,7 @@ index 916bf50..aafb948 100644
      virtual void found_framebuffer(IOFramebuffer *) APPLE_KEXT_OVERRIDE;
      virtual bool initScanoutResource(unsigned int, unsigned int, IOFramebuffer *, IOAccelResource2 *);
 diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
-index b8fb292..5849137 100644
+index e308d28..54dbfdb 100644
 --- a/kexts/NVRM/accel/nvrm-accel.cpp
 +++ b/kexts/NVRM/accel/nvrm-accel.cpp
 @@ -251,12 +251,15 @@ static int gNvAperture = 0;
@@ -1675,7 +1680,7 @@ index b8fb292..5849137 100644
  #ifdef NMX_XEGFX
  // Every 5 s the counters go to XeGfx's NVRAM trace (xegfx-accel) when they changed: N-258 and N-260 froze with the
 diff --git a/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp b/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp
-index c2ffce1..9897838 100644
+index 786f44b..f628231 100644
 --- a/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp
 +++ b/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp
 @@ -18,6 +18,8 @@
@@ -2047,10 +2052,10 @@ index c2ffce1..9897838 100644
          fBacklight->detach(this);
          OSSafeReleaseNULL(fBacklight);
 diff --git a/kexts/XeGfxDisplay/src/XeGfxDisplay.h b/kexts/XeGfxDisplay/src/XeGfxDisplay.h
-index 49221e1..2f2c393 100644
+index aa70b84..f8ba90f 100644
 --- a/kexts/XeGfxDisplay/src/XeGfxDisplay.h
 +++ b/kexts/XeGfxDisplay/src/XeGfxDisplay.h
-@@ -673,6 +673,14 @@ protected:
+@@ -676,6 +676,14 @@ protected:
      /* ---- power ------------------------------------------------------- */
      bool fPowerOn  = true;
      bool fSysSlept = false;
