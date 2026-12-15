@@ -1061,7 +1061,108 @@ int main(void) {
     return run_native("kms_stencil_emu", src, "c", ["-std=c11", "-Wall", "-Werror"])
 
 
+def test_readonly_views() -> str:
+    patch = "06-xemtl-buffer-pool.patch"
+    vk = patch_source(patch, "plugin/nvmtl_vk.c")
+    obj = patch_source(patch, "plugin/NVMTLObjects.m")
+    start = vk.index("int nvmtl_range_is_readonly")
+    readonly = vk[start:vk.index("\n}", start) + 2]
+    start = obj.index("static XeMTLBuffer *nvmtl_mip_snapshot")
+    snapshot = obj[start:obj.index("\n}", start) + 2]
+    policy = obj[obj.index("const BOOL roMipView", start):obj.index("if (!roMipView", start)]
+    setup = obj[obj.index("XeMTLBuffer *srcBuf", start):obj.index("XeMTLTexture *t =", start)]
+    binding = obj[obj.index("t->_backBuf", start):obj.index("t->_bparkable", start)]
+    # Supply CPU storage only. Run the real snapshot and binding around the Vulkan alias call.
+    src = r"""
+#import <Metal/Metal.h>
+#include <mach/mach_vm.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <assert.h>
+""" + readonly + r"""
+@interface XeMTLBuffer : NSObject {
+@public
+    struct { size_t size; void *map; } _b;
+    MTLStorageMode _storage;
+}
+@end
+@implementation XeMTLBuffer
+- (void *)contents { return _b.map; }
+- (XeMTLBuffer *)device { return self; }
+- (XeMTLBuffer *)newBufferWithLength:(NSUInteger)n options:(MTLResourceOptions)opts {
+    XeMTLBuffer *buf = [XeMTLBuffer new];
+    buf->_b.size = n;
+    buf->_b.map = calloc(1, n);
+    assert(buf->_b.map);
+    return buf;
+}
+- (void)dealloc { free(_b.map); }
+@end
+""" + snapshot + r"""
+static id check(size_t w, size_t h, NSUInteger bpr, MTLTextureUsage usage, NSUInteger expected) {
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
+        MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
+    d.usage = usage;
+    uint32_t bpp = 4;
+    NSUInteger offset = 32, pitch = bpr;
+    XeMTLBuffer *self = [[XeMTLBuffer new] newBufferWithLength:offset + h * bpr options:0];
+    __auto_type _b = self->_b;
+    ((uint8_t *)_b.map)[offset + (h-1)*pitch] = 73;
+    struct {
+        XeMTLBuffer *_backBuf, *_mipSource;
+        NSUInteger _backOff, _backBPR, _mipOffset, _mipPitch, _mipRow;
+    } view = {}, *t = &view;
+""" + policy + setup + binding + r"""
+    assert(paddedStandin == (expected != 0));
+    if (expected) {
+        assert(t->_mipSource == self && t->_mipOffset == offset);
+        assert(t->_mipPitch == pitch && t->_mipRow == w * bpp);
+        assert(t->_backBuf != self && !t->_backOff && t->_backBPR == expected);
+        assert(((uint8_t *)t->_backBuf->_b.map)[(h-1)*expected] == 73);
+    } else {
+        assert(!t->_mipSource && t->_backBuf == self && t->_backBPR == pitch);
+    }
+    return self;
+}
+int main(void) {
+    size_t n = getpagesize();
+    char *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(p != MAP_FAILED);
+    *p = 1;
+    assert(nvmtl_range_is_readonly(p, n) == 0);
+    assert(mprotect(p, n, PROT_READ) == 0);
+    assert(nvmtl_range_is_readonly(p, n) == 1);
+    munmap(p, n);
+
+    FILE *file = tmpfile();
+    assert(file && ftruncate(fileno(file), n) == 0);
+    char *writer = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fileno(file), 0);
+    const volatile char *reader = mmap(NULL, n, PROT_READ, MAP_SHARED, fileno(file), 0);
+    assert(writer != MAP_FAILED && reader != MAP_FAILED);
+    *writer = 1;
+    assert(*reader == 1 && nvmtl_range_is_readonly((const void *)reader, n) == 0);
+    *writer = 2;
+    assert(*reader == 2);
+    munmap((void *)reader, n);
+    munmap(writer, n);
+    fclose(file);
+
+    @autoreleasepool {
+        assert(check(60, 60, 240, MTLTextureUsageShaderRead, 256));
+        assert(check(3641, 2048, 14576, MTLTextureUsageShaderRead, 14592));
+        assert(check(64, 64, 256, MTLTextureUsageShaderRead, 0));
+        assert(check(60, 60, 240, MTLTextureUsageShaderWrite, 0));
+        assert(check(60, 60, 240, MTLTextureUsageRenderTarget, 0));
+    }
+    puts("PASS: private vs shared RO mappings and single-level texture source binding");
+}
+"""
+    return run_native("kms_readonly_views", src, "m",
+                      ["-fobjc-arc", "-framework", "Foundation", "-framework", "Metal", "-Werror"])
+
+
 CASES = (
+    test_readonly_views,
     test_stencil_emu_detect,
     test_selfsnap_reuse,
     test_snow_cache_key,
