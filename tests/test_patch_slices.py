@@ -217,10 +217,11 @@ int main() {
         code = patched("14-kernel-flip-timeout.patch")
         state = section(code, "static unsigned int gXeFlipSlots", "static IOSurface *gXeFlipFront")
         gate = section(code, "IOService *resident = nvAccelResident();", "if (!gDispMmio")
-        mapping = section(code, "const uint32_t sid = s->getSurfaceID();", "bool atomicLatched")
-        latch = section(code, "nvXeFlipReleaseMapping(gXeHeldLive)", "nvXeScanoutNote")
-        # Supply IOKit and a single physical page. Run admission, mapping and
-        # the successful latch transition from the driver, without display MMIO.
+        mapping = section(code, "const uint32_t sid = s->getSurfaceID();", "if (useAtomic)")
+        live = section(code, "static inline bool nvXeSurfLive", "static inline void nvXeSurfWrite")
+        latch = section(code, "if (!atomicArmed)", "nvXeScanoutNote")
+        # Supply IOKit, one physical page and display registers. Exercise the
+        # ordinary arm path including its real wait, timeout and pin retirement.
         src = r"""
 #include <assert.h>
 #include <stdint.h>
@@ -230,7 +231,8 @@ using IOReturn = int;
 enum { kIOReturnSuccess, kIOReturnUnsupported, kIOReturnBusy, kIOReturnNoSpace };
 constexpr int kIODirectionNone = 0;
 #define OSAddAtomic64(n,p) (*(p) += (n))
-static bool locked, gXeFlipUncertain;
+static bool locked;
+static int kicks;
 using IOLock = bool;
 IOLock *IOLockAlloc() { return &locked; }
 void IOLockFree(IOLock *) { assert(false); }
@@ -276,19 +278,60 @@ IOService *nvAccelResident() { static IOService service; return &service; }
 int nvAccelResidentCall(const char *name, void*, void*, void*, void*) {
     assert(locked);
     if (!strcmp(name, "xgSleepGateEnter")) return admission;
+    if (!strcmp(name, "xgFlipKick")) { ++kicks; return kIOReturnUnsupported; }
     assert(!strcmp(name, "xgFlipMap"));
     ++maps;
     return mapRc;
 }
 """ + state + r"""
 static int gCntXeFlipMiss, gCntXeCcsFail, gCntXeFlipFail;
-static bool flip(IOSurface *s, bool *kept, unsigned bytes = 4096, bool useCcs = false,
-                 uint64_t epoch = 1) {
-    struct { void *phys; unsigned npages; } ccs = {nullptr, 1};
+enum { NV_PLANE_SURF_A, NV_PLANE_SURFLIVE_A, NV_PLANE_SURFLIVE_B, NV_DISP_FRAME_COUNTER };
+static uint32_t regs[4], gXeFlipGgtt[] = {0x1000, 0x2000, 0x3000};
+static unsigned gXeJoined, gXeJoinerDelta, gXeCcsUncertainTok, gXeCcsFrontTok, gXeCcsPrevTok;
+static IOSurface *gXeFlipUncertain, *gXeFlipPrev, *gXeFlipFront;
+static int gIopXeFlip, gIopXeDefer;
+static uint64_t tick;
+static uint64_t mach_absolute_time() { return tick; }
+static uint64_t nvIopUsBetween(uint64_t start, uint64_t end) { return end - start; }
+#define nvXeTlNote(...) ((void)0)
+static void nvAccelXeFlipDrop(IOSurface **p) { if (*p) (*p)->release(); *p = nullptr; }
+static uint32_t nvXeRd(unsigned reg) { return regs[reg]; }
+static void (*onDelay)();
+static void nvXeSurfWrite(uint32_t address) {
+    ++regs[NV_DISP_FRAME_COUNTER]; // vblank just before the arm write
+    regs[NV_PLANE_SURF_A] = address;
+    if (!onDelay) regs[NV_PLANE_SURFLIVE_A] = address;
+}
+static void IODelay(unsigned us) {
+    tick += us;
+    assert(onDelay && tick <= 25000);
+    onDelay();
+}
+""" + live + r"""
+static bool arm(IOSurface *s, bool *kept, unsigned bytes, bool useCcs, uint64_t epoch) {
+    void (*armed)(void *) = nullptr;
+    void *armedArg = nullptr;
+    struct { void *phys; unsigned npages, token; } ccs = {nullptr, 1, 0};
     void *phys = nullptr;
     unsigned npages = 1, need = 1;
 """ + gate + mapping + latch + r"""
     return true;
+}
+static bool flip(IOSurface *s, bool *kept, unsigned bytes = 4096, bool useCcs = false,
+                 uint64_t epoch = 1) {
+    bool ok = arm(s, kept, bytes, useCcs, epoch);
+    nvAccelXeFlipDrop(&gXeFlipFront); // count mapping references separately
+    return ok;
+}
+static unsigned f0, oldSlot;
+static void checkPending() {
+    assert(nvXeRd(NV_DISP_FRAME_COUNTER) != f0);
+    assert(nvXeRd(NV_PLANE_SURF_A) == gXeFlipGgtt[gXeFlipNext]);
+    assert(nvXeRd(NV_PLANE_SURFLIVE_A) == gXeFlipGgtt[oldSlot]);
+    assert(gXeFlipLive == oldSlot && gXeHeldLive.valid);
+    gXeHeldLive.surf->check(1);
+    assert(gXeFlipCache[gXeFlipNext].valid);
+    gXeFlipCache[gXeFlipNext].surf->check(1);
 }
 int main() {
     static_assert(NV_XE_FLIP_SLOTS == 3);
@@ -301,7 +344,7 @@ int main() {
     assert(!flip(&b, &kept, 4096, false, 2) && kept && leaves == 1 && !symbols);
     assert(flip(&b, &kept) && flip(&a, &kept));
     assert(!kept && leaves == 3 && maps == 2 && gXeFlipLive == 0);
-    assert(gCntXeFlipMapHits == 1 && gCntXeFlipMapMisses == 2);
+    assert(kicks == 1 && gCntXeFlipMapHits == 1 && gCntXeFlipMapMisses == 2);
     a.check(1); b.check(1);
     assert(flip(&a, &kept) && maps == 3 && gXeFlipLive == 1); // live slot excluded
     b.check(0); a.check(2);
@@ -330,8 +373,29 @@ int main() {
     assert(!gXeLateStreak && gXeHeldLive.surf == &alias && gXeHeldUncertain.surf == &b);
     a.check(0); b.check(1); alias.check(1);
     admission = kIOReturnSuccess;
+    oldSlot = gXeFlipLive;
+    f0 = nvXeRd(NV_DISP_FRAME_COUNTER);
+    unsigned target = gXeFlipNext;
+    onDelay = [] {
+        checkPending();
+        regs[NV_PLANE_SURFLIVE_A] = regs[NV_PLANE_SURF_A];
+    };
     assert(flip(&a, &kept));
-    alias.check(0); b.check(1);
+    assert(tick > 0 && gXeFlipLive == target && !gXeHeldLive.valid);
+    assert(gXeFlipCache[target].surf == &a);
+    alias.check(0); b.check(1); a.check(1);
+
+    // A second pre-arm vblank with no subsequent latch must time out safely.
+    nvXeFlipCacheClearAll();
+    oldSlot = gXeFlipLive;
+    f0 = nvXeRd(NV_DISP_FRAME_COUNTER);
+    tick = 0;
+    onDelay = checkPending;
+    assert(!flip(&alias, &kept) && tick == 25000);
+    assert(gXeFlipLive == oldSlot && gXeHeldLive.surf == &a);
+    assert(nvXeRd(NV_PLANE_SURF_A) == gXeFlipGgtt[oldSlot]);
+    assert(gXeUncertainSlot < NV_XE_FLIP_SLOTS && gXeFlipCache[gXeUncertainSlot].surf == &alias);
+    a.check(1); b.check(1);
 }
 """
         run_native("flip_cache", src, "cpp", ["-std=c++17"])
