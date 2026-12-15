@@ -13,17 +13,19 @@ PANE="com.apple.Displays-Settings.extension"
 WARM_SWITCHES=2
 NO_QUIT=0
 DRY_RUN=0
+BOOT_TIMELINE=0
 TIMEOUT_MS=15000
 
 usage() {
     cat <<'EOF'
-Usage: desktop-ready-probe.sh [--label NAME] [--pane EXT] [--warm-switches N] [--no-quit] [--dry-run] [--timeout-ms MS]
+Usage: desktop-ready-probe.sh [--label NAME] [--pane EXT] [--warm-switches N] [--no-quit] [--dry-run] [--boot-timeline] [--timeout-ms MS]
 
   --label NAME        Tag for saved report under ~/Library/Logs/flmh-kpi/ (default: check)
   --pane EXT          Target System Settings extension (default: com.apple.Displays-Settings.extension)
   --warm-switches N   Number of warm in-session pane switches to measure (0..20, default: 2)
   --no-quit           Do not quit System Settings before or after probing
   --dry-run           Print collected boot/component info without compiling, launching, quitting, or requesting permissions
+  --boot-timeline     Include the kernel boot waterfall from the unified log (best effort)
   --timeout-ms MS     Per-pane observation timeout in milliseconds (50..120000, default: 15000)
 EOF
 }
@@ -98,6 +100,7 @@ while [ $# -gt 0 ]; do
             ;;
         --no-quit) NO_QUIT=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
+        --boot-timeline) BOOT_TIMELINE=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die_usage "Unknown option: $1" ;;
     esac
@@ -379,6 +382,9 @@ run_probe_report() {
     [ ! -e /private/tmp/xemtl-ws-nowait ] || nowait="PRESENT"
     echo "ws_nowait_sentinel: ${nowait}"
     echo "boot_proc_offsets: $(collect_boot_proc_offsets WindowServer Dock Finder)"
+    if [ "$BOOT_TIMELINE" = "1" ]; then
+        python3 "$SCRIPT_DIR/boot_timeline.py" --live 2>/dev/null || echo "boot_timeline: unavailable"
+    fi
 
     latest_bg="$(latest_bootguard_dir)"
     if [ -n "$latest_bg" ] && [ -f "$latest_bg/bootguard.log" ]; then

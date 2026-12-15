@@ -155,12 +155,16 @@
       "subsystems/display-kms/patches/kernel/xegfx-kms-mtl-pg-and-mediagt.patch",
       "subsystems/display-kms/patches/slices/03-boot-display-handoff.patch",
       "subsystems/display-kms/patches/slices/04-s0ix-power.patch",
-      "subsystems/display-kms/patches/slices/05-kms-memory-alloc.patch"
+      "subsystems/display-kms/patches/slices/05-kms-memory-alloc.patch",
+      "subsystems/display-kms/patches/slices/14-kernel-flip-timeout.patch",
+      "subsystems/display-kms/patches/slices/15-kernel-rw-fence.patch",
+      "subsystems/display-kms/patches/slices/16-kernel-rq-stats.patch"
     ],
     "kms_drm": [
       "subsystems/display-kms/patches/kernel/xegfx-drm-shmem-multipage.patch",
       "subsystems/display-kms/patches/kernel/xegfx-kms-mtl-pg-and-mediagt.patch",
       "subsystems/display-kms/patches/kernel/xegfx-drm-s2idle-rc6.patch",
+      "subsystems/display-kms/patches/kernel/xegfx-drm-vblank-wake-all.patch",
       "subsystems/display-kms/patches/slices/03-boot-display-handoff.patch"
     ],
     "kms_plugin": [
@@ -168,7 +172,14 @@
       "subsystems/display-kms/patches/slices/06-xemtl-buffer-pool.patch",
       "subsystems/display-kms/patches/slices/07-xemtl-cache-memory.patch",
       "subsystems/display-kms/patches/slices/08-xemtl-safety-video-qos.patch",
-      "subsystems/display-kms/patches/slices/09-xemtl-render-correctness.patch"
+      "subsystems/display-kms/patches/slices/09-xemtl-render-correctness.patch",
+      "subsystems/display-kms/patches/slices/10-xemtl-vk-pipeline-cache.patch",
+      "subsystems/display-kms/patches/slices/11-xemtl-static-samplers.patch",
+      "subsystems/display-kms/patches/slices/12-xemtl-submit-tickets.patch",
+      "subsystems/display-kms/patches/slices/13-xemtl-surface-lifetime.patch",
+      "subsystems/display-kms/patches/slices/17-xemtl-snow-empty-asm.patch",
+      "subsystems/display-kms/patches/slices/18-xemtl-selfsnap-opt.patch",
+      "subsystems/display-kms/patches/slices/19-xemtl-stencil-emu-detect.patch"
     ],
     "mesa_anv": [
       "subsystems/graphics-metal/patches/aw-0033-mesa-anv-xemtl-residency-pointer-push.patch",
@@ -188,7 +199,8 @@
     "wifi_ax201": [
       "subsystems/wireless/patches/tahoe-ax201.patch",
       "subsystems/wireless/patches/tahoe-ax201-he-and-cmd-safety.patch",
-      "subsystems/wireless/patches/tahoe-ax201-quiet-lqm.patch"
+      "subsystems/wireless/patches/tahoe-ax201-quiet-lqm.patch",
+      "subsystems/wireless/patches/tahoe-ax201-bt-coex.patch"
     ],
     "touchpad": [
       "subsystems/input/touchpad/voodoogpio-mtl/0001-voodoogpio-intel-rebased-fa247b0.patch",
@@ -196,6 +208,14 @@
       "subsystems/input/touchpad/VoodooI2CHID-glitch-guard.patch",
       "subsystems/input/touchpad/VoodooI2CHID-ptp-switches.patch"
     ]
+  },
+  "patch_sha256": {
+    "wifi_ax201": {
+      "tahoe-ax201.patch": "4f86f02ff13a3efb39f635fbbb79cb33cea6f414307461f2b00a749ca813c597",
+      "tahoe-ax201-he-and-cmd-safety.patch": "c96c2df1e8d1a9cf039e9519bb07aedc1a3b3535f94eaa7ccf4baded0fc1861b",
+      "tahoe-ax201-quiet-lqm.patch": "e6489e71ff40c63b684fe13a659ff8b0779fbb0433608d820cac91a83d89a211",
+      "tahoe-ax201-bt-coex.patch": "93f7277234d7e85333768bb85101e88c7d5b880db2c3dbb293054588d61df756"
+    }
   },
   "components": {
     "active_builders": {

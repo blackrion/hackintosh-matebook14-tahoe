@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import plistlib
 import subprocess
@@ -145,6 +146,67 @@ def test_uefi_pe32_and_sealed_efi_source() -> str:
     return "PASS: real PE32+ MZ OpenCore.efi and sealed EFI/OC source stage, seal and verify cleanly"
 
 
+def test_usb_kernel_patch_slot() -> str:
+    with tempfile.TemporaryDirectory() as td:
+        target = pathlib.Path(td) / "USB"
+        target.mkdir()
+        dry = subprocess.run([sys.executable, str(REPO / "flmh"), "usb", "--slot", "lab-ec-ibf-poll",
+                              "--target", str(target), "--no-inherit", "--dry-run"],
+                             capture_output=True, text=True)
+        assert dry.returncode == 0 and "com.apple.driver.AppleACPIEC" in dry.stdout, dry.stdout + dry.stderr
+        run = subprocess.run([sys.executable, str(REPO / "flmh"), "usb", "--slot", "lab-ec-ibf-poll",
+                              "--target", str(target), "--no-inherit"],
+                             capture_output=True, text=True)
+        assert run.returncode == 0, run.stdout + run.stderr
+        cfg = plistlib.loads((target / "EFI/OC/config.plist").read_bytes())
+        patches = cfg["Kernel"]["Patch"]
+        assert len(patches) == 1
+        p = patches[0]
+        assert p["Identifier"] == "com.apple.driver.AppleACPIEC"
+        assert p["MinKernel"] == "25.6.0" and p["MaxKernel"] == "25.6.0"
+        assert p["Count"] == 1 and p["Enabled"] is True
+        assert isinstance(p["Find"], bytes) and isinstance(p["Replace"], bytes)
+        assert len(p["Find"]) == 25 and len(p["Replace"]) == 25
+        diffs = sum(a != b for a, b in zip(p["Find"], p["Replace"]))
+        assert diffs == 3, f"expected 3-byte diff, got {diffs}"
+        assert "io=0x6" in cfg["NVRAM"]["Add"]["7C436110-AB2A-4BBB-A880-FE41995C9F82"]["boot-args"].split()
+    return "PASS: lab-ec-ibf-poll USB slot stages exact 3-byte AppleACPIEC Kernel->Patch"
+
+
+def test_usb_invalid_kernel_patch_preserves_target() -> str:
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        target = root / "USB"
+        target.mkdir()
+        keep = target / "keep"
+        keep.write_bytes(b"untouched")
+
+        def metadata():
+            return [(s.st_ino, s.st_mtime_ns, s.st_ctime_ns) for s in (target.stat(), keep.stat())]
+
+        before = metadata()
+        cli = [sys.executable, str(REPO / "flmh"), "usb", "--slot", "bad",
+               "--target", str(target), "--no-inherit"]
+        for key, value, reason in (("find", "zz00", "hex string"),
+                                   ("replace", "00", "byte length"),
+                                   ("mask", "ff", "byte length"),
+                                   ("replace_mask", "ff", "byte length"),
+                                   ("comment", None, "string"),
+                                   ("count", 2**65, "integer"),
+                                   ("count", True, "integer")):
+            patch = {"identifier": "test.driver", "find": "0011", "replace": "2233", key: value}
+            slot = {"layer": "kernel", "kernel_patch": [patch]}
+            (root / "bad.json").write_text(json.dumps(slot), encoding="utf-8")
+            for flags in (["--dry-run"], []):
+                run = subprocess.run(cli + flags, env={**os.environ, "FLMH_SLOTS_DIR": td},
+                                     capture_output=True, text=True)
+                assert run.returncode == 2, run
+                assert f"kernel_patch[0].{key}" in run.stderr and reason in run.stderr, run
+                assert metadata() == before, (key, value, flags)
+                assert list(target.iterdir()) == [keep] and keep.read_bytes() == b"untouched", (key, flags)
+    return "PASS: invalid kernel patch fields leave USB untouched in dry-run and write modes"
+
+
 def main() -> int:
     print(test_seal_verify_and_tamper())
     print(test_stage_source_variants_guard_and_dry_run())
@@ -152,6 +214,8 @@ def main() -> int:
     print(test_picker_dry_run_and_reference_guard())
     print(test_flmh_cli())
     print(test_uefi_pe32_and_sealed_efi_source())
+    print(test_usb_kernel_patch_slot())
+    print(test_usb_invalid_kernel_patch_preserves_target())
     return 0
 
 

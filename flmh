@@ -10,7 +10,10 @@
   ./flmh build --src TREE --out OUT [--xemtl-src TREE] [--drm-src TREE]
   ./flmh deploy --slot daily-lts [--dry-run] [--yes]
   ./flmh usb --slot lab-graphics --target DIR [--esp DIR] [--dry-run]
-  ./flmh foz bake --cache DIR --out PACK | verify PACK | plan PACK
+  ./flmh foz bake --uuid UUID --cache DIR --out PACK
+  ./flmh foz verify --uuid UUID PACK
+  ./flmh foz plan --uuid UUID PACK
+                                   UUID = ANV pipelineCacheUUID (32 lowercase hex digits)
   ./flmh golden verify|seal --target DIR | stage --source DIR --target DIR [--dry-run]
   ./flmh golden picker --config PLIST --show-picker true|false [--timeout N] [--dry-run]
   ./flmh longevity plan | validate --pmset SNAPSHOT
@@ -260,6 +263,77 @@ def _kernel_apply(cfg: dict, add: list[dict], disable: list[str]) -> None:
             by_path[bundle]["Enabled"] = False
 
 
+def _validate_kernel_patches(patches: list[dict]) -> list[dict]:
+    """Decode slot patches into OpenCore entries before touching the USB target."""
+    if not isinstance(patches, list):
+        raise ValueError("kernel_patch must be a list")
+    entries = []
+    for index, item in enumerate(patches):
+        label = f"kernel_patch[{index}]"
+        if not isinstance(item, dict):
+            raise ValueError(f"{label} must be an object")
+        if not isinstance(item.get("identifier"), str) or not item["identifier"].strip():
+            raise ValueError(f"{label}.identifier must be a non-empty string")
+        data = {}
+        for key in ("find", "replace", "mask", "replace_mask"):
+            value = item.get(key, "")
+            # Existing slots use an empty string for an omitted OpenCore mask.
+            if key in ("mask", "replace_mask") and value == "":
+                data[key] = b""
+                continue
+            try:
+                data[key] = bytes.fromhex(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{label}.{key} must be a hex string") from exc
+            if not data[key]:
+                raise ValueError(f"{label}.{key} must not be empty")
+            if len(data[key]) != len(data["find"]):
+                raise ValueError(f"{label}.{key} must match find byte length")
+        for key in ("arch", "base", "comment", "min_kernel", "max_kernel"):
+            if not isinstance(item.get(key, ""), str):
+                raise ValueError(f"{label}.{key} must be a string")
+        for key in ("count", "limit", "skip"):
+            value = item.get(key, 0)
+            if type(value) is not int or not 0 <= value <= 2**63 - 1:
+                raise ValueError(f"{label}.{key} must be an integer in [0, 2^63 - 1]")
+        if not isinstance(item.get("enabled", True), bool):
+            raise ValueError(f"{label}.enabled must be a boolean")
+        entries.append({
+            "Arch": item.get("arch", "x86_64"),
+            "Base": item.get("base", ""),
+            "Comment": item.get("comment", "FLMH lab slot"),
+            "Count": item.get("count", 1),
+            "Enabled": item.get("enabled", True),
+            "Find": data["find"],
+            "Identifier": item["identifier"],
+            "Limit": item.get("limit", 0),
+            "Mask": data["mask"],
+            "MaxKernel": item.get("max_kernel", ""),
+            "MinKernel": item.get("min_kernel", ""),
+            "Replace": data["replace"],
+            "ReplaceMask": data["replace_mask"],
+            "Skip": item.get("skip", 0),
+        })
+    try:
+        plistlib.dumps(entries)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"kernel_patch cannot be serialized as a plist: {exc}") from exc
+    return entries
+
+
+def _kernel_patch_apply(cfg: dict, entries: list[dict]) -> None:
+    kpatch = cfg.setdefault("Kernel", {}).setdefault("Patch", [])
+    for entry in entries:
+        existing = next(
+            (e for e in kpatch if isinstance(e, dict) and e.get("Identifier") == entry["Identifier"] and e.get("Find") == entry["Find"]),
+            None,
+        )
+        if existing is not None:
+            existing.update(entry)
+        else:
+            kpatch.append(entry)
+
+
 def _boot_args_edit(cfg: dict, add: list[str], remove: list[str]) -> list[str]:
     ba = cfg.setdefault("NVRAM", {}).setdefault("Add", {}).setdefault(BOOT_GUID, {})
     toks = str(ba.get("boot-args", "")).split()
@@ -272,7 +346,7 @@ def _boot_args_edit(cfg: dict, add: list[str], remove: list[str]) -> list[str]:
     return toks
 
 
-def _configure_usb(cfg_path: pathlib.Path, slot: dict, identity: dict) -> None:
+def _configure_usb(cfg_path: pathlib.Path, slot: dict, identity: dict, patches: list[dict]) -> None:
     """Apply all slot changes in memory before a single atomic plist replacement."""
     cfg = plistlib.loads(cfg_path.read_bytes())
     if identity:
@@ -285,6 +359,9 @@ def _configure_usb(cfg_path: pathlib.Path, slot: dict, identity: dict) -> None:
     if add or disable:
         _kernel_apply(cfg, add, disable)
         print(f"+ kernel registrations: add={[i['bundle_path'] for i in add]} disable={disable}")
+    if patches:
+        _kernel_patch_apply(cfg, patches)
+        print(f"+ kernel patches: {[i['identifier'] for i in slot['kernel_patch']]}")
     if slot.get("boot_args_add") or slot.get("boot_args_remove"):
         toks = _boot_args_edit(cfg, slot.get("boot_args_add", []), slot.get("boot_args_remove", []))
         print(f"+ boot-args: {' '.join(toks)}")
@@ -293,6 +370,10 @@ def _configure_usb(cfg_path: pathlib.Path, slot: dict, identity: dict) -> None:
 
 def cmd_usb(args) -> int:
     slot = load_slot(args.slot)
+    try:
+        patches = _validate_kernel_patches(slot.get("kernel_patch", []))
+    except ValueError as exc:
+        raise FlmhError(str(exc)) from exc
     target = pathlib.Path(args.target).resolve()
     esp = pathlib.Path(args.esp or "/Volumes/OC_ESP").resolve()
     oc_esp = pathlib.Path("/Volumes/OC_ESP").resolve()
@@ -325,6 +406,8 @@ def cmd_usb(args) -> int:
             print(f"DRY-RUN: kernel add {item['bundle_path']} (enable)")
         if slot.get("kernel_disable"):
             print(f"DRY-RUN: kernel disable {slot['kernel_disable']}")
+        for item in slot.get("kernel_patch", []):
+            print(f"DRY-RUN: kernel patch {item['identifier']} ({item.get('min_kernel', '')}..{item.get('max_kernel', '')})")
         print("PASS: usb plan")
         return 0
 
@@ -336,9 +419,9 @@ def cmd_usb(args) -> int:
     for kind, src, dst in copies:
         _copy(kind, src, dst)
         print(f"+ {kind} {src} -> {dst}")
-    edits = ("plist_overrides", "kernel_add", "kernel_disable", "boot_args_add", "boot_args_remove")
+    edits = ("plist_overrides", "kernel_add", "kernel_disable", "kernel_patch", "boot_args_add", "boot_args_remove")
     if identity or any(slot.get(k) for k in edits):
-        _configure_usb(target / "EFI/OC/config.plist", slot, identity)
+        _configure_usb(target / "EFI/OC/config.plist", slot, identity, patches)
     if slot.get("marker"):
         (target / "FLMH-SLOT").write_text(args.slot + "\n", encoding="utf-8")
     print("PASS: usb slot staged")

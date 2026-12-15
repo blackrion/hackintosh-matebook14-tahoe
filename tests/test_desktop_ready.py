@@ -572,6 +572,7 @@ def test_probe_script_offline_scenarios() -> None:
         assert "dry_run: skipped helper build, permission check, UI launch, and quit" in res.stdout
         assert "display_mode: 1536 x 1024 @ 120.00Hz" in res.stdout
         assert "boot_proc_offsets:" in res.stdout
+        assert "boot_timeline:" not in res.stdout
         assert not (root / "logs/clang.log").exists(), "--dry-run must not compile"
         assert not (root / "logs/osascript.log").exists(), "--dry-run must not quit apps"
         assert not (root / "logs/open.log").exists(), "--dry-run must not open apps"
@@ -579,6 +580,22 @@ def test_probe_script_offline_scenarios() -> None:
         reports = list((root / "home/Library/Logs/flmh-kpi").glob("*-desktop-ready-drycheck.txt"))
         assert len(reports) == 1
         _assert_no_tmp_leftovers(root / "tmp")
+
+        # The optional kernel query must stay offline here and never fail the probe.
+        _write_exec(root / "bin/python3", """#!/usr/bin/env bash
+if [[ "$1" == */boot_timeline.py && "$2" == --live ]]; then
+    [ -z "${FAIL_TIMELINE:-}" ] || exit 1
+    echo "boot_timeline: fixture"
+    exit 0
+fi
+exec /usr/bin/python3 "$@"
+""")
+        for label, fail, expected in (("timeline", "", "fixture"), ("nolog", "1", "unavailable")):
+            env["FAIL_TIMELINE"] = fail
+            res = _run_probe(["--dry-run", "--label", label, "--boot-timeline"], env, cwd=root)
+            assert res.returncode == 0, res.stderr
+            assert f"boot_timeline: {expected}" in res.stdout, res.stdout
+            assert "overall_status: ok (dry_run)" in res.stdout
 
     # 2. --no-quit + ready + warm switches + frame timeline (from non-repo cwd): must NEVER quit before or after.
     with tempfile.TemporaryDirectory(prefix="flmh-dr-ready-") as td:

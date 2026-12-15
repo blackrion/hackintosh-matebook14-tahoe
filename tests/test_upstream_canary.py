@@ -7,6 +7,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent
@@ -125,6 +126,55 @@ def test_run_target_against_local_repo() -> None:
         assert res["error"] is None
         statuses = {p["patch"]: p["status"] for p in res["patches"]}
         assert statuses == {"good.patch": "ok", "bad.patch": "conflict", "nothere.patch": "missing"}
+
+
+def test_offline_pins_preserve_existing_workdir() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        src = root / "pins" / "drm_kmod"
+        src.mkdir(parents=True)
+        _git(["init", "-q"], src)
+        (src / "file.txt").write_text("base\n", encoding="utf-8")
+        _git(["add", "file.txt"], src)
+        _git(["-c", "user.email=a@b", "-c", "user.name=t", "commit", "-qm", "base"], src)
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=src, text=True).strip()
+        work = root / "work"
+        existing = work / "drm-kmod"
+        existing.mkdir(parents=True)
+        sentinel = existing / "keep"
+        sentinel.write_bytes(b"local changes")
+        for rev in ("0" * 40, head):
+            target = {"name": existing.name, "upstream": src.name, "rev": rev, "patches": []}
+            result = canary.run_target(target, work, root, pins=src.parent)
+            assert list(existing.iterdir()) == [sentinel] and sentinel.read_bytes() == b"local changes"
+            if rev == head:
+                assert result["error"] is None and result["head"] == head, result
+            else:
+                assert result["error"] and not result["head"], result
+
+
+def test_missing_arrow_commit_prevents_primary_extraction() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        pins = root / "pins"
+        src = pins / "wtl_nvidia_gfx_core"
+        arrow = pins / "arrow_whatever"
+        src.mkdir(parents=True)
+        arrow.mkdir()
+        _git(["init", "-q"], src)
+        _git(["init", "-q"], arrow)
+        _git(["-c", "user.email=a@b", "-c", "user.name=t", "commit", "--allow-empty", "-qm", "base"], src)
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=src, text=True).strip()
+        # The commit exists in the primary repo only. Both revisions are well formed.
+        target = {"name": "WTLNvidiaGfx", "upstream": src.name, "rev": head,
+                  "arrow_rev": head, "patches": []}
+        work = root / "work"
+        with mock.patch.object(canary, "_extract_pin", wraps=canary._extract_pin) as extract:
+            result = canary.run_target(target, work, root, pins=pins)
+            extract.assert_not_called()
+        assert result["error"] == f"cannot verify local commit {head} for arrow_whatever", result
+        assert not result["head"] and not result["patches"]
+        assert not work.exists()
 
 
 def test_main_writes_summary() -> None:
