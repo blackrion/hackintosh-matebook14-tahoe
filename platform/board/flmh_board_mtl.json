@@ -14,7 +14,7 @@
     "backlight_dpcd": "0x340"
   },
   "power": {
-    "late_frame_boost_us": 5800,
+    "late_frame_boost_us": 8500,
     "backlight_min_percent": 5,
     "oled_blank_percent": 0
   },

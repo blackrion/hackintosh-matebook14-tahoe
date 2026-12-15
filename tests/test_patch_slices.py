@@ -46,7 +46,9 @@ def section(code, start, end):
 class PatchSlices(unittest.TestCase):
     def test_late_frame_floor_expires(self):
         code = patched("14-kernel-flip-timeout.patch")
-        self.assertIn("if (status == kSurfTimeout) { OSAddAtomic64(1, &gCntXeLate); nvXeBoostLate(); }", code)
+        streak = section(code, "static int gIopXeBoostStreak", "struct NVXeFlipMapping")
+        wait = section(code, "NVSurfResult status = kSurfTimeout;", "const SInt64 spent =")
+        wait = wait[:wait.rindex("if (status == kSurfTimeout)")]
         # Fill only the unchanged gaps between slice 14 hunks from nvrm-accel.cpp.
         # Both timer registration and callbacks run through the driver functions.
         state = section(code, "static int gXeBoostFloor;", "static volatile unsigned int gSurfLateId")
@@ -63,7 +65,7 @@ static IOLock locked;
 static uint64_t tick, armed;
 static int mhz = 350, raises, restores;
 static SInt64 gCntXeBoosts;
-enum { kIOReturnSuccess = 0, gIopXeBoostUs = 5800 };
+enum { kIOReturnSuccess = 0, gIopXeBoostUs = 8500 };
 #define ALOG(...) ((void)0)
 #define OSAddAtomic64(n,p) (*(p) += (n))
 static IOLock *IOLockAlloc() { return &locked; }
@@ -121,7 +123,19 @@ static void nvXeBoostLate(void)
             }
         }
     }
-""" + late[log_end:] + r"""
+""" + late[log_end:] + streak + r"""
+enum NVSurfResult { kSurfReady, kSurfTimeout, kSurfFailed };
+static SInt64 gCntXeLate;
+static NVSurfResult result;
+static NVSurfResult nvSurfWaitReadyEx(unsigned, unsigned us, bool, uint64_t) {
+    assert(us == 8500);
+    return result;
+}
+static void frame(NVSurfResult next) {
+    result = next;
+    unsigned msid = 1, gXeArmSeq = 1;
+""" + wait + r"""
+}
 static void fire(uint64_t when) {
     assert(!locked && armed && armed <= when && tick <= when);
     tick = when;
@@ -172,6 +186,15 @@ static void capped_run(uint64_t start, uint64_t delay, int hold) {
     assert(mhz == 350 && restores == raises && gXeBoostCooldownTil == restored+500);
 }
 int main() {
+    frame(kSurfTimeout); frame(kSurfTimeout);
+    assert(!raises && gCntXeLate == 2);
+    frame(kSurfReady);
+    frame(kSurfTimeout); frame(kSurfTimeout);
+    assert(!raises && gCntXeLate == 4);
+    frame(kSurfTimeout);
+    assert(raises == 1 && gCntXeLate == 5 && mhz == 2200);
+    advance(150);
+    assert(restores == 1 && mhz == 350);
     capped_run(10000, 0, 150);
     capped_run(14000, 50, 150);
     capped_run(18000, 650, 150);

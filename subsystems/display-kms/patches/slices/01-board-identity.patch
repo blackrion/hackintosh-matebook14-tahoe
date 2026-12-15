@@ -1,6 +1,6 @@
 diff --git a/flmh_board_mtl.h b/flmh_board_mtl.h
 new file mode 100644
-index 0000000..c040281
+index 0000000..5ab31ff
 --- /dev/null
 +++ b/flmh_board_mtl.h
 @@ -0,0 +1,15 @@
@@ -15,7 +15,7 @@ index 0000000..c040281
 +#define FLMH_BOARD_PANEL_WIDTH      2880
 +#define FLMH_BOARD_PANEL_HEIGHT     1920
 +#define FLMH_BOARD_PANEL_REFRESH_HZ 120
-+#define FLMH_BOARD_BOOST_US         5800
++#define FLMH_BOARD_BOOST_US         8500
 +#define FLMH_BOARD_BACKLIGHT_MIN_PCT 5
 +#define FLMH_BOARD_OLED_BLANK_PCT   0
 +#endif
@@ -1003,7 +1003,7 @@ index e57afc8..25aab4b 100644
        <key>IOMatchCategory</key><string>IOFramebuffer</string>
 diff --git a/plugin/flmh_board_mtl.h b/plugin/flmh_board_mtl.h
 new file mode 100644
-index 0000000..412d587
+index 0000000..7761f0e
 --- /dev/null
 +++ b/plugin/flmh_board_mtl.h
 @@ -0,0 +1,9 @@
@@ -1014,7 +1014,7 @@ index 0000000..412d587
 +#define FLMH_BOARD_DEVICE_ID_MTL    0x7d55
 +#define FLMH_BOARD_DEVICE_ID_MTL_67 0x7d67
 +#define FLMH_BOARD_DEVICE_ID_MTL_ALT 0x7d51
-+#define FLMH_BOARD_BOOST_US         5800
++#define FLMH_BOARD_BOOST_US         8500
 +#endif
 diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
 index 803206b..7650a51 100644
