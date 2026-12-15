@@ -8,7 +8,7 @@
 
 | 运行层 | 核心组件 | 职责摘要 |
 | --- | --- | --- |
-| 用户态图形、媒体与守护 | `XeMTLDriver.bundle`、Mesa ANV（只读共享 FOZ）、`libdrm`、VideoToolbox、`m4a2-bootguard` | Metal/Vulkan 渲染、三档 GPU QoS、按需局部 selfsnap、四路硬解与 HEVC 硬编、开机显示观察兜底 |
+| 用户态图形、媒体与守护 | `XeMTLDriver.bundle`、Mesa ANV（只读共享 FOZ）、`libdrm`、VideoToolbox、`m4a2-bootguard` | Metal/Vulkan 渲染、三档 GPU QoS、按需局部 selfsnap 与无写入时的快照复用、四路硬解与 HEVC 硬编、开机显示观察兜底 |
 | 内核图形与显示 | `XeGfx`、`XeGfxDisplay`、`XeGfxAccel`、`XeGfxAGDC`、`XeGfxIntelFB` | GOP `2880×1920` 接管与 `3072×2048` 3:2 HiDPI 原子交接、PSR1 与 DC5 |
 | 平台电源、音频、输入与无线 | `FLMHHybridPM`、`IntelHybridCores`、`SimpleHDA`、`VoodooI2C`、`S0ixStandby`、`AirportItlwm-Tahoe`、`BlueToolFixup`、`BTLEAdvFixup` | 异构频率与调度、SSV 封存下音频输出、GPIO 触控板中断、S0ix、Wi-Fi 6 与 BLE 连续性 |
 | 固件、ACPI 与 macOS 引导 | 原厂 UEFI/SMM、OpenCore、DSDT/SSDT/APIC、`/System` SSV 封存、`NMTrust`、`OC-GOLDEN` 救援槽 | 引导与 ACPI 注入、原生 AMFI 信任链与救援入口 |
@@ -24,7 +24,9 @@
 | `L1_sealed_os_base` | 声明原生系统基底与回退槽边界 | `/System` 100% SSV 封存、原生 AMFI 配 `NMTrust`、无侵入音频、禁用态 `AMFIPass.kext` 与 `VoodooHDA_BL.kext` |
 | `L2_thin_kernel_userspace` | 声明精简内核与用户态图形媒体栈约束 | `shmem_contig_default_pages` 默认值对齐、禁止 DIY 缩放器与排除实验回流 |
 | `L3_protocol_alignment` | 声明显示、输入、无线、S0ix 与异构电源协议对齐状态 | `APIC-FLMH-BSP0.aml`、`SSDT-TPDX.aml`、AX201 Gen3 TX 环防回归、`S0ixStandby` 标记 |
-| `L4_source_of_truth_gates` | 声明事实源清单、门禁脚本与补丁切片的索引绑定 | `manifest.json`、9 份正交 `patch_slices`、上游 SHA 绑定、[check_tahoe_abi.py](tools/check_tahoe_abi.py) |
+| `L4_source_of_truth_gates` | 声明事实源清单、门禁脚本与补丁切片的索引绑定 | `manifest.json`、19 份主题切片（`patches.kms_*`）、上游 SHA 绑定、[check_tahoe_abi.py](tools/check_tahoe_abi.py) |
+
+AX201 构建器先按 `patch_sha256.wifi_ax201` 核验四份补丁，再按 `patches.wifi_ax201` 顺序应用。共存补丁仅对 `0x7e40` 且固件名为 `iwlwifi-ma-b0-hr-b0-83.ucode` 的设备启用 `NW` 仲裁。固件支持 cap67 时模块为 `0x15`，否则为 `0x14`。其他设备保持 `WIFI + 0`。仅目标设备的 legacy 和 long 组 `0xce` 通知静默处理，不确认待完成命令。
 
 ## 3. 跨层接口与可替换边界
 

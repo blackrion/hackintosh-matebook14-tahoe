@@ -7,7 +7,7 @@ Use [platform/architecture.md](platform/architecture.md) for subsystem boundarie
 **我们应该坚持的是苹果原生系统的接口、语义、行为和体验，而不是坚持某个社区组件的实现。**
 
 Explicit user instructions override skill guidance. Examples, roadmaps and green checks grant no permission.
-Require explicit owner approval covering each push, PR publication, merge, file deletion (including scripted cleanup), EFI/OpenCore change (including templates and USB), NVRAM or `pmset` change, live system write and hardware operation (including flashing, kext load/unload, power, fans and charging). Absolute bans still apply.
+Require explicit owner approval for external/irreversible actions: git push, PR publication, merge, destructive file deletion outside git, NVRAM or `pmset` changes, and internal `OC_ESP` writes. For explicitly authorized local single-layer staging, follow §3 directly. Examples include external USB test EFI staging and userland-only `XeMTLDriver` replacement with `XEMTL_SWAP_NO_SYNC=1` (§5). Absolute physical safety bans still apply without exception.
 
 ## 1. Physical Safety Red Lines (Non-Negotiable)
 
@@ -32,7 +32,7 @@ For pins and patch order use [platform/manifest.json](platform/manifest.json), f
 
 - Never push directly to `main`. All changes require a phase/topic branch → PR → green GitHub Actions → owner hardware verification → squash/merge.
 - **Upstream-first** as a means (replaceable when native behavior requires it). Keep upstream trees clean. Apply the single-variable USB rule in §5.
-- Build in staging. For deployment, list `tmutil localsnapshot`, verification, install and rollback commands. Await owner verification and explicit approval before live writes.
+- Build in staging. When the owner asks to apply/deploy a verified single-layer build, automatically run and verify `tmutil localsnapshot` (confirming the new snapshot entry in `tmutil listlocalsnapshots /`), back up, install or stage, verify read-only, print rollback commands, and leave the manual reboot to the owner.
 
 ## 4. Zero-Glue Engineering Rules & Host Recovery
 
@@ -48,7 +48,8 @@ For pins and patch order use [platform/manifest.json](platform/manifest.json), f
 - **USB first**. All EFI, ACPI and core `XeGfx.kext` experiments and high-risk kernel or OpenCore quirk changes require single-variable staging and verification on the external USB EFI. Require a clean USB boot before touching internal `OC_ESP`. Removing USB must restore the stable internal boot.
 - **Snapshot first**. Approved workflows must automatically run `tmutil localsnapshot` and verify the new APFS snapshot exists before any write to `/Library` (including `/Library/Extensions` and `/Library/GPUBundles`), `/usr/local/xegfx`, `AuxKC` or `OC_ESP`. Otherwise block the write.
 - **One layer per reboot**. Never mix kernel changes (`OC_ESP`, `AuxKC`) and userland graphics changes (`XeMTLDriver`, `Mesa`). Require owner reboot and verification between layers.
-- Keep `AMFIPass.kext` and `VoodooHDA_BL.kext` disabled on disk for non-USB recovery. `sudo bash subsystems/graphics-metal/xemtl-swap.sh install <bin>` rotates backups and rebuilds AuxKC by default without creating a snapshot. Block mixed-layer execution.
+- Keep `AMFIPass.kext` and `VoodooHDA_BL.kext` disabled on disk for non-USB recovery.
+- Default `xemtl-swap.sh install` runs `nmtrust-sync.sh` to rebuild AuxKC without taking a snapshot. This mixed-layer invocation is forbidden. After snapshot verification, use `sudo env XEMTL_SWAP_NO_SYNC=1 bash subsystems/graphics-metal/xemtl-swap.sh install <bin>` for userland-only replacement. Leave AuxKC untouched.
 - Preserve `EFI/OC-GOLDEN/OpenCore.efi` in `OC_ESP`. `ShowPicker=False` (hold `Option` for Windows 11 or `OC-GOLDEN`) requires verified daily LTS stability and explicit approval.
 
 ## 6. Invariant Gate Calibration
