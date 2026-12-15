@@ -243,7 +243,7 @@ index 3d20d47..49d0c1f 100644
  	}
  	if (error == 0 && (cmd & IOC_OUT) && len != 0)
 diff --git a/gpu/xegfx/shim/src/xnu/xg_kext.cpp b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
-index 41d7097..395d96a 100644
+index 41d7097..223f878 100644
 --- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
 +++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
 @@ -245,6 +245,7 @@ class XeGfxResident : public IOService {
@@ -254,7 +254,7 @@ index 41d7097..395d96a 100644
  	using IOService::callPlatformFunction;
  	IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
  };
-@@ -321,6 +322,176 @@ static char gLog[256 * 1024];	/* last 256 KiB of the shim's console output, for
+@@ -321,6 +322,199 @@ static char gLog[256 * 1024];	/* last 256 KiB of the shim's console output, for
  static size_t gLogLen;
  static IOSimpleLock *gLogLock;
  static IOLock *gSnapLock;	/* GGTT entry behind PLANE_SURF_1_A at probe time, 0 if unknown */
@@ -267,8 +267,9 @@ index 41d7097..395d96a 100644
 + * display + scanout GGTT rebind + HW cursor reapply (Fromnowon 0005 + 0008).
 + */
 +static IOLock *gSleepGateLock;
-+static volatile bool gSleepGateClosed;
-+static int gSleepActiveExec;
++static volatile SInt32 gSleepGateState = 0;
++static constexpr SInt32 kSleepGateClosedBit = 0x40000000;
++static constexpr SInt32 kSleepGateCountMask = 0x3fffffff;
 +static bool gPmEnabled;
 +static bool gPmJoined;
 +static volatile SInt32 gPmState = 1;	/* 1 = D0 awake, 0 = D3 suspended */
@@ -276,64 +277,80 @@ index 41d7097..395d96a 100644
 +static int gPmLastActiveRem;
 +static struct xg_pm_trace gPmLastTrace;
 +
++static inline bool
++xg_sleep_gate_closed(void)
++{
++	return (__atomic_load_n(&gSleepGateState, __ATOMIC_ACQUIRE) & kSleepGateClosedBit) != 0;
++}
++
++/* Only the closed path parks. The mutex serializes registration with close
++ * and pairs the predicate check with wakeups on the same event. */
++static int
++xg_sleep_gate_wait_slow(bool exec)
++{
++	IOLockLock(gSleepGateLock);
++	gPmBlockedIoctls++;
++	uint64_t deadline = 0;
++	clock_interval_to_deadline(120, NSEC_PER_SEC, &deadline);
++	while (xg_sleep_gate_closed()) {
++		int w = IOLockSleepDeadline(gSleepGateLock, (void *)&gSleepGateState, deadline, THREAD_INTERRUPTIBLE);
++		if (w != THREAD_AWAKENED && xg_sleep_gate_closed()) {
++			IOLockUnlock(gSleepGateLock);
++			return EAGAIN;
++		}
++	}
++	if (exec)
++		__atomic_fetch_add(&gSleepGateState, 1, __ATOMIC_ACQ_REL);
++	IOLockUnlock(gSleepGateLock);
++	return 0;
++}
++
++static bool
++xg_sleep_gate_enter(void)
++{
++	if (!gPmEnabled || gSleepGateLock == nullptr)
++		return true;
++	SInt32 s = __atomic_load_n(&gSleepGateState, __ATOMIC_ACQUIRE);
++	while ((s & kSleepGateClosedBit) == 0) {
++		if (__atomic_compare_exchange_n(&gSleepGateState, &s, s + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
++			return true;
++	}
++	return false;
++}
++
 +extern "C" int
 +xg_sleep_exec_enter(unsigned long cmd)
 +{
 +	(void)cmd;
-+	if (!gPmEnabled || gSleepGateLock == nullptr)
-+		return 0;
-+	IOLockLock(gSleepGateLock);
-+	if (gSleepGateClosed) {
-+		gPmBlockedIoctls++;
-+		uint64_t deadline = 0;
-+		clock_interval_to_deadline(120, NSEC_PER_SEC, &deadline);
-+		while (gSleepGateClosed) {
-+			int w = IOLockSleepDeadline(gSleepGateLock, (void *)&gSleepGateClosed, deadline, THREAD_INTERRUPTIBLE);
-+			if (w != THREAD_AWAKENED && gSleepGateClosed) {
-+				IOLockUnlock(gSleepGateLock);
-+				return EAGAIN;
-+			}
-+		}
-+	}
-+	gSleepActiveExec++;
-+	IOLockUnlock(gSleepGateLock);
-+	return 0;
++	return xg_sleep_gate_enter() ? 0 : xg_sleep_gate_wait_slow(true);
 +}
 +
 +extern "C" int
 +xg_sleep_wait_gate(unsigned long cmd)
 +{
 +	(void)cmd;
-+	if (!gPmEnabled || gSleepGateLock == nullptr)
++	if (!gPmEnabled || gSleepGateLock == nullptr || !xg_sleep_gate_closed())
 +		return 0;
-+	IOLockLock(gSleepGateLock);
-+	if (gSleepGateClosed) {
-+		gPmBlockedIoctls++;
-+		uint64_t deadline = 0;
-+		clock_interval_to_deadline(120, NSEC_PER_SEC, &deadline);
-+		while (gSleepGateClosed) {
-+			int w = IOLockSleepDeadline(gSleepGateLock, (void *)&gSleepGateClosed, deadline, THREAD_INTERRUPTIBLE);
-+			if (w != THREAD_AWAKENED && gSleepGateClosed) {
-+				IOLockUnlock(gSleepGateLock);
-+				return EAGAIN;
-+			}
-+		}
++	return xg_sleep_gate_wait_slow(false);
++}
++
++static void
++xg_sleep_gate_leave(void)
++{
++	if (!gPmEnabled || gSleepGateLock == nullptr)
++		return;
++	SInt32 prev = __atomic_fetch_sub(&gSleepGateState, 1, __ATOMIC_ACQ_REL);
++	if ((prev & kSleepGateClosedBit) != 0 && ((prev - 1) & kSleepGateCountMask) == 0) {
++		IOLockLock(gSleepGateLock);
++		IOLockWakeup(gSleepGateLock, (void *)&gSleepGateState, false);
++		IOLockUnlock(gSleepGateLock);
 +	}
-+	IOLockUnlock(gSleepGateLock);
-+	return 0;
 +}
 +
 +extern "C" void
 +xg_sleep_exec_exit(void)
 +{
-+	if (!gPmEnabled || gSleepGateLock == nullptr)
-+		return;
-+	IOLockLock(gSleepGateLock);
-+	if (gSleepActiveExec > 0)
-+		gSleepActiveExec--;
-+	if (gSleepActiveExec == 0 && gSleepGateClosed)
-+		IOLockWakeup(gSleepGateLock, (void *)&gSleepActiveExec, false);
-+	IOLockUnlock(gSleepGateLock);
++	xg_sleep_gate_leave();
 +}
 +
 +static int
@@ -342,15 +359,15 @@ index 41d7097..395d96a 100644
 +	if (gSleepGateLock == nullptr)
 +		return 0;
 +	IOLockLock(gSleepGateLock);
-+	gSleepGateClosed = true;
++	__atomic_or_fetch(&gSleepGateState, kSleepGateClosedBit, __ATOMIC_ACQ_REL);
 +	uint64_t deadline = 0;
 +	clock_interval_to_deadline(drain_ms, NSEC_PER_MSEC, &deadline);
-+	while (gSleepActiveExec > 0) {
-+		int w = IOLockSleepDeadline(gSleepGateLock, (void *)&gSleepActiveExec, deadline, THREAD_UNINT);
++	while ((__atomic_load_n(&gSleepGateState, __ATOMIC_ACQUIRE) & kSleepGateCountMask) > 0) {
++		int w = IOLockSleepDeadline(gSleepGateLock, (void *)&gSleepGateState, deadline, THREAD_UNINT);
 +		if (w == THREAD_TIMED_OUT)
 +			break;
 +	}
-+	int rem = gSleepActiveExec;
++	int rem = __atomic_load_n(&gSleepGateState, __ATOMIC_ACQUIRE) & kSleepGateCountMask;
 +	IOLockUnlock(gSleepGateLock);
 +	return rem;
 +}
@@ -361,18 +378,15 @@ index 41d7097..395d96a 100644
 +	if (gSleepGateLock == nullptr)
 +		return;
 +	IOLockLock(gSleepGateLock);
-+	gSleepGateClosed = false;
-+	IOLockWakeup(gSleepGateLock, (void *)&gSleepGateClosed, false);
++	__atomic_and_fetch(&gSleepGateState, ~kSleepGateClosedBit, __ATOMIC_ACQ_REL);
++	IOLockWakeup(gSleepGateLock, (void *)&gSleepGateState, false);
 +	IOLockUnlock(gSleepGateLock);
 +}
 +
 +static void
 +xg_pm_try_join(void)
 +{
-+	int en = 0;
-+	if (!PE_parse_boot_argn("xegfx.s0ix_pm", &en, sizeof(en)) || en == 0)
-+		return;
-+	if (gPmJoined || gResident == nullptr)
++	if (!gPmEnabled || gPmJoined || gResident == nullptr)
 +		return;
 +	IOPCIDevice *gpu = xg_find_pci(0x8086, 0x03, 0x00);
 +	if (gpu == nullptr) {
@@ -383,7 +397,6 @@ index 41d7097..395d96a 100644
 +		{ kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
 +		{ kIOPMPowerStateVersion1, kIOPMPowerOn | kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
 +	};
-+	gPmEnabled = true;
 +	gPmJoined = true;
 +	gPmState = 1;
 +	gResident->PMinit();
@@ -399,14 +412,24 @@ index 41d7097..395d96a 100644
 +XeGfxResident::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice)
 +{
 +	(void)whatDevice;
-+	if (!gPmEnabled || gStage < 4)
++	if (!gPmJoined || gStage < 4)
 +		return kIOPMAckImplied;
 +	if (powerStateOrdinal == 0) {
 +		if (!OSCompareAndSwap(1, 0, &gPmState))
 +			return kIOPMAckImplied;
 +		gPmLastActiveRem = xg_sleep_gate_close(5000);
++		if (gPmLastActiveRem > 0) {
++			xg_sleep_gate_open();
++			gPmState = 1;
++			setProperty("XeGfxS0ixPM", "suspend-blocked");
++			return kIOPMAckImplied;
++		}
 +		gPmSuspCount++;
 +		int rc = xg_i915_pm_suspend(&gPmLastTrace);
++		if (rc != 0) {
++			xg_sleep_gate_open();
++			gPmState = 1;
++		}
 +		setProperty("XeGfxS0ixPM", rc == 0 ? "suspended" : "suspend-err");
 +		IOLog("XeGfx: S0ix suspend #%llu rc=%d phases=(%d,%d,%d) us=(%u,%u,%u) active_rem=%d\n",
 +		    (unsigned long long)gPmSuspCount, rc,
@@ -431,7 +454,7 @@ index 41d7097..395d96a 100644
  
  bool
  XeGfxResident::start(IOService *provider)
-@@ -359,11 +530,13 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
+@@ -359,11 +553,13 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
  	 * phys page array, npages, surface bytes) / "xgFlipUnmap" (slot, surface bytes): zero-copy scanout.  The
  	 * accelerator writes PLANE_SURF itself; this side owns the GGTT slots and the PTEs. */
  	if (name && name->isEqualTo("xgFlipInit") && p3 && p4) {
@@ -445,22 +468,33 @@ index 41d7097..395d96a 100644
  		int err = xg_flip_map((unsigned int)(uintptr_t)p1, (unsigned long long)(uintptr_t)p4,
  		    (const unsigned long long *)p2, (unsigned int)(uintptr_t)p3);
  		return (err == 0 ? kIOReturnSuccess : kIOReturnError);
-@@ -406,6 +579,10 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
+@@ -403,9 +599,21 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
+ 		int err = xg_display_kms_joiner_info((unsigned int *)p1, (unsigned int *)p2, (unsigned int *)p3);
+ 		return (err == 0 ? kIOReturnSuccess : kIOReturnNotReady);
+ 	}
++	if (name && name->isEqualTo("xgSleepGateEnter"))
++		return xg_sleep_gate_enter() ? kIOReturnSuccess : kIOReturnNotReady;
++	if (name && name->isEqualTo("xgSleepGateLeave")) {
++		xg_sleep_gate_leave();
++		return kIOReturnSuccess;
++	}
++	if (name && name->isEqualTo("xgSleepGateStatus"))
++		return xg_sleep_gate_closed() ? kIOReturnNotReady : kIOReturnSuccess;
  	/* "xgPlaneLayout" (int want, int *cur out): §32.16 -- the primary plane scans Tile4 (1) or linear (0) frames; want
  	 * < 0 only reads it.  A change re-commits the placeholder (plane-only) and re-reads the joiner delta. */
  	if (name && name->isEqualTo("xgPlaneLayout") && p2) {
-+		if (gSleepGateClosed)
++		if (xg_sleep_gate_closed())
 +			return kIOReturnNotReady;
 +		if ((int)(intptr_t)p1 >= 0)
 +			xg_dyn_psr_kick_src(3);
  		int err = xg_display_kms_plane_layout((int)(intptr_t)p1, (int *)p2);
  		return (err == 0 ? kIOReturnSuccess : err == -EAGAIN ? kIOReturnNotReady : kIOReturnError);
  	}
-@@ -413,18 +590,28 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
+@@ -413,18 +621,28 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
  	 * WindowServer's display transactions committed to the pipe's degamma LUT, CSC and gamma LUT (xg_display_hook.c).
  	 * Thread context, sleeps (an atomic commit). */
  	if (name && name->isEqualTo("xgPipeColour") && p1 && p3) {
-+		if (gSleepGateClosed)
++		if (xg_sleep_gate_closed())
 +			return kIOReturnNotReady;
 +		xg_dyn_psr_kick_src(3);
  		*(int *)p3 = xg_display_kms_colour((const struct xg_pipe_colour *)p1, (unsigned int *)p2);
@@ -469,7 +503,7 @@ index 41d7097..395d96a 100644
  	/* "xgPlaneLayout2" (int want, int *cur out, u32 ccs offset, u32 ccs pitch): §37.14 -- as xgPlaneLayout, plus 2 =
  	 * Tile4 with render compression (MTL RC CCS), the CCS at that offset and pitch from each frame's start. */
  	if (name && name->isEqualTo("xgPlaneLayout2") && p2) {
-+		if (gSleepGateClosed)
++		if (xg_sleep_gate_closed())
 +			return kIOReturnNotReady;
 +		if ((int)(intptr_t)p1 >= 0)
 +			xg_dyn_psr_kick_src(3);
@@ -479,22 +513,22 @@ index 41d7097..395d96a 100644
  	}
  	/* "xgPlaneConfig" (struct xg_plane_config_req *req): atomic plane geometry + layout + real PLANE_SURF handoff */
  	if (name && name->isEqualTo("xgPlaneConfig") && p1) {
-+		if (gSleepGateClosed)
++		if (xg_sleep_gate_closed())
 +			return kIOReturnNotReady;
 +		xg_dyn_psr_kick_src(3);
  		int err = xg_display_kms_plane_config(p1);
  		return (err == 0 ? kIOReturnSuccess : err == -EAGAIN ? kIOReturnNotReady : kIOReturnError);
  	}
-@@ -451,6 +638,8 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
+@@ -451,6 +669,8 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
  	/* "xgGtMin" (int set_mhz or 0 to read, int *min out, int *max out): §37.29 -- XeGfxAccel raises the GPU clock floor
  	 * while compositor frames miss their vblank and puts it back after.  Thread context, sleeps (an SLPC request). */
  	if (name && name->isEqualTo("xgGtMin") && p2) {
-+		if (gSleepGateClosed)
++		if (xg_sleep_gate_closed())
 +			return kIOReturnNotReady;
  		const int r = xg_i915_gt_min_mhz((int)(intptr_t)p1);
  		*(int *)p2 = r;
  		if (p3)
-@@ -1727,6 +1916,8 @@ xg_run_stage(int s)
+@@ -1727,6 +1947,8 @@ xg_run_stage(int s)
  				if (err == -28 && gBootSurf < 0xfee00000u)
  					rc = -28;	/* something else sits there: compositing into it would overwrite it */
  			}
@@ -503,38 +537,38 @@ index 41d7097..395d96a 100644
  		}
  	}
  	if (s == 5)
-@@ -1965,6 +2156,10 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_disp, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_
+@@ -1965,6 +2187,10 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_disp, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_
  static int
  xegfx_gt_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
  {
-+	if (gSleepGateClosed) {
++	if (xg_sleep_gate_closed()) {
 +		static const char susp[] = "suspended";
 +		return SYSCTL_OUT(req, susp, sizeof(susp));
 +	}
  	char b[256];
  	int n = xg_i915_gt_text(b, sizeof(b));
  
-@@ -1979,7 +2174,7 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LO
+@@ -1979,7 +2205,7 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LO
  static int
  xegfx_gt_act_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
  {
 -	int v = xg_i915_gt_act_mhz();
-+	int v = gSleepGateClosed ? 0 : xg_i915_gt_act_mhz();
++	int v = xg_sleep_gate_closed() ? 0 : xg_i915_gt_act_mhz();
  
  	return SYSCTL_OUT(req, &v, sizeof(v));
  }
-@@ -1988,17 +2183,78 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt_act, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_L
+@@ -1988,17 +2214,79 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt_act, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_L
  static int
  xegfx_gt_min_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
  {
-+	if (gSleepGateClosed)
++	if (xg_sleep_gate_closed())
 +		return EBUSY;
  	int v = xg_i915_gt_min_mhz(0), err;
  
  	err = sysctl_handle_int(nullptr, &v, 0, req);
  	if (err || req->newptr == USER_ADDR_NULL)
  		return err;
-+	if (gSleepGateClosed)
++	if (xg_sleep_gate_closed())
 +		return EBUSY;
  	v = xg_i915_gt_min_mhz(v);
  	return v < 0 ? EINVAL : 0;
@@ -546,11 +580,12 @@ index 41d7097..395d96a 100644
 +xegfx_pm_state_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 +{
 +	char b[320];
++	const SInt32 gate = __atomic_load_n(&gSleepGateState, __ATOMIC_ACQUIRE);
 +	int n = snprintf(b, sizeof(b),
 +	    "pm_en %d joined %d state %s gate %d active %d rem %d susp %llu res %llu blocked %llu "
 +	    "susp_rc (%d,%d,%d) susp_us (%u,%u,%u) res_rc (%d,%d) res_us (%u,%u,%u,cur=%u) pci_d (%d,%d) wedged 0x%x",
 +	    gPmEnabled ? 1 : 0, gPmJoined ? 1 : 0, gPmState ? "D0" : "D3",
-+	    gSleepGateClosed ? 1 : 0, gSleepActiveExec, gPmLastActiveRem,
++	    (gate & kSleepGateClosedBit) ? 1 : 0, gate & kSleepGateCountMask, gPmLastActiveRem,
 +	    (unsigned long long)gPmSuspCount, (unsigned long long)gPmResCount,
 +	    (unsigned long long)gPmBlockedIoctls,
 +	    gPmLastTrace.rc_prepare, gPmLastTrace.rc_suspend, gPmLastTrace.rc_suspend_late,
@@ -571,7 +606,7 @@ index 41d7097..395d96a 100644
 +static int
 +xegfx_pm_diag_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 +{
-+	if (gSleepGateClosed)
++	if (xg_sleep_gate_closed())
 +		return EBUSY;
 +	char *b = (char *)IOMalloc(1024);
 +	if (b == nullptr)
@@ -587,7 +622,7 @@ index 41d7097..395d96a 100644
 +static int
 +xegfx_dyn_psr_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 +{
-+	if (gSleepGateClosed)
++	if (xg_sleep_gate_closed())
 +		return EBUSY;
 +	int v = xg_dyn_psr_get();
 +	int err = sysctl_handle_int(nullptr, &v, 0, req);
@@ -602,7 +637,7 @@ index 41d7097..395d96a 100644
  /* §32.10: per-stage i915 execbuffer timing (i915_gem_execbuffer.c overlay); the maxes restart at every read */
  extern "C" int xg_eb_stats_text(char *out, int max);
  static int
-@@ -2201,6 +2457,9 @@ static struct sysctl_oid *const gOids[] = {
+@@ -2201,6 +2489,9 @@ static struct sysctl_oid *const gOids[] = {
  	&sysctl__debug_xegfx_gt,
  	&sysctl__debug_xegfx_gt_act,
  	&sysctl__debug_xegfx_gt_min,
@@ -612,10 +647,13 @@ index 41d7097..395d96a 100644
  };
  
  /* Linux's struct va_format, the argument of "%pV" */
-@@ -2761,11 +3020,12 @@ _start(kmod_info_t *ki, void *)
+@@ -2761,11 +3052,15 @@ _start(kmod_info_t *ki, void *)
  	gStageLock = IOLockAlloc();
  	gLogLock = IOSimpleLockAlloc();
  	gSnapLock = IOLockAlloc();
++	/* Keep enter/exit accounting paired even across the stage-4 PM join. */
++	int en = 0;
++	gPmEnabled = PE_parse_boot_argn("xegfx.s0ix_pm", &en, sizeof(en)) && en != 0;
 +	gSleepGateLock = IOLockAlloc();
  	gWdogCall = thread_call_allocate(xg_wdog_fire, nullptr);
  	gHoldCall = thread_call_allocate(xg_hold_fire, nullptr);
@@ -626,7 +664,7 @@ index 41d7097..395d96a 100644
  		return KERN_FAILURE;
  	/*
  	 * i915 stays off the display until XeGfx owns it, and gets the GuC explicitly: drm-kmod leaves enable_guc at -1 on
-@@ -2816,10 +3076,14 @@ _start(kmod_info_t *ki, void *)
+@@ -2816,10 +3111,14 @@ _start(kmod_info_t *ki, void *)
  					 * FLMH OLED (EDO142): DisplayID 2.0 EDID lacks CTA-861 HDR static metadata and
  					 * drm_panel_backlight_quirks.c is excluded, so force Intel HDR DPCD 0x340 backlight (=3).
  					 */
@@ -642,7 +680,7 @@ index 41d7097..395d96a 100644
  					strlcat(xg_env, kv, sizeof(xg_env));
  					IOLog("XeGfx: staged eDP takeover armed by NVRAM xegfx-disp-kms=%u (%s)\n", kms,
  					    kms == 1 ? "K1 read-only adoption" : kms == 2 ? "K2a read-only adoption + atomic check" :
-@@ -2882,5 +3146,6 @@ _stop(kmod_info_t *, void *)
+@@ -2882,5 +3181,6 @@ _stop(kmod_info_t *, void *)
  	IOLockFree(gStageLock);
  	IOSimpleLockFree(gLogLock);
  	IOLockFree(gSnapLock);

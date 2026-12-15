@@ -1,0 +1,1113 @@
+diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
+index 6ee67a9..cc32565 100644
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -7,100 +7,133 @@
+ @interface XeMTLQueueReservation : NSObject { @public __weak XeMTLCommandBuffer *buffer; } @end
+ @implementation XeMTLQueueReservation @end
+ @interface XeMTLSubmissionPart : NSObject {
+ @public
+     nvk_cmdbuf commands;
+     NSSet *resources, *surfaces;
+     NSArray *scratch;
+     id waitEvent, signalEvent;
+     uint64_t value;
+     unsigned encoders;
+     NSArray *signals;
+     nvmtl_inflight *inflight;
+     int aheadFailed;
+     BOOL waitFolded;
+     BOOL aheadEmpty;
+     BOOL claimed;
+-    BOOL aheadBusy;
++    BOOL aheadBusy, aheadFallback;
++    uint64_t aheadTicket;
+     NSArray<XeMTLBuffer *> *copyInputs;
+     BOOL copyInputsPrepared, hasHostCopies;
+ }
+ @end
+ // <wtl> §37.19: the surface imports of every texture this part holds; then the list is complete (ANV leaves the other
+ // marked imports out of this part's execbuffer)
+-static inline void nvmtl_xres_decl_one(nvk_cmdbuf *cmd, __unsafe_unretained id o, Class cTex, Class cBuf)
++static inline BOOL nvmtl_xres_decl_one(nvk_cmdbuf *cmd, __unsafe_unretained id o, Class cTex, Class cBuf)
+ {
+-    if (!o) return;
++    if (!o) return YES;
+     if ([o isKindOfClass:cBuf]) {
+         XeMTLBuffer *b = (XeMTLBuffer *)o;
+         if (b->_b.mem) nvmtl_vk_cmd_use_mem(cmd, b->_b.mem);
+         if (b->_shadow.mem) nvmtl_vk_cmd_use_mem(cmd, b->_shadow.mem);
+     } else if ([o isKindOfClass:cTex]) {
+         XeMTLTexture *r = (XeMTLTexture *)o;
+         while (r->_parent || r->_viewParent) r = r->_parent ? r->_parent : r->_viewParent;
+         if (r->_hostState > 0 && r->_hostBuf.mem) nvmtl_vk_cmd_use_mem(cmd, r->_hostBuf.mem);
+         if (r->_vramOn && r->_vramBuf.mem) nvmtl_vk_cmd_use_mem(cmd, r->_vramBuf.mem);
+         if (!r->_i.arena && r->_i.mem) nvmtl_vk_cmd_use_mem(cmd, r->_i.mem);
+         if (r->_backBuf) {
+             if (r->_backBuf->_b.mem) nvmtl_vk_cmd_use_mem(cmd, r->_backBuf->_b.mem);
+             if (r->_backBuf->_shadow.mem) nvmtl_vk_cmd_use_mem(cmd, r->_backBuf->_shadow.mem);
+         }
+     }
++    return YES;
+ }
+-static void nvmtl_xres_declare(XeMTLSubmissionPart *part)
++static BOOL nvmtl_xres_declare(XeMTLSubmissionPart *part)
+ {
+     static Class cTex, cBuf, cResSet;
+-    if (__builtin_expect(!cTex, 0)) {
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
+         cTex = [XeMTLTexture class];
+         cBuf = [XeMTLBuffer class];
+         cResSet = [XeMTLResSet class];
+-    }
++    });
+     nvk_cmdbuf *const cmd = &part->commands;
+     if (part->resources) {
+         if ([part->resources isKindOfClass:cResSet]) {
+             XeMTLResSet *rs = (XeMTLResSet *)part->resources;
+             void **items = rs->_items;
+             const uint32_t n = rs->_count;
+             for (uint32_t i = 0; i < n; i++)
+-                nvmtl_xres_decl_one(cmd, (__bridge id)items[i], cTex, cBuf);
++                if (!nvmtl_xres_decl_one(cmd, (__bridge id)items[i], cTex, cBuf)) return NO;
+         } else {
+             for (id o in part->resources)
+-                nvmtl_xres_decl_one(cmd, o, cTex, cBuf);
++                if (!nvmtl_xres_decl_one(cmd, o, cTex, cBuf)) return NO;
+         }
+     }
+     if (part->surfaces) {
+         for (id o in part->surfaces)
+-            nvmtl_xres_decl_one(cmd, o, cTex, cBuf);
++            if (!nvmtl_xres_decl_one(cmd, o, cTex, cBuf)) return NO;
+     }
+     extern void nvmtl_vk_cmd_xres_complete(nvk_cmdbuf *c);
+     nvmtl_vk_cmd_xres_complete(cmd);
++    return YES;
+ }
+ // </wtl>
++// One serial picker (nvmtl.ahead), one FIFO of blocking begins. Neither the
++// picker nor the execution worker waits on a begin. Only app flushes wait
++// for a specific publication, never for an entire pass or a GPU fence.
+ static pthread_mutex_t nvmtl_ahead_lock = PTHREAD_MUTEX_INITIALIZER;
+-static void nvmtl_ahead_barrier(void) {
++static pthread_cond_t nvmtl_ahead_changed = PTHREAD_COND_INITIALIZER;
++static uint64_t nvmtl_ahead_issued; // serial picker only
++static uint64_t nvmtl_ahead_published; // ahead_lock only
++static unsigned gsub_pending; // class lock: charged from pick until publish
++static dispatch_queue_t nvmtl_ahead, nvmtl_begins;
++static void nvmtl_ahead_init(void) {
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
++        nvmtl_ahead = dispatch_queue_create("nvmtl.ahead", attr);
++        nvmtl_begins = dispatch_queue_create("nvmtl.begins", attr);
++    });
++}
++static void nvmtl_ahead_barrier(uint64_t ticket) {
+     pthread_mutex_lock(&nvmtl_ahead_lock);
++    while (nvmtl_ahead_published < ticket)
++        pthread_cond_wait(&nvmtl_ahead_changed, &nvmtl_ahead_lock);
+     pthread_mutex_unlock(&nvmtl_ahead_lock);
+ }
+ static _Atomic unsigned gsub_inflight;
+ static _Atomic unsigned long long gsub_ahead, gsub_peak;
+ static NSMutableArray *nvmtl_quarantined_parts;
++// Capacity waiters share one generation. Charge, observe and detach it
++// under the class lock; wake all waiters, which recheck their queue prefix.
++static dispatch_group_t nvmtl_space_waiters;
++static void nvmtl_space_changed_locked(void) {
++    if (!nvmtl_space_waiters) return;
++    dispatch_group_leave(nvmtl_space_waiters);
++    nvmtl_space_waiters = nil;
++}
+ static int nvmtl_gsub_finish(XeMTLSubmissionPart *part) {
+     nvmtl_inflight *const f = part->inflight;
+     part->inflight = NULL;
+     const int r = nvmtl_vk_submit_finish(f);
+-    atomic_fetch_sub(&gsub_inflight, 1);
++    @synchronized ([XeMTLCommandBuffer class]) {
++        atomic_fetch_sub(&gsub_inflight, 1);
++        nvmtl_space_changed_locked();
++    }
+     if (r == 0) nvmtl_vk_inflight_free(f);
+     return r;
+ }
+ // Flat fixed-address C table with ARC __weak fields (addresses never move): zero NSMapTable/NSDictionary/NSNumber
+ // allocations on setFragmentTexture and O(1) lock-free empty fast path.
+ #define NVMTL_SW_MAX 512u
+ typedef struct {
+     __weak XeMTLCommandQueue *queue;
+     __weak XeMTLCommandBuffer *buffer;
+     __weak XeMTLTexture *texture;
+     uint64_t key;
+     uint32_t seed;
+ } nvmtl_sw_rec;
+ static nvmtl_sw_rec nvmtl_sw_tab[NVMTL_SW_MAX];
+ static uint32_t nvmtl_sw_len;
+ static _Atomic uint32_t nvmtl_sw_active;
+@@ -526,53 +559,52 @@ - (void)nvmtlSealPartWithSignal:(id)event value:(uint64_t)value restart:(BOOL)re
+     memset(_g79BRing, 0, sizeof _g79BRing); memset(_g79BLen, 0, sizeof _g79BLen);
+     // Recording goes on after this seal, and the encoders' binding tables still name these resources by raw Vulkan
+     // handle: a later dispatch snapshots them again without rebinding. The command buffer keeps holding them until it
+     // completes, as Metal's do. WAS: only the part held them, so a texture the app had released died when that part
+     // completed and the next dispatch wrote its destroyed image view (NVK abort in get_sampled_image_view_desc under
+     // nvk_UpdateDescriptorSets: mediaanalysisd, Safari, wallpapers).
+     if (restart) for (id o in (XeMTLResSet *)part->resources) [(XeMTLResSet *)_resources addObject:o];
+     if (restart && nvmtl_vk_cmd_begin(&_queue->_q, &_c)) {
+         _cbError = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorOutOfMemory
+             userInfo:@{NSLocalizedDescriptionKey:@"Could not allocate recording after event boundary"}];
+     }
+ }
+ - (void)nvmtlRecordWait:(id)event value:(uint64_t)value {
+     if (!event || _committed) return;
+     if (nvmtl_g79_on(NVMTL_G79_EV)) {
+         BOOL self_ = NO;
+-        for (NSArray *p in _g79Promised) if (p[0] == event && [p[1] unsignedLongLongValue] >= value) { self_ = YES; break; }
++        for (NSArray *p in _g79Sig) if (p[0] == event && [p[1] unsignedLongLongValue] >= value) { self_ = YES; break; }
+         BOOL held = !self_ && [event respondsToSelector:@selector(signaledValue)]
+             && ((uint64_t(*)(id,SEL))objc_msgSend)(event, @selector(signaledValue)) >= value;
+         if (self_ || held) {
+             if (_g79C2C && nvmtl_g79_on(NVMTL_G79_WFOLD)) { _g79Owed = YES; nvmtl_g79_count(G79C_WAITFOLD); }
+             else if (_c.cb) { nvmtl_vk_cmd_barrier(&_c); _g79Owed = NO; _g79C2C = NO; }
+             nvmtl_g79_count(self_ ? G79C_WAITSELF : G79C_WAITHELD);
+             return;
+         }
+         nvmtl_g79_count(G79C_WAITSPLIT);
+     }
+     [self nvmtlSealPartWithSignal:nil value:0 restart:YES];
+     XeMTLSubmissionPart *part = [XeMTLSubmissionPart new];
+     part->waitEvent = event; part->value = value; [_parts addObject:part];
+ }
+ - (void)nvmtlRecordSignal:(id)event value:(uint64_t)value {
+     if (!event || _committed) return;
+     if (nvmtl_g79_on(NVMTL_G79_EV)) {
+         if (!_g79Sig) _g79Sig = [NSMutableArray new];
+-        if (!_g79Promised) _g79Promised = [NSMutableArray new];
+-        [_g79Sig addObject:@[event, @(value)]]; [_g79Promised addObject:@[event, @(value)]];
++        [_g79Sig addObject:@[event, @(value)]];
+         nvmtl_g79_count(G79C_SIGRIDE);
+         return;
+     }
+     [self nvmtlSealPartWithSignal:event value:value restart:YES];
+ }
+ - (void)nvmtlDispatchHandlers:(NSArray *)handlers scheduled:(BOOL)scheduled {
+     if (!handlers.count) return;
+     dispatch_queue_t order;
+     dispatch_queue_t target;
+     // the class, not the queue: apps may hold @synchronized(queue) while they wait for this command buffer
+     @synchronized ([XeMTLCommandQueue class]) {
+         if (!_queue->_callbackOrderQueue)
+             _queue->_callbackOrderQueue = dispatch_queue_create("com.nvmtl.command-callbacks", DISPATCH_QUEUE_SERIAL);
+         order = _queue->_callbackOrderQueue;
+         target = _queue->_completionQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+     }
+@@ -598,121 +630,151 @@ - (void)nvmtlMarkScheduled {
+         XeMTLSurfaceHolds *wh = objc_getAssociatedObject(self, nvmtl_ws_marks_key);   // §37.29
+         if (wh && !wh->tSched) wh->tSched = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+         NSArray *handlers = [_scheduledHandlers copy]; [_scheduledHandlers removeAllObjects];
+         [self nvmtlDispatchHandlers:handlers scheduled:YES];
+         [_completionCondition broadcast];
+     }
+     [_completionCondition unlock];
+ }
+ - (void)nvmtlCollectDeviceTiming:(nvk_cmdbuf *)commands {
+     if (!commands->timing.valid) { _gpuTimingInvalid = YES; return; }
+     if (!_gpuTimingSeen) { _gpuTiming = commands->timing; _gpuTimingSeen = YES; }
+     else {
+         _gpuTiming.end_tick = commands->timing.end_tick;
+         _gpuTiming.host_after_ns = commands->timing.host_after_ns;
+     }
+ }
+-- (void)nvmtlFinishExecution:(NSError *)error {
+-    // <wtl>
+-    // The ahead pass can run on another thread (nvmtl_ahead_kick) and submits outside the class lock.
+-    // Close the parts to it first, then wait for any part currently in flight inside nvmtl_vk_submit_begin.
+-    BOOL waitAhead = NO;
++- (BOOL)nvmtlFinishExecution:(NSError *)error {
++    // On an early error a later part can still be submitting. Close the
++    // reservation first and retry retirement on its publication wakeup.
+     @synchronized ([XeMTLCommandBuffer class]) {
+         _partsRetiring = YES;
+         for (NSUInteger i = _nextPart; i < _parts.count; i++) {
+             XeMTLSubmissionPart *p = _parts[i];
+-            if ([p isKindOfClass:[XeMTLSubmissionPart class]] && p->aheadBusy) { waitAhead = YES; break; }
++            if ([p isKindOfClass:[XeMTLSubmissionPart class]] && p->aheadBusy) {
++                _cbError = error;
++                return NO;
++            }
+         }
+     }
+-    if (waitAhead) nvmtl_ahead_barrier();
+-    // </wtl>
+     if (_scheduleAfterPublish) { _scheduleAfterPublish = NO; [self nvmtlMarkScheduled]; }
+     for (NSUInteger i = _nextPart; i < _parts.count; i++) {
+         XeMTLSubmissionPart *p = _parts[i];
+-        if (![p isKindOfClass:[XeMTLSubmissionPart class]] || !p->inflight) continue;
+-        int result = nvmtl_gsub_finish(p);
++        if (![p isKindOfClass:[XeMTLSubmissionPart class]]) continue;
++        // A later begin may have failed while the worker was retiring an
++        // earlier error. Quarantine its uncertain resources here too.
++        if (!p->inflight && !p->aheadFailed) continue;
++        int result = p->inflight ? nvmtl_gsub_finish(p) : p->aheadFailed;
+         if (!result) [self nvmtlCollectDeviceTiming:&p->commands];
+-        else _gpuTimingInvalid = YES;
++        else {
++            _gpuTimingInvalid = YES;
++            if (!error) error = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
++                userInfo:@{NSLocalizedDescriptionKey:@"GPU submission did not complete reliably"}];
++        }
+         if (result == -2) {
++            _uncertainSubmission = YES;
+             if (!nvmtl_quarantined_parts) nvmtl_quarantined_parts = [NSMutableArray new];
+             [nvmtl_quarantined_parts addObject:p];
+         }
+     }
+-    if (!error) {
+-        for (dispatch_block_t action in _presentations) action();
+-    }
+-    [_presentations removeAllObjects]; _present = nil;
+     double deviceStart = 0, deviceEnd = 0;
+     if (!error && _gpuTimingSeen && !_gpuTimingInvalid)
+         (void)nvmtl_vk_interval_seconds(&_gpuTiming, &deviceStart, &deviceEnd);
++    _submissionFailed = error != nil;
+     nvmtl_surface_finish_writes(self);
+     [_completionCondition lock];
+     _gpuStart = deviceStart; _gpuEnd = deviceEnd;
+     _legacyKernelEnd = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+-    _cbError = error; _cbstatus = error ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
++    // GPU retirement and public completion are distinct. Release capacity
++    // and the reservation before any drawable can reenter this queue.
++    _cbError = error;
++    _executionFailed = error != nil;
+     _executionDone = YES;
++    [_completionCondition broadcast];
+     [_completionCondition unlock];
+     @synchronized ([XeMTLCommandBuffer class]) { [_parts removeAllObjects]; }   // <wtl>
+     // A finished command buffer lets go of everything only its GPU work needed: the setBytes ring and the scratch
+     // buffers it filled, and any resources still listed on it. Apple's command buffers do the same. An app's
+     // autorelease pool can keep thousands of finished command buffers alive during a long loop (Geekbench 7 does),
+     // and holding these until the command buffer itself died filled VRAM until allocations were refused.
+     [_scratch removeAllObjects]; _e78Ring = nil; _e78RingOff = 0; memset(_g79BRing, 0, sizeof _g79BRing);
+     [(XeMTLResSet *)_resources removeAllObjects]; [_stTwins removeAllObjects];
+     // Applications may retain completed command buffers. Pending overwrite
+     // bookkeeping must not keep their IOSurfaces and VRAM alive indefinitely.
+     [_surfOverwrites removeAllObjects]; _surfOverwrites = nil;
+     if (!error) nvmtl_res2_cb_done(self);
+     [self nvmtlReleaseCapacity];
++    return YES;
+ }
+-- (void)nvmtlFinishCallbacks {
++- (void)nvmtlPublishCompletion {
++    if (!_submissionFailed) {
++        for (dispatch_block_t action in _presentations) action();
++    }
++    [_presentations removeAllObjects]; _present = nil;
+     [_completionCondition lock];
++    _cbstatus = _submissionFailed ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
+     NSArray *handlers = [_handlers copy]; [_handlers removeAllObjects];
+     [self nvmtlDispatchHandlers:handlers scheduled:NO];
+     _completionReady = YES;
+     [_completionCondition broadcast]; [_completionCondition unlock];
+ }
++static char nvmtl_presentation_key;
++static BOOL nvmtl_on_presentation_queue(XeMTLCommandQueue *q) {
++    return q && dispatch_get_specific(&nvmtl_presentation_key) == (__bridge void *)q;
++}
++- (void)nvmtlFinishCallbacks {
++    // Only the ordered retirement path accesses this per-Metal-queue lane.
++    // After the first drawable, even buffers without a drawable must queue
++    // their completion here so they cannot overtake an earlier presentation.
++    // Do not run present on the scheduled-handler queue: a nested submission
++    // can wait for its own scheduled handlers on that very same Metal queue.
++    if (_presentations.count && !_queue->_presentationQueue) {
++        _queue->_presentationQueue = dispatch_queue_create("nvmtl.presentation",
++            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
++        dispatch_queue_set_specific(_queue->_presentationQueue, &nvmtl_presentation_key, (__bridge void *)_queue, NULL);
++    }
++    dispatch_queue_t order = _queue->_presentationQueue;
++    if (!order) { [self nvmtlPublishCompletion]; return; }
++    dispatch_async(order, ^{ @autoreleasepool { [self nvmtlPublishCompletion]; } });
++}
+ static unsigned nvmtl_gsub_cap(void) {
+-    static int cap = -1;
+-    if (cap < 0) { const char *e = getenv("XEMTL_GSUB_INFLIGHT"); int v = e ? atoi(e) : 16;
++    static int cap;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        const char *e = getenv("XEMTL_GSUB_INFLIGHT"); int v = e ? atoi(e) : 16;
+         cap = v < 1 ? 1 : v > 32 ? 32 : v;
+         nvlog("commit: G-SUB submit-ahead %s, at most %d parts in flight (NVMTL_GSUB_INFLIGHT=%s)",
+-              nvmtl_async_commit_on() && nvmtl_g79_on(NVMTL_G79_SUB) ? "ON" : "off", cap, e ? e : "unset"); }
++              nvmtl_async_commit_on() && nvmtl_g79_on(NVMTL_G79_SUB) ? "ON" : "off", cap, e ? e : "unset");
++    });
+     return (unsigned)cap;
+ }
+ static BOOL nvmtl_gsub_ahead_on(void) { return nvmtl_async_commit_on() && nvmtl_g79_on(NVMTL_G79_SUB) && nvmtl_gsub_cap(); }
+-static NSMapTable *nvmtl_evfold_submitted;
+ static _Atomic unsigned long long gEvFold, gEvFoldEmpty;
+ static BOOL nvmtl_evfold_on(void) {
+     static int on = -1;
+     if (on < 0) { const char *e = getenv("XEMTL_EVFOLD"); on = !(e && e[0] == '0');
+-        nvlog("commit: sub1 EVFOLD %s - an event wait whose signal is already in the channel %s (NVMTL_EVFOLD=%s)",
++        nvlog("commit: sub1 EVFOLD %s - an event wait whose signal is already published %s (NVMTL_EVFOLD=%s)",
+               on ? "ON" : "off", on ? "is ordered by the channel, no CPU hold" : "is held until the CPU reads the signal", e ? e : "unset"); }
+     return on;
+ }
+-static uint64_t nvmtl_evfold_promised(id event) {
+-    return event ? [[nvmtl_evfold_submitted objectForKey:event] unsignedLongLongValue] : 0;
+-}
+-static void nvmtl_evfold_promise(id event, uint64_t value) {
+-    if (!event || !nvmtl_evfold_on()) return;
+-    if (!nvmtl_evfold_submitted) nvmtl_evfold_submitted = [NSMapTable weakToStrongObjectsMapTable];
+-    if (value > nvmtl_evfold_promised(event)) [nvmtl_evfold_submitted setObject:@(value) forKey:event];
+-}
+-static void nvmtl_evfold_promise_part(XeMTLSubmissionPart *part) {
+-    if (part->signalEvent) nvmtl_evfold_promise(part->signalEvent, part->value);
+-    for (NSArray *s in part->signals) nvmtl_evfold_promise(s[0], [s[1] unsignedLongLongValue]);
++// Submission is not a signal. Only a verified part calls setSignaledValue:.
++// Never call an arbitrary backend's getter while holding the class lock.
++static BOOL nvmtl_evfold_confirmed(id event, uint64_t value) {
++    Class cls = object_getClass(event);
++    if (cls != [XeMTLEvent class] && cls != [XeMTLSharedEvent class]) return NO;
++    return [(id<MTLSharedEvent>)event signaledValue] >= value;
+ }
+ static void nvmtl_evfold_census(_Atomic unsigned long long *c, const char *what) {
+     const unsigned long long k = atomic_fetch_add(c, 1) + 1;
+     if (!(k & (k - 1))) nvlog("commit: sub1 EVFOLD %llu %s", k, what);
+ }
+ static void nvmtl_gsub_census(void) {
+     const unsigned long long k = atomic_load(&gsub_ahead);
+     if (k & (k - 1)) return;
+     uint64_t s[9]; nvmtl_vk_gsub_nvk_stats(s, 9);
+     nvlog("commit: G-SUB %llu parts submitted ahead, peak %llu in flight | NVK %s submits %llu acquires %llu cpuwaits %llu slotwaits %llu fifowaits %llu deferred %llu reaped %llu waits %llu",
+           k, (unsigned long long)atomic_load(&gsub_peak), s[0] == ~0ull ? "G-SUB ABSENT" : s[0] ? "async" : "SYNC (NVRM_ASYNC=0)",
+           (unsigned long long)s[1], (unsigned long long)s[2], (unsigned long long)s[3], (unsigned long long)s[4],
+           (unsigned long long)s[5], (unsigned long long)s[6], (unsigned long long)s[7], (unsigned long long)s[8]);
+ }
+ // A texture over a copy-backed buffer must refresh the same bytes as a direct
+ // buffer binding. Keep direct managed-buffer writeback and copy each backing once.
+@@ -743,222 +805,293 @@ static BOOL nvmtl_rohost_on(void) {
+         [copies addObject:buffer];
+     }
+     return copies.allObjects;
+ }
+ static void nvmtl_prepare_submission_copies(XeMTLSubmissionPart *part) {
+     if (part->copyInputsPrepared) return;
+     // A sealed part's membership and its buffers' backing modes do not change.
+     // The ahead pass can retry a held part many times: discover its upload
+     // backings once, but refresh their bytes only when it actually submits.
+     const BOOL skipRO = nvmtl_rohost_on();
+     part->copyInputs = nvmtl_submission_copies(part->resources, NO);
+     for (XeMTLBuffer *buffer in part->copyInputs) {
+         if (buffer->_hostPtr && !(skipRO && buffer->_hostReadOnly)) { part->hasHostCopies = YES; break; }
+     }
+     part->copyInputsPrepared = YES;
+ }
+-static void nvmtl_gsub_ahead_pass(void) {
+-    // Lock ordering: nvmtl_ahead_lock is ALWAYS taken outside @synchronized([XeMTLCommandBuffer class]).
++// Executed on nvmtl.begins. The block retains both objects through
++// publication. No picker, class, completion or ticket lock around Vulkan.
++static void nvmtl_ahead_begin(XeMTLCommandBuffer *cb, XeMTLSubmissionPart *part, nvmtl_inflight *f) {
++    const int r = nvmtl_xres_declare(part) ? nvmtl_vk_submit_begin(&part->commands, f) : -2;
++    const uint64_t ticket = part->aheadTicket;
++    unsigned long long n = 0;
++    @synchronized ([XeMTLCommandBuffer class]) {
++        --gsub_pending;
++        if (r) {
++            part->aheadFailed = r;
++            nvmtl_space_changed_locked();
++        }
++        else {
++            n = atomic_fetch_add(&gsub_inflight, 1) + 1;
++            part->inflight = f;
++            cb->_nextSubmit++;
++        }
++        part->aheadBusy = NO;
++    }
+     pthread_mutex_lock(&nvmtl_ahead_lock);
++    nvmtl_ahead_published = ticket;
++    pthread_cond_broadcast(&nvmtl_ahead_changed);
++    pthread_mutex_unlock(&nvmtl_ahead_lock);
++    nvmtl_pump_buffers(); // bumps generation or restarts an idle worker
++    if (r) nvmtl_vk_inflight_free(f);
++    else {
++        if (n > atomic_load(&gsub_peak)) atomic_store(&gsub_peak, n);
++        atomic_fetch_add(&gsub_ahead, 1);
++        nvmtl_gsub_census();
++    }
++}
++// A scan and its caller must agree which heads can make progress on the
++// picker. The worker owns terminal empty parts (including split signal tails).
++typedef enum { NVPickBlocked, NVPickBusy, NVPickWait, NVPickEmpty, NVPickSubmit } NVPickAction;
++static BOOL nvmtl_part_empty(XeMTLSubmissionPart *p) {
++    return !p->encoders && !p->resources.count && !p->surfaces.count && !p->scratch.count && nvmtl_skip_empty_on();
++}
++static NVPickAction nvmtl_pick_action(XeMTLSubmissionPart *p, BOOL last) {
++    if (![p isKindOfClass:[XeMTLSubmissionPart class]] || p->claimed || p->aheadFailed || p->aheadFallback)
++        return NVPickBlocked;
++    if (p->aheadBusy) return NVPickBusy;
++    if (p->waitEvent)
++        return nvmtl_evfold_on() && nvmtl_evfold_confirmed(p->waitEvent, p->value) ? NVPickWait : NVPickBlocked;
++    if (!p->commands.cb) return NVPickBlocked;
++    if (nvmtl_part_empty(p)) return !last && nvmtl_evfold_on() ? NVPickEmpty : NVPickBlocked;
++    return NVPickSubmit;
++}
++
++static char nvmtl_execution_key;
++static BOOL nvmtl_on_execution_worker(void) {
++    return dispatch_get_specific(&nvmtl_execution_key) != NULL;
++}
++// Only on nvmtl.ahead. The head stays in place until begin succeeds.
++// A flush records the in-progress predecessor (or its own part) even if
++// the cap stops this scan before it reaches that queue.
++static uint64_t nvmtl_gsub_ahead_pass(XeMTLCommandBuffer *flush) {
++    uint64_t waitFor = 0;
++    if (flush) @synchronized ([XeMTLCommandBuffer class]) {
++        for (XeMTLQueueReservation *res in flush->_queue->_reservations) {
++            XeMTLCommandBuffer *b = res->buffer;
++            if (!b) continue;
++            if (!b->_committed || b->_commitMarking) continue;
++            if (b->_nextSubmit < b->_parts.count) {
++                XeMTLSubmissionPart *p = b->_parts[b->_nextSubmit];
++                if ([p isKindOfClass:[XeMTLSubmissionPart class]] && p->aheadBusy) waitFor = p->aheadTicket;
++            }
++            if (b == flush) break;
++        }
++    }
+     static int hold = -1;
+     if (hold < 0) { const char *e = getenv("XEMTL_GSUB_HOSTPTR_LIFT"); hold = (e && *e && *e != '0') ? 0 : 1; }
+     NSMutableSet *blockedQueues = [NSMutableSet new];
+     for (int round = 0; round < 64; round++) {
+         const unsigned long long beforeFold = atomic_load(&gEvFold);
+-        BOOL submittedAny = NO;
+         for (;;) {
+             XeMTLCommandBuffer *pickCb = nil;
+             XeMTLSubmissionPart *pickPart = nil;
+             BOOL capHit = NO;
+             @synchronized ([XeMTLCommandBuffer class]) {
+                 NSMutableSet *seenQueues = [NSMutableSet new];
+                 for (XeMTLCommandBuffer *cb in nvmtl_pending_buffers) {
+                     id q = cb->_queue;
+                     if (!q || [seenQueues containsObject:q] || [blockedQueues containsObject:q]) continue;
+                     [seenQueues addObject:q];
+                     for (XeMTLQueueReservation *res in cb->_queue->_reservations) {
+                         XeMTLCommandBuffer *b = res->buffer;
+                         if (!b) continue;
+-                        if (b->_executionDone || b->_partsRetiring || b->_cbError || !b->_committed || b->_commitMarking) {
++                        // Once all parts have landed, only presentation and
++                        // cleanup remain. Do not miss a synchronous flush
++                        // while this reservation is still being removed.
++                        if (b->_partsRetiring && b->_nextPart >= b->_parts.count) continue;
++                        if (b->_partsRetiring || !b->_committed || b->_commitMarking || b->_cbError) {
+                             [blockedQueues addObject:q]; break;
+                         }
+                         if (b->_nextSubmit < b->_nextPart) b->_nextSubmit = b->_nextPart;
+                         BOOL queueBlocked = NO;
+                         while (b->_nextSubmit < b->_parts.count) {
+-                            if (atomic_load(&gsub_inflight) >= nvmtl_gsub_cap()) { capHit = YES; break; }
++                            if (gsub_pending + atomic_load(&gsub_inflight) >= nvmtl_gsub_cap()) { capHit = YES; break; }
+                             XeMTLSubmissionPart *part = b->_parts[b->_nextSubmit];
+-                            if (![part isKindOfClass:[XeMTLSubmissionPart class]] || part->claimed || part->aheadBusy) {
+-                                queueBlocked = YES; break;
+-                            }
+-                            if (part->waitEvent) {
+-                                if (!nvmtl_evfold_on() || nvmtl_evfold_promised(part->waitEvent) < part->value) {
+-                                    queueBlocked = YES; break;
+-                                }
++                            NVPickAction action = nvmtl_pick_action(part, b->_nextSubmit + 1 == b->_parts.count);
++                            if (action == NVPickBlocked || action == NVPickBusy) { queueBlocked = YES; break; }
++                            if (action == NVPickWait) {
+                                 part->waitFolded = YES; b->_nextSubmit++;
+-                                nvmtl_evfold_census(&gEvFold, "event waits ordered by the channel (no CPU hold)");
++                                nvmtl_evfold_census(&gEvFold, "event waits confirmed after publication");
+                                 continue;
+                             }
+-                            if (!part->commands.cb) { queueBlocked = YES; break; }
+-                            if (!part->encoders && !part->resources.count && !part->surfaces.count && !part->scratch.count && nvmtl_skip_empty_on()) {
+-                                if (!nvmtl_evfold_on() || b->_nextSubmit + 1 >= b->_parts.count) { queueBlocked = YES; break; }
++                            if (action == NVPickEmpty) {
+                                 [b nvmtlMarkScheduled];
+                                 if (!b->_legacyKernelStart) b->_legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+                                 nvmtl_vk_cmd_abandon(&part->commands);
+                                 part->aheadEmpty = YES; b->_nextSubmit++;
+-                                nvmtl_evfold_promise_part(part);
+                                 nvmtl_evfold_census(&gEvFoldEmpty, "empty split parts retired by the ahead pass");
+                                 continue;
+                             }
++                            ++gsub_pending;
+                             part->aheadBusy = YES;
+                             pickCb = b;
+                             pickPart = part;
+                             break;
+                         }
+                         if (capHit || pickPart) break;
+                         if (queueBlocked) { [blockedQueues addObject:q]; break; }
+                     }
+                     if (capHit || pickPart) break;
+                 }
+             }
+             if (capHit || !pickPart) break;
+             nvmtl_prepare_submission_copies(pickPart);
+-            if (hold && pickPart->hasHostCopies) {
+-                @synchronized ([XeMTLCommandBuffer class]) { pickPart->aheadBusy = NO; }
++            nvmtl_inflight *f = (hold && pickPart->hasHostCopies) ? NULL : nvmtl_vk_inflight_new();
++            if (!f) {
++                @synchronized ([XeMTLCommandBuffer class]) {
++                    --gsub_pending;
++                    nvmtl_space_changed_locked();
++                    pickPart->aheadFallback = YES;
++                    pickPart->aheadBusy = NO;
++                }
+                 [blockedQueues addObject:pickCb->_queue];
++                nvmtl_pump_buffers();
+                 continue;
+             }
+-            nvmtl_inflight *f = nvmtl_vk_inflight_new();
+-            if (!f) {
+-                @synchronized ([XeMTLCommandBuffer class]) { pickPart->aheadBusy = NO; }
+-                break;
+-            }
+             for (XeMTLBuffer *buffer in pickPart->copyInputs) nvmtl_buffer_sync_in(buffer);
+             [pickCb nvmtlMarkScheduled];
+             if (!pickCb->_legacyKernelStart) pickCb->_legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+-            nvmtl_xres_declare(pickPart);   // <wtl> §37.19
+-            const int r = nvmtl_vk_submit_begin(&pickPart->commands, f);
+-            unsigned long long n = 0;
+-            if (!r) n = atomic_fetch_add(&gsub_inflight, 1) + 1;
+-            @synchronized ([XeMTLCommandBuffer class]) {
+-                pickPart->aheadBusy = NO;
+-                pickCb->_nextSubmit++;
+-                if (r) {
+-                    pickPart->aheadFailed = r;
+-                } else {
+-                    pickPart->inflight = f;
+-                    nvmtl_evfold_promise_part(pickPart);
+-                }
+-            }
+-            if (r) {
+-                nvmtl_vk_inflight_free(f);
+-                [blockedQueues addObject:pickCb->_queue];
+-                continue;
++            pickPart->aheadTicket = ++nvmtl_ahead_issued;
++            if (flush && pickCb->_queue == flush->_queue) {
++                waitFor = pickPart->aheadTicket;
++                [blockedQueues addObject:pickCb->_queue]; // rescan this prefix after the ticket
+             }
+-            submittedAny = YES;
+-            if (n > atomic_load(&gsub_peak)) atomic_store(&gsub_peak, n);
+-            atomic_fetch_add(&gsub_ahead, 1);
+-            nvmtl_gsub_census();
++            dispatch_async(nvmtl_begins, ^{ @autoreleasepool { nvmtl_ahead_begin(pickCb, pickPart, f); } });
+         }
+-        if (atomic_load(&gEvFold) == beforeFold && !submittedAny) break;
+         if (atomic_load(&gEvFold) != beforeFold) [blockedQueues removeAllObjects];
+         else break;
+     }
+-    pthread_mutex_unlock(&nvmtl_ahead_lock);
++    return waitFor;
++}
++// Called under the class lock after a scan returned no ticket. A reservation
++// waiting on the caller (enqueue without commit, event) must never block it.
++// Capacity, by contrast, is released by the execution worker independently.
++- (BOOL)nvmtlFlushRetry:(dispatch_group_t *)space {
++    if (_partsRetiring || _cbError || _nextSubmit >= _parts.count) return NO;
++    for (XeMTLQueueReservation *res in _queue->_reservations) {
++        XeMTLCommandBuffer *b = res->buffer;
++        if (!b || (b->_partsRetiring && b->_nextPart >= b->_parts.count)) continue;
++        if (!b->_committed || b->_commitMarking || b->_partsRetiring || b->_cbError) return NO;
++        NSUInteger at = MAX(b->_nextSubmit, b->_nextPart);
++        if (at >= b->_parts.count) continue;
++        XeMTLSubmissionPart *p = b->_parts[at];
++        NVPickAction action = nvmtl_pick_action(p, at + 1 == b->_parts.count);
++        if (action == NVPickBlocked) return NO;
++        if (action == NVPickBusy) return YES; // next scan obtains its ticket
++        if (gsub_pending + atomic_load(&gsub_inflight) >= nvmtl_gsub_cap()) {
++            // Other internal reentry must never wait on this worker's own cap.
++            if (nvmtl_on_execution_worker()) return NO;
++            if (!nvmtl_space_waiters) {
++                nvmtl_space_waiters = dispatch_group_create();
++                dispatch_group_enter(nvmtl_space_waiters);
++            }
++            *space = nvmtl_space_waiters;
++        }
++        return YES; // capacity may already have returned since the scan
++    }
++    return NO;
+ }
+ - (BOOL)nvmtlAdvancePart {
+     if (_executionDone) return NO;
+-    if (_cbError) { [self nvmtlFinishExecution:_cbError]; return YES; }
+-    if (_nextPart >= _parts.count) { [self nvmtlFinishExecution:nil]; return YES; }
+-    {
+-        BOOL flushing = NO;
+-        @synchronized ([XeMTLCommandBuffer class]) { flushing = _commitFlushing; }
+-        if (flushing) return NO;
+-    }
+-    XeMTLSubmissionPart *part = _parts[_nextPart];
+-    BOOL ahead = NO;   // claimed under the class lock: if nvmtl.ahead is submitting this part right now, wait for it
+-    for (;;) {
+-        BOOL busy = NO;
+-        @synchronized ([XeMTLCommandBuffer class]) {
+-            if (part->aheadBusy) { busy = YES; }
+-            else { ahead = part->inflight || part->aheadFailed; part->claimed = YES; }
++    XeMTLSubmissionPart *part = nil;
++    BOOL ahead = NO;
++    @synchronized ([XeMTLCommandBuffer class]) {
++        // A multi-part flush can itself occupy the entire cap. Let the worker
++        // retire its submitted prefix, never race the picker on the tail.
++        if (_commitFlushing && (_nextPart >= _nextSubmit || _nextSubmit >= _parts.count)) return NO;
++        if (!_cbError && _nextPart < _parts.count) {
++            part = _parts[_nextPart];
++            if (part->aheadBusy) return NO;
++            ahead = part->inflight || part->aheadFailed;
++            // A newly arrived or cap-limited part must not fall through to
++            // submit_wait on the only completion worker.
++            if (!ahead && !part->aheadFallback && part->commands.cb && nvmtl_gsub_ahead_on() && !nvmtl_part_empty(part))
++                return NO;
++            part->claimed = YES;
+         }
+-        if (!busy) break;
+-        nvmtl_ahead_barrier();
+     }
++    if (!part) return [self nvmtlFinishExecution:_cbError];
+     if (part->waitEvent && !ahead && !part->waitFolded) {
+         if (![part->waitEvent respondsToSelector:@selector(signaledValue)]) {
+-            [self nvmtlFinishExecution:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
++            return [self nvmtlFinishExecution:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
+                 userInfo:@{NSLocalizedDescriptionKey:@"Cannot wait on an event from another backend"}]];
+-            return YES;
+         }
+         uint64_t have = ((uint64_t(*)(id,SEL))objc_msgSend)(part->waitEvent,@selector(signaledValue));
+         if (have < part->value) { @synchronized ([XeMTLCommandBuffer class]) { part->claimed = NO; } return NO; }
+     }
+-    if (!ahead && part->commands.cb && !part->encoders && !part->resources.count && !part->surfaces.count && !part->scratch.count && nvmtl_skip_empty_on()) {
++    if (!ahead && part->commands.cb && nvmtl_part_empty(part)) {
+         [self nvmtlMarkScheduled];
+         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+         nvmtl_vk_cmd_abandon(&part->commands);
+         const unsigned long long k = atomic_fetch_add(&gSkipEmpty, 1);
+         if (!k || ((k + 1) & 0xFFF) == 0) nvlog("commit: %llu empty submission parts NOT submitted (no encoder, no resources) - each WAS a full submit + wait", k + 1);
+     }
+     if (part->commands.cb || ahead) {
+         [self nvmtlMarkScheduled];
+         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+         int result;
+         if (part->inflight) result = nvmtl_gsub_finish(part);
+         else if (part->aheadFailed) result = part->aheadFailed;
+         else {
+             nvmtl_prepare_submission_copies(part);
+             for (XeMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
+-            nvmtl_xres_declare(part);
+-            result = nvmtl_vk_submit_wait(&part->commands);
++            result = nvmtl_xres_declare(part) ? nvmtl_vk_submit_wait(&part->commands) : -2;
+         }
+-        if (result == -2) {
++        if (result == -2 && !part->aheadFailed) { // failed begins are handled in nvmtlFinishExecution
++            _uncertainSubmission = YES;
+             if (!nvmtl_quarantined_parts) nvmtl_quarantined_parts = [NSMutableArray new];
+             [nvmtl_quarantined_parts addObject:part];
+         }
+         if (result == 0) [self nvmtlCollectDeviceTiming:&part->commands];
+         BOOL published = result == 0;
+         if (published) {
+             // the GPU has finished this part: its surfaces' kernel marks are released (nvmtl_ws_part_landed) before the
+             // surface work below, which takes the surface's own lock
+             NSMutableArray *settled = [NSMutableArray new];
+             for (XeMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) if (![texture nvmtlSurfaceOut]) published = NO;
+             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
+             for (XeMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
+         }
+         if (!published) {
+-            [self nvmtlFinishExecution:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
++            return [self nvmtlFinishExecution:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
+                 userInfo:@{NSLocalizedDescriptionKey:result ? @"GPU event segment submission failed" : @"Could not publish event segment writes"}]];
+-            return YES;
+         }
+     }
+     if (part->signalEvent) {
+         if (![part->signalEvent respondsToSelector:@selector(setSignaledValue:)]) {
+-            [self nvmtlFinishExecution:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
++            return [self nvmtlFinishExecution:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
+                 userInfo:@{NSLocalizedDescriptionKey:@"Cannot signal an event from another backend"}]];
+-            return YES;
+         }
+         ((void(*)(id,SEL,uint64_t))objc_msgSend)(part->signalEvent,@selector(setSignaledValue:),part->value);
+     }
+     for (NSArray *s in part->signals) {
+         id event = s[0];
+         if (![event respondsToSelector:@selector(setSignaledValue:)]) {
+-            [self nvmtlFinishExecution:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
++            return [self nvmtlFinishExecution:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
+                 userInfo:@{NSLocalizedDescriptionKey:@"Cannot signal an event from another backend"}]];
+-            return YES;
+         }
+         ((void(*)(id,SEL,uint64_t))objc_msgSend)(event, @selector(setSignaledValue:), [s[1] unsignedLongLongValue]);
+     }
+     @synchronized ([XeMTLCommandBuffer class]) { _parts[_nextPart++] = [NSNull null]; }   // <wtl>
+     if (_nextPart == _parts.count) { nvtrace("COMPLETE cb %p t=%llu", (__bridge void *)self, (unsigned long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000));
+         [self nvmtlFinishExecution:nil]; }
+     return YES;
+ }
+ - (void)nvmtlSubmitWithEvents {
+     @synchronized ([XeMTLCommandBuffer class]) {
+         if (_committed) return;
+         [self nvmtlReserveQueue];
+         _committed = YES; _commitMarking = YES;
+         if (!__atomic_load_n(&_rep, __ATOMIC_ACQUIRE)) __atomic_store_n(&_rep, nvmtl_ep_enter(), __ATOMIC_RELEASE);
+         [_completionCondition lock]; _cbstatus = MTLCommandBufferStatusCommitted; [_completionCondition unlock];
+         [self nvmtlSealPartWithSignal:nil value:0 restart:NO];
+@@ -992,39 +1125,58 @@ - (void)nvmtlSubmitWithEvents {
+                     if (part->waitEvent) hasWait = YES;
+                 }
+                 if (hasSurf && !hasWait) {
+                     if (wantFlush && nvmtl_gsub_ahead_on()) flushAppSurf = YES;
+                     if (wantSync) syncAppSurf = YES;
+                 }
+             }
+         }
+         if (flushAppSurf) _commitFlushing = YES;
+         if (!nvmtl_pending_buffers) nvmtl_pending_buffers = [NSMutableArray new];
+         [nvmtl_pending_buffers addObject:self];
+         if (!flushAppSurf) nvmtl_pump_buffers();
+     }
+     if (flushAppSurf) {
+         // Enqueue DRM_IOCTL_I915_GEM_EXECBUFFER2 synchronously (no GPU wait) so XeGfx.kext
+         // stamps this commit's i915_request fence on the IOSurface before commit returns to the app.
+-        nvmtl_gsub_ahead_pass();
++        nvmtl_ahead_init();
++        for (;;) {
++            __block uint64_t ticket;
++            dispatch_sync(nvmtl_ahead, ^{ ticket = nvmtl_gsub_ahead_pass(self); });
++            if (ticket) {
++                nvmtl_ahead_barrier(ticket);
++                @synchronized ([XeMTLCommandBuffer class]) {
++                    if (_nextSubmit >= _parts.count) break;
++                }
++                continue;
++            }
++            dispatch_group_t space = nil;
++            @synchronized ([XeMTLCommandBuffer class]) {
++                if (![self nvmtlFlushRetry:&space]) break;
++            }
++            if (space) {
++                nvmtl_pump_buffers();
++                dispatch_group_wait(space, DISPATCH_TIME_FOREVER);
++            }
++        }
+         @synchronized ([XeMTLCommandBuffer class]) {
+             _commitFlushing = NO;
+             nvmtl_pump_buffers();
+         }
+     }
+-    if (syncAppSurf) {
++    if (syncAppSurf && !nvmtl_on_execution_worker()) {
+         [_completionCondition lock];
+         while (!_executionDone) [_completionCondition wait];
+         [_completionCondition unlock];
+     }
+     nvmtl_tile4_after_commit(self);   // <wtl> §32.16
+ }
+ @end
+ 
+ static void nvmtl_pump_buffers_sync(void) {
+     @synchronized ([XeMTLCommandBuffer class]) {
+         if (nvmtl_pumping) return;
+         nvmtl_pumping = YES;
+         BOOL progress;
+         do {
+             progress = NO;
+             for (XeMTLCommandBuffer *cb in [nvmtl_pending_buffers copy]) {
+@@ -1039,77 +1191,82 @@ static void nvmtl_pump_buffers_sync(void) {
+                     [cb nvmtlFinishCallbacks];
+                 }
+             }
+         } while (progress);
+         nvmtl_pumping = NO;
+     }
+ }
+ 
+ static uint64_t nvmtl_pump_generation;
+ static BOOL nvmtl_commit_ahead_on(void) {
+     static int on = -1;
+     if (on < 0) { const char *e = getenv("XEMTL_COMMIT_AHEAD"); on = !(e && e[0] == '0');
+         nvlog("commit: submit-ahead %s (NVMTL_COMMIT_AHEAD=%s)", on ? "also runs at commit while the worker waits" : "runs on the worker only", e ? e : "unset"); }
+     return on;
+ }
+ // <wtl>
+-// The commit-time ahead pass submits (host copies in, vkQueueSubmit) with the class lock held. On the committing thread
+-// that stalled WindowServer's window drags on the 2.3.6 kexts within a few thousand flips, so a commit only asks for a
+-// pass and returns; one pass at a time runs on nvmtl.ahead. A request that arrives while a
+-// pass runs makes it run once more, so no commit is left waiting for the worker.
++// Coalesce kicks while the worker is in a fence wait. All scans, including
++// synchronous flush scans, share the same serial picker.
+ static atomic_int nvmtl_ahead_state; // 0 idle, 1 running, 2 running and asked again
+ static void nvmtl_ahead_kick(void) {
+-    static dispatch_once_t once; static dispatch_queue_t ahead;
+-    dispatch_once(&once, ^{ ahead = dispatch_queue_create("nvmtl.ahead", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)); });
++    nvmtl_ahead_init();
+     if (atomic_exchange(&nvmtl_ahead_state, 2) != 0) return;
+-    dispatch_async(ahead, ^{
++    dispatch_async(nvmtl_ahead, ^{
+         do {
+             atomic_store(&nvmtl_ahead_state, 1);
+             @autoreleasepool {
+                 BOOL pumping;
+                 @synchronized ([XeMTLCommandBuffer class]) { pumping = nvmtl_pumping; }
+-                if (pumping) nvmtl_gsub_ahead_pass();
++                if (pumping) nvmtl_gsub_ahead_pass(nil);
+             }
+             int running = 1;
+             if (atomic_compare_exchange_strong(&nvmtl_ahead_state, &running, 0)) break;
+         } while (1);
+     });
+ }
+ // </wtl>
+ static void nvmtl_pump_buffers(void) {
+     static dispatch_once_t once; static dispatch_queue_t worker;
+     const BOOL async = nvmtl_async_commit_on();
+-    if (async) dispatch_once(&once, ^{ worker = dispatch_queue_create("nvmtl.execution", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)); });
++    if (async) dispatch_once(&once, ^{
++        worker = dispatch_queue_create("nvmtl.execution", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
++        dispatch_queue_set_specific(worker, &nvmtl_execution_key, &nvmtl_execution_key, NULL);
++    });
+     if (!async) { nvmtl_vk_clock_refresh(); nvmtl_pump_buffers_sync(); return; }
+     @synchronized ([XeMTLCommandBuffer class]) {
+         if (!nvmtl_pending_buffers.count) return;
+         ++nvmtl_pump_generation;
+         if (nvmtl_pumping) {
+             // the worker may be blocked on an earlier part; without this the commit is scheduled only after that wait
+             if (nvmtl_commit_ahead_on() && nvmtl_gsub_ahead_on()) nvmtl_ahead_kick();   // <wtl>
+             return;
+         }
+         nvmtl_pumping = YES;
+         dispatch_async(worker, ^{
+             for (;;) { @autoreleasepool {
+                 nvmtl_vk_clock_refresh();
+-                if (nvmtl_gsub_ahead_on()) nvmtl_gsub_ahead_pass();
+                 NSArray *batch; uint64_t generation;
+                 @synchronized ([XeMTLCommandBuffer class]) {
+                     batch = [nvmtl_pending_buffers copy]; generation = nvmtl_pump_generation;
+                 }
++                // Snapshot generation BEFORE scanning: a commit racing the
++                // scan must force another pass even if this batch stalls.
++                if (nvmtl_gsub_ahead_on()) {
++                    nvmtl_ahead_init();
++                    dispatch_sync(nvmtl_ahead, ^{ nvmtl_gsub_ahead_pass(nil); });
++                }
+                 BOOL progress = NO;
+                 for (XeMTLCommandBuffer *cb in batch) {
+                     BOOL eligible;
+                     @synchronized ([XeMTLCommandBuffer class]) {
+                         NSMutableArray *reservations = cb->_queue->_reservations;
+                         while (reservations.count && !((XeMTLQueueReservation *)reservations.firstObject)->buffer)
+                             [reservations removeObjectAtIndex:0];
+                         eligible = reservations.firstObject == cb->_reservation;
+                     }
+                     if (!eligible) continue;
+                     if ([cb nvmtlAdvancePart]) progress = YES;
+                     BOOL doneNow = NO;
+                     @synchronized ([XeMTLCommandBuffer class]) {
+                         if (cb->_executionDone) {
+                             [cb nvmtlReleaseReservation];
+                             [nvmtl_pending_buffers removeObjectIdenticalTo:cb];
+diff --git a/plugin/NVMTLObjects.h b/plugin/NVMTLObjects.h
+index ef3b3c1..b52cf55 100644
+--- a/plugin/NVMTLObjects.h
++++ b/plugin/NVMTLObjects.h
+@@ -109,57 +109,59 @@ NSString *nvmtl_archive_key_compute(id<MTLFunction> f);
+ NSString *nvmtl_archive_key_render(MTLRenderPipelineDescriptor *d);
+ static inline uint32_t nvmtl_vk_layers_for_desc(uint32_t t, uint32_t n, uint32_t depth) { return t == 7 ? (depth ? depth : 1u) : nvmtl_vk_layers_for_type(t, n); }
+ 
+ @interface XeMTLArgumentEncoder : NSObject <MTLArgumentEncoder> {
+   @public NSArray<NSDictionary *> *_fields; NSDictionary *_fieldByIndex;
+   int64_t *_offAt; NSUInteger _offN;
+   XeMTLBuffer *_dst; NSUInteger _dstOffset; NSString *_label;
+   NSUInteger _airSize, _airAlign;
+ } @end
+ extern id gNVMTLMainDevice;
+ @interface XeMTLLibrary : NSObject <MTLLibrary> { @public NSDictionary<NSString *, NSData *> *_fns; NSMutableDictionary<NSString *, NSData *> *_compiledFns; NSDictionary<NSString *, NSString *> *_stages, *_airs; NSArray<NSString *> *_externs;
+   NSData *_raw; id _appleTwin; BOOL _twinTried; NSString *_rawPath; } @end
+ @interface XeMTLRenderPipelineState : NSObject <MTLRenderPipelineState> { @public nvk_pipeline _p;
+   NSString *_vname, *_fname, *_blend, *_vdesc; MTLRenderPipelineDescriptor *_descriptor; NSMutableDictionary *_samplerVariants;
+   XeMTLFunction *_linkedVert, *_linkedFrag, *_descVert, *_descFrag; uint32_t _a8mask; } @end
+ @interface XeMTLCommandQueue : NSObject <MTLCommandQueue> {
+-  @public nvk_queue _q; id _dev; id _completionQueue; dispatch_queue_t _callbackOrderQueue; NSMutableArray *_reservations; dispatch_semaphore_t _capacity; NSUInteger _capacityCount;
++  @public nvk_queue _q; id _dev; id _completionQueue; dispatch_queue_t _callbackOrderQueue, _presentationQueue; NSMutableArray *_reservations; dispatch_semaphore_t _capacity; NSUInteger _capacityCount;
+ } @end
+ @interface XeMTLCommandBuffer : NSObject <MTLCommandBuffer> {
+   NSError *_cbError;
+   NSMutableDictionary *_userDictionary;
+   @public nvk_cmdbuf _c; XeMTLCommandQueue *_queue; BOOL _committed, _commitMarking, _commitFlushing, _partsRetiring; BOOL _capacityHeld; MTLCommandBufferStatus _cbstatus;   // <wtl>
+   XeMTLTexture *_present;
+   NSMutableArray *_presentations;
+   NSMutableArray *_handlers;
+   NSMutableArray *_scratch;
+   NSMutableSet *_resources;
+   NSMutableSet *_surfDirty;
++  BOOL _submissionFailed;    // reject pending marks, including definite pre-submit failures
++  BOOL _uncertainSubmission; // quarantine only if GPU retirement is unknown
+   NSMutableSet *_surfOverwrites; // contents defined by writes recorded in this command buffer
+   unsigned _nEnc, _nEnd, _nHandlers, _nStatus, _nEnqueue, _nLabel, _nPresent, _nWait;
+   unsigned _nEncSealed;
+   CFTimeInterval _gpuStart, _gpuEnd;
+   CFTimeInterval _legacyKernelStart, _legacyKernelEnd;
+   nvmtl_gpu_interval _gpuTiming; BOOL _gpuTimingSeen, _gpuTimingInvalid;
+   NSMutableArray *_parts, *_scheduledHandlers;
+   NSUInteger _nextPart;
+   NSUInteger _nextSubmit;
+   id _reservation;
+   NSCondition *_completionCondition;
+   dispatch_group_t _callbackGroup, _scheduledGroup;
+-  BOOL _wasScheduled, _executionDone, _completionReady, _scheduleAfterPublish;
++  BOOL _wasScheduled, _executionDone, _executionFailed, _completionReady, _scheduleAfterPublish;
+   NSMutableArray *_signals;
+   NSMutableArray *_waits;
+ }
+ - (void)nvmtlReserveQueue;
+ - (void)nvmtlReleaseReservation;
+ - (void)nvmtlRecordWait:(id)event value:(uint64_t)value;
+ - (void)nvmtlRecordSignal:(id)event value:(uint64_t)value;
+ - (void)nvmtlSubmitWithEvents;
+ - (BOOL)nvmtlAdvancePart;
+ - (BOOL)nvmtlSubmitAhead;
+ - (void)nvmtlReleaseCapacity;
+ - (void)nvmtlRecordEncodingError:(NSError *)error;
+ - (void)nvmtlFinishCallbacks;
+ @end
+ @interface XeMTLDepthStencilState : NSObject <MTLDepthStencilState> { @public int _write; int _compare;
+   int _stencil; uint32_t _sf[6], _sb[6]; } @end
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 73be6a6..10b524f 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -5099,33 +5099,33 @@ static void nvmtl_census_extra(char *out, size_t n) {
+     lv[0] = vk[0]; lv[1] = vk[1]; lv[2] = vk[2]; lv[3] = vk[3];
+     lsn = sn; lsr = sr; lsc = sc; lwr = wr;
+ }
+ static void nvmtl_enc78_census(void) {
+     if (g_e78_census < 0) { const char *e = getenv("XEMTL_ENC78_CENSUS"); g_e78_census = e ? atoi(e) : 0; }
+     uint64_t n = __atomic_add_fetch(&g_e78c[E78C_ENC], 1, __ATOMIC_RELAXED);
+     if (!g_e78_census || (g_e78_census < 2 && (n & (n - 1)))) return;
+     uint64_t v[E78C_N]; for (int k = 0; k < E78C_N; k++) v[k] = __atomic_load_n(&g_e78c[k], __ATOMIC_RELAXED);
+     fprintf(stderr, "ENC78 enc %llu disp %llu full %llu narrow %llu none %llu endfull %llu setnew %llu setreuse %llu writes %llu "
+             "ring %llu ringbytes %llu ringchunk %llu bytesold %llu varhit %llu varmiss %llu conc %llu rowsoff 0x%x\n",
+             v[E78C_ENC], v[E78C_DISP], v[E78C_FULL], v[E78C_NARROW], v[E78C_NONE], v[E78C_ENDFULL], v[E78C_SETNEW],
+             v[E78C_SETREUSE], v[E78C_WRITES], v[E78C_RING], v[E78C_RINGBYTES], v[E78C_RINGCHUNK], v[E78C_BYTESOLD],
+             v[E78C_VARHIT], v[E78C_VARMISS], v[E78C_CONC], g_e78_off < 0 ? 0 : g_e78_off);
+ }
+ void nvmtl_vk_cmd_barrier_c2c(nvk_cmdbuf *c);
+ @interface XeMTLCommandBuffer () { @public XeMTLBuffer *_e78Ring; size_t _e78RingOff; } @end
+-@interface XeMTLCommandBuffer () { @public BOOL _g79Owed, _g79C2C; NSMutableArray *_g79Sig, *_g79Promised; } @end
++@interface XeMTLCommandBuffer () { @public BOOL _g79Owed, _g79C2C; NSMutableArray *_g79Sig; } @end
+ enum { NVMTL_G79_DUPIDX = 32, NVMTL_G79_DUPMAX = 64 };
+ @interface XeMTLCommandBuffer () { @public __unsafe_unretained XeMTLBuffer *_g79BRing[NVMTL_G79_DUPIDX]; size_t _g79BOff[NVMTL_G79_DUPIDX];
+     uint32_t _g79BLen[NVMTL_G79_DUPIDX]; uint8_t _g79B[NVMTL_G79_DUPIDX][NVMTL_G79_DUPMAX]; } @end
+ enum { NVMTL_G79_BAR = 1, NVMTL_G79_ENC = 2, NVMTL_G79_EV = 4, NVMTL_G79_DUP = 8, NVMTL_G79_WFOLD = 16, NVMTL_G79_SUB = 32 };
+ enum { G79C_ENCNARROW, G79C_ENCFULL, G79C_BARLAZY, G79C_BARFOLD, G79C_OWEDPAID, G79C_SIGRIDE, G79C_WAITSELF, G79C_WAITHELD, G79C_WAITSPLIT, G79C_BYTESDUP, G79C_WAITFOLD, G79C_ENDS, G79C_N };
+ static uint64_t g_g79c[G79C_N];
+ static int g_g79_off = -1;
+ static int nvmtl_g79_on(int row) {
+     int off = __atomic_load_n(&g_g79_off, __ATOMIC_RELAXED);
+     if (off < 0) {
+         const char *e = getenv("XEMTL_G79_OFF"); off = 0;
+         if (e) {
+             if (strstr(e, "all")) off = 63;
+             if (strstr(e, "bar")) off |= NVMTL_G79_BAR;
+             if (strstr(e, "enc")) off |= NVMTL_G79_ENC;
+             if (strstr(e, "ev")) off |= NVMTL_G79_EV;
+@@ -6084,42 +6084,45 @@ - (void)encodeWaitForEvent:(id<MTLEvent>)e value:(uint64_t)v { [self nvmtlRecord
+ // normal submission-only contract.
+ - (BOOL)commitAndWaitUntilSubmitted {
+     static int ws = -1;
+     if (ws < 0) ws = (getprogname() && !strcmp(getprogname(), "WindowServer")) ? 1 : 0;
+     const int do_census = ws && !nvmtl_no_census();
+     const uint64_t t0 = do_census ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+     [self commit];
+     const uint64_t t1 = do_census ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+     const int no_wait = nvmtl_ws_no_wait();
+     const int kernel_waits = ws && !no_wait ? nvmtl_ws_kernel_waits() : 0;
+     // nvmtl_ws_kernel_waits: the swap waits for this composite in NVAccel instead (nvmtl_ws_mark_pending at commit)
+     if (ws && !kernel_waits && !no_wait) [self waitUntilCompleted]; else [self waitUntilScheduled];
+     if (do_census) {
+         const uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+         nvmtl_cw_note((t1 - t0) / 1000ull, (t2 - t1) / 1000ull, no_wait || kernel_waits);
+     }
+-    return self.status != MTLCommandBufferStatusError;
++    [_completionCondition lock];
++    const BOOL failed = _executionFailed;
++    [_completionCondition unlock];
++    return !failed;
+ }
+ - (void)commit {
+     nvmtl_qos_commit_gate();   /* FLMH (#43): only background work is token-bucket limited */
+     const uint64_t _xd_t0 = __builtin_expect(nvmtl_prof_is_on(), 0) ? mach_absolute_time() : 0; nvmtl_xd_add(XD_SUBMIT, 1);
+     [self nvmtlSubmitWithEvents]; nvmtl_xd_time(XD_SUBMIT_US, _xd_t0);
+     // NVMTL_DEBUG_WAIT_EACH=1: every command buffer is waited for and its completion traced, so a GPU hang is pinned to
+     // the command buffer (and the debug groups traced before it) that never finished. A diagnostic: it serialises the app.
+     static int each = -1; if (each < 0) { const char *e = getenv("XEMTL_DEBUG_WAIT_EACH"); each = e && e[0] == '1'; }
+-    if (each) { static _Atomic unsigned long n; const unsigned long k = ++n; nvtrace("CB commit #%lu %s", k, _label.UTF8String ?: "");
++    if (each && !nvmtl_on_execution_worker()) { static _Atomic unsigned long n; const unsigned long k = ++n; nvtrace("CB commit #%lu %s", k, _label.UTF8String ?: "");
+         [self waitUntilCompleted]; nvtrace("CB done #%lu status %ld", k, (long)self.status); }
+ }
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
+     XeMTLComputeCommandEncoder *e = [XeMTLComputeCommandEncoder new]; e->_cb = self; _nEnc++; return e;
+ }
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)t {
+     XeMTLComputeCommandEncoder *e = (XeMTLComputeCommandEncoder *)[self computeCommandEncoder];
+     e->_e78Concurrent = t == MTLDispatchTypeConcurrent; return e; }
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)d {
+     return [self computeCommandEncoderWithDispatchType:d ? d.dispatchType : MTLDispatchTypeSerial]; }
+ - (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)d { return [self blitCommandEncoder]; }
+ - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder { return nil; }
+ - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)d { return nil; }
+ - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
+     nvmtl_g79_flush(self);
+     XeMTLBlitCommandEncoder *e = [XeMTLBlitCommandEncoder new]; e->_cb = self; _nEnc++; return e;
+@@ -6162,39 +6165,41 @@ - (void)dealloc {
+     // needed, so the buffers behind it go on, and it runs off this thread.
+     if (_reservation) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{ nvmtl_pump_buffers(); });
+ }
+ - (CFTimeInterval)GPUStartTime {
+     [_completionCondition lock];
+     CFTimeInterval value = _executionDone && !_cbError ? _gpuStart : 0;
+     [_completionCondition unlock]; return value;
+ }
+ - (CFTimeInterval)GPUEndTime {
+     [_completionCondition lock];
+     CFTimeInterval value = _executionDone && !_cbError ? _gpuEnd : 0;
+     [_completionCondition unlock]; return value;
+ }
+ - (CFTimeInterval)kernelStartTime { return _legacyKernelStart; }
+ - (CFTimeInterval)kernelEndTime { return _legacyKernelEnd; }
+ - (void)waitUntilCompleted {
+-    _nWait++; [_completionCondition lock];
+-    while (!_completionReady) [_completionCondition wait];
++    // A nested completion and its handlers are queued behind this very present.
++    const BOOL reentrant = nvmtl_on_presentation_queue(_queue);
++    [_completionCondition lock]; _nWait++;
++    while (!(reentrant ? _executionDone : _completionReady)) [_completionCondition wait];
+     [_completionCondition unlock];
+-    dispatch_group_wait(_callbackGroup, DISPATCH_TIME_FOREVER);
++    if (!reentrant) dispatch_group_wait(_callbackGroup, DISPATCH_TIME_FOREVER);
+ }
+ - (void)waitUntilScheduled {
+-    _nWait++; [_completionCondition lock];
++    [_completionCondition lock]; _nWait++;
+     while (!_wasScheduled && !_executionDone) [_completionCondition wait];
+     [_completionCondition unlock];
+     dispatch_group_wait(_scheduledGroup, DISPATCH_TIME_FOREVER);
+ }
+ - (MTLCommandBufferStatus)status { [_completionCondition lock]; MTLCommandBufferStatus s = _cbstatus; [_completionCondition unlock]; return s; }
+ - (NSError *)error { return _cbError; }
+ - (id<MTLCommandQueue>)commandQueue { return _queue; }
+ - (id<MTLDevice>)device { return _queue ? [_queue device] : nil; }
+ - (void)setLabel:(NSString *)l { _nLabel++; _label = [l copy]; }
+ - (NSString *)label { return _label; }
+ @end
+ 
+ @implementation XeMTLCommandQueue
+ - (NSUInteger)getGPUPriority { return 1; }
+ - (NSUInteger)getBackgroundGPUPriority { return 2; }
+ - (void)setSubmissionQueue:(id)q { static int said; if (!said++) nvlog("setSubmissionQueue: %s ignored - this backend has no submission queue (said once)", q ? "a queue" : "nil"); }

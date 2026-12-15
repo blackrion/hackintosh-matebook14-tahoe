@@ -1,0 +1,383 @@
+diff --git a/plugin/NVMTLLibraryLoad.m b/plugin/NVMTLLibraryLoad.m
+index f32b78b..6cfadb1 100644
+--- a/plugin/NVMTLLibraryLoad.m
++++ b/plugin/NVMTLLibraryLoad.m
+@@ -505,9 +505,9 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
+  * The module is megabytes of text and the tail a few hundred bytes. VideoToolbox's Metal scaler makes its function again
+  * on every transfer, so the same module was converted to UTF-8 and hashed three times per dispatch (function, reflection,
+  * variant). Hash the module once, keep the hash state on the NSString that holds it, and finish each key from that state:
+  * the digests, and so the file names, are the ones the one-shot hash gave. */
+-@interface XeMTLAirDigest : NSObject { @public CC_SHA256_CTX _ctx; }
++@interface XeMTLAirDigest : NSObject { @public CC_SHA256_CTX _ctx; BOOL _callsNormalized; }
+ @end
+ @implementation XeMTLAirDigest
+ @end
+ static const void *NVMTL_AIRDIGEST_KEY = &NVMTL_AIRDIGEST_KEY;
+@@ -595,12 +595,44 @@ @implementation XeMTLAirDigest
+     [text insertString:globals atIndex:def.location];
+     return [text copy];
+ }
+ 
++// Only ANGLE's empty loop marker needs a new cache namespace. Ordinary
++// tail calls already translate, including CoreAnimation's large fragments.
++static const void *NVMTL_CALLS_KEY = &NVMTL_CALLS_KEY;
++static NSString *nvmtl_call_cache_stage(NSString *stage, BOOL changed) {
++    return changed ? [stage stringByAppendingString:@"-call1"] : stage;
++}
++static NSString *nvmtl_normalize_air_calls(NSString *ll) {
++    if (![ll containsString:@"tail call void asm sideeffect \"\", \"\"()"] ||
++        ![ll containsString:@"%struct.ANGLE_"] || ![ll containsString:@"@main0("] ||
++        ![ll containsString:@"!air.fragment ="]) return ll;
++    static NSRegularExpression *marker;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        marker = [NSRegularExpression regularExpressionWithPattern:
++            @"(?m)^[ \\t]*tail call void asm sideeffect \"\", \"\"\\(\\) #(\\d+), !srcloc !\\d+(?=[ \\t]*(?:;|$))"
++            options:0 error:NULL];
++    });
++    NSArray *matches = [marker matchesInString:ll options:0 range:NSMakeRange(0, ll.length)];
++    NSMutableString *text = nil;
++    for (NSTextCheckingResult *m in matches.reverseObjectEnumerator) {
++        NSString *group = [ll substringWithRange:[m rangeAtIndex:1]];
++        NSString *attrs = [NSString stringWithFormat:@"\nattributes #%@ = { convergent nounwind }\n", group];
++        if (![ll containsString:attrs]) continue;
++        if (!text) text = [ll mutableCopy];
++        [text deleteCharactersInRange:m.range];
++    }
++    if (!text) return ll;
++    NSString *result = [text copy];
++    objc_setAssociatedObject(result, NVMTL_CALLS_KEY, @YES, OBJC_ASSOCIATION_RETAIN);
++    return result;
++}
++
+ static NSString *nvmtl_air_text_made(NSString *s) {
+     // One immutable text for translation, reflection, linking and FC/variant keys,
+     // including raw .ll cache hits from older builds and lazy library entries.
+-    s = nvmtl_normalize_air_samplers(s);
++    s = nvmtl_normalize_air_calls(nvmtl_normalize_air_samplers(s));
+     if (s.length >= 4096) objc_setAssociatedObject(s, NVMTL_AIRTEXT_KEY, @YES, OBJC_ASSOCIATION_RETAIN);
+     return s;
+ }
+ // newFunctionWithName scanned the whole module twice on every call for these two markers (megabytes of text, each
+@@ -626,8 +658,9 @@ uint32_t nvmtl_air_text_flags(NSString *ll) {
+     if (d) return d;
+     NSData *air = [ll dataUsingEncoding:NSUTF8StringEncoding];
+     if (!air) return nil;
+     d = [XeMTLAirDigest new];
++    d->_callsNormalized = objc_getAssociatedObject(ll, NVMTL_CALLS_KEY) != nil;
+     uint64_t size = air.length;
+     CC_SHA256_Init(&d->_ctx);
+     CC_SHA256_Update(&d->_ctx, &size, sizeof size);
+     for (NSUInteger off = 0; off < air.length; off += 1u << 30)
+@@ -635,8 +668,9 @@ uint32_t nvmtl_air_text_flags(NSString *ll) {
+     if (cacheable) objc_setAssociatedObject(ll, NVMTL_AIRDIGEST_KEY, d, OBJC_ASSOCIATION_RETAIN);
+     return d;
+ }
+ static NSString *nvmtl_spvcache_path_air(XeMTLAirDigest *ad, NSData *tail, NSString *stage) {
++    stage = nvmtl_call_cache_stage(stage, ad->_callsNormalized);
+     CC_SHA256_CTX c = ad->_ctx;
+     unsigned char h[CC_SHA256_DIGEST_LENGTH];
+     CC_SHA256_Update(&c, tail.bytes, (CC_LONG)tail.length);
+     CC_SHA256_Final(h, &c);
+@@ -645,8 +679,9 @@ uint32_t nvmtl_air_text_flags(NSString *ll) {
+ // <wtl>
+ // The memo's name for an entry when this process has no cache folder (a sandbox that allows none): the same digest
+ // without a directory, so a process that cannot store files still keeps what it translated.
+ static NSString *nvmtl_spvcache_memo_key_air(XeMTLAirDigest *ad, NSData *tail, NSString *stage) {
++    stage = nvmtl_call_cache_stage(stage, ad->_callsNormalized);
+     CC_SHA256_CTX c = ad->_ctx;
+     unsigned char h[CC_SHA256_DIGEST_LENGTH];
+     CC_SHA256_Update(&c, tail.bytes, (CC_LONG)tail.length);
+     CC_SHA256_Final(h, &c);
+@@ -1109,9 +1144,12 @@ static BOOL nvmtl_entry_of(NSString *ll, NSString **name, NSString **stage) {
+ NSData *nvmtl_compile_library_entry(NSData *air, NSString *ll, NSString *stage, NSString *name, NSString **error) {
+     if (!air || !ll || !stage || !nvmtl_xlate_ready()) { if(error)*error=@"missing entry or translator"; return nil; }
+     if (air.length >= 20 && *(const uint32_t *)air.bytes == 0x07230203u) return air;
+         uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+-        NSString *spvp = nvmtl_spvcache_path(air, stage);
++        // The base key hashes bitcode, not the rewritten text. Keep the
++        // translator tag stable so the stale-file sweep preserves W3 entries.
++        NSString *keyStage = nvmtl_call_cache_stage(stage, objc_getAssociatedObject(ll, NVMTL_CALLS_KEY) != nil);
++        NSString *spvp = nvmtl_spvcache_path(air, keyStage);
+         BOOL spvFromShared = NO;
+         NSData *spvData = getenv("XEMTL_SPVCACHE_OFF") ? nil : nvmtl_spvcache_read(spvp, &spvFromShared);
+         int hit = spvData.length >= 20 && *(const uint32_t *)spvData.bytes == 0x07230203u;
+         uint8_t *spv = NULL; size_t spvn = 0; char err[512] = { 0 };
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 207ee7b..c9cc9cb 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -3253,19 +3253,22 @@ - (NSData *)nvmtlEntrySpirv:(NSString *)name error:(NSError **)error {
+     }
+     return spv;
+ }
+ - (id<MTLDevice>)device { return (id<MTLDevice>)gNVMTLMainDevice; }
+-// Returning nil for an existing fragment would erase the distinction between
+-// translation failure and an intentionally absent fragment on the descriptor.
+-- (XeMTLFunction *)nvmtlFailedFragment:(NSString *)name cause:(NSError *)cause {
+-    XeMTLFunction *f = [XeMTLFunction new];
+-    f->_fname = name; f->_stage = _stages[name]; f->_air = _airs[name]; f->_lib = self;
++static NSError *nvmtl_fragment_error(NSString *name, NSError *cause) {
+     NSString *why = [NSString stringWithFormat:@"pipeline: fragment %@ translation failed: %@",
+                      name, cause.localizedDescription ?: @"missing SPIR-V"];
+     NSMutableDictionary *info = [NSMutableDictionary dictionaryWithObject:why forKey:NSLocalizedDescriptionKey];
+     if (cause) info[NSUnderlyingErrorKey] = cause;
+-    f->_translationError = [NSError errorWithDomain:MTLLibraryErrorDomain
++    return [NSError errorWithDomain:MTLLibraryErrorDomain
+         code:MTLLibraryErrorCompileFailure userInfo:info];
++}
++// Returning nil for an existing fragment would erase the distinction between
++// translation failure and an intentionally absent fragment on the descriptor.
++- (XeMTLFunction *)nvmtlFailedFragment:(NSString *)name cause:(NSError *)cause {
++    XeMTLFunction *f = [XeMTLFunction new];
++    f->_fname = name; f->_stage = _stages[name]; f->_air = _airs[name]; f->_lib = self;
++    f->_translationError = nvmtl_fragment_error(name, cause);
+     return f;
+ }
+ - (id<MTLFunction>)newFunctionWithName:(NSString *)name {
+     NSData *spv = [_fns objectForKey:name];
+@@ -3374,10 +3377,15 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
+     }
+     if (vals.count == 0) {
+         NSError *te = nil;
+         spv = [self nvmtlEntrySpirv:name error:&te];
+-        if (!spv && [_stages[name] isEqual:@"fragment"]) return [self nvmtlFailedFragment:name cause:te];
+-        if (!spv) { if (error) *error = te; return nil; }
++        // Unlike the plain selector, specialization reports compilation
++        // failure immediately. ANGLE checks the returned function for nil.
++        if (!spv) {
++            if (error) *error = [_stages[name] isEqual:@"fragment"] ?
++                nvmtl_fragment_error(name, te) : te;
++            return nil;
++        }
+         XeMTLFunction *f0 = [XeMTLFunction new];
+         f0->_spirv = spv; f0->_fname = name; f0->_stage = (_stages[name] ?: @""); f0->_air = _airs[name]; f0->_lib = self; f0->_fcv = cv;
+         nvlog("newFunctionWithName:constantValues: \"%s\" - no constants, unspecialized module (%lu B)",
+               name.UTF8String, (unsigned long)spv.length);
+@@ -3425,10 +3433,10 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
+     }
+     if (!spec) {
+         nvlog("newFunctionWithName:constantValues: \"%s\" — %s", name.UTF8String, e.UTF8String ?: "specialization failed");
+         NSError *te = [NSError errorWithDomain:@"NVMTL" code:3 userInfo:@{NSLocalizedDescriptionKey:e ?: @"specialization failed"}];
+-        if ([_stages[name] isEqual:@"fragment"]) return [self nvmtlFailedFragment:name cause:te];
+-        if (error) *error = te;
++        if (error) *error = [_stages[name] isEqual:@"fragment"] ?
++            nvmtl_fragment_error(name, te) : te;
+         return nil;
+     }
+     nvlog("newFunctionWithName:constantValues: \"%s\" specialized with %zu constant(s)", name.UTF8String, n);
+     XeMTLFunction *f = [XeMTLFunction new]; f->_spirv = spec; f->_fc = [constants copy]; f->_fname = name; f->_stage = (_stages[name] ?: @""); f->_air = _airs[name]; f->_lib = self; f->_fcv = cv; return f;
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 6b1091e..c3d1d88 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -3751,9 +3751,9 @@ static int nvmtl_make_desc_pool(uint32_t cap, VkDescriptorPool *out)
+ 
+ static int nvmtl_desc_pool_open(void)
+ {
+     if (g_ndescPools == NVMTL_MAX_POOLS) {
+-        nvlog("vk: descriptor pool CEILING: %u pools x %d sets all live in one frame — draws are being skipped", g_ndescPools, NVMTL_MAX_SETS);
++        nvlog("vk: descriptor pool ceiling reached (%u pools)", g_ndescPools);
+         return -1;
+     }
+     const char *me = getprogname();
+     const int is_ws = (me && strcmp(me, "WindowServer") == 0);
+@@ -3762,13 +3762,29 @@ static int nvmtl_desc_pool_open(void)
+     if (nvmtl_make_desc_pool(cap, &g_descPools[g_ndescPools])) return -1;
+     g_desc_pool_full[g_ndescPools] = 0;
+     g_ndescPools++;
+     if (g_ndescPools > 1)
+-        nvlog("vk: descriptor pool %u opened — its predecessor's %d sets were all live in one frame (%u draws)",
+-              g_ndescPools, (g_ndescPools - 1) * NVMTL_MAX_SETS, (g_ndescPools - 1) * NVMTL_MAX_SETS / 2);
++        nvlog("vk: descriptor pool %u opened (capacity %u sets)", g_ndescPools, cap);
+     return 0;
+ }
+ 
++// This dedicated pool holds exactly one set. On a pool error recreate
++// it once with the same layout, before considering any feature fallback.
++static VkResult nvmtl_alloc_heap(const VkDescriptorPoolCreateInfo *pci, VkDescriptorSetLayout layout,
++                                 VkDescriptorPool *pool, VkDescriptorSet *set)
++{
++    for (unsigned attempt = 0; ; attempt++) {
++        VkDescriptorPool fresh;
++        VkResult r = pvkCreateDescriptorPool(g_dev, pci, NULL, &fresh);
++        if (r != VK_SUCCESS) return r;
++        VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, fresh, 1, &layout };
++        r = pvkAllocateDescriptorSets(g_dev, &ai, set);
++        if (r == VK_SUCCESS) { *pool = fresh; return r; }
++        pvkDestroyDescriptorPool(g_dev, fresh, NULL);
++        if (attempt || (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL)) return r;
++    }
++}
++
+ static int g_descriptor_state;
+ static void nvmtl_vk_zero_dummies(void);
+ static int ensure_descriptors_locked(void)
+ {
+@@ -3816,10 +3832,9 @@ static int ensure_descriptors_locked(void)
+         VkDescriptorBindingFlags hf = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+                                       VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
+         // binding 0: sampled images; binding 1: samplers, the translator's BINDLESS_SAMPLER_BINDING (a sampler an argument
+         // buffer holds is read as the slot in the low word of its gpuResourceID, nvmtl_vk_bindless_sampler_slot)
+-        // NVMTL_NO_ARGBUF_SAMPLERS=1 leaves the sampler binding out. A device that refuses the two-binding heap gets the
+-        // one-binding heap (below), never none: a heap that fails to create turns every bindless texture off.
++        // A texture-only heap can serve shaders that do not reference set 2 binding 1.
+         const char *nas = getenv("XEMTL_NO_ARGBUF_SAMPLERS"); uint32_t hnb = (nas && nas[0] == '1') ? 1u : 2u;
+         const VkDescriptorBindingFlags hfs[2] = { hf, hf };
+         VkDescriptorSetLayoutBindingFlagsCreateInfo hfi = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, NULL, hnb, hfs };
+         VkDescriptorSetLayoutBinding hb[2] = { { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, NVMTL_BINDLESS_SLOTS, VK_SHADER_STAGE_ALL, NULL },
+@@ -3833,13 +3848,16 @@ static int ensure_descriptors_locked(void)
+         VkResult hr = VK_ERROR_UNKNOWN;
+         for (;;) {
+             hfi.bindingCount = hli.bindingCount = hpi.poolSizeCount = hnb;
+             hr = pvkCreateDescriptorSetLayout(g_dev, &hli, NULL, &hl);
+-            if (hr == VK_SUCCESS) hr = pvkCreateDescriptorPool(g_dev, &hpi, NULL, &hp);
+-            if (hr == VK_SUCCESS) { VkDescriptorSetAllocateInfo hai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, hp, 1, &hl };
+-                                    hr = pvkAllocateDescriptorSets(g_dev, &hai, &hset); }
+-            if (hr == VK_SUCCESS || hnb == 1) break;
+-            nvlog("vk: BINDLESS heap with the sampler binding refused (vk result %d) - the texture-only heap instead; argument-buffer samplers read the default", (int)hr);
++            if (hr != VK_SUCCESS) hl = VK_NULL_HANDLE;
++            if (hr == VK_SUCCESS) hr = nvmtl_alloc_heap(&hpi, hl, &hp, &hset);
++            // Exhaustion is not a feature mismatch. Never silently drop the
++            // sampler binding: pipelines using an absent heap are refused.
++            if (hr == VK_SUCCESS || hnb == 1 || hr == VK_ERROR_OUT_OF_POOL_MEMORY ||
++                hr == VK_ERROR_FRAGMENTED_POOL || hr == VK_ERROR_OUT_OF_HOST_MEMORY ||
++                hr == VK_ERROR_OUT_OF_DEVICE_MEMORY) break;
++            nvlog("vk: BINDLESS sampler binding refused (%d) - trying a texture-only heap", (int)hr);
+             if (hp) { pvkDestroyDescriptorPool(g_dev, hp, NULL); hp = VK_NULL_HANDLE; }
+             if (hl) { pvkDestroyDescriptorSetLayout(g_dev, hl, NULL); hl = VK_NULL_HANDLE; }
+             hset = VK_NULL_HANDLE; hnb = 1;
+         }
+@@ -3858,9 +3876,11 @@ static int ensure_descriptors_locked(void)
+             if (hnb == 2) { pvkUpdateDescriptorSets(g_dev, 1, &sw, 0, NULL); g_heap_sampler_binding = 1; }
+             g_heapLayout = hl; g_heapPool = hp; g_heapSet = hset;
+             nvlog("vk: BINDLESS heap ready - set 2, %d sampled images, every slot the dummy until a texture asks for its gpuResourceID", NVMTL_BINDLESS_SLOTS);
+         } else {
+-            nvlog("vk: BINDLESS heap NOT created (vk result %d, fill %s) - gpuResourceID stays a lookup token, a runtime-indexed texture reads element 0",
++            if (hp) pvkDestroyDescriptorPool(g_dev, hp, NULL);
++            if (hl) pvkDestroyDescriptorSetLayout(g_dev, hl, NULL);
++            nvlog("vk: BINDLESS heap NOT created (vk result %d, fill %s) - pipelines requiring set 2 will be refused",
+                   (int)hr, fill ? "ok" : "none");
+         }
+         free(fill);
+     }
+@@ -4354,16 +4374,30 @@ static uint32_t nvmtl_spirv_has_specid(const void *code, size_t words, uint32_t
+         i += wc;
+     }
+     return 0;
+ }
+-static int nvmtl_spirv_uses_set(const void *code, size_t words, uint32_t set)
++// The translator emits direct OpDecorate instructions. DescriptorSet and
++// Binding may appear in either order and must refer to the same result ID.
++static int nvmtl_spirv_missing_heap(const void *code, size_t words)
+ {
++    if (g_heapSet && g_heap_sampler_binding) return 0;
+     const uint32_t *w = (const uint32_t *)code;
+-    if (!w || words < 5 || w[0] != 0x07230203u) return 0;
++    if (!w || words < 5 || w[0] != 0x07230203u) return 1;
+     for (size_t i = 5; i < words; ) {
+         uint32_t count = w[i] >> 16, op = w[i] & 0xffff;
+-        if (count == 0 || i + count > words) return 0;
+-        if (op == 71 && count >= 4 && w[i + 2] == 34 && w[i + 3] == set) return 1;
++        if (!count || count > words - i) return 1;
++        if (op == 54) break; // OpFunction ends the annotation section
++        if (op == 71 && count >= 4 && w[i + 2] == 34 && w[i + 3] == 2) {
++            if (!g_heapSet) return 1;
++            for (size_t j = 5; j < words; ) {
++                uint32_t n = w[j] >> 16, opcode = w[j] & 0xffff;
++                if (!n || n > words - j) return 1;
++                if (opcode == 54) break;
++                if (opcode == 71 && n >= 4 && w[j + 1] == w[i + 1] &&
++                    w[j + 2] == 33 && w[j + 3] == 1) return 1;
++                j += n;
++            }
++        }
+         i += count;
+     }
+     return 0;
+ }
+@@ -4448,9 +4482,10 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
+             VkDescriptorSet got[NVMTL_DESC_BATCH_MAX];
+             for (unsigned k = 0; k < NVMTL_DESC_BATCH_MAX; k++) ls[k] = g_setLayout;
+             for (;;) {
+                 r = VK_ERROR_OUT_OF_POOL_MEMORY;
+-                const int allow_skip = (n > 1 || g_ndescPools < NVMTL_MAX_POOLS);
++                // A failed batch does not rule out one remaining slot.
++                const int allow_skip = n > 1;
+                 for (unsigned k = g_ndescPools; k-- > 0 && r != VK_SUCCESS;) {
+                     if (allow_skip && g_desc_pool_full[k]) continue;
+                     VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_descPools[k], n, ls };
+                     pool = g_descPools[k]; r = pvkAllocateDescriptorSets(g_dev, &ai, got);
+@@ -5106,10 +5141,16 @@ static int nvmtl_fetch_layouts_locked(void)
+     for (uint32_t i = 0; i < NVMTL_NCOL; i++)
+         fb[i] = (VkDescriptorSetLayoutBinding){ NVMTL_FETCH_BINDING + i, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
+     VkDescriptorSetLayoutCreateInfo fli = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, NVMTL_NCOL, fb };
+     VkDescriptorSetLayoutCreateInfo eli = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 0, NULL };
+-    if (pvkCreateDescriptorSetLayout(g_dev, &fli, NULL, &g_fetchLayout) != VK_SUCCESS) { g_fetchLayout = VK_NULL_HANDLE; return -1; }
+-    if (pvkCreateDescriptorSetLayout(g_dev, &eli, NULL, &g_emptyLayout) != VK_SUCCESS) { g_emptyLayout = VK_NULL_HANDLE; return -1; }
++    VkDescriptorSetLayout fetch, empty;
++    if (pvkCreateDescriptorSetLayout(g_dev, &fli, NULL, &fetch) != VK_SUCCESS) return -1;
++    if (pvkCreateDescriptorSetLayout(g_dev, &eli, NULL, &empty) != VK_SUCCESS) {
++        pvkDestroyDescriptorSetLayout(g_dev, fetch, NULL);
++        return -1;
++    }
++    g_emptyLayout = empty;
++    g_fetchLayout = fetch;
+     return 0;
+ }
+ static void nvmtl_fetch_barrier(nvk_cmdbuf *c)
+ {
+@@ -5260,9 +5301,13 @@ void nvmtl_vk_cmd_bind_set(nvk_cmdbuf *c, nvk_pipeline *p)
+                 pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipelineLayout)p->layout, NVMTL_FETCH_SET, 1, &zs, 0, NULL);
+                 c->fetch_bound_layout = p->layout; c->fetch_bound_set = (void *)zs;
+             }
+         }
+-        else { static int said; if (said++ < 4) nvlog("vk: no descriptor set for the [[color(n)]] reads of a pipeline with fetch off - they stay undefined"); }
++        else {
++            nvlog("vk: missing zero fetch set - refusing draw with unbound input attachments");
++            c->nobind = 1;
++            return;
++        }
+     }
+     if (p->fetch_mask && c->in_rp) {
+         VkDescriptorSet fs = nvmtl_fetch_set(c, p->fetch_mask);
+         if (!fs) { static int said; if (said++ < 4) nvlog("vk: framebuffer fetch set could not be made (mask 0x%x) - this draw is skipped", p->fetch_mask); c->nobind = 1; return; }
+@@ -6087,10 +6132,12 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
+     uint32_t *fcopy = (uint32_t *)malloc(fn);
+     if (!fcopy) { nvlog("vk: out of memory copying the fragment module"); return -1; }
+     memcpy(fcopy, fs, fn);
+     if (ensure_descriptors()) { free(fcopy); return -1; }
+-    if (!g_heapSet && (nvmtl_spirv_uses_set(vs, vn / 4, 2) || nvmtl_spirv_uses_set(fs, fn / 4, 2))) {
+-        free(fcopy); nvlog("vk: render pipeline REFUSED - a shader indexes the bindless heap (set 2) and this device has none"); return -1; }
++    if (nvmtl_spirv_missing_heap(vs, vn / 4) || nvmtl_spirv_missing_heap(fs, fn / 4) ||
++        (td && (nvmtl_spirv_missing_heap(tvsd.bytes, tvsd.length / 4) ||
++                nvmtl_spirv_missing_heap(ttcd.bytes, ttcd.length / 4)))) {
++        free(fcopy); nvlog("vk: render pipeline REFUSED - missing bindless heap binding"); return -1; }
+     nvmtl_spirv_retarget_set(fcopy, fn / 4, 1);
+     VkShaderModuleCreateInfo fsm = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, fn, fcopy };
+     VkShaderModule vmod = VK_NULL_HANDLE, fmod = VK_NULL_HANDLE, tvm = VK_NULL_HANDLE, tcm = VK_NULL_HANDLE;
+     NVMTL_PIPELINE_STAGE(pvkCreateShaderModule(g_dev, &vsm, NULL, &vmod), "vkCreateShaderModule(vertex)");
+@@ -6123,9 +6170,9 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
+         }
+     }
+     if (out->fetch_mask || out->fetch_zero) {
+         pthread_mutex_lock(&g_desc_lock); const int fl = nvmtl_fetch_layouts_locked(); pthread_mutex_unlock(&g_desc_lock);
+-        if (fl) { nvlog("vk: framebuffer fetch layouts could not be made - pipeline refused"); return -1; }
++        if (fl) { nvlog("vk: framebuffer fetch layouts could not be made - pipeline refused"); goto pipeline_failed; }
+         if (!g_heapSet) sl2[2] = g_emptyLayout;
+         sl2[3] = g_fetchLayout; nsl = 4;
+     }
+     VkPushConstantRange pc[2]; uint32_t npc = 0;
+@@ -6285,10 +6332,10 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
+     }
+     cs = data.bytes; n = data.length;
+     if (nvmtl_vk_init()) return -1;
+     if (ensure_descriptors()) return -1;
+-    if (!g_heapSet && nvmtl_spirv_uses_set(cs, n / 4, 2)) {
+-        nvlog("vk: compute pipeline REFUSED - the kernel indexes the bindless heap (set 2) and this device has none"); return -1; }
++    if (nvmtl_spirv_missing_heap(cs, n / 4)) {
++        nvlog("vk: compute pipeline REFUSED - missing bindless heap binding"); return -1; }
+     memset(out, 0, sizeof *out);
+     if (!(flags & 1) && ag[0]) {
+         if (!(out->ag_src = malloc(ag_srcn))) { nvlog("align guard: out of memory keeping a module's source - pipeline REFUSED"); return -1; }
+         memcpy(out->ag_src, ag_src, ag_srcn); out->ag_srcn = ag_srcn; out->ag_mask = ag[0]; out->ag_req = ag[1] >= 8 ? ag[1] : 8;

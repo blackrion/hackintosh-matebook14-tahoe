@@ -1,9 +1,8 @@
 # FLMH-XX-PCB graphics patch slices (Phase 3B)
 
-The active i915 KMS + XeMTL graphics stack is applied from **nine orthogonal topic slices** under
+The active i915 KMS + XeMTL graphics stack is applied from **nineteen orthogonal topic slices** under
 [`slices/`](slices/). `platform/manifest.json` is the machine-checked source of truth: `patches.kms_core`,
-`patches.kms_drm` and `patches.kms_plugin` give the per-tree application order, and `patch_slices` maps each
-slice to the trees it touches.
+`patches.kms_drm` and `patches.kms_plugin` give the per-tree application order. A shared slice appears once in each affected group.
 
 | Slice | Topic | Trees |
 |---|---|---|
@@ -16,6 +15,23 @@ slice to the trees it touches.
 | `07-xemtl-cache-memory` | texture suballocator, fence reuse, IOSurface caches, shared RO Mesa FOZ | plugin |
 | `08-xemtl-safety-video-qos` | ObjC whitelist safety, HEVC encode registration, three-tier GPU QoS | plugin |
 | `09-xemtl-render-correctness` | `#38` scissor-local self-sampling snapshot + `#37` CCS retry | plugin |
+| `10-xemtl-vk-pipeline-cache` | WindowServer Vulkan pipeline cache with background saves and crash recovery | plugin |
+| `11-xemtl-static-samplers` | Device-local static samplers, AIR reflection and fragment translation errors | plugin |
+| `12-xemtl-submit-tickets` | Serial picker, FIFO submission, targeted flush and ordered presentation | plugin |
+| `13-xemtl-surface-lifetime` | Recording pins, snapshot ownership, Tile4/CCS transitions, upload and failed-mark handling | plugin |
+| `14-kernel-flip-timeout` | Claim the flip before colour/layout changes and keep the last frame on timeout or failure | core |
+| `15-kernel-rw-fence` | Cross-process read/write hazards, conservative writes for ASYNC imports, alias merging and failure-safe fence publication | core |
+| `16-kernel-rq-stats` | Cumulative request, GuC priority and timing counters | core |
+| `17-xemtl-snow-empty-asm` | ANGLE empty assembly markers, fragment errors and descriptor allocation failures | plugin |
+| `18-xemtl-selfsnap-opt` | Skip redundant self-sampling copies, track backing images and preserve pass and error state | plugin |
+| `19-xemtl-stencil-emu-detect` | Detect stencil export from the SPIR-V push constant layout | plugin |
+
+Slice 17 removes only the empty `tail call void asm sideeffect "", ""()` marker with the observed ANGLE fragment metadata and attributes. Only affected modules get the `-call1` cache suffix. Ordinary tail calls keep their original AIR and cache keys, including WindowServer's `fixed_frag_lph_cph`. Fetch layouts are published together. Heap exhaustion cannot trigger a texture-only fallback, and pipelines requiring an absent sampler binding are rejected.
+
+Slice 19 checks each `PushConstant` variable independently. Its pointer must lead to a `Block` with a
+single unsigned 32-bit member at byte offset 160. Both direct decorations and decoration groups
+(`OpGroupDecorate`, `OpGroupMemberDecorate`) count. The same offset in Graphite's `StorageBuffer`
+no longer triggers stencil emulation during SVG rendering.
 
 Some slices carry hunks for more than one tree (board identity: core + plugin; boot handoff: core + drm +
 bootguard). `./flmh build` routes them with `git apply --include`, so one file stays one topic without being
@@ -39,12 +55,17 @@ daemon. The old 3000 us value was tuned for 240 Hz and pinned the iGPU floor alm
 
 A pass that samples its own render target reads the pixels the pass started with. The snapshot copy is now:
 
-1. **lazy** — taken at the first self-sampling draw, never for passes that do not self-sample;
+1. **lazy** — slice 13 freezes the snapshot at first self-bind, deferring a pending copy until draw when required;
 2. **full first copy** — the initial snapshot is a complete surface copy, because a blur shader can sample neighbours
    outside the draw's scissor; marking a partial copy globally valid would expose dirty pixels;
 3. **scissor-local refresh** — later barrier copies are narrowed to the union of the scissor writes, so repeated
    self-sampling passes do not copy the whole 3072×2048 surface again;
-4. **epoch-validated** — a snapshot that is still exact after a barrier refresh is reused without a copy.
+4. **epoch-validated** — slice 13 checks the recording buffer and segment, invalidates aliases conservatively
+   and narrows refreshes only when the draw count accounts for all intervening writes.
+5. **redundant barrier copies** — slice 18 can reuse a fresh snapshot after a pass restart when the private
+   colour target is isolated, its write epoch and command segment still match, and no draw intervened.
+   Fence waits and mixed resource barriers always retain ordering. Untracked aliases, shader writes,
+   bindless access and pending uploads disable both this shortcut and partial refreshes.
 
 `/Library/GPUBundles/.xemtl-no-selfsnap` remains only as a temporary A/B switch. The deprecated
 `/private/tmp/xemtl-no-selfsnap` sentinel is removed: a debugging file must not survive a reboot as an invisible
@@ -64,22 +85,29 @@ The gate runs at command-buffer commit. Offline tests compile the same classific
 
 ## Offline system shader cache (Mesa FOZ)
 
-`subsystems/graphics-metal/foz_bake.py` collects read-only Mesa FOZ cache objects, bakes a deterministic
-`.fozpack` (manifest + **both** `shared.foz` and `shared_idx.foz`, the files the plugin reads), verifies hashes and
-prints the `/Library/GPUBundles/xemtl/mesa-ro/` install plan. It never writes outside its output path:
+Use the target driver's Vulkan `pipelineCacheUUID` (32 lowercase hex digits, no dashes) for all three
+commands. The default device is `anv_7d55`. Repeat `--cache` for additional roots. The tool pairs data
+with the index in the same directory, validates ANV records and writes a deterministic schema 2 pack.
+It includes the target UUID, device, unique key count, anonymized source pairs and the merged
+`shared.foz` and `shared_idx.foz`. Wave 2 preview packs marked schema 1 must pass the same full
+verification. Rebuild older packs without identity from the original caches. `plan` only prints commands.
 
 ```sh
-python3 subsystems/graphics-metal/foz_bake.py bake --cache DIR --out shared.fozpack
-python3 subsystems/graphics-metal/foz_bake.py verify shared.fozpack
-python3 subsystems/graphics-metal/foz_bake.py plan shared.fozpack
-./flmh foz verify shared.fozpack
+./flmh foz bake --uuid UUID --cache DIR --out shared.fozpack
+./flmh foz verify --uuid UUID shared.fozpack
+./flmh foz plan --uuid UUID shared.fozpack
 ```
 
-## Submit-ahead sync and frame-pacing observation (slice 06)
+## Submit-ahead sync and frame-pacing observation (slices 06 and 12–16)
 
-- **Concurrency fix**: Slice 06 fixes XeMTL submit-ahead races (pre-submit request lost between final check and unlock;
-  `inflight` published before counting). Dedicated serial-queue waits run outside the class lock while preserving
-  synchronous flush and the in-flight cap.
+- Slice 12 replaces the slice 06 pass-wide mutex. The serial picker reserves capacity under the class lock.
+  A second serial queue calls Vulkan outside both locks, publishes the result under the class lock, then
+  advances the ticket and wakes waiters under the ticket mutex. A flush waits for its queue prefix.
+  Scheduled callbacks may return before GPU completion. Same-queue presentations can reenter safely.
+- With slices 13 and 14, selector 13 op 3 must acknowledge the capability probe before a failed numbered
+  write can be reported. Failure is not proof of GPU retirement. Timeout keeps the current scanout.
+  Slice 15 treats unknown access as a write. Slice 16 reports cumulative `debug.xegfx_rq_totals`.
+  Compare interval deltas. Request priorities and CPU timing do not measure hardware execution.
 - **Comparison**: Under one display mode without mixing screen capture, run >=3 rounds each of Safari scroll -> open
   Preview PDF -> hide -> unhide -> hide again and QuickTime 1080p60 windowed -> fullscreen -> windowed with shared
   `platform/tools/frame_timeline.py`, `smooth.sh report`, and `perf-kpi.sh --parse-tl`; separate `enqueue`, `pop->mark`,
@@ -117,11 +145,20 @@ python3 subsystems/graphics-metal/foz_bake.py plan shared.fozpack
 
 ## Gates
 
+For strict offline replay, set `FLMH_CANARY_PINS` to a directory of local Git repositories (symlinks
+are fine) named `wtl_nvidia_gfx_core`, `wtl_nvidia_gfx_plugin`, `arrow_whatever`, `drm_kmod` and
+`s0ixstandby`. Each must contain its manifest commit. The canary exports clean trees, applies the pinned
+ArrowWhatever component chains before the FLMH stack and fails on missing inputs or conflicts.
+Without this variable the weekly canary reports drift against raw remote HEAD.
+
 ```bash
 python3 platform/tools/check_invariants.py repo .
 python3 subsystems/display-kms/builders/stack_build.py check
 python3 tests/test_kms_xemtl.py
 python3 tests/test_board_config.py
 python3 tests/test_patch_slices.py
+python3 tests/test_submit_ahead.py
+python3 tests/test_vk_pcache.py
+FLMH_CANARY_PINS=/path/to/local/repos python3 platform/tools/upstream_canary.py
 python3 tests/test_foz_bake.py
 ```

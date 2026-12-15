@@ -150,7 +150,7 @@ index 8244013..362906d 100644
      if (!embedded.count) return;
      extern int nvmtl_vk_emb_same(nvk_cmdbuf *, uint32_t, const void *, const uint64_t *, uint32_t);
 diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
-index b96d519..fa211c6 100644
+index b96d519..2b1e5f9 100644
 --- a/plugin/NVMTLEventSync.m
 +++ b/plugin/NVMTLEventSync.m
 @@ -20,25 +20,66 @@ @interface XeMTLSubmissionPart : NSObject {
@@ -491,27 +491,25 @@ index b96d519..fa211c6 100644
      // </wtl>
      if (_scheduleAfterPublish) { _scheduleAfterPublish = NO; [self nvmtlMarkScheduled]; }
      for (NSUInteger i = _nextPart; i < _parts.count; i++) {
-@@ -565,7 +716,19 @@ static void nvmtl_gsub_census(void) {
+@@ -565,7 +716,17 @@ static void nvmtl_gsub_census(void) {
  }
  // A texture over a copy-backed buffer must refresh the same bytes as a direct
  // buffer binding. Keep direct managed-buffer writeback and copy each backing once.
 +static BOOL nvmtl_rohost_on(void) {
-+    static _Atomic uint64_t checked; static _Atomic int on = 1;
-+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-+    if (now - atomic_load(&checked) > 1000000000ull) {
-+        atomic_store(&checked, now);
-+        const int v = access("/private/tmp/xemtl-no-rohost", F_OK) != 0;
-+        if (v != atomic_exchange(&on, v))
-+            nvlog("commit: read-only no-copy skip %s (sentinel /private/tmp/xemtl-no-rohost)", v ? "ON" : "OFF");
-+    }
-+    return atomic_load(&on) != 0;
++    static int on = -1;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        const char *e = getenv("XEMTL_NO_ROHOST");
++        on = !(e && e[0] == '1');
++    });
++    return on != 0;
 +}
  static NSArray<XeMTLBuffer *> *nvmtl_submission_copies(NSSet *resources, BOOL writtenOnly) {
 +    const BOOL skipRO = !writtenOnly && nvmtl_rohost_on();
      NSMutableSet<XeMTLBuffer *> *copies = nil;
      for (id resource in resources) {
          XeMTLBuffer *buffer = nil;
-@@ -576,7 +739,8 @@ static void nvmtl_gsub_census(void) {
+@@ -576,7 +737,8 @@ static void nvmtl_gsub_census(void) {
                  !(texture->_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))) continue;
              buffer = texture->_backBuf ?: (texture->_parent ? texture->_parent->_backBuf : nil);
          }
@@ -521,7 +519,7 @@ index b96d519..fa211c6 100644
          if (!copies) copies = [NSMutableSet new];
          [copies addObject:buffer];
      }
-@@ -587,93 +751,141 @@ static void nvmtl_prepare_submission_copies(XeMTLSubmissionPart *part) {
+@@ -587,93 +749,141 @@ static void nvmtl_prepare_submission_copies(XeMTLSubmissionPart *part) {
      // A sealed part's membership and its buffers' backing modes do not change.
      // The ahead pass can retry a held part many times: discover its upload
      // backings once, but refresh their bytes only when it actually submits.
@@ -735,7 +733,7 @@ index b96d519..fa211c6 100644
      if (part->waitEvent && !ahead && !part->waitFolded) {
          if (![part->waitEvent respondsToSelector:@selector(signaledValue)]) {
              [self nvmtlFinishExecution:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
-@@ -699,6 +911,7 @@ - (BOOL)nvmtlAdvancePart {
+@@ -699,6 +909,7 @@ - (BOOL)nvmtlAdvancePart {
          else {
              nvmtl_prepare_submission_copies(part);
              for (XeMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
@@ -743,7 +741,7 @@ index b96d519..fa211c6 100644
              result = nvmtl_vk_submit_wait(&part->commands);
          }
          if (result == -2) {
-@@ -756,12 +969,58 @@ - (void)nvmtlSubmitWithEvents {
+@@ -756,12 +967,54 @@ - (void)nvmtlSubmitWithEvents {
      // nvmtl_ws_mark_pending). This command buffer is committed and holds its queue reservation, but nothing submits it
      // (_commitMarking stops the submit-ahead pass) or completes it (it is not pending yet) before its marks are in.
      nvmtl_ws_mark_pending(self);
@@ -755,19 +753,15 @@ index b96d519..fa211c6 100644
 +        static int is_ws = -1;
 +        if (is_ws < 0) { const char *me = getprogname(); is_ws = (me && strcmp(me, "WindowServer") == 0); }
 +        if (!is_ws) {
-+            static _Atomic uint64_t checked; static _Atomic int flushOn = 1; static _Atomic int syncOn = 0;
-+            const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-+            if (now - atomic_load(&checked) > 1000000000ull) {
++            static int flushOn = -1, syncOn = -1;
++            if (flushOn < 0) {
 +                const char *ef = getenv("XEMTL_FLUSH_APP_SURFACE");
-+                int fv = !(ef && ef[0] == '0') && access("/private/tmp/xemtl-no-flush-app-surf", F_OK) != 0;
 +                const char *es = getenv("XEMTL_SYNC_APP_SURFACE");
-+                int sv = (es && es[0] == '1') || access("/private/tmp/xemtl-sync-app-surf", F_OK) == 0;
-+                atomic_store(&flushOn, fv);
-+                atomic_store(&syncOn, sv);
-+                atomic_store(&checked, now);
++                flushOn = !(ef && ef[0] == '0');
++                syncOn = es && es[0] == '1';
 +            }
-+            const BOOL wantFlush = atomic_load(&flushOn) != 0;
-+            const BOOL wantSync = atomic_load(&syncOn) != 0;
++            const BOOL wantFlush = flushOn != 0;
++            const BOOL wantSync = syncOn != 0;
 +            if (wantFlush || wantSync) {
 +                BOOL hasSurf = NO, hasWait = NO;
 +                for (XeMTLSubmissionPart *part in _parts) {
@@ -803,7 +797,7 @@ index b96d519..fa211c6 100644
      }
      nvmtl_tile4_after_commit(self);   // <wtl> §32.16
  }
-@@ -811,7 +1070,11 @@ static void nvmtl_ahead_kick(void) {
+@@ -811,7 +1064,11 @@ static void nvmtl_ahead_kick(void) {
      dispatch_async(ahead, ^{
          do {
              atomic_store(&nvmtl_ahead_state, 1);
@@ -816,7 +810,7 @@ index b96d519..fa211c6 100644
              int running = 1;
              if (atomic_compare_exchange_strong(&nvmtl_ahead_state, &running, 0)) break;
          } while (1);
-@@ -821,7 +1084,7 @@ static void nvmtl_ahead_kick(void) {
+@@ -821,7 +1078,7 @@ static void nvmtl_ahead_kick(void) {
  static void nvmtl_pump_buffers(void) {
      static dispatch_once_t once; static dispatch_queue_t worker;
      const BOOL async = nvmtl_async_commit_on();
@@ -825,7 +819,7 @@ index b96d519..fa211c6 100644
      if (!async) { nvmtl_vk_clock_refresh(); nvmtl_pump_buffers_sync(); return; }
      @synchronized ([XeMTLCommandBuffer class]) {
          if (!nvmtl_pending_buffers.count) return;
-@@ -835,9 +1098,9 @@ static void nvmtl_pump_buffers(void) {
+@@ -835,9 +1092,9 @@ static void nvmtl_pump_buffers(void) {
          dispatch_async(worker, ^{
              for (;;) { @autoreleasepool {
                  nvmtl_vk_clock_refresh();
@@ -836,7 +830,7 @@ index b96d519..fa211c6 100644
                      batch = [nvmtl_pending_buffers copy]; generation = nvmtl_pump_generation;
                  }
                  BOOL progress = NO;
-@@ -851,13 +1114,15 @@ static void nvmtl_pump_buffers(void) {
+@@ -851,13 +1108,15 @@ static void nvmtl_pump_buffers(void) {
                      }
                      if (!eligible) continue;
                      if ([cb nvmtlAdvancePart]) progress = YES;
@@ -853,7 +847,7 @@ index b96d519..fa211c6 100644
                  }
                  @synchronized ([XeMTLCommandBuffer class]) {
                      if (!progress && generation == nvmtl_pump_generation) {
-@@ -966,7 +1231,9 @@ static void nvmtl_tile4_inplace(XeMTLTexture *r, int want)
+@@ -966,7 +1225,9 @@ static void nvmtl_tile4_inplace(XeMTLTexture *r, int want)
          r->_tile4 = want ? YES : NO; to->_tile4 = want ? NO : YES;
          r->_imgGen++;
      }
@@ -864,7 +858,7 @@ index b96d519..fa211c6 100644
      (void)nvmtl_vk_surface_gpu_mark2(sid, 2, want);	// the accelerator scans it with the new layout
      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
                     ^{ (void)to; });	// holds the old image until then
-@@ -979,6 +1246,7 @@ static void nvmtl_tile4_inplace(XeMTLTexture *r, int want)
+@@ -979,6 +1240,7 @@ static void nvmtl_tile4_inplace(XeMTLTexture *r, int want)
  static void nvmtl_po_demote(XeMTLTexture *r)
  {
      static _Atomic int fails;
@@ -872,7 +866,7 @@ index b96d519..fa211c6 100644
      const uint32_t sid = IOSurfaceGetID(r->_surf);
      r->_poDemote = NO;
      if (atomic_load(&fails) >= 3) return;
-@@ -1000,8 +1268,9 @@ static void nvmtl_po_demote(XeMTLTexture *r)
+@@ -1000,8 +1262,9 @@ static void nvmtl_po_demote(XeMTLTexture *r)
      nvmtl_vk_po_detach(sid);
      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
                     ^{ (void)to; });	// holds the private image until then
@@ -883,7 +877,7 @@ index b96d519..fa211c6 100644
  }
  // A WindowServer surface that would take a private copy is first drawn over its own pages, and is promoted only after
  // it has lived 3 s and been drawn by 100 commits: WindowServer's screenshot and capture surfaces live well under a second
-@@ -1016,7 +1285,7 @@ static void nvmtl_po_promote(XeMTLTexture *r)
+@@ -1016,7 +1279,7 @@ static void nvmtl_po_promote(XeMTLTexture *r)
      if (atomic_load(&fails) >= 3) return;
      XeMTLTexture *to = [XeMTLTexture new]; to->_tile4 = NO; to->_poWant = YES;   // a private image, not one over the pages
      if (nvmtl_surface_image_create(to, r->_surf, r->_plane, r->_i.w, r->_i.h, r->_i.fmt, r->_i.bpp, 0, r->_i.storage ? 1 : 0) || to->_hostImg || to->_vramOn) {
@@ -892,7 +886,7 @@ index b96d519..fa211c6 100644
      to->_poWant = NO;
      to->_q = r->_q; to->_surf = r->_surf; CFRetain(to->_surf); to->_surfOwned = YES; to->_plane = r->_plane;
      to->_fmt = r->_fmt; to->_usage = r->_usage; to->_stex = to->_i.storage != 0;
-@@ -1030,8 +1299,11 @@ static void nvmtl_po_promote(XeMTLTexture *r)
+@@ -1030,8 +1293,11 @@ static void nvmtl_po_promote(XeMTLTexture *r)
          }
      }
      nvmtl_po_register(r);
@@ -904,7 +898,7 @@ index b96d519..fa211c6 100644
      nvlog("page-off: surface %u %ux%u promoted to a private copy after %u commits", sid, r->_i.w, r->_i.h, r->_poDraws);
  }
  // <wtl> §37.14 phase 2: a scanout surface drawn over its pages becomes a private compressed image the display scans
-@@ -1060,7 +1332,9 @@ static void nvmtl_ccs_promote(XeMTLTexture *r)
+@@ -1060,7 +1326,9 @@ static void nvmtl_ccs_promote(XeMTLTexture *r)
              r->_surfSeed = IOSurfaceGetSeed(r->_surf); r->_surfSynced = YES;
          }
      }
@@ -915,7 +909,7 @@ index b96d519..fa211c6 100644
      (void)nvmtl_vk_surface_gpu_mark2(sid, 2, 0);	// the pages are linear from now on (page-off writes them so)
      nvmtl_po_register(r);
      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
-@@ -1085,25 +1359,38 @@ static void nvmtl_tile4_after_commit(XeMTLCommandBuffer *cb)
+@@ -1085,25 +1353,38 @@ static void nvmtl_tile4_after_commit(XeMTLCommandBuffer *cb)
          if (![part isKindOfClass:[XeMTLSubmissionPart class]]) continue;
          for (XeMTLTexture *t in part->surfaces) {
              XeMTLTexture *r = t->_parent ? t->_parent : t;
@@ -962,7 +956,7 @@ index b96d519..fa211c6 100644
              if (want == (r->_tile4 ? 1 : 0)) continue;
              if (!roots) { roots = [NSMutableArray new]; wants = [NSMutableArray new]; }
              [roots addObject:r]; [wants addObject:@(want)];
-@@ -1113,10 +1400,13 @@ static void nvmtl_tile4_after_commit(XeMTLCommandBuffer *cb)
+@@ -1113,10 +1394,13 @@ static void nvmtl_tile4_after_commit(XeMTLCommandBuffer *cb)
          if ([wants[i] intValue] == -3) {   // <wtl> §37.14
              XeMTLTexture *r = roots[i];
              if (!nvmtl_po_denied(r->_surf) && !nvmtl_roots_others(r->_surf, r)) nvmtl_ccs_promote(r); else r->_ccsTried = YES;

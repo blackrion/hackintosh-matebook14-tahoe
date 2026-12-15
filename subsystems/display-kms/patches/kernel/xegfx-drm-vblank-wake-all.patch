@@ -1,0 +1,12 @@
+diff --git a/drivers/gpu/drm/drm_vblank.c b/drivers/gpu/drm/drm_vblank.c
+--- a/drivers/gpu/drm/drm_vblank.c
++++ b/drivers/gpu/drm/drm_vblank.c
+@@ -1955,7 +1955,7 @@
+ 
+ 	spin_unlock(&dev->vblank_time_lock);
+ 
+-	wake_up(&vblank->queue);
++	wake_up_all(&vblank->queue);
+ 
+ 	/* With instant-off, we defer disabling the interrupt until after
+ 	 * we finish processing the following vblank after all events have

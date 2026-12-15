@@ -1,0 +1,78 @@
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -5081,16 +5081,67 @@
+     return on;
+ }
+ #define NVMTL_STENCIL_EMU_OFFSET 160u   /* the translator's native::stencil_export::STENCIL_EXPORT_PUSH_OFFSET */
+-/* the translator's stencil-export lowering: a push-constant block member at offset 160 (stencil emulation, see NVMTL_SEMU_DRAW) */
++/* native/stencil_export.rs emits a PushConstant Block containing one uint at offset 160.
++ * Ordinary storage buffers can have the same offset. Match each variable's own type chain. */
+ uint32_t nvmtl_spirv_stencil_emu(const void *code, size_t bytes)
+ {
+-    const uint32_t *w = (const uint32_t *)code; const size_t nw = bytes / 4;
+-    if (nw < 5 || w[0] != 0x07230203u) return 0;
+-    for (size_t i = 5; i < nw; ) {
++    enum { TypeInt = 21, TypeStruct = 30, TypePointer = 32, Function = 54, Variable = 59,
++           Decorate = 71, MemberDecorate = 72, DecorationGroup = 73, GroupDecorate = 74,
++           GroupMemberDecorate = 75, PushConstant = 9, BlockDecoration = 2, Offset = 35 };
++    const uint32_t *w = (const uint32_t *)code;
++    const size_t nw = bytes / 4;
++    if (!w || (bytes & 3u) || nw < 5 || w[0] != 0x07230203u) return 0;
++
++    /* Validate instruction lengths once. Only rescan the checked prefix for PushConstants.
++     * Before SPIR-V 1.4 these variables are absent from the entry-point interface. */
++    for (size_t i = 5; i < nw; i += w[i] >> 16) {
+         uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
+-        if (!wc || i + wc > nw) break;
+-        if (op == 72 && wc == 5 && w[i + 3] == 35 && w[i + 4] == 160u) return 1;   // OpMemberDecorate .. Offset 160
+-        i += wc;
++        if (!wc || wc > nw - i) return 0;
++        if (op == Function) break;
++        if (op != Variable || wc < 4 || w[i+3] != PushConstant) continue;
++
++        uint32_t block = 0, member = 0, is_uint = 0;
++        for (size_t j = 5; j < i; j += w[j] >> 16)
++            if (w[j] == ((4u << 16) | TypePointer) && w[j+1] == w[i+1] && w[j+2] == PushConstant)
++                block = w[j+3];
++        if (!block) continue;
++        for (size_t j = 5; j < i; j += w[j] >> 16)
++            if (w[j] == ((3u << 16) | TypeStruct) && w[j+1] == block)
++                member = w[j+2];
++        if (!member) continue;
++
++        uint32_t is_block = 0, at_offset = 0;
++        for (size_t j = 5; j < i; j += w[j] >> 16) {
++            const uint32_t *a = w + j;
++            uint32_t n = a[0] >> 16, kind = a[0] & 0xffffu;
++            if (kind == TypeInt && n == 4 && a[1] == member && a[2] == 32 && !a[3]) is_uint = 1;
++            if (kind == Decorate && n == 3 && a[1] == block && a[2] == BlockDecoration) is_block = 1;
++            if (kind == MemberDecorate && n == 5 && a[1] == block && !a[2] &&
++                a[3] == Offset && a[4] == NVMTL_STENCIL_EMU_OFFSET) at_offset = 1;
++
++            /* GroupDecorate lists IDs. GroupMemberDecorate lists (ID, member) pairs.
++             * Resolve by group ID regardless of annotation ordering. */
++            if (kind != GroupDecorate && kind != GroupMemberDecorate) continue;
++            uint32_t stride = kind == GroupDecorate ? 1u : 2u;
++            uint32_t k = 2;
++            for (; k + stride <= n; k += stride)
++                if (a[k] == block && (stride == 1 || !a[k+1])) break;
++            if (k + stride > n) continue;
++            uint32_t declared = 0, matched = 0;
++            for (size_t t = 5; t < i; t += w[t] >> 16) {
++                const uint32_t *g = w + t;
++                if (g[0] == ((2u << 16) | DecorationGroup) && g[1] == a[1]) declared = 1;
++                if (kind == GroupDecorate && g[0] == ((3u << 16) | Decorate) &&
++                    g[1] == a[1] && g[2] == BlockDecoration) matched = 1;
++                if (kind == GroupMemberDecorate && g[0] == ((4u << 16) | Decorate) &&
++                    g[1] == a[1] && g[2] == Offset && g[3] == NVMTL_STENCIL_EMU_OFFSET) matched = 1;
++            }
++            if (declared && matched) {
++                if (kind == GroupDecorate) is_block = 1;
++                else at_offset = 1;
++            }
++        }
++        if (is_uint && is_block && at_offset) return 1;
+     }
+     return 0;
+ }

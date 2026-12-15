@@ -1,0 +1,663 @@
+diff --git a/plugin/NVMTLLibraryLoad.m b/plugin/NVMTLLibraryLoad.m
+index 25b4fb6..9f61cf3 100644
+--- a/plugin/NVMTLLibraryLoad.m
++++ b/plugin/NVMTLLibraryLoad.m
+@@ -230,7 +230,22 @@ static BOOL nvmtl_spvcache_exists(NSString *path) {
+     NSString *ro = nvmtl_shared_ro_sibling(path, @"spvcache");
+     return ro && access(ro.fileSystemRepresentation, R_OK) == 0;
+ }
++static BOOL nvmtl_disk_cache_disallowed(void) {
++    uid_t uid = getuid(), euid = geteuid();
++    gid_t gid = getgid(), egid = getegid();
++    const char *prog = getprogname();
++    if (uid == 0 && euid == 88 && gid == 0 && egid == 88 &&
++        prog && strcmp(prog, "WindowServer") == 0)
++        return NO;
++    if (uid != euid || gid != egid || issetugid())
++        return YES;
++    if (prog && strcmp(prog, "loginwindow") == 0)
++        return YES;
++    return NO;
++}
++
+ static NSString *nvmtl_aircache_dir(void) {
++    if (nvmtl_disk_cache_disallowed()) return nil;
+     static NSString *dir; static dispatch_once_t once;
+     dispatch_once(&once, ^{
+         const char *e = getenv("XEMTL_AIRCACHE");
+@@ -255,7 +270,7 @@ static BOOL nvmtl_spvcache_exists(NSString *path) {
+             if (nvmtl_cache_probe_dir(fb)) { dir = fb; return; }
+         }
+         dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"xemtl/aircache"];
+-        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
++        if (dir) [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+     });
+     return dir;
+ }
+@@ -428,16 +443,20 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
+               gone, freed >> 20, kept, gXlateTag, failed);
+ }
+ static NSString *nvmtl_spvcache_dir(void) {
++    if (nvmtl_disk_cache_disallowed()) return nil;
+     static NSString *dir; static dispatch_once_t once;
+     dispatch_once(&once, ^{
+-        NSString *beside = [[nvmtl_aircache_dir() stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"spvcache"];
++        NSString *ad = nvmtl_aircache_dir();
++        if (!ad) return;
++        NSString *beside = [[ad stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"spvcache"];
+         NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"xemtl/spvcache"];
+         // <wtl>
+         // WindowServer's sandbox allows writes only inside its own named folders (…/C/WindowServer, …/T/WindowServer):
+         // both folders above refused it, so it translated every CoreAnimation shader again on each boot (seen on Tahoe).
+         NSString *own = nil;
+         { char ucd[PATH_MAX]; const size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, ucd, sizeof ucd);
+-          if (n > 0 && n <= sizeof ucd) own = [[@(ucd) stringByAppendingPathComponent:@(getprogname())] stringByAppendingPathComponent:@"xemtl/spvcache"]; }
++          const char *prog = getprogname();
++          if (n > 0 && n <= sizeof ucd && prog && *prog) own = [[@(ucd) stringByAppendingPathComponent:@(prog)] stringByAppendingPathComponent:@"xemtl/spvcache"]; }
+         if (nvmtl_cache_probe_dir(beside)) dir = beside;
+         else if (nvmtl_cache_probe_dir(own)) { dir = own; nvlog("spvcache: %s is not writable here - caching in %s", beside.UTF8String, own.UTF8String); }
+         // </wtl>
+@@ -450,7 +469,7 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
+                     break;
+                 }
+             }
+-            if (!dir) nvlog("spvcache: no writable folder in this process (%s, %s) - translated shaders are not cached", beside.UTF8String, tmp.UTF8String);
++            if (!dir) nvlog("spvcache: no writable folder in this process (%s, %s) - translated shaders are not cached", beside.UTF8String, tmp ? tmp.UTF8String : "(disabled)");
+         }
+     });
+     return dir;
+@@ -567,11 +586,13 @@ static BOOL nvmtl_is_spirv(NSData *d) {
+ 
+ static BOOL nvmtl_air_unroll_wanted(NSData *air);
+ static NSString *nvmtl_aircache_path(NSData *air) {
++    NSString *ad = nvmtl_aircache_dir();
++    if (!ad) return nil;
+     unsigned char h[CC_SHA256_DIGEST_LENGTH];
+     CC_SHA256(air.bytes, (CC_LONG)air.length, h);
+     char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
+     for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
+-    return [[nvmtl_aircache_dir() stringByAppendingPathComponent:@(hex)] stringByAppendingPathExtension:
++    return [[ad stringByAppendingPathComponent:@(hex)] stringByAppendingPathExtension:
+             nvmtl_air_unroll_wanted(air) ? @"u2.ll" : @"ll"];
+ }
+ 
+@@ -788,7 +809,7 @@ static BOOL nvmtl_air_unroll_wanted(NSData *air) {
+     gAirMiss++;
+     NSString *memoryIR = nvmtl_air_in_memory(air);
+     if (memoryIR.length) {
+-        if ([memoryIR writeToFile:cache atomically:YES encoding:NSUTF8StringEncoding error:nil]) gAirStored++;
++        if (cache && [memoryIR writeToFile:cache atomically:YES encoding:NSUTF8StringEncoding error:nil]) gAirStored++;
+         return nvmtl_air_text_made(memoryIR);   // <wtl>
+     }
+ 
+@@ -801,11 +822,12 @@ static BOOL nvmtl_air_unroll_wanted(NSData *air) {
+     }
+     NSString *ll = [NSString stringWithContentsOfFile:outp encoding:NSUTF8StringEncoding error:nil];
+     unlink(inp.UTF8String); unlink(outp.UTF8String);
+-    if (ll.length) {
+-        NSError *mkerr = nil;
+-        [[NSFileManager defaultManager] createDirectoryAtPath:nvmtl_aircache_dir()
+-                                  withIntermediateDirectories:YES attributes:nil error:&mkerr];
+-        if ([ll writeToFile:cache atomically:YES encoding:NSUTF8StringEncoding error:nil]) gAirStored++;
++    if (ll.length && cache) {
++        NSString *ad = nvmtl_aircache_dir();
++        if (ad) {
++            [[NSFileManager defaultManager] createDirectoryAtPath:ad withIntermediateDirectories:YES attributes:nil error:nil];
++            if ([ll writeToFile:cache atomically:YES encoding:NSUTF8StringEncoding error:nil]) gAirStored++;
++        }
+     }
+     return nvmtl_air_text_made(ll);   // <wtl>
+ }
+@@ -1088,19 +1110,22 @@ static BOOL nvmtl_entry_of(NSString *ll, NSString **name, NSString **stage) {
+         [rec addObject:@[@(i), name, stage]];
+         i += off + size - 1;
+     }
++    NSString *ad = nvmtl_aircache_dir();
+     nvlog("library: metallib %lu bytes, %lu bitcode blobs, %lu entries indexed, %lu visible"
+           " | aircache %lu hit, %lu miss, %lu stored | spvcache %lu hit, %lu miss, %lu stored (%s)",
+           (unsigned long)n, (unsigned long)found, (unsigned long)out.count, (unsigned long)visible,
+-          gAirHit, gAirMiss, gAirStored, gSpvHit, gSpvMiss, gSpvStored, nvmtl_aircache_dir().UTF8String);
++          gAirHit, gAirMiss, gAirStored, gSpvHit, gSpvMiss, gSpvStored, ad ? ad.UTF8String : "(disabled)");
+     if (stageOut) *stageOut = [stages copy];
+     if (airOut) *airOut = [airs copy];
+     return (out.count || visible) ? [out copy] : nil;
+ }
+ 
+ static NSString *nvmtl_idx_path(NSData *key) {
++    NSString *ad = nvmtl_aircache_dir();
++    if (!ad) return nil;
+     NSMutableString *h = [NSMutableString stringWithString:@"idx2-"]; const uint8_t *d = key.bytes;
+     for (NSUInteger i = 0; i < key.length; i++) [h appendFormat:@"%02x", d[i]];
+-    return [nvmtl_aircache_dir() stringByAppendingPathComponent:[h stringByAppendingString:@".plist"]];
++    return [ad stringByAppendingPathComponent:[h stringByAppendingString:@".plist"]];
+ }
+ static _Atomic unsigned long gLazyLibs, gLazyNames, gLazyForced, gLazyFail;
+ @interface XeMTLLazyAirs : NSDictionary { NSDictionary *_slot; NSArray *_blob; NSMutableArray *_text; os_unfair_lock _lk; }
+@@ -1239,7 +1264,10 @@ int nvmtl_stat_same(const struct stat *a, const struct stat *b) {
+     uint8_t ph[CC_SHA256_DIGEST_LENGTH]; const char *pp = path.fileSystemRepresentation; CC_SHA256(pp, (CC_LONG)strlen(pp), ph);
+     char name[48]; snprintf(name, sizeof name, "lk1-%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x.bin",
+                             ph[0], ph[1], ph[2], ph[3], ph[4], ph[5], ph[6], ph[7], ph[8], ph[9], ph[10], ph[11]);
+-    NSString *rp = [nvmtl_aircache_dir() stringByAppendingPathComponent:@(name)];
++    NSString *ad = nvmtl_aircache_dir();
++    if (!ad) return nvmtl_lib_sha256(lib);
++    NSString *rp = [ad stringByAppendingPathComponent:@(name)];
++    if (!rp) return nvmtl_lib_sha256(lib);
+     uint8_t edge[32]; nvmtl_lk1_edge(lib, edge);
+     nvmtl_lk1_rec r; NSData *rd = [NSData dataWithContentsOfFile:rp];
+     if (rd.length != sizeof r) {
+@@ -1272,7 +1300,7 @@ int nvmtl_stat_same(const struct stat *a, const struct stat *b) {
+     r.dev = (uint64_t)now.st_dev; r.ino = (uint64_t)now.st_ino; r.size = (uint64_t)now.st_size;
+     r.mts = now.st_mtimespec.tv_sec; r.mtn = now.st_mtimespec.tv_nsec; r.cts = now.st_ctimespec.tv_sec; r.ctn = now.st_ctimespec.tv_nsec;
+     memcpy(r.edge, edge, sizeof edge); memcpy(r.key, key.bytes, sizeof r.key);
+-    [[NSFileManager defaultManager] createDirectoryAtPath:nvmtl_aircache_dir() withIntermediateDirectories:YES attributes:nil error:nil];
++    [[NSFileManager defaultManager] createDirectoryAtPath:ad withIntermediateDirectories:YES attributes:nil error:nil];
+     NSString *tmp = [rp stringByAppendingFormat:@".%d.tmp", getpid()];
+     if ([[NSData dataWithBytes:&r length:sizeof r] writeToFile:tmp atomically:NO] && rename(tmp.fileSystemRepresentation, rp.fileSystemRepresentation) == 0) {
+         const unsigned long st = atomic_fetch_add(&gLkStored, 1) + 1;
+diff --git a/plugin/XeMTLDevice.m b/plugin/XeMTLDevice.m
+index ca0ec41..889917f 100644
+--- a/plugin/XeMTLDevice.m
++++ b/plugin/XeMTLDevice.m
+@@ -181,7 +181,8 @@ static int nvlog_dropped(const char *fmt, uint64_t *rep) {
+     return path;
+ }
+ void nvlog(const char *fmt, ...) {
+-    uint64_t rep; if (nvlog_dropped(fmt, &rep)) return;
++    const int vkpcache = strncmp(fmt, "vkpcache:", 9) == 0;
++    uint64_t rep = 0; if (!vkpcache && nvlog_dropped(fmt, &rep)) return;
+     char b[512]; va_list a; va_start(a, fmt); vsnprintf(b, sizeof b, fmt, a); va_end(a);
+     char t[640];
+     if (rep) snprintf(t, sizeof t, "%s   [logged %llu times now]", b, (unsigned long long)rep);
+@@ -195,7 +196,7 @@ void nvlog(const char *fmt, ...) {
+         g_verbose_log = ((e && *e && *e != '0') || access("/private/tmp/xemtl-verbose", F_OK) == 0) ? 1 : 0;
+     }
+     const int is_err = nvmtl_log_failure(t);
+-    const int is_key = is_err || strstr(t, "fc cache: miss") || strstr(t, "fc warm-up:") || strstr(t, "roMipView") || strstr(t, "ws late:");
++    const int is_key = vkpcache || is_err || strstr(t, "fc cache: miss") || strstr(t, "fc warm-up:") || strstr(t, "roMipView") || strstr(t, "ws late:");
+     if (__builtin_expect(g_verbose_log || is_key, 0)) {
+         if (is_err) syslog(LOG_ERR, "NVMTL: %s", t);
+         else if (g_verbose_log) syslog(LOG_NOTICE, "NVMTL: %s", t);
+diff --git a/plugin/flmh_board_vkcache.h b/plugin/flmh_board_vkcache.h
+new file mode 100644
+index 0000000..7038eb9
+--- /dev/null
++++ b/plugin/flmh_board_vkcache.h
+@@ -0,0 +1,415 @@
++// Included once by nvmtl_vk.c. Same lifetime as g_dev (pthread_once, process lifetime).
++#pragma once
++#include <CommonCrypto/CommonDigest.h>
++#include <sys/file.h>
++
++#define PC_FILE "pso.vkpc"
++#define PC_USED PC_FILE ".inuse"
++#define PC_TMP  PC_FILE ".tmp"
++enum { PC_LIMIT = 64 * 1024 * 1024 };
++
++// Native little endian. No padding, no pointers. Check the entire identity prefix.
++typedef struct {
++    uint8_t magic[8];
++    uint32_t version, fbfetch;
++    uint8_t plugin[16], anv[16], uuid[VK_UUID_SIZE];
++    uint32_t vendor, device;
++    uint8_t debug[CC_SHA256_DIGEST_LENGTH];
++    uint64_t length;
++    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
++} pc_header;
++_Static_assert(sizeof(pc_header) == 144 && offsetof(pc_header, length) == 104, "vkpc v1");
++
++static struct {
++    VkPipelineCache cache;
++    PFN_vkGetPipelineCacheData data;
++    pc_header identity;
++    int dir;
++    size_t limit;
++    uint64_t quiet, interval, max_defer, retry_unit;
++    _Atomic uint64_t generation, last;
++    dispatch_queue_t queue;
++    dispatch_source_t changes;
++    // Only the serial background queue touches these after startup.
++    uint64_t earliest, deadline, handled;
++    unsigned failures;
++    bool pending, handoff;
++} g_vkpc = { .dir = -1 };
++
++static inline uint64_t pc_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
++
++static bool pc_uuid(const void *address, uint8_t out[16])
++{
++    Dl_info info;
++    if (!dladdr(address, &info) || !info.dli_fbase) return false;
++    const struct mach_header_64 *mh = info.dli_fbase;
++    if (mh->magic != MH_MAGIC_64) return false;
++    const uint8_t *p = (const uint8_t *)(mh + 1);
++    size_t left = mh->sizeofcmds;
++    for (uint32_t i = 0; i < mh->ncmds && left >= sizeof(struct load_command); ++i) {
++        const struct load_command *lc = (const void *)p;
++        if (lc->cmdsize < sizeof *lc || lc->cmdsize > left) break;
++        if (lc->cmd == LC_UUID && lc->cmdsize == sizeof(struct uuid_command)) {
++            memcpy(out, ((const struct uuid_command *)p)->uuid, 16);
++            return true;
++        }
++        left -= lc->cmdsize;
++        p += lc->cmdsize;
++    }
++    return false;
++}
++
++static int pc_directory(bool test)
++{
++    char path[PATH_MAX], *suffix;
++    const int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
++    int dir = -1;
++    const char *step = "open_root";
++    unsigned depth = 0;
++    struct stat st = {0};
++    if (test) {
++        const char *custom = getenv("XEMTL_VK_PCACHE_DIR");
++        if (!custom || custom[0] != '/') { errno = EINVAL; goto bad; }
++        if (strlcpy(path, custom, sizeof path) >= sizeof path) { errno = ENAMETOOLONG; goto bad; }
++        dir = open("/", flags);
++        suffix = path + 1;
++    } else {
++        step = "confstr";
++        errno = 0;
++        size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, path, sizeof path);
++        if (!n || n > sizeof path || path[0] != '/') {
++            if (!errno) errno = n > sizeof path ? ENAMETOOLONG : EINVAL;
++            goto bad;
++        }
++        if (n > 2 && path[n-2] == '/') path[n-2] = 0;
++        step = "open_root";
++        dir = open(path, flags);
++        strlcpy(path, "WindowServer/xemtl/vkcache", sizeof path);
++        suffix = path;
++    }
++    if (dir < 0) goto bad;
++    step = "stat_root";
++    if (fstat(dir, &st)) goto bad;
++    if (!test && (st.st_uid != geteuid() || (st.st_mode & 0022))) goto mode;
++    // Anchor each lookup to its opened parent. Never create custom ancestors.
++    char *part;
++    while ((part = strsep(&suffix, "/"))) {
++        ++depth;
++        step = "openat";
++        if (!*part || !strcmp(part, ".") || !strcmp(part, "..")) { errno = EINVAL; goto bad; }
++        if (!test || !suffix) {
++            step = "mkdirat";
++            if (mkdirat(dir, part, 0700) && errno != EEXIST) goto bad;
++        }
++        step = "openat";
++        int child = openat(dir, part, flags);
++        if (child < 0) goto bad;
++        close(dir);
++        dir = child;
++        step = "stat_part";
++        st = (struct stat){0};
++        if (fstat(dir, &st)) goto bad;
++        if ((!test || !suffix) && (st.st_uid != geteuid() || (st.st_mode & 0022))) goto mode;
++    }
++    if ((st.st_mode & 07777) != 0700) goto mode;
++    step = "flock";
++    if (flock(dir, LOCK_EX | LOCK_NB)) goto bad;
++    return dir;
++mode:
++    step = "mode";
++    errno = EACCES;
++bad:
++    nvlog("vkpcache: disabled loaded_bytes=0 skipped_reason=directory step=%s depth=%u errno=%d st_mode=%#o uid=%u",
++          step, depth, errno, (unsigned)st.st_mode, st.st_uid);
++    if (dir >= 0) close(dir);
++    return -1;
++}
++
++static bool pc_io(int fd, void *buf, size_t n, bool writing)
++{
++    uint8_t *p = buf;
++    while (n) {
++        ssize_t r = writing ? write(fd, p, n) : read(fd, p, n);
++        if (r < 0 && errno == EINTR) continue;
++        if (r <= 0) return false;
++        p += r;
++        n -= r;
++    }
++    return true;
++}
++
++static const char *pc_load(VkPipelineCacheCreateInfo *ci)
++{
++    // renameat/unlinkat operate on directory entries and never follow the final link.
++    unlinkat(g_vkpc.dir, PC_TMP, 0);
++    // A crash after publishing PC_FILE can leave both names. Check before replacing PC_USED.
++    struct stat st;
++    if (fstatat(g_vkpc.dir, PC_USED, &st, AT_SYMLINK_NOFOLLOW) == 0) {
++        if (unlinkat(g_vkpc.dir, PC_FILE, 0) == 0 || errno == ENOENT)
++            unlinkat(g_vkpc.dir, PC_USED, 0);
++        return "previous_crash";
++    }
++    if (errno != ENOENT) return "stat";
++    if (renameat(g_vkpc.dir, PC_FILE, g_vkpc.dir, PC_USED)) {
++        if (errno != ENOENT) return "rename";
++        return unlinkat(g_vkpc.dir, PC_USED, 0) == 0 ? "previous_crash" : "missing";
++    }
++    int fd = openat(g_vkpc.dir, PC_USED, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
++    const char *why = "unsafe_file";
++    pc_header h;
++    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
++    void *buf = NULL;
++    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
++        st.st_nlink != 1 || (st.st_mode & 07777) != 0600) goto done;
++    why = "length";
++    if (st.st_size < (off_t)sizeof h || !pc_io(fd, &h, sizeof h, false) ||
++        h.length < sizeof(VkPipelineCacheHeaderVersionOne) ||
++        h.length != (uint64_t)st.st_size - sizeof h) goto done;
++    why = "oversize";
++    if (h.length > g_vkpc.limit) goto done;
++    why = "identity";
++    if (memcmp(&h, &g_vkpc.identity, offsetof(pc_header, length))) goto done;
++    why = "read";
++    buf = malloc(h.length);
++    if (!buf || !pc_io(fd, buf, h.length, false)) goto done;
++    why = "sha256";
++    if (!CC_SHA256(buf, (CC_LONG)h.length, digest) || memcmp(digest, h.digest, sizeof digest)) goto done;
++    const VkPipelineCacheHeaderVersionOne *vk = buf;
++    why = "vulkan_header";
++    if (vk->headerSize != sizeof *vk || vk->headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
++        vk->vendorID != h.vendor || vk->deviceID != h.device || memcmp(vk->pipelineCacheUUID, h.uuid, VK_UUID_SIZE)) goto done;
++    ci->initialDataSize = h.length;
++    ci->pInitialData = buf;
++    buf = NULL;
++    why = "none";
++done:
++    free(buf);
++    if (fd >= 0) close(fd);
++    if (!ci->initialDataSize) unlinkat(g_vkpc.dir, PC_USED, 0);
++    return why;
++}
++
++typedef enum {
++    PC_SAVE_OK,
++    PC_SAVE_RETRYABLE,
++    PC_SAVE_PERMANENT_SKIP
++} pc_save_result;
++
++static pc_save_result pc_write(void *buf, size_t size)
++{
++    pc_header h = g_vkpc.identity;
++    h.length = size;
++    if (!CC_SHA256(buf, (CC_LONG)size, h.digest)) return PC_SAVE_RETRYABLE;
++    int dir = g_vkpc.dir;
++    const int flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC;
++    int fd = openat(dir, PC_TMP, flags, 0600);
++    if (fd < 0 && errno == EEXIST && !unlinkat(dir, PC_TMP, 0))
++        fd = openat(dir, PC_TMP, flags, 0600);
++    if (fd < 0) return PC_SAVE_RETRYABLE;
++    bool ok = !fchmod(fd, 0600) && pc_io(fd, &h, sizeof h, true) &&
++              pc_io(fd, buf, size, true) && !fsync(fd);
++    if (close(fd)) ok = false;
++    if (!ok || atomic_load(&g_state) != 1 || renameat(dir, PC_TMP, dir, PC_FILE)) {
++        unlinkat(dir, PC_TMP, 0);
++        return PC_SAVE_RETRYABLE;
++    }
++    // If loss raced the rename, withdraw the new file without retiring the old one.
++    if (atomic_load(&g_state) != 1) {
++        unlinkat(dir, PC_FILE, 0);
++        return PC_SAVE_RETRYABLE;
++    }
++    unlinkat(dir, PC_USED, 0);
++    return PC_SAVE_OK;
++}
++
++static pc_save_result pc_save(uint64_t generation)
++{
++    uint64_t start = pc_now();
++    for (int attempt = 0; attempt <= 3; ++attempt) {
++        size_t n = 0;
++        if (atomic_load(&g_state) != 1) return PC_SAVE_RETRYABLE;
++        VkResult r = g_vkpc.data(g_dev, g_vkpc.cache, &n, NULL);
++        if (r == VK_INCOMPLETE) continue;
++        if (r != VK_SUCCESS || !n) return PC_SAVE_RETRYABLE;
++        if (n > g_vkpc.limit) {
++            if (atomic_load(&g_state) != 1) return PC_SAVE_RETRYABLE;
++            bool failed = false;
++            if (unlinkat(g_vkpc.dir, PC_FILE, 0) && errno != ENOENT) failed = true;
++            if (unlinkat(g_vkpc.dir, PC_USED, 0) && errno != ENOENT) failed = true;
++            if (failed) return PC_SAVE_RETRYABLE;
++            nvlog("vkpcache: skipped_reason=oversize bytes=%zu", n);
++            return PC_SAVE_PERMANENT_SKIP;
++        }
++        size_t capacity = MIN(g_vkpc.limit, n + 65536);
++        void *buf = malloc(capacity);
++        if (!buf) return PC_SAVE_RETRYABLE;
++        n = capacity;
++        if (atomic_load(&g_state) != 1) { free(buf); return PC_SAVE_RETRYABLE; }
++        r = g_vkpc.data(g_dev, g_vkpc.cache, &n, buf);
++        if (r == VK_SUCCESS && n >= sizeof(VkPipelineCacheHeaderVersionOne) && n <= capacity) {
++            uint64_t exported = pc_now();
++            pc_save_result result = pc_write(buf, n);
++            free(buf);
++            if (result == PC_SAVE_OK)
++                nvlog("vkpcache: saved bytes=%zu export_us=%llu write_ms=%.3f generation=%llu",
++                      n, (exported-start)/1000, (pc_now()-exported)/1e6, generation);
++            return result;
++        }
++        free(buf);
++        if (r != VK_INCOMPLETE) break;
++    }
++    return PC_SAVE_RETRYABLE;
++}
++
++static void pc_checkpoint(void);
++
++static void pc_schedule(uint64_t delay)
++{
++    g_vkpc.pending = true;
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), g_vkpc.queue, ^{
++        g_vkpc.pending = false;
++        pc_checkpoint();
++    });
++}
++
++// Only the serial queue owns the deadline and retry state. A new PSO can move
++// the quiet time but never the deadline or an already scheduled retry.
++static void pc_checkpoint(void)
++{
++    if (g_vkpc.pending) return;
++    uint64_t generation = atomic_load(&g_vkpc.generation);
++    if (!g_vkpc.handoff && generation == g_vkpc.handled) return;
++    if (!g_vkpc.failures) {
++        uint64_t now = pc_now();
++        // A warm handoff has a fixed deadline set at init. For a new dirty
++        // interval, start the deferral budget no earlier than the save floor.
++        if (!g_vkpc.deadline)
++            g_vkpc.deadline = MAX(now, g_vkpc.earliest) + g_vkpc.max_defer;
++        uint64_t quiet_end = atomic_load(&g_vkpc.last) + g_vkpc.quiet;
++        uint64_t due = MIN(g_vkpc.deadline, MAX(g_vkpc.earliest, quiet_end));
++        if (due > now) { pc_schedule(due - now); return; }
++    }
++    pc_save_result result = pc_save(generation);
++    if (atomic_load(&g_state) != 1) {
++        // Device loss is terminal for this pthread_once backend.
++        nvlog("vkpcache: skipped_reason=backend_unhealthy");
++        return;
++    }
++    if (result == PC_SAVE_RETRYABLE) {
++        // Five quick retries, then one attempt every five minutes until recovery.
++        static const unsigned seconds[] = { 5, 15, 30, 30, 30, 300 };
++        uint64_t delay = seconds[g_vkpc.failures] * g_vkpc.retry_unit;
++        if (g_vkpc.failures < 5) ++g_vkpc.failures;
++        nvlog("vkpcache: skipped_reason=save_failed generation=%llu retry_ms=%llu",
++              generation, delay / NSEC_PER_MSEC);
++        pc_schedule(delay);
++        return;
++    }
++    g_vkpc.handled = generation;
++    g_vkpc.handoff = false;
++    g_vkpc.failures = 0;
++    g_vkpc.deadline = 0;
++    g_vkpc.earliest = pc_now() + g_vkpc.interval;
++}
++
++static inline void pc_created(void)
++{
++    if (!g_vkpc.cache) return;
++    uint64_t now = pc_now(), last = atomic_load(&g_vkpc.last);
++    while (last < now && !atomic_compare_exchange_weak(&g_vkpc.last, &last, now)) {}
++    atomic_fetch_add(&g_vkpc.generation, 1);
++    dispatch_source_merge_data(g_vkpc.changes, 1);
++}
++
++static uint64_t pc_option(bool test, const char *key, uint64_t fallback)
++{
++    const char *value = test ? getenv(key) : NULL;
++    if (!value || *value < '0' || *value > '9') return fallback;
++    char *end;
++    uint64_t n = strtoull(value, &end, 10);
++    return *end || n > fallback ? fallback : n;
++}
++
++typedef enum { PC_OFF, PC_WS, PC_TEST } pc_scope;
++
++static pc_scope pc_get_scope(void)
++{
++    uid_t uid = getuid(), euid = geteuid();
++    gid_t gid = getgid(), egid = getegid();
++    const char *name = getprogname();
++    if (uid == 0 && euid == 88 && gid == 0 && egid == 88 &&
++        name && !strcmp(name, "WindowServer")) return PC_WS;
++    if (uid != euid || gid != egid || euid < 500 || issetugid() ||
++        (name && !strcmp(name, "loginwindow"))) return PC_OFF;
++    const char *force = getenv("XEMTL_FORCE_VK_PCACHE");
++    return force && !strcmp(force, "1") ? PC_TEST : PC_OFF;
++}
++
++static void pc_init(const VkPhysicalDeviceProperties *pp)
++{
++    pc_scope scope = pc_get_scope();
++    if (scope == PC_OFF) return;
++    bool test = scope == PC_TEST;
++    const char *why = "backend";
++    if (pp->vendorID != 0x8086) goto disabled;
++    PFN_vkCreatePipelineCache create = (PFN_vkCreatePipelineCache)pvkGetDeviceProcAddr(g_dev, "vkCreatePipelineCache");
++    g_vkpc.data = (PFN_vkGetPipelineCacheData)pvkGetDeviceProcAddr(g_dev, "vkGetPipelineCacheData");
++    if (!create || !g_vkpc.data) goto disabled;
++    const char *debug = getenv("INTEL_DEBUG") ?: "";
++    g_vkpc.identity = (pc_header){ .magic = "XEMTLPC1", .version = 1, .fbfetch = nvmtl_fbfetch_on(),
++                                   .vendor = pp->vendorID, .device = pp->deviceID };
++    memcpy(g_vkpc.identity.uuid, pp->pipelineCacheUUID, VK_UUID_SIZE);
++    why = "identity";
++    size_t debug_len = strnlen(debug, 65537);
++    if (debug_len > 65536) goto disabled;
++    if (!pc_uuid(pc_init, g_vkpc.identity.plugin) || !pc_uuid(pvkGetInstanceProcAddr, g_vkpc.identity.anv) ||
++        !CC_SHA256(debug, (CC_LONG)debug_len, g_vkpc.identity.debug)) goto disabled;
++    g_vkpc.dir = pc_directory(test);
++    if (g_vkpc.dir < 0) return; // pc_directory logged the exact failing operation.
++    // Prepare the worker before consuming a known-good cache.
++    why = "queue";
++    g_vkpc.queue = dispatch_queue_create_with_target("xemtl.vkpcache", DISPATCH_QUEUE_SERIAL,
++        dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0));
++    if (!g_vkpc.queue) goto disabled;
++    why = "source";
++    g_vkpc.changes = dispatch_source_create(DISPATCH_SOURCE_TYPE_DATA_ADD, 0, 0, g_vkpc.queue);
++    if (!g_vkpc.changes) goto disabled;
++    dispatch_source_set_event_handler(g_vkpc.changes, ^{ pc_checkpoint(); });
++    dispatch_activate(g_vkpc.changes);
++
++    g_vkpc.limit = pc_option(test, "XEMTL_VK_PCACHE_MAX_BYTES", PC_LIMIT);
++    g_vkpc.quiet = pc_option(test, "XEMTL_VK_PCACHE_QUIET_MS", 30000) * NSEC_PER_MSEC;
++    g_vkpc.interval = pc_option(test, "XEMTL_VK_PCACHE_INTERVAL_MS", 60000) * NSEC_PER_MSEC;
++    g_vkpc.max_defer = pc_option(test, "XEMTL_VK_PCACHE_MAX_DEFER_MS", 60000) * NSEC_PER_MSEC;
++    uint64_t unit = pc_option(test, "XEMTL_VK_PCACHE_RETRY_UNIT_MS", 1000);
++    g_vkpc.retry_unit = MAX(unit, 1) * NSEC_PER_MSEC;
++    // flags=0: the ICD synchronizes concurrent cache access, including during GetData.
++    VkPipelineCacheCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .flags = 0 };
++    why = pc_load(&ci);
++    VkResult result = create(g_dev, &ci, NULL, &g_vkpc.cache);
++    free((void *)ci.pInitialData);
++    if (result != VK_SUCCESS && ci.initialDataSize) {
++        why = "driver_rejected";
++        unlinkat(g_vkpc.dir, PC_USED, 0);
++        ci.initialDataSize = 0;
++        ci.pInitialData = NULL;
++        result = create(g_dev, &ci, NULL, &g_vkpc.cache);
++    }
++    if (result != VK_SUCCESS) {
++        g_vkpc.cache = VK_NULL_HANDLE;
++        why = "create";
++        goto disabled;
++    }
++    g_vkpc.earliest = pc_now() + pc_option(test, "XEMTL_VK_PCACHE_FIRST_DELAY_MS", 120000) * NSEC_PER_MSEC;
++    g_vkpc.handoff = ci.initialDataSize != 0;
++    if (g_vkpc.handoff) g_vkpc.deadline = g_vkpc.earliest + g_vkpc.max_defer;
++    nvlog("vkpcache: enabled loaded_bytes=%zu skipped_reason=%s", ci.initialDataSize, why);
++    return;
++disabled:
++    if (g_vkpc.changes) dispatch_source_cancel(g_vkpc.changes);
++    g_vkpc.changes = NULL;
++    g_vkpc.queue = NULL;
++    if (g_vkpc.dir >= 0) close(g_vkpc.dir);
++    g_vkpc.dir = -1;
++    nvlog("vkpcache: disabled loaded_bytes=0 skipped_reason=%s", why);
++}
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 70b368e..a3378d1 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -727,6 +727,8 @@ static void nvmtl_vkmsg_arm(void)
+     }
+ }
+ 
++#include "flmh_board_vkcache.h"
++
+ static int nvmtl_vk_initialize(void)
+ {
+     if (g_state) return g_state == 1 ? 0 : -1;
+@@ -1290,7 +1292,9 @@ static int nvmtl_vk_initialize(void)
+     nvlog("vk: apps-dyn dynamic vertex strides (vkCmdBindVertexBuffers2): %s", pvkCmdBindVertexBuffers2 ? "yes" : "NO — MTLBufferLayoutStrideDynamic pipelines are refused");
+     pvkGetDeviceQueue(g_dev, g_qfam, 0, &g_queue);
+ 
++    pc_init(&pp);
+     g_state = 1;
++    if (g_vkpc.handoff) dispatch_source_merge_data(g_vkpc.changes, 1);
+     nvlog("vk: UP in this Metal process — \"%s\" api %u.%u.%u, queue family %u", g_name,
+           VK_VERSION_MAJOR(pp.apiVersion), VK_VERSION_MINOR(pp.apiVersion), VK_VERSION_PATCH(pp.apiVersion), g_qfam);
+     return 0;
+@@ -6137,7 +6141,8 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
+         VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_FALSE, VK_FALSE, { 0 }, { 0 }, 0.0f, 1.0f };
+     VkGraphicsPipelineCreateInfo gp = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, NULL, 0, nstages, stages,
+         &vi, &ia, td ? &tss : NULL, &vps, &rs, &ms, hasDepth ? &ds : NULL, &cb, &dsci, out->layout, out->rp, 0, VK_NULL_HANDLE, -1 };
+-    NVMTL_PIPELINE_STAGE(nvmtl_opaque_CreateGraphicsPipelines(g_dev, VK_NULL_HANDLE, 1, &gp, NULL, &out->pipe), "vkCreateGraphicsPipelines");
++    NVMTL_PIPELINE_STAGE(nvmtl_opaque_CreateGraphicsPipelines(g_dev, g_vkpc.cache, 1, &gp, NULL, &out->pipe), "vkCreateGraphicsPipelines");
++    pc_created();
+     if (tcm) pvkDestroyShaderModule(g_dev, tcm, NULL);
+     if (tvm) pvkDestroyShaderModule(g_dev, tvm, NULL);
+     pvkDestroyShaderModule(g_dev, fmod, NULL);
+@@ -6251,7 +6256,8 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
+     VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
+         { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", NULL },
+         out->layout, VK_NULL_HANDLE, -1 };
+-    VKCK(nvmtl_opaque_CreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cpi, NULL, &out->pipe), "vkCreateComputePipelines");
++    VKCK(nvmtl_opaque_CreateComputePipelines(g_dev, g_vkpc.cache, 1, &cpi, NULL, &out->pipe), "vkCreateComputePipelines");
++    pc_created();
+     out->mod = mod;
+     return 0;
+ }
+@@ -6323,7 +6329,8 @@ static VkPipeline nvmtl_compute_variant(nvk_pipeline *p, const uint32_t l[3])
+         VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
+             { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, (VkShaderModule)p->mod, "main", &si },
+             (VkPipelineLayout)p->layout, VK_NULL_HANDLE, -1 };
+-        VkResult r = pvkCreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cpi, NULL, &found);
++        VkResult r = pvkCreateComputePipelines(g_dev, g_vkpc.cache, 1, &cpi, NULL, &found);
++        if (r == VK_SUCCESS) pc_created();
+         if (r != VK_SUCCESS) {
+             if (found) pvkDestroyPipeline(g_dev, found, NULL);
+             nvlog("vk: compute variant %ux%ux%u -> %d — this dispatch is SKIPPED", l[0], l[1], l[2], r); found = VK_NULL_HANDLE;
+@@ -9977,7 +9984,8 @@ static int nvmtl_visibility_sum_init(void)
+         VkComputePipelineCreateInfo pi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
+                                           stage, layout, VK_NULL_HANDLE, -1 };
+         VkPipeline pipeline = VK_NULL_HANDLE;
+-        if (pvkCreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &pi, NULL, &pipeline) == VK_SUCCESS) {
++        if (pvkCreateComputePipelines(g_dev, g_vkpc.cache, 1, &pi, NULL, &pipeline) == VK_SUCCESS) {
++            pc_created();
+             g_visibility_sum_layout = layout; g_visibility_sum_pipeline = pipeline; rc = 0;
+         } else {
+             if (pipeline) pvkDestroyPipeline(g_dev, pipeline, NULL);

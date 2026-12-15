@@ -1,0 +1,701 @@
+diff --git a/gpu/xegfx/shim/src/xnu/xg_kext.cpp b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+index fbc2dce..0198150 100644
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+@@ -2298,6 +2298,7 @@ extern "C" volatile unsigned long long xg_uhold_n, xg_uhold_pages, xg_uhold_t_to
+ extern "C" unsigned long long xg_surf_imports, xg_surf_pages, xg_surf_ns, xg_surf_ranges, xg_surf_frees, xg_surf_live,
+     xg_surf_fail;
+ extern "C" int xg_surf_sync_on;
++extern "C" int xg_surf_rw_text(char *out, int max);
+ extern "C" void xg_surf_sync_stats(unsigned long long *nodes, unsigned long long *execs, unsigned long long *waits,
+     unsigned long long *signaled, unsigned long long *same, unsigned long long *errs);
+ SYSCTL_INT(_debug, OID_AUTO, xegfx_surf_sync, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_surf_sync_on, 0,
+@@ -2305,7 +2306,7 @@ SYSCTL_INT(_debug, OID_AUTO, xegfx_surf_sync, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_s
+ static int
+ xegfx_uhold_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
+-	char buf[900];
++	char buf[1536];
+ 	uint64_t tot = 0, runs = 0, prep = 0, phys = 0, mx = 0, unw = 0;
+ 	absolutetime_to_nanoseconds(xg_uhold_t_total, &tot); absolutetime_to_nanoseconds(xg_uhold_t_runs, &runs);
+ 	absolutetime_to_nanoseconds(xg_uhold_t_prepare, &prep); absolutetime_to_nanoseconds(xg_uhold_t_physseg, &phys);
+@@ -2329,6 +2330,10 @@ xegfx_uhold_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ 		    "\nsurf sync: on %d, nodes %llu, execs %llu, waits %llu, sig %llu, same %llu, err %llu",
+ 		    xg_surf_sync_on, sn, se, sw, ss, sm, sr);
+ 	}
++	if (n > 0 && n < (int)sizeof buf)
++		n += xg_surf_rw_text(buf + n, (int)sizeof buf - n);
++	if (n < 0 || n >= (int)sizeof buf)
++		return EOVERFLOW;
+ 	return SYSCTL_OUT(req, buf, (size_t)n + 1);
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, xegfx_uhold, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+diff --git a/gpu/xkpi/src/i915/i915_gem_execbuffer.c b/gpu/xkpi/src/i915/i915_gem_execbuffer.c
+index d2ae91e..05ceb6b 100644
+--- a/gpu/xkpi/src/i915/i915_gem_execbuffer.c
++++ b/gpu/xkpi/src/i915/i915_gem_execbuffer.c
+@@ -2333,15 +2333,13 @@ static void eb_capture_list_clear(struct i915_execbuffer *eb)
+ 
+ #endif
+ 
+-extern bool xg_is_surf_obj(const struct drm_i915_gem_object *obj);
+-extern int xg_surf_sync_exec_eb(struct drm_i915_gem_object **objs, unsigned int count,
+-				struct i915_request *rq, struct dma_fence *sig);
++#include "xg_surf_access.h"
+ 
+ static int eb_move_to_gpu(struct i915_execbuffer *eb)
+ {
+ 	const unsigned int count = eb->buffer_count;
+ 	unsigned int i = count;
+-	struct drm_i915_gem_object *surf_objs[64];
++	struct xg_surf_access local[16], *surfs = local;
+ 	unsigned int n_surf = 0;
+ 	int err = 0, j;
+ 	const u64 xg_t = xg_eb_t();
+@@ -2387,8 +2385,25 @@ static int eb_move_to_gpu(struct i915_execbuffer *eb)
+ 			atomic64_add(obj->base.size, &xg_eb_clflush_bytes);
+ 		}
+ 
+-		if (xg_is_surf_obj(obj) && n_surf < 64)
+-			surf_objs[n_surf++] = obj;
++		if (!err && xg_is_surf_obj(obj)) {
++			unsigned int surf_flags = flags;
++
++			/* Relocations and clflush may clear ASYNC for i915's own
++			 * waits. Preserve the original opt-out and inferred writes. */
++			if (ev->exec)
++				surf_flags |= ev->exec->flags & EXEC_OBJECT_ASYNC;
++			if (n_surf == ARRAY_SIZE(local)) {
++				surfs = xg_surf_alloc(count, sizeof(*surfs), false);
++				if (!surfs) {
++					err = -ENOMEM;
++					break;
++				}
++				memcpy(surfs, local, sizeof(local));
++			}
++			surfs[n_surf++] = (struct xg_surf_access){
++				obj, xg_surf_write(ev->exec != NULL, surf_flags)
++			};
++		}
+ 
+ 		/* We only need to await on the first request */
+ 		if (err == 0 && !(flags & EXEC_OBJECT_ASYNC)) {
+@@ -2418,8 +2433,10 @@ static int eb_move_to_gpu(struct i915_execbuffer *eb)
+ 		struct dma_fence *sig = eb->composite_fence ?
+ 			eb->composite_fence : &first_rq->fence;
+ 
+-		err = xg_surf_sync_exec_eb(surf_objs, n_surf, first_rq, sig);
++		err = xg_surf_sync_exec_eb(surfs, n_surf, first_rq, sig);
+ 	}
++	if (surfs != local)
++		kvfree(surfs);
+ 
+ #ifdef CONFIG_MMU_NOTIFIER
+ 	if (!err && (eb->args->flags & __EXEC_USERPTR_USED)) {
+diff --git a/gpu/xkpi/src/i915/xg_i915_map.c b/gpu/xkpi/src/i915/xg_i915_map.c
+index 19f869e..c1122a2 100644
+--- a/gpu/xkpi/src/i915/xg_i915_map.c
++++ b/gpu/xkpi/src/i915/xg_i915_map.c
+@@ -408,22 +408,16 @@ struct xg_ticket {
+ 	u64			user_ptr, user_size;
+ };
+ #define XG_SURF_SYNC_BUCKETS	256
+-#define XG_SURF_SYNC_SLOTS	8
+-#define XG_SURF_SYNC_MAX_EB	64
+-#define XG_SURF_SYNC_MAX_DEPS	64
+-#define XG_SURF_SYNC_MAX_DROPS	128
+-#define XG_SURF_SYNC_TIMEOUT_MS	200
++static DEFINE_MUTEX(xg_surf_exec_lock);	/* total-order per-execbuf sync lock (prevents AB-BA cycles) */
++static atomic64_t xg_surf_sync_execs, xg_surf_sync_waits, xg_surf_sync_signaled, xg_surf_sync_same, xg_surf_sync_errs;
++#include "xg_surf_access.h"
++#include "xg_surf_rw.h"
+ 
+ struct xg_surf_sync {
+ 	struct hlist_node		hnode;		/* xg_surf_sync_ht (xg_surf_lock) */
+ 	void				*md;		/* IOSurface's unique IOMemoryDescriptor * */
+ 	unsigned int			refcount;	/* xg_surf_lock */
+-	u64				next_stamp;	/* xg_surf_exec_lock */
+-	struct {
+-		u64			ctx;
+-		struct dma_fence	*fence;
+-		u64			stamp;
+-	} slots[XG_SURF_SYNC_SLOTS];			/* xg_surf_exec_lock */
++	struct xg_rw			rw;		/* xg_surf_exec_lock */
+ };
+ 
+ struct xg_surfobj {
+@@ -441,14 +435,12 @@ static LIST_HEAD(xg_surfobjs);
+ static struct hlist_head xg_surf_sync_ht[XG_SURF_SYNC_BUCKETS];
+ static struct hlist_head xg_surfobj_ht[XG_SURF_SYNC_BUCKETS];
+ static spinlock_t xg_surfobj_ht_lock;
+-static DEFINE_MUTEX(xg_surf_exec_lock);	/* total-order per-execbuf sync lock (prevents AB-BA cycles) */
+ static DEFINE_MUTEX(xg_surf_lock);
+ static u32 xg_ticket_next;
+ /* debug.xegfx_uhold (xg_kext.cpp) */
+ u64 xg_surf_imports, xg_surf_pages, xg_surf_ns, xg_surf_ranges, xg_surf_frees, xg_surf_live, xg_surf_fail;
+ int xg_surf_sync_on = 1;
+ static u64 xg_surf_sync_nodes;
+-static atomic64_t xg_surf_sync_execs, xg_surf_sync_waits, xg_surf_sync_signaled, xg_surf_sync_same, xg_surf_sync_errs;
+ 
+ static inline unsigned int
+ xg_ptr_bucket(const void *p)
+@@ -481,7 +473,7 @@ xg_surf_sync_get_locked(void *md)
+ 			s->refcount++;
+ 			return s;
+ 		}
+-	s = kzalloc(sizeof(*s), GFP_KERNEL);
++	s = xg_surf_alloc(1, sizeof(*s), true);
+ 	if (s == NULL)
+ 		return NULL;
+ 	s->md = md;
+@@ -663,12 +655,8 @@ xg_surf_release(struct drm_i915_gem_object *obj)
+ 		}
+ 	mutex_unlock(&xg_surf_lock);
+ 	if (free_sync != NULL) {
+-		unsigned int i;
+-
+-		for (i = 0; i < XG_SURF_SYNC_SLOTS; i++)
+-			if (free_sync->slots[i].fence != NULL)
+-				dma_fence_put(free_sync->slots[i].fence);
+-		kfree(free_sync);
++		xg_rw_fini(&free_sync->rw);
++		kvfree(free_sync);
+ 	}
+ 	if (so == NULL)
+ 		return;
+@@ -881,171 +869,64 @@ xg_is_surf_obj(const struct drm_i915_gem_object *obj)
+ 	return obj != NULL && obj->ops == &xg_surf_ops;
+ }
+ 
+-/*
+- * Kernel-level cross-process IOSurface implicit GPU fencing (v2: cycle-free + zero HW semaphore):
+- * Called ONCE per execbuffer from eb_move_to_gpu() with all touched xg_surfobj objects.
+- * 1. Resolves each obj -> shared xg_surf_sync (keyed by IOSurface's unique IOMemoryDescriptor *).
+- * 2. Under a single total-order mutex xg_surf_exec_lock (< 2 us, pure pointer ops):
+- *    - Phase A: collects all unsignaled fences from OTHER contexts across all touched surfaces,
+- *               deduplicated by fence pointer (and keeping only the latest fence per context).
+- *    - Phase B: publishes this execbuf's completion fence (sig) onto all touched surfaces.
+- *    Because Phase A + B are atomic across the whole execbuf, concurrent multi-surface execbufs
+- *    form a strict total-order DAG (AB-BA cycles are mathematically impossible).
+- * 3. Outside all locks, attaches pure software submission-gate dependencies via
+- *    i915_sw_fence_await_dma_fence(&rq->submit, dep, 200ms, I915_FENCE_GFP) and marks
+- *    I915_SCHED_HAS_EXTERNAL_CHAIN so NO hardware MI_SEMAPHORE_WAIT is ever emitted onto rcs0.
+- */
+ int
+-xg_surf_sync_exec_eb(struct drm_i915_gem_object **objs, unsigned int count,
++xg_surf_sync_exec_eb(struct xg_surf_access *access, unsigned int count,
+     struct i915_request *rq, struct dma_fence *sig)
+ {
+-	struct xg_surf_sync *syncs[XG_SURF_SYNC_MAX_EB];
+-	struct dma_fence *deps[XG_SURF_SYNC_MAX_DEPS];
+-	struct dma_fence *drops[XG_SURF_SYNC_MAX_DROPS];
+-	unsigned int n_syncs = 0, n_deps = 0, n_drops = 0, i, j, k;
+-	unsigned long flags;
++	struct xg_touch local[16] = {}, *t = local;
++	unsigned int i, n = 0;
+ 	int err = 0;
+ 
+-	if (!READ_ONCE(xg_surf_sync_on) || objs == NULL || count == 0 || rq == NULL)
++	if (!READ_ONCE(xg_surf_sync_on) || !count)
+ 		return 0;
+-
+-	/* Step 1: resolve unique xg_surf_sync nodes under short leaf spinlock */
+-	spin_lock_irqsave(&xg_surfobj_ht_lock, flags);
+-	for (i = 0; i < count && n_syncs < XG_SURF_SYNC_MAX_EB; i++) {
+-		struct drm_i915_gem_object *obj = objs[i];
++	if (!access || !rq || !sig)
++		return -EINVAL;
++	if (count > ARRAY_SIZE(local)) {
++		t = xg_surf_alloc(count, sizeof(*t), true);
++		if (!t) {
++			err = -ENOMEM;
++			goto out;
++		}
++	}
++	for (i = 0; i < count; i++) {
++		struct drm_i915_gem_object *obj = access[i].obj;
+ 		struct xg_surfobj *so;
+ 		struct xg_surf_sync *sync = NULL;
++		unsigned long flags;
+ 
+-		if (obj == NULL || obj->ops != &xg_surf_ops)
+-			continue;
++		spin_lock_irqsave(&xg_surfobj_ht_lock, flags);
+ 		hlist_for_each_entry(so, &xg_surfobj_ht[xg_ptr_bucket(obj)], obj_hnode) {
+ 			if (so->obj == obj) {
+ 				sync = so->sync;
+ 				break;
+ 			}
+ 		}
+-		if (sync == NULL)
+-			continue;
+-		for (j = 0; j < n_syncs; j++)
+-			if (syncs[j] == sync)
+-				break;
+-		if (j == n_syncs)
+-			syncs[n_syncs++] = sync;
+-	}
+-	spin_unlock_irqrestore(&xg_surfobj_ht_lock, flags);
+-	if (n_syncs == 0)
+-		return 0;
+-
+-	atomic64_add(n_syncs, &xg_surf_sync_execs);
+-
+-	/* Step 2: total-order atomic snapshot of deps + publish of sig */
+-	mutex_lock(&xg_surf_exec_lock);
+-	/* Phase A: gather cross-context unsignaled fences across all touched surfaces */
+-	for (i = 0; i < n_syncs; i++) {
+-		struct xg_surf_sync *s = syncs[i];
+-
+-		for (j = 0; j < XG_SURF_SYNC_SLOTS; j++) {
+-			struct dma_fence *f = s->slots[j].fence;
+-
+-			if (f == NULL)
+-				continue;
+-			if (test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &f->flags)) {
+-				if (n_drops < XG_SURF_SYNC_MAX_DROPS) {
+-					drops[n_drops++] = f;
+-					s->slots[j].fence = NULL;
+-					s->slots[j].ctx = 0;
+-					s->slots[j].stamp = 0;
+-				}
+-				atomic64_inc(&xg_surf_sync_signaled);
+-				continue;
+-			}
+-			if (s->slots[j].ctx == rq->fence.context) {
+-				atomic64_inc(&xg_surf_sync_same);
+-				continue;
+-			}
+-			/* Deduplicate by context: keep only the latest fence per producer context */
+-			for (k = 0; k < n_deps; k++) {
+-				if (deps[k] == f)
+-					break;
+-				if (deps[k]->context == f->context) {
+-					if (dma_fence_is_later(f, deps[k]) && n_drops < XG_SURF_SYNC_MAX_DROPS) {
+-						drops[n_drops++] = deps[k];
+-						deps[k] = dma_fence_get(f);
+-					}
+-					break;
+-				}
+-			}
+-			if (k == n_deps && n_deps < XG_SURF_SYNC_MAX_DEPS)
+-				deps[n_deps++] = dma_fence_get(f);
+-		}
+-	}
+-	/* Phase B: publish sig onto all touched surfaces */
+-	if (sig != NULL) {
+-		for (i = 0; i < n_syncs; i++) {
+-			struct xg_surf_sync *s = syncs[i];
+-			int slot = -1, empty = -1, oldest = 0;
+-			u64 min_stamp = ~0ull;
+-
+-			for (j = 0; j < XG_SURF_SYNC_SLOTS; j++) {
+-				struct dma_fence *f = s->slots[j].fence;
+-
+-				if (f != NULL && s->slots[j].ctx == sig->context) {
+-					slot = (int)j;
+-					break;
+-				}
+-				if (f == NULL && empty < 0)
+-					empty = (int)j;
+-				else if (f != NULL && s->slots[j].stamp < min_stamp) {
+-					min_stamp = s->slots[j].stamp;
+-					oldest = (int)j;
+-				}
+-			}
+-			if (slot < 0)
+-				slot = empty >= 0 ? empty : oldest;
+-			if (s->slots[slot].fence != sig) {
+-				if (s->slots[slot].fence != NULL) {
+-					if (n_drops < XG_SURF_SYNC_MAX_DROPS)
+-						drops[n_drops++] = s->slots[slot].fence;
+-					else
+-						continue; /* avoid leaking old fence if drops[] full */
+-				}
+-				s->slots[slot].fence = dma_fence_get(sig);
+-				s->slots[slot].ctx = sig->context;
+-				s->slots[slot].stamp = ++s->next_stamp;
+-			}
+-		}
+-	}
+-	mutex_unlock(&xg_surf_exec_lock);
+-
+-	/* Step 3: drop stale/replaced fences and attach pure sw_fence waits outside all locks */
+-	for (i = 0; i < n_drops; i++)
+-		dma_fence_put(drops[i]);
+-
+-	for (i = 0; i < n_deps; i++) {
+-		if (err == 0) {
+-			if (dma_fence_is_signaled(deps[i])) {
+-				atomic64_inc(&xg_surf_sync_signaled);
+-			} else {
+-				int r;
+-
+-				rq->sched.flags |= I915_SCHED_HAS_EXTERNAL_CHAIN;
+-				r = i915_sw_fence_await_dma_fence(&rq->submit, deps[i],
+-				    msecs_to_jiffies(XG_SURF_SYNC_TIMEOUT_MS), I915_FENCE_GFP);
+-				if (r > 0)
+-					atomic64_inc(&xg_surf_sync_waits);
+-				else if (r == 0)
+-					atomic64_inc(&xg_surf_sync_signaled);
+-				else {
+-					atomic64_inc(&xg_surf_sync_errs);
+-					err = r;
+-				}
+-			}
++		spin_unlock_irqrestore(&xg_surfobj_ht_lock, flags);
++		if (!sync) {
++			err = -ENOENT; /* never submit an untracked import */
++			goto out;
+ 		}
+-		dma_fence_put(deps[i]);
+-	}
++		xg_touch_add(t, &n, &sync->rw, access[i].write);
++	}
++	err = xg_rw_submit(t, n, rq, sig);
++out:
++	if (t != local)
++		kvfree(t);
++	if (err)
++		atomic64_inc(&xg_surf_sync_errs);
+ 	return err;
+ }
+ 
++int xg_surf_rw_text(char *out, int max);
++int
++xg_surf_rw_text(char *out, int max)
++{
++	return snprintf(out, max, "\nsurf rw: rr_saved %lld surfaces_gt64 %lld deps_gt64 %lld readers_gt8 %lld rr_missed_eb %lld",
++	    (long long)atomic64_read(&xg_rr_saved), (long long)atomic64_read(&xg_large_eb),
++	    (long long)atomic64_read(&xg_large_deps), (long long)atomic64_read(&xg_large_readers),
++	    (long long)atomic64_read(&xg_rr_missed));
++}
++
+ void
+ xg_i915_map_init(void)
+ {
+diff --git a/gpu/xkpi/src/i915/xg_surf_access.h b/gpu/xkpi/src/i915/xg_surf_access.h
+new file mode 100644
+index 0000000..92f8f1a
+--- /dev/null
++++ b/gpu/xkpi/src/i915/xg_surf_access.h
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: MIT
++#ifndef XG_SURF_ACCESS_H
++#define XG_SURF_ACCESS_H
++
++/* This port panics on M_WAITOK exhaustion and in *_array on overflow.
++ * kvmalloc -> lkpi_kvmalloc_cb -> malloc(M_NOWAIT), even above one page.
++ * Never use contiguous allocation or an unchecked array helper here. */
++static inline void *xg_surf_alloc(size_t count, size_t size, bool zero)
++{
++	if (!size || !count || count > (size_t)-1 / size)
++		return NULL;
++	return kvmalloc(count * size, GFP_NOWAIT | (zero ? __GFP_ZERO : 0));
++}
++
++struct xg_surf_access {
++	struct drm_i915_gem_object *obj;
++	bool write;
++};
++
++static inline bool xg_surf_write(bool known, unsigned int flags)
++{
++	/* ASYNC opts out of implicit sync. Without an explicit access
++	 * contract, a missing WRITE bit on an ANV import proves nothing. */
++	return !known || (flags & (EXEC_OBJECT_WRITE | EXEC_OBJECT_ASYNC));
++}
++
++bool xg_is_surf_obj(const struct drm_i915_gem_object *obj);
++int xg_surf_sync_exec_eb(struct xg_surf_access *access, unsigned int count,
++    struct i915_request *rq, struct dma_fence *sig);
++#endif
+diff --git a/gpu/xkpi/src/i915/xg_surf_rw.h b/gpu/xkpi/src/i915/xg_surf_rw.h
+new file mode 100644
+index 0000000..21e7a66
+--- /dev/null
++++ b/gpu/xkpi/src/i915/xg_surf_rw.h
+@@ -0,0 +1,283 @@
++// SPDX-License-Identifier: MIT
++/* The EB owns its GEM references (and thus these sync nodes) throughout.
++ * A single mutex covers the entire batch. Never wait for a GPU fence here.
++ * Keep all old references until every required gate has been attached. */
++struct xg_reader {
++	struct xg_reader *next;
++	struct dma_fence *f;
++};
++
++struct xg_rw {
++	struct dma_fence *writer;
++	struct xg_reader *readers;
++};
++
++struct xg_touch {
++	struct xg_rw *state;
++	bool write;
++	struct xg_reader *fresh;
++	struct dma_fence *old;
++};
++
++struct xg_deps {
++	struct dma_fence **v;
++	unsigned int n, capacity;
++};
++
++static atomic64_t xg_rr_saved, xg_rr_missed, xg_large_eb, xg_large_deps, xg_large_readers;
++
++static void xg_free_readers(struct xg_reader *r)
++{
++	while (r) {
++		struct xg_reader *next = r->next;
++		dma_fence_put(r->f);
++		kvfree(r);
++		r = next;
++	}
++}
++
++static void xg_rw_fini(struct xg_rw *s)
++{
++	dma_fence_put(s->writer);
++	xg_free_readers(s->readers);
++}
++
++static void xg_touch_add(struct xg_touch *t, unsigned int *n, struct xg_rw *s, bool write)
++{
++	unsigned int i;
++
++	for (i = 0; i < *n; i++)
++		if (t[i].state == s) {
++			t[i].write |= write; /* aliases: any write wins */
++			return;
++		}
++	t[*n].state = s;
++	t[*n].write = write;
++	(*n)++;
++}
++
++static bool xg_done(struct dma_fence *f)
++{
++	return test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &f->flags);
++}
++
++static int xg_collect(struct xg_deps *d, struct dma_fence *sig, struct dma_fence *f,
++    struct dma_fence **local)
++{
++	unsigned int i;
++
++	if (!f)
++		return 0;
++	if (xg_done(f)) {
++		atomic64_inc(&xg_surf_sync_signaled);
++		return 0;
++	}
++	if (f->context == sig->context) {
++		atomic64_inc(&xg_surf_sync_same);
++		return 0;
++	}
++	/* Only mandatory dependencies enter this vector. */
++	for (i = 0; i < d->n; i++)
++		if (d->v[i] == f)
++			return 0;
++	if (d->n == d->capacity) {
++		struct dma_fence **v;
++
++		if (d->capacity > ~0u / 2)
++			return -EOVERFLOW;
++		v = xg_surf_alloc(d->capacity * 2, sizeof(*v), false);
++		if (!v)
++			return -ENOMEM;
++		memcpy(v, d->v, d->n * sizeof(*v));
++		if (d->v != local)
++			kvfree(d->v);
++		else
++			atomic64_inc(&xg_large_deps);
++		d->v = v;
++		d->capacity *= 2;
++	}
++	d->v[d->n++] = f;
++	return 0;
++}
++
++static int xg_gate(struct i915_request *rq, struct dma_fence *f)
++{
++	int ret;
++
++	rq->sched.flags |= I915_SCHED_HAS_EXTERNAL_CHAIN;
++	/* Zero selects the callback without a timer, not an immediate timeout.
++	 * A timer completing a writer early would break transitive ordering.
++	 * GFP_ATOMIC prevents the allocator fallback from waiting under the lock. */
++	ret = i915_sw_fence_await_dma_fence(&rq->submit, f, 0, GFP_ATOMIC);
++	if (ret < 0)
++		return ret;
++	if (ret)
++		atomic64_inc(&xg_surf_sync_waits);
++	else
++		atomic64_inc(&xg_surf_sync_signaled);
++	return 0;
++}
++
++/* Optional, bounded-probe statistics. Insert mandatory fences first so an
++ * alias never counts as an avoided wait. An incomplete sample is discarded
++ * as a whole. No allocations needed by submission follow this point. */
++static int xg_rr_insert(struct dma_fence **table, size_t mask, struct dma_fence *f)
++{
++	size_t hash = (((uintptr_t)f >> 3) * 11400714819323198485ull);
++	unsigned int k;
++
++	hash ^= hash >> 32;
++	for (k = 0; k < 16; k++) {
++		struct dma_fence **slot = &table[(hash + k) & mask];
++		if (*slot == f)
++			return 0;
++		if (!*slot) {
++			*slot = f;
++			return 1;
++		}
++	}
++	return -1;
++}
++
++static void xg_rr_account(struct xg_touch *t, unsigned int n, struct xg_deps *d,
++    struct dma_fence *sig, size_t candidates)
++{
++	struct dma_fence *local[64] = {}, **table = local;
++	size_t capacity = 64, saved = 0;
++	unsigned int i;
++
++	if (!candidates)
++		return;
++	if (candidates > (size_t)-1 - d->n)
++		goto missed;
++	while (capacity / 2 < candidates + d->n) {
++		if (capacity > (size_t)-1 / 2)
++			goto missed;
++		capacity *= 2;
++	}
++	if (capacity > 64) {
++		table = xg_surf_alloc(capacity, sizeof(*table), true);
++		if (!table)
++			goto missed;
++	}
++	for (i = 0; i < d->n; i++)
++		if (xg_rr_insert(table, capacity - 1, d->v[i]) < 0)
++			goto missed;
++	for (i = 0; i < n; i++) {
++		struct xg_reader *r;
++
++		if (t[i].write)
++			continue;
++		for (r = t[i].state->readers; r; r = r->next) {
++			int added;
++
++			if (xg_done(r->f) || r->f->context == sig->context)
++				continue;
++			added = xg_rr_insert(table, capacity - 1, r->f);
++			if (added < 0)
++				goto missed;
++			saved += added;
++		}
++	}
++	atomic64_add(saved, &xg_rr_saved);
++	goto out;
++missed:
++	atomic64_inc(&xg_rr_missed);
++out:
++	if (table && table != local)
++		kvfree(table);
++}
++
++static int xg_rw_submit(struct xg_touch *t, unsigned int n, struct i915_request *rq,
++    struct dma_fence *sig)
++{
++	struct dma_fence *local[64];
++	struct xg_deps d = { local, 0, 64 };
++	struct xg_reader *dead = NULL;
++	size_t candidates = 0;
++	unsigned int i;
++	int err = 0;
++
++	if (n > 64)
++		atomic64_inc(&xg_large_eb);
++	/* Preallocate before locking. Any failure leaves the entire batch unpublished. */
++	for (i = 0; i < n; i++) {
++		if (!t[i].write) {
++			t[i].fresh = xg_surf_alloc(1, sizeof(*t[i].fresh), false);
++			if (!t[i].fresh) {
++				err = -ENOMEM;
++				goto out;
++			}
++		}
++	}
++
++	mutex_lock(&xg_surf_exec_lock);
++	for (i = 0; i < n; i++) {
++		struct xg_rw *s = t[i].state;
++		struct xg_reader *r;
++		unsigned int active = 0;
++
++		err = xg_collect(&d, sig, s->writer, local);
++		if (err)
++			goto unlock;
++		for (r = s->readers; r; r = r->next) {
++			if (!t[i].write) {
++				if (!xg_done(r->f) && r->f->context != sig->context)
++					active++;
++				continue;
++			}
++			err = xg_collect(&d, sig, r->f, local);
++			if (err)
++				goto unlock;
++		}
++		candidates += active;
++		if (active >= 8)
++			atomic64_inc(&xg_large_readers);
++	}
++	for (i = 0; i < d.n; i++) {
++		err = xg_gate(rq, d.v[i]);
++		if (err)
++			goto unlock;
++	}
++	xg_rr_account(t, n, &d, sig, candidates);
++
++	/* Publication cannot fail. A writer subsumes every previous reader.
++	 * A reader replaces only its own ordered timeline and completed entries. */
++	for (i = 0; i < n; i++) {
++		struct xg_rw *s = t[i].state;
++		struct xg_reader **link = &s->readers;
++
++		while (*link) {
++			struct xg_reader *r = *link;
++			if (t[i].write || xg_done(r->f) || r->f->context == sig->context) {
++				*link = r->next;
++				r->next = dead;
++				dead = r;
++			} else {
++				link = &r->next;
++			}
++		}
++		if (t[i].write || (s->writer && xg_done(s->writer))) {
++			t[i].old = s->writer;
++			s->writer = t[i].write ? dma_fence_get(sig) : NULL;
++		}
++		if (!t[i].write) {
++			t[i].fresh->f = dma_fence_get(sig);
++			t[i].fresh->next = s->readers;
++			s->readers = t[i].fresh;
++			t[i].fresh = NULL;
++		}
++	}
++	atomic64_add(n, &xg_surf_sync_execs);
++unlock:
++	mutex_unlock(&xg_surf_exec_lock);
++out:
++	if (d.v != local)
++		kvfree(d.v);
++	xg_free_readers(dead);
++	for (i = 0; i < n; i++) {
++		dma_fence_put(t[i].old);
++		kvfree(t[i].fresh);
++	}
++	return err;
++}

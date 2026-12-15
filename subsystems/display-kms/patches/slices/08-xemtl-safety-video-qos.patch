@@ -253,7 +253,7 @@ index fc40800..f8031c6 100644
          if (gNOrig < (int)(sizeof gOrig / sizeof gOrig[0])) {
              nvfwd_msfs_fn prev = (nvfwd_msfs_fn)class_getMethodImplementation(
 diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
-index 1ab1001..26793b4 100644
+index 1ab1001..f4805c3 100644
 --- a/plugin/NVMTLObjects.m
 +++ b/plugin/NVMTLObjects.m
 @@ -6,6 +6,7 @@
@@ -268,22 +268,23 @@ index 1ab1001..26793b4 100644
      return self.status != MTLCommandBufferStatusError;
  }
  - (void)commit {
-+    nvmtl_qos_commit_gate();   /* FLMH (#43): background analysis daemons are token-bucket limited */
++    nvmtl_qos_commit_gate();   /* FLMH (#43): only background work is token-bucket limited */
      const uint64_t _xd_t0 = __builtin_expect(nvmtl_prof_is_on(), 0) ? mach_absolute_time() : 0; nvmtl_xd_add(XD_SUBMIT, 1);
      [self nvmtlSubmitWithEvents]; nvmtl_xd_time(XD_SUBMIT_US, _xd_t0);
      // NVMTL_DEBUG_WAIT_EACH=1: every command buffer is waited for and its completion traced, so a GPU hang is pinned to
 diff --git a/plugin/NVMTLQoS.h b/plugin/NVMTLQoS.h
 new file mode 100644
-index 0000000..ed7554e
+index 0000000..91bc69f
 --- /dev/null
 +++ b/plugin/NVMTLQoS.h
-@@ -0,0 +1,12 @@
-+/* FLMH (#43): three-tier GPU QoS.  WindowServer > foreground app > background analysis daemon. */
+@@ -0,0 +1,13 @@
++/* FLMH (#43): three-tier GPU QoS.  WindowServer > foreground app > background work. */
 +#ifndef NVMTL_QOS_H
 +#define NVMTL_QOS_H
 +#include <stdint.h>
 +typedef enum { NVMTL_QOS_WS = 0, NVMTL_QOS_FOREGROUND = 1, NVMTL_QOS_BACKGROUND = 2 } nvmtl_qos_class;
 +nvmtl_qos_class nvmtl_qos_classify(const char *name, int frontmost);
++nvmtl_qos_class nvmtl_qos_classify_runtime(const char *name, unsigned int thread_qos, int darwin_bg);
 +int nvmtl_qos_is_frontmost(void);
 +float nvmtl_qos_queue_priority(nvmtl_qos_class c);
 +int nvmtl_qos_global_priority(nvmtl_qos_class c);   /* VK_QUEUE_GLOBAL_PRIORITY_* (0 when unknown) */
@@ -292,10 +293,10 @@ index 0000000..ed7554e
 +#endif
 diff --git a/plugin/NVMTLQoS.m b/plugin/NVMTLQoS.m
 new file mode 100644
-index 0000000..ec40097
+index 0000000..4258c84
 --- /dev/null
 +++ b/plugin/NVMTLQoS.m
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,128 @@
 +/* FLMH (#43): XeMTLDriver userland QoS shield.
 + *
 + * WindowServer keeps the high global queue priority and is never throttled.  A foreground app gets the medium
@@ -303,7 +304,11 @@ index 0000000..ec40097
 + * backupd, ...) get the low priority and a token bucket, so a large Photos/Spotlight batch cannot starve the
 + * compositor.  All classification is local: no sysctl, no boot-arg, no filesystem sentinel. */
 +#import "NVMTLQoS.h"
++#include <dispatch/dispatch.h>
 +#include <pthread.h>
++#include <pthread/qos.h>
++#include <stdatomic.h>
++#include <sys/resource.h>
 +#include <string.h>
 +#include <stdlib.h>
 +#include <time.h>
@@ -321,9 +326,29 @@ index 0000000..ec40097
 +    return NVMTL_QOS_FOREGROUND;
 +}
 +
++nvmtl_qos_class nvmtl_qos_classify_runtime(const char *name, unsigned int thread_qos, int darwin_bg) {
++    nvmtl_qos_class base = nvmtl_qos_classify(name, 0);
++    if (base != NVMTL_QOS_FOREGROUND) return base;
++    return darwin_bg || thread_qos == (unsigned int)QOS_CLASS_BACKGROUND
++        ? NVMTL_QOS_BACKGROUND : NVMTL_QOS_FOREGROUND;
++}
++
++static int nvmtl_qos_proc_darwin_bg(void) {
++    static _Atomic uint64_t next_ns;
++    static _Atomic int cached;
++    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    uint64_t next = atomic_load_explicit(&next_ns, memory_order_acquire);
++    /* One refresher. Concurrent commits use the previous result without waiting. */
++    if (now >= next && atomic_compare_exchange_strong(&next_ns, &next, UINT64_MAX)) {
++        const int bg = getpriority(PRIO_DARWIN_PROCESS, 0) == PRIO_DARWIN_BG;
++        atomic_store_explicit(&cached, bg, memory_order_relaxed);
++        atomic_store_explicit(&next_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 250000000ull, memory_order_release);
++    }
++    return atomic_load_explicit(&cached, memory_order_relaxed);
++}
++
 +int nvmtl_qos_is_frontmost(void) {
-+    /* No AppKit dependency in the driver: a process that is not a known background analysis daemon is treated as
-+     * a foreground/interactive app.  WindowServer is recognised by name above. */
++    /* Legacy queue classification has no AppKit dependency. */
 +    return 0;
 +}
 +
@@ -383,9 +408,22 @@ index 0000000..ec40097
 +}
 +
 +void nvmtl_qos_commit_gate(void) {
-+    static nvmtl_qos_class cls = (nvmtl_qos_class)-1;
-+    if ((int)cls < 0) cls = nvmtl_qos_classify(getprogname(), nvmtl_qos_is_frontmost());
-+    (void)nvmtl_qos_acquire(cls);   /* background blocks until its 60/s token is available */
++    static dispatch_once_t once;
++    static const char *proc_name;
++    static nvmtl_qos_class base;
++    dispatch_once(&once, ^{
++        proc_name = getprogname();
++        base = nvmtl_qos_classify(proc_name, 0);
++    });
++    if (base == NVMTL_QOS_WS) return;
++    if (base == NVMTL_QOS_FOREGROUND) {
++        const unsigned int qos = (unsigned int)qos_class_self();
++        const int bg = nvmtl_qos_proc_darwin_bg();
++        /* Avoid re-scanning daemon names on ordinary foreground commits. */
++        if (!bg && qos != (unsigned int)QOS_CLASS_BACKGROUND) return;
++        if (nvmtl_qos_classify_runtime(proc_name, qos, bg) != NVMTL_QOS_BACKGROUND) return;
++    }
++    (void)nvmtl_qos_acquire(NVMTL_QOS_BACKGROUND);
 +}
 diff --git a/plugin/XeMTLDevice.m b/plugin/XeMTLDevice.m
 index 3218bcf..6200404 100644

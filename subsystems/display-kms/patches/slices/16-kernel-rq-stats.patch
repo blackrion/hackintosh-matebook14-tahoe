@@ -1,0 +1,326 @@
+diff --git a/gpu/xegfx/shim/src/xnu/xg_kext.cpp b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+index 0198150..6b854cb 100644
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+@@ -2380,6 +2380,22 @@ xegfx_shmem_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ SYSCTL_PROC(_debug, OID_AUTO, xegfx_shmem, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+     xegfx_shmem_sysctl, "A", "Multi-page shmem tier counters, backoff stats, and vm_lowmem shrinker telemetry");
+ 
++extern "C" int xg_rq_totals_text(char *out, int max);
++static int
++xegfx_rq_totals_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++	const int max = 8192;
++	char *buf = (char *)IOMalloc(max);
++	if (!buf)
++		return ENOMEM;
++	const int n = xg_rq_totals_text(buf, max);
++	const int err = n < 0 ? -n : SYSCTL_OUT(req, buf, (size_t)n + 1);
++	IOFree(buf, max);
++	return err;
++}
++SYSCTL_PROC(_debug, OID_AUTO, xegfx_rq_totals, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
++    xegfx_rq_totals_sysctl, "A", "Cumulative submission, GuC priority and wait times by original caller");
++
+ /* §32.16: per-request queued->ready->done time, WindowServer vs the rest (i915_gem_execbuffer.c overlay) */
+ extern "C" int xg_rq_stats_text(char *out, int max);
+ static int
+@@ -2472,6 +2488,7 @@ static struct sysctl_oid *const gOids[] = {
+ 	&sysctl__debug_xegfx_timing,
+ 	&sysctl__debug_xegfx_eb,
+ 	&sysctl__debug_xegfx_rq,
++	&sysctl__debug_xegfx_rq_totals,
+ 	&sysctl__debug_xegfx_uhold,
+ 	&sysctl__debug_xegfx_shmem,
+ 	&sysctl__debug_xegfx_shmem_contig,
+diff --git a/gpu/xkpi/src/i915/i915_gem_execbuffer.c b/gpu/xkpi/src/i915/i915_gem_execbuffer.c
+index c1fa093..28c3950 100644
+--- a/gpu/xkpi/src/i915/i915_gem_execbuffer.c
++++ b/gpu/xkpi/src/i915/i915_gem_execbuffer.c
+@@ -102,6 +102,7 @@ struct xg_rq_rec {
+ 	u64 t_add, t_ready;
+ 	s64 others_at_ready, ws_at_ready;
+ 	int ws, prio;
++	bool guc_seen;
+ };
+ static struct xg_rq_rec xg_rq_pool[XG_RQ_SLOTS];
+ enum { XG_RQ_DEP, XG_RQ_RUN, XG_RQ_TOTAL, XG_RQ_STAGES };
+@@ -119,6 +120,8 @@ static inline unsigned int xg_rq_slot(const struct i915_request *rq)
+ 	return ((unsigned int)((uintptr_t)rq >> 6) ^ (unsigned int)((uintptr_t)rq >> 16)) & (XG_RQ_SLOTS - 1);
+ }
+ 
++#include "xg_rq_totals.h"
++
+ static void xg_rq_max_note(atomic64_t *m, u64 v)
+ {
+ 	if ((s64)v > atomic64_read(m))
+@@ -149,10 +152,14 @@ static void xg_rq_signaled(struct dma_fence *f, struct dma_fence_cb *cb)
+ 	if (!r->t_ready) {
+ 		atomic64_inc(&xg_rq_noready);
+ 		r->t_ready = r->t_add;
++	} else {
++		xg_duration_add(c, XG_DEP, r->t_ready - r->t_add);
++		xg_duration_add(c, XG_RUN, now - r->t_ready);
+ 	}
+ 	{
+ 		const u64 dep = r->t_ready - r->t_add, run = now - r->t_ready, tot = now - r->t_add;
+ 
++		xg_duration_add(c, XG_TOTAL, tot);
+ 		atomic64_inc(&xg_rq_n[c]);
+ 		atomic64_add(dep, &xg_rq_sum[c][XG_RQ_DEP]); xg_rq_max_note(&xg_rq_max[c][XG_RQ_DEP], dep);
+ 		atomic64_add(run, &xg_rq_sum[c][XG_RQ_RUN]); xg_rq_max_note(&xg_rq_max[c][XG_RQ_RUN], run);
+@@ -174,7 +181,7 @@ static void xg_rq_signaled(struct dma_fence *f, struct dma_fence_cb *cb)
+ }
+ 
+ /* called before __i915_request_commit: starts the record and wraps the render engine's submit_request once */
+-static void xg_rq_track(struct i915_request *rq, int prio)
++static void xg_rq_track(struct i915_request *rq, int prio, int ws)
+ {
+ 	struct intel_engine_cs *e = rq->engine;
+ 	struct xg_rq_rec *r = &xg_rq_pool[xg_rq_slot(rq)];
+@@ -194,7 +201,8 @@ static void xg_rq_track(struct i915_request *rq, int prio)
+ 		return;
+ 	}
+ 	r->t_ready = 0;
+-	r->ws = xg_fd_xnu_is_compositor();
++	r->ws = ws;
++	r->guc_seen = false;
+ 	r->prio = prio;
+ 	r->t_add = ktime_get_ns();
+ 	if (dma_fence_add_callback(&rq->fence, &r->cb, xg_rq_signaled))
+@@ -451,6 +459,7 @@ struct eb_fence {
+ };
+ 
+ struct i915_execbuffer {
++	bool xg_ws; /* capture once on the submitting thread */
+ 	struct drm_i915_private *i915; /** i915 backpointer */
+ 	struct drm_file *file; /** per-file lookup tables and limits */
+ 	struct drm_i915_gem_execbuffer2 *args; /** ioctl parameters */
+@@ -2790,6 +2799,8 @@ static struct i915_request *eb_throttle(struct i915_execbuffer *eb, struct intel
+ static int eb_pin_timeline(struct i915_execbuffer *eb, struct intel_context *ce,
+ 			   bool throttle)
+ {
++	const int ws = eb->xg_ws;
++	u64 start;
+ 	struct intel_timeline *tl;
+ 	struct i915_request *rq = NULL;
+ 
+@@ -2801,7 +2812,9 @@ static int eb_pin_timeline(struct i915_execbuffer *eb, struct intel_context *ce,
+ 	 * until the timeline is idle, which in turn releases the wakeref
+ 	 * taken on the engine, and the parent device.
+ 	 */
++	start = xg_eb_t();
+ 	tl = intel_context_timeline_lock(ce);
++	xg_duration_add(ws, XG_TIMELINE_LOCK, xg_eb_t() - start);
+ 	if (IS_ERR(tl))
+ 		return PTR_ERR(tl);
+ 
+@@ -2814,8 +2827,13 @@ static int eb_pin_timeline(struct i915_execbuffer *eb, struct intel_context *ce,
+ 		bool nonblock = eb->file->filp->f_flags & O_NONBLOCK;
+ 		long timeout = nonblock ? 0 : MAX_SCHEDULE_TIMEOUT;
+ 
+-		if (i915_request_wait(rq, I915_WAIT_INTERRUPTIBLE,
+-				      timeout) < 0) {
++		long ret;
++
++		start = xg_eb_t();
++		ret = i915_request_wait(rq, I915_WAIT_INTERRUPTIBLE, timeout);
++		xg_duration_add(ws, nonblock ? XG_POLL : XG_THROTTLE, xg_eb_t() - start);
++		if (ret < 0) {
++			atomic64_inc(&xg_wait_failed[ws]);
+ 			i915_request_put(rq);
+ 
+ 			/*
+@@ -3368,7 +3386,8 @@ static int eb_request_add(struct i915_execbuffer *eb, struct i915_request *rq,
+ 
+ 	trace_i915_request_add(rq);
+ 
+-	xg_rq_track(rq, likely(!intel_context_is_closed(eb->context)) ? eb->gem_context->sched.priority : 0);
++	const int ws = eb->xg_ws;
++	xg_rq_track(rq, likely(!intel_context_is_closed(eb->context)) ? eb->gem_context->sched.priority : 0, ws);
+ 	prev = __i915_request_commit(rq);
+ 
+ 	/* Check that the context wasn't destroyed before submission */
+@@ -3392,6 +3411,12 @@ static int eb_request_add(struct i915_execbuffer *eb, struct i915_request *rq,
+ 				&rq->fence.flags);
+ 	}
+ 
++	if (err) {
++		atomic64_inc(&xg_submit_error[ws]);
++	} else {
++		atomic64_inc(&xg_submitted[ws]);
++		atomic64_inc(&xg_prio[ws][xg_prio_bucket(attr.priority)]);
++	}
+ 	__i915_request_queue(rq, &attr);
+ 
+ 	/* Try to clean up the client's timeline after submitting the request */
+@@ -3537,9 +3562,12 @@ eb_fences_add(struct i915_execbuffer *eb, struct i915_request *rq,
+ 	}
+ 
+ 	if (in_fence) {
+-		if (eb->args->flags & I915_EXEC_FENCE_SUBMIT)
++		if (eb->args->flags & I915_EXEC_FENCE_SUBMIT) {
++			u64 start = xg_eb_t();
+ 			err = i915_request_await_execution(rq, in_fence);
+-		else
++			u64 elapsed = xg_eb_t() - start;
++			xg_duration_add(eb->xg_ws, XG_EXEC_WAIT, elapsed);
++		} else
+ 			err = i915_request_await_dma_fence(rq, in_fence);
+ 		if (err < 0)
+ 			return ERR_PTR(err);
+@@ -3603,8 +3631,11 @@ eb_requests_create(struct i915_execbuffer *eb, struct dma_fence *in_fence,
+ 		 * will have fences inserted inbetween them.
+ 		 */
+ 		if (i + 1 == eb->num_batches) {
++			u64 start = xg_eb_t();
+ 			out_fence = eb_fences_add(eb, eb->requests[i],
+ 						  in_fence, out_fence_fd);
++			u64 elapsed = xg_eb_t() - start;
++			xg_duration_add(eb->xg_ws, XG_FENCES, elapsed);
+ 			if (IS_ERR(out_fence))
+ 				return out_fence;
+ 		}
+@@ -3646,6 +3677,7 @@ i915_gem_do_execbuffer(struct drm_device *dev,
+ 	BUILD_BUG_ON(__EXEC_OBJECT_INTERNAL_FLAGS &
+ 		     ~__EXEC_OBJECT_UNKNOWN_FLAGS);
+ 
++	eb.xg_ws = !!xg_fd_xnu_is_compositor();
+ 	eb.i915 = i915;
+ 	eb.file = file;
+ 	eb.args = args;
+diff --git a/gpu/xkpi/src/i915/intel_guc_submission.c b/gpu/xkpi/src/i915/intel_guc_submission.c
+index 1135dcf..d79dfd7 100644
+--- a/gpu/xkpi/src/i915/intel_guc_submission.c
++++ b/gpu/xkpi/src/i915/intel_guc_submission.c
+@@ -3722,10 +3722,13 @@ static inline bool new_guc_prio_higher(u8 old_guc_prio, u8 new_guc_prio)
+ 	return new_guc_prio < old_guc_prio;
+ }
+ 
++extern void xg_rq_guc_active(struct i915_request *rq, int priority, u8 effective);
++
+ static void add_to_context(struct i915_request *rq)
+ {
+ 	struct intel_context *ce = request_to_scheduling_context(rq);
+-	u8 new_guc_prio = map_i915_prio_to_guc_prio(rq_prio(rq));
++	const int priority = rq_prio(rq);
++	u8 new_guc_prio = map_i915_prio_to_guc_prio(priority);
+ 
+ 	GEM_BUG_ON(intel_context_is_child(ce));
+ 	GEM_BUG_ON(rq->guc_prio == GUC_PRIO_FINI);
+@@ -3741,6 +3744,7 @@ static void add_to_context(struct i915_request *rq)
+ 		rq->guc_prio = new_guc_prio;
+ 		add_context_inflight_prio(ce, rq->guc_prio);
+ 	}
++	xg_rq_guc_active(rq, priority, rq->guc_prio);
+ 	update_context_prio(ce);
+ 
+ 	spin_unlock(&ce->guc_state.lock);
+diff --git a/gpu/xkpi/src/i915/xg_rq_totals.h b/gpu/xkpi/src/i915/xg_rq_totals.h
+new file mode 100644
+index 0000000..545b121
+--- /dev/null
++++ b/gpu/xkpi/src/i915/xg_rq_totals.h
+@@ -0,0 +1,102 @@
++// SPDX-License-Identifier: MIT
++/* Lifetime counters. Do not share maxima with the reset-on-read views. */
++enum xg_wait_stage {
++	XG_TIMELINE_LOCK, XG_THROTTLE, XG_POLL, XG_FENCES, XG_EXEC_WAIT,
++	XG_DEP, XG_RUN, XG_TOTAL, XG_WAIT_N
++};
++struct xg_duration {
++	atomic64_t n, ns, peak;
++};
++static struct xg_duration xg_duration[2][XG_WAIT_N];
++static atomic64_t xg_wait_failed[2], xg_submitted[2], xg_submit_error[2];
++static atomic64_t xg_prio[2][5], xg_guc[2][5][GUC_CLIENT_PRIORITY_NUM];
++static atomic64_t xg_guc_boost[2], xg_guc_other, xg_guc_repeat;
++
++static void xg_duration_add(int ws, int stage, u64 delta)
++{
++	struct xg_duration *d = &xg_duration[!!ws][stage];
++	s64 old = atomic64_read(&d->peak);
++
++	atomic64_inc(&d->n);
++	atomic64_add(delta, &d->ns);
++	while ((s64)delta > old) {
++		s64 seen = atomic64_cmpxchg(&d->peak, old, delta);
++		if (seen == old)
++			break;
++		old = seen;
++	}
++}
++
++static unsigned int xg_prio_bucket(int p)
++{
++	if (p < I915_PRIORITY_NORMAL)
++		return 0;
++	if (p == I915_PRIORITY_NORMAL)
++		return 1;
++	if (p == 512)
++		return 2;
++	return p < I915_PRIORITY_DISPLAY ? 3 : 4;
++}
++
++/* Called with the GuC context locked. Attribute to the original ioctl caller,
++ * never to the thread running the scheduler. Count a resubmission only once. */
++void xg_rq_guc_active(struct i915_request *rq, int priority, u8 effective);
++void xg_rq_guc_active(struct i915_request *rq, int priority, u8 effective)
++{
++	struct xg_rq_rec *r = &xg_rq_pool[xg_rq_slot(rq)];
++	int ws;
++
++	if (READ_ONCE(r->owner) != rq || effective >= GUC_CLIENT_PRIORITY_NUM) {
++		atomic64_inc(&xg_guc_other); /* internal requests or a tracking miss */
++		return;
++	}
++	if (r->guc_seen) {
++		atomic64_inc(&xg_guc_repeat);
++		return;
++	}
++	r->guc_seen = true;
++	ws = !!r->ws;
++	atomic64_inc(&xg_guc[ws][xg_prio_bucket(priority)][effective]);
++	if (priority != r->prio)
++		atomic64_inc(&xg_guc_boost[ws]);
++}
++
++int xg_rq_totals_text(char *out, int max);
++int xg_rq_totals_text(char *out, int max)
++{
++	static const char *const stages[] = {
++		"timeline_lock", "throttle_wait", "throttle_poll", "fence_setup",
++		"await_execution", "queued_to_ready", "ready_to_done", "queued_to_done"
++	};
++	static const char *const buckets[] = { "negative", "zero", "+512", "other_positive", "display+" };
++	int n = 0, c, i;
++
++#define XG_READ(v) ((long long)atomic64_read(&(v)))
++#define XG_LINE(...) do { \
++	int len = snprintf(out + n, max - n, __VA_ARGS__); \
++	if (len < 0 || len >= max - n) return -EOVERFLOW; \
++	n += len; \
++} while (0)
++	XG_LINE("cumulative untracked=%lld no_ready=%lld guc_other_or_untracked=%lld guc_repeat=%lld\n",
++	    XG_READ(xg_rq_untracked), XG_READ(xg_rq_noready), XG_READ(xg_guc_other), XG_READ(xg_guc_repeat));
++	for (c = 1; c >= 0; c--) {
++		XG_LINE("%s submitted=%lld errors=%lld throttle_errors=%lld priority_changed=%lld\n",
++		    c ? "WindowServer" : "other", XG_READ(xg_submitted[c]), XG_READ(xg_submit_error[c]),
++		    XG_READ(xg_wait_failed[c]), XG_READ(xg_guc_boost[c]));
++		for (i = 0; i < 5; i++) {
++			atomic64_t *g = xg_guc[c][i];
++			XG_LINE("prio=%s requested=%lld active->GUC_CLIENT_PRIORITY KMD_HIGH=%lld HIGH=%lld KMD_NORMAL=%lld NORMAL=%lld\n",
++			    buckets[i], XG_READ(xg_prio[c][i]), XG_READ(g[GUC_CLIENT_PRIORITY_KMD_HIGH]),
++			    XG_READ(g[GUC_CLIENT_PRIORITY_HIGH]), XG_READ(g[GUC_CLIENT_PRIORITY_KMD_NORMAL]),
++			    XG_READ(g[GUC_CLIENT_PRIORITY_NORMAL]));
++		}
++		for (i = 0; i < XG_WAIT_N; i++) {
++			struct xg_duration *d = &xg_duration[c][i];
++			XG_LINE("%s n=%lld sum_us=%lld max_us=%lld\n", stages[i],
++			    XG_READ(d->n), XG_READ(d->ns) / 1000, XG_READ(d->peak) / 1000);
++		}
++	}
++#undef XG_LINE
++#undef XG_READ
++	return n;
++}

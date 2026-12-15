@@ -1,0 +1,230 @@
+diff --git a/plugin/NVMTLEmbedded.m b/plugin/NVMTLEmbedded.m
+index 362906d..7cce8c8 100644
+--- a/plugin/NVMTLEmbedded.m
++++ b/plugin/NVMTLEmbedded.m
+@@ -69,7 +69,7 @@ static NSUInteger nvmtl_ss_enum(NSDictionary *st, NSString *key, NSDictionary<NS
+     if (!n) { *bad = YES; nvlog("static sampler: %s = %s has no Metal equivalent here", key.UTF8String, [v UTF8String]); return fallback; }
+     return n.unsignedIntegerValue;
+ }
+-static id<MTLSamplerState> nvmtl_static_sampler_from(NSDictionary *st)
++static id<MTLSamplerState> nvmtl_static_sampler_from(id<MTLDevice> device, NSDictionary *st)
+ {
+     NSDictionary *filt = @{ @"Nearest": @(MTLSamplerMinMagFilterNearest), @"Linear": @(MTLSamplerMinMagFilterLinear) };
+     NSDictionary *mip = @{ @"None": @(MTLSamplerMipFilterNotMipmapped), @"Nearest": @(MTLSamplerMipFilterNearest),
+@@ -100,7 +100,7 @@ static NSUInteger nvmtl_ss_enum(NSDictionary *st, NSString *key, NSDictionary<NS
+     if ([lo isKindOfClass:[NSNumber class]]) d.lodMinClamp = lo.floatValue;
+     if ([hi isKindOfClass:[NSNumber class]]) d.lodMaxClamp = hi.floatValue;
+     if (bad) return nil;
+-    return [MTLCreateSystemDefaultDevice() newSamplerStateWithDescriptor:d];
++    return [device newSamplerStateWithDescriptor:d];
+ }
+ static const void *NVMTL_SSAMP_KEY = &NVMTL_SSAMP_KEY;
+ static NSArray<NSArray *> *nvmtl_static_samplers(XeMTLFunction *fn)
+@@ -120,7 +120,7 @@ static NSUInteger nvmtl_ss_enum(NSDictionary *st, NSString *key, NSDictionary<NS
+             if (![b isKindOfClass:[NSDictionary class]] || ![b[@"kind"] isEqual:@"StaticSampler"]) continue;
+             NSNumber *slot = b[@"metal_index"]; NSDictionary *st = b[@"static_sampler"];
+             if (![slot isKindOfClass:[NSNumber class]] || ![st isKindOfClass:[NSDictionary class]]) continue;
+-            id<MTLSamplerState> s = nvmtl_static_sampler_from(st);
++            id<MTLSamplerState> s = nvmtl_static_sampler_from(fn.device, st);
+             if (s) [out addObject:@[slot, s]];
+             else nvlog("static sampler: %s slot %@ NOT created - it keeps the dummy sampler", fn->_fname.UTF8String, slot);
+         }
+diff --git a/plugin/NVMTLLibraryLoad.m b/plugin/NVMTLLibraryLoad.m
+index 9f61cf3..f32b78b 100644
+--- a/plugin/NVMTLLibraryLoad.m
++++ b/plugin/NVMTLLibraryLoad.m
+@@ -46,7 +46,7 @@ typedef int (*nvmtl_refl_fc_fn)(const char *ll, const char *stage,
+ typedef int (*nvmtl_lower_ex_fn)(const uint8_t *, size_t, uint32_t, uint8_t **, size_t *, uint32_t *, char *, size_t);
+ static nvmtl_lower_ex_fn xlate_lower_ex;
+ static nvmtl_translate_fn xlate;
+-static char gXlateTag[80] = "untagged";
++static char gXlateTag[96] = "untagged";
+ static void nvmtl_translator_cache_tag(const char *path, char *tag, size_t capacity) {
+     int fd = open(path, O_RDONLY | O_CLOEXEC);
+     CC_SHA256_CTX context; CC_SHA256_Init(&context);
+@@ -106,6 +106,7 @@ static int nvmtl_xlate_ready(void) {
+         void *h = dlopen(xpath, RTLD_NOW | RTLD_LOCAL);
+         if (h) nvmtl_translator_cache_tag(xpath, gXlateTag, sizeof gXlateTag);
+         if (!getenv("XEMTL_NO_AIR_UNROLL")) strlcat(gXlateTag, "-u2", sizeof gXlateTag);
++        if (h) strlcat(gXlateTag, "-is1", sizeof gXlateTag);
+         if (!h) { nvlog("translate: dlopen(%s): %s", NVMTL_XLATE_LIB, dlerror()); return; }
+         xlate = (nvmtl_translate_fn)dlsym(h, "nvmtl_translate");
+         { char tid[1200];
+@@ -512,9 +513,93 @@ @implementation XeMTLAirDigest
+ static const void *NVMTL_AIRDIGEST_KEY = &NVMTL_AIRDIGEST_KEY;
+ // <wtl>
+ static const void *NVMTL_AIRTEXT_KEY = &NVMTL_AIRTEXT_KEY;
+-// Marks text nvmtl_air_to_text made; it is never edited, so state can be kept on it.
+ static const void *NVMTL_AIRTG_KEY = &NVMTL_AIRTG_KEY;
++
++// LLVM prints one instruction per line. Only the second argument of AIR sampling
++// intrinsics is a sampler. Leave other constant pointers and opaque expressions
++// alone so the translator can report an unsupported operand without guessing.
++static NSString *nvmtl_normalize_air_samplers(NSString *ll) {
++    if (![ll containsString:@"inttoptr"]) return ll;
++    static NSRegularExpression *operand, *node, *root;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        operand = [NSRegularExpression regularExpressionWithPattern:
++            @"(?m)^[ \\t]*(?:%(?:[-\\w.$]+|\"[^\"\\n]+\")\\s*=\\s*)?(?:(?:tail|musttail|notail)\\s+)?call\\s+[^;\"@\\n]*"
++             "@air\\.(?:(?:sample|gather)_(?:compare_)?(?:texture|depth)|calculate_(?:un)?clamped_lod_texture)"
++             "(?:[._][\\w.]*)?\\s*\\(\\s*ptr\\s+addrspace\\(1\\)[^,;\"\\n]+,\\s*ptr\\s+addrspace\\(2\\)\\s+"
++             "(?:(?:nocapture|readonly|readnone|nonnull|noundef|noalias|align\\s+\\d+|captures\\(none\\))\\s+)*"
++             "(inttoptr\\s*\\(\\s*i64\\s+(-?[0-9]+)\\s+to\\s+ptr\\s+addrspace\\(2\\)\\s*\\))\\s*,"
++            options:0 error:NULL];
++        node = [NSRegularExpression regularExpressionWithPattern:@"(?m)^!(\\d+)\\s*=" options:0 error:NULL];
++        root = [NSRegularExpression regularExpressionWithPattern:
++            @"(?m)^!air\\.sampler_states\\s*=\\s*!\\{(\\s*(?:!\\d+(?:\\s*,\\s*!\\d+)*)?\\s*)\\}"
++            options:0 error:NULL];
++    });
++    NSRange all = NSMakeRange(0, ll.length);
++    NSArray *calls = [operand matchesInString:ll options:0 range:all];
++    if (!calls.count) return ll;
++
++    // Merge into an existing sampler list. Never create a second named node.
++    NSArray *lists = [root matchesInString:ll options:0 range:all];
++    if (lists.count > 1 || (!lists.count && [ll containsString:@"!air.sampler_states"])) return ll;
++    uint64_t nextID = 0;
++    for (NSTextCheckingResult *m in [node matchesInString:ll options:0 range:all]) {
++        uint64_t n = [[ll substringWithRange:[m rangeAtIndex:1]] longLongValue];
++        nextID = MAX(nextID, n + 1);
++    }
++    NSMutableDictionary<NSNumber *, NSString *> *names = [NSMutableDictionary new];
++    NSMutableArray *refs = [NSMutableArray new];
++    NSMutableString *globals = [NSMutableString new], *nodes = [NSMutableString new];
++    NSMutableString *text = [ll mutableCopy];
++    NSUInteger suffix = 0;
++    for (NSTextCheckingResult *m in calls.reverseObjectEnumerator) {
++        NSString *literal = [ll substringWithRange:[m rangeAtIndex:2]];
++        const char *digits = literal.UTF8String;
++        BOOL negative = digits[0] == '-';
++        char *end;
++        errno = 0;
++        uint64_t magnitude = strtoull(digits + negative, &end, 10);
++        if (errno == ERANGE || *end || (negative && magnitude > (UINT64_C(1) << 63))) continue;
++        uint64_t bits = negative ? 0 - magnitude : magnitude;
++        NSString *name = names[@(bits)];
++        if (!name) {
++            if (nextID > UINT32_MAX) return ll;
++            do {
++                name = suffix ? [NSString stringWithFormat:@"@__air_sampler_state.%lu", (unsigned long)suffix]
++                              : @"@__air_sampler_state";
++                suffix++;
++            } while ([ll containsString:[name substringFromIndex:1]]);
++            names[@(bits)] = name;
++            // The translator parses signed i64. An unsigned spelling above INT64_MAX
++            // would silently lose the first word. Legacy pointers have no bias word.
++            [globals appendFormat:@"%@ = internal addrspace(2) constant [2 x i64] [i64 %lld, i64 0], align 8\n",
++                                  name, (long long)bits];
++            [refs addObject:[NSString stringWithFormat:@"!%llu", nextID]];
++            [nodes appendFormat:@"!%llu = !{!\"air.sampler_state\", ptr addrspace(2) %@}\n", nextID++, name];
++        }
++        [text replaceCharactersInRange:[m rangeAtIndex:1] withString:name];
++    }
++    if (!names.count) return ll;
++    NSString *ids = [refs componentsJoinedByString:@", "];
++    if (lists.count) {
++        NSRange body = [[root firstMatchInString:text options:0 range:NSMakeRange(0, text.length)] rangeAtIndex:1];
++        NSString *sep = [[text substringWithRange:body] containsString:@"!"] ? @", " : @"";
++        [text insertString:[sep stringByAppendingString:ids] atIndex:NSMaxRange(body)];
++    } else {
++        [text appendFormat:@"\n!air.sampler_states = !{%@}", ids];
++    }
++    [text appendFormat:@"\n%@", nodes];
++    NSRange def = [text rangeOfString:@"(?m)^define\\s" options:NSRegularExpressionSearch];
++    if (def.location == NSNotFound) return ll;
++    [globals appendString:@"\n"];
++    [text insertString:globals atIndex:def.location];
++    return [text copy];
++}
++
+ static NSString *nvmtl_air_text_made(NSString *s) {
++    // One immutable text for translation, reflection, linking and FC/variant keys,
++    // including raw .ll cache hits from older builds and lazy library entries.
++    s = nvmtl_normalize_air_samplers(s);
+     if (s.length >= 4096) objc_setAssociatedObject(s, NVMTL_AIRTEXT_KEY, @YES, OBJC_ASSOCIATION_RETAIN);
+     return s;
+ }
+diff --git a/plugin/NVMTLObjects.h b/plugin/NVMTLObjects.h
+index fea1b57..ef3b3c1 100644
+--- a/plugin/NVMTLObjects.h
++++ b/plugin/NVMTLObjects.h
+@@ -73,6 +73,7 @@ static inline void *nvmtl_buf_cpu(XeMTLBuffer *b) { nvmtl_buf_settle(b); return
+ @class XeMTLSamplerState;
+ @interface XeMTLFunction : NSObject <MTLFunction> { @public NSData *_spirv; NSString *_fname; NSString *_stage; NSString *_air; NSDictionary *_fc; NSArray *_embedded; unsigned char _bcHash[32]; BOOL _bcHashed;
+   NSDictionary *_refl; NSDictionary *_airNames; NSArray *_arguments;
++  NSError *_translationError; // An existing fragment entry whose translation failed.
+   id _lib; id _fcv; NSString *_specName; BOOL _needsLink; NSArray *_staticSamplersCached; NSArray *_embeddedPlanCached; int8_t _staticSamplersState; int8_t _embeddedPlanState; /* v10 fast-skip */
+   uint32_t _ssCount; uint32_t _ssSlots[16]; __unsafe_unretained XeMTLSamplerState *_ssSamps[16]; /* v20 C-array static samplers */ } @end
+ NSDictionary *nvmtl_function_reflection(XeMTLFunction *function);
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 910bed6..73be6a6 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -3163,6 +3163,19 @@ - (NSData *)nvmtlEntrySpirv:(NSString *)name error:(NSError **)error {
+     return spv;
+ }
+ - (id<MTLDevice>)device { return (id<MTLDevice>)gNVMTLMainDevice; }
++// Returning nil for an existing fragment would erase the distinction between
++// translation failure and an intentionally absent fragment on the descriptor.
++- (XeMTLFunction *)nvmtlFailedFragment:(NSString *)name cause:(NSError *)cause {
++    XeMTLFunction *f = [XeMTLFunction new];
++    f->_fname = name; f->_stage = _stages[name]; f->_air = _airs[name]; f->_lib = self;
++    NSString *why = [NSString stringWithFormat:@"pipeline: fragment %@ translation failed: %@",
++                     name, cause.localizedDescription ?: @"missing SPIR-V"];
++    NSMutableDictionary *info = [NSMutableDictionary dictionaryWithObject:why forKey:NSLocalizedDescriptionKey];
++    if (cause) info[NSUnderlyingErrorKey] = cause;
++    f->_translationError = [NSError errorWithDomain:MTLLibraryErrorDomain
++        code:MTLLibraryErrorCompileFailure userInfo:info];
++    return f;
++}
+ - (id<MTLFunction>)newFunctionWithName:(NSString *)name {
+     NSData *spv = [_fns objectForKey:name];
+     if (!spv && !_airs[name]) { nvlog("library: no function \"%s\" (this library holds %lu, externs %lu)", name.UTF8String, (unsigned long)(_fns.count + _airs.count), (unsigned long)_externs.count); return nil; }
+@@ -3192,6 +3205,7 @@ - (NSData *)nvmtlEntrySpirv:(NSString *)name error:(NSError **)error {
+             XeMTLFunction *f = [XeMTLFunction new]; f->_spirv = nil; f->_fname = name; f->_stage = (_stages[name] ?: @"kernel");
+             f->_air = _airs[name]; f->_lib = self; return f;
+         }
++        if (!es && [_stages[name] isEqual:@"fragment"]) return [self nvmtlFailedFragment:name cause:te];
+         spv = es; if (!spv) return nil; }
+     XeMTLFunction *f = [XeMTLFunction new]; f->_spirv = spv; f->_fname = name; f->_stage = (_stages[name] ?: @""); f->_air = _airs[name]; f->_lib = self; return f;
+ }
+@@ -3268,7 +3282,10 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
+         f->_air = _airs[name]; f->_lib = self; f->_fcv = cv; return f;
+     }
+     if (vals.count == 0) {
+-        spv = [self nvmtlEntrySpirv:name error:error]; if (!spv) return nil;
++        NSError *te = nil;
++        spv = [self nvmtlEntrySpirv:name error:&te];
++        if (!spv && [_stages[name] isEqual:@"fragment"]) return [self nvmtlFailedFragment:name cause:te];
++        if (!spv) { if (error) *error = te; return nil; }
+         XeMTLFunction *f0 = [XeMTLFunction new];
+         f0->_spirv = spv; f0->_fname = name; f0->_stage = (_stages[name] ?: @""); f0->_air = _airs[name]; f0->_lib = self; f0->_fcv = cv;
+         nvlog("newFunctionWithName:constantValues: \"%s\" - no constants, unspecialized module (%lu B)",
+@@ -3317,7 +3334,9 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
+     }
+     if (!spec) {
+         nvlog("newFunctionWithName:constantValues: \"%s\" — %s", name.UTF8String, e.UTF8String ?: "specialization failed");
+-        if (error) *error = [NSError errorWithDomain:@"NVMTL" code:3 userInfo:@{NSLocalizedDescriptionKey: e ?: @"specialization failed"}];
++        NSError *te = [NSError errorWithDomain:@"NVMTL" code:3 userInfo:@{NSLocalizedDescriptionKey:e ?: @"specialization failed"}];
++        if ([_stages[name] isEqual:@"fragment"]) return [self nvmtlFailedFragment:name cause:te];
++        if (error) *error = te;
+         return nil;
+     }
+     nvlog("newFunctionWithName:constantValues: \"%s\" specialized with %zu constant(s)", name.UTF8String, n);
+diff --git a/plugin/XeMTLDevice.m b/plugin/XeMTLDevice.m
+index 889917f..efb3b17 100644
+--- a/plugin/XeMTLDevice.m
++++ b/plugin/XeMTLDevice.m
+@@ -2008,6 +2008,11 @@ static int nvmtl_blend_from(MTLRenderPipelineColorAttachmentDescriptor *ca, int
+              "(from a library entry point this driver does not implement)",
+             object_getClassName(vfn), object_getClassName(ffn)]);
+     XeMTLFunction *vf = (XeMTLFunction *)vfn, *ff = (XeMTLFunction *)ffn;
++    if (ff->_translationError) {
++        nvlog("%s", ff->_translationError.localizedDescription.UTF8String);
++        if (err) *err = ff->_translationError;
++        return nil;
++    }
+     { NSError *le = nil;
+       id<MTLFunction> lv = nvmtl_link_stage(vfn, d.vertexLinkedFunctions, d.vertexPreloadedLibraries, &le);
+       id<MTLFunction> lfr = lv ? (noFrag ? ffn : nvmtl_link_stage(ffn, d.fragmentLinkedFunctions, d.fragmentPreloadedLibraries, &le)) : nil;

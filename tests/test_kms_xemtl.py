@@ -1184,7 +1184,588 @@ int main(void) {
     return run_native("kms_ws_name", src, "m", ["-fobjc-arc", "-framework", "Foundation", "-Werror"])
 
 
+SLICES = REPO / "subsystems/display-kms/patches/slices"
+
+
+def patch_source(patch: str, path: str) -> str:
+    text = (SLICES / patch).read_text(encoding="utf-8")
+    file = text.split(f"+++ b/{path}\n", 1)[1].split("diff --git ", 1)[0]
+    return "".join(line[1:] for line in file.splitlines(True) if line.startswith(("+", " ")))
+
+
+def test_sleep_gate() -> str:
+    """Run the actual XNU gate with pthread equivalents for IOLock and its sleep event."""
+    source = patch_source("04-s0ix-power.patch", "gpu/xegfx/shim/src/xnu/xg_kext.cpp")
+    assert "gSleepGateClosed" not in source and "gSleepActiveExec" not in source
+    state = source[source.index("static IOLock *gSleepGateLock"):source.index("static bool gPmJoined")]
+    gate = source[source.index("static inline bool\nxg_sleep_gate_closed"):source.index("static void\nxg_pm_try_join")]
+    # Only adapt C++ linkage and declaration syntax for the C harness.
+    gate = gate.replace('extern "C" ', '').replace("nullptr", "NULL")
+    src = r"""
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <time.h>
+#include <unistd.h>
+typedef int32_t SInt32;
+typedef pthread_mutex_t IOLock;
+static IOLock mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t event = PTHREAD_COND_INITIALIZER;
+static uint64_t gPmBlockedIoctls;
+static atomic_int locks, drains, parked, inside, admitted;
+static atomic_bool stop;
+enum { THREAD_UNINT, THREAD_INTERRUPTIBLE, THREAD_AWAKENED, THREAD_TIMED_OUT, THREAD_INTERRUPTED };
+enum { workers = 6, cycles = 200, NSEC_PER_SEC = 1000000000, NSEC_PER_MSEC = 1000000 };
+static int interrupt_wait, expect_timeout;
+""" + state.replace("constexpr", "const") + r"""
+static void IOLockLock(IOLock *l) {
+    assert(!pthread_mutex_lock(l));
+    locks++;
+}
+static void IOLockUnlock(IOLock *l) { assert(!pthread_mutex_unlock(l)); }
+static void IOLockWakeup(IOLock *l, void *key, bool one) {
+    assert(l == &mutex && key == (void *)&gSleepGateState && !one);
+    assert(!pthread_cond_broadcast(&event));
+}
+static void clock_interval_to_deadline(unsigned n, uint64_t unit, uint64_t *out) {
+    if (unit == NSEC_PER_SEC) assert(n == 120);
+    *out = clock_gettime_nsec_np(CLOCK_REALTIME) + n * unit;
+}
+static int IOLockSleepDeadline(IOLock *l, void *key, uint64_t end, int mode) {
+    assert(l == &mutex && key == (void *)&gSleepGateState);
+    if (interrupt_wait) return THREAD_INTERRUPTED;
+    if (mode == THREAD_UNINT) drains++;
+    else parked++;
+    struct timespec ts = {end / NSEC_PER_SEC, end % NSEC_PER_SEC};
+    int rc = pthread_cond_timedwait(&event, l, &ts);
+    assert(rc == 0 || rc == ETIMEDOUT);
+    if (rc == ETIMEDOUT) assert(mode == THREAD_UNINT && expect_timeout);
+    return rc == 0 ? THREAD_AWAKENED : THREAD_TIMED_OUT;
+}
+""" + gate + r"""
+static int state(void) {
+    int s = __atomic_load_n(&gSleepGateState, __ATOMIC_ACQUIRE);
+    assert(s >= 0 && (s & kSleepGateCountMask) <= workers + 1);
+    return s;
+}
+static void *ioctls(void *stress) {
+    for (int i = 0; stress ? !stop : i < 10000; ++i) {
+        assert(!xg_sleep_wait_gate(0));
+        assert(!xg_sleep_exec_enter(0));
+        inside++;
+        assert((state() & kSleepGateCountMask) > 0);
+        if (stress) { admitted++; sched_yield(); }
+        inside--;
+        xg_sleep_exec_exit();
+        state();
+    }
+    return NULL;
+}
+static void *closer(void *unused) {
+    (void)unused;
+    assert(!xg_sleep_gate_close(3000));
+    assert(state() == kSleepGateClosedBit && inside == 0);
+    return NULL;
+}
+int main(void) {
+    alarm(20);
+    gSleepGateLock = &mutex;
+    gPmEnabled = true;
+    pthread_t t[workers], pm;
+    for (int i = 0; i < workers; ++i) assert(!pthread_create(&t[i], NULL, ioctls, NULL));
+    for (int i = 0; i < workers; ++i) assert(!pthread_join(t[i], NULL));
+    assert(!locks && !state() && !inside);
+
+    assert(!xg_sleep_exec_enter(0));
+    expect_timeout = 1;
+    assert(xg_sleep_gate_close(1) == 1);
+    expect_timeout = 0;
+    interrupt_wait = 1;
+    assert(xg_sleep_wait_gate(0) == EAGAIN && xg_sleep_exec_enter(0) == EAGAIN);
+    interrupt_wait = 0;
+    assert(state() == (kSleepGateClosedBit | 1));
+    xg_sleep_exec_exit();
+    xg_sleep_gate_open();
+
+    for (int i = 0; i < workers; ++i) assert(!pthread_create(&t[i], NULL, ioctls, &mutex));
+    for (int i = 0; i < cycles; ++i) {
+        // Hold a counted ioctl until the closer has committed to sleeping.
+        assert(!xg_sleep_exec_enter(0));
+        int before = drains, waits = parked;
+        assert(!pthread_create(&pm, NULL, closer, NULL));
+        while (drains == before || parked == waits) sched_yield();
+        xg_sleep_exec_exit();
+        assert(!pthread_join(pm, NULL));
+        assert(state() == kSleepGateClosedBit && !inside);
+        int old = admitted;
+        xg_sleep_gate_open();
+        while (admitted == old) sched_yield();
+    }
+    stop = true;
+    for (int i = 0; i < workers; ++i) assert(!pthread_join(t[i], NULL));
+    assert(!state() && !inside && gPmBlockedIoctls >= cycles);
+    puts("PASS: sleep gate, 60000 lock-free ioctls, 200 forced drains, timeout and interrupt");
+    return 0;
+}
+"""
+    return run_native("kms_sleep_gate", src, "c", ["-std=c11", "-pthread", "-O2", "-Wall", "-Wextra", "-Werror"])
+
+
+def test_runtime_qos() -> str:
+    patch = "08-xemtl-safety-video-qos.patch"
+    files = {name: patch_source(patch, "plugin/" + name) for name in ("NVMTLQoS.h", "NVMTLQoS.m")}
+    src = r"""
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/resource.h>
+#include <pthread/qos.h>
+#include <time.h>
+#include "NVMTLQoS.h"
+static uint64_t now = 1;
+static int queries, bg;
+static qos_class_t test_qos = QOS_CLASS_DEFAULT;
+static int priority(int which, id_t who) {
+    assert(which == PRIO_DARWIN_PROCESS && !who);
+    ++queries;
+    return bg ? PRIO_DARWIN_BG : 0;
+}
+static uint64_t uptime(clockid_t id) { assert(id == CLOCK_UPTIME_RAW); return now; }
+#define getpriority priority
+#define clock_gettime_nsec_np uptime
+#define qos_class_self() test_qos
+#import "NVMTLQoS.m"
+int main(void) {
+    assert(nvmtl_qos_classify_runtime("WindowServer", QOS_CLASS_BACKGROUND, 1) == NVMTL_QOS_WS);
+    assert(nvmtl_qos_classify_runtime("WindowServer", QOS_CLASS_BACKGROUND, 0) == NVMTL_QOS_WS);
+    assert(nvmtl_qos_classify_runtime("WindowServer", QOS_CLASS_DEFAULT, 1) == NVMTL_QOS_WS);
+    assert(nvmtl_qos_classify_runtime("mediaanalysisd", QOS_CLASS_USER_INTERACTIVE, 0) == NVMTL_QOS_BACKGROUND);
+    const char *apps[] = {"Safari", "Preview"};
+    for (int i = 0; i < 2; ++i) {
+        const char *app = apps[i];
+        assert(nvmtl_qos_classify_runtime(app, QOS_CLASS_USER_INTERACTIVE, 0) == NVMTL_QOS_FOREGROUND);
+        assert(nvmtl_qos_classify_runtime(app, QOS_CLASS_DEFAULT, 1) == NVMTL_QOS_BACKGROUND);
+        assert(nvmtl_qos_classify_runtime(app, QOS_CLASS_BACKGROUND, 0) == NVMTL_QOS_BACKGROUND);
+        assert(nvmtl_qos_classify_runtime(app, QOS_CLASS_DEFAULT, 0) == NVMTL_QOS_FOREGROUND);
+    }
+    setprogname("Safari");
+    nvmtl_qos_bucket *b = &g_bucket[NVMTL_QOS_BACKGROUND];
+    nvmtl_qos_commit_gate();
+    bg = 1;
+    now += 249999999;
+    nvmtl_qos_commit_gate();
+    assert(queries == 1 && !b->last_ns);
+    now++;
+    nvmtl_qos_commit_gate();
+    assert(queries == 2 && b->last_ns == now);
+    bg = 0;
+    now += 250000000;
+    nvmtl_qos_commit_gate();
+    assert(queries == 3 && b->last_ns < now);
+    test_qos = QOS_CLASS_BACKGROUND;
+    nvmtl_qos_commit_gate();
+    assert(queries == 3 && b->last_ns == now);
+    test_qos = QOS_CLASS_USER_INTERACTIVE;
+    ++now;
+    nvmtl_qos_commit_gate();
+    assert(queries == 3 && b->last_ns < now);
+    puts("PASS: Darwin QoS classes, process cache, commit throttling and recovery");
+    return 0;
+}
+"""
+    return run_native("kms_runtime_qos", src, "m", ["-fblocks", "-Wall", "-Wextra", "-Werror"], files)
+
+
+def test_surface_options() -> str:
+    source = patch_source("06-xemtl-buffer-pool.patch", "plugin/NVMTLEventSync.m")
+    start = source.index("static BOOL nvmtl_rohost_on")
+    ro = source[start:source.index("\n}", start) + 2]
+    surf = source[source.index("static int flushOn"):source.index("if (wantFlush || wantSync)")]
+    for banned in ("access(", "/private/tmp/", "clock_gettime"):
+        assert banned not in ro + surf
+    src = r"""
+#include <assert.h>
+#include <dispatch/dispatch.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+typedef bool BOOL;
+""" + ro + """
+static int options(void) {
+    """ + surf + """
+    return nvmtl_rohost_on() | (wantFlush << 1) | (wantSync << 2);
+}
+int main(void) {
+    unsetenv("XEMTL_NO_ROHOST");
+    unsetenv("XEMTL_FLUSH_APP_SURFACE");
+    unsetenv("XEMTL_SYNC_APP_SURFACE");
+    if (!OVERRIDE) assert(options() == 3);
+    setenv("XEMTL_NO_ROHOST", "1", 1);
+    setenv("XEMTL_FLUSH_APP_SURFACE", "0", 1);
+    setenv("XEMTL_SYNC_APP_SURFACE", "1", 1);
+    assert(options() == (OVERRIDE ? 4 : 3));
+    puts("PASS: RO host and app surface options are cached without polling");
+    return 0;
+}
+"""
+    flags = ["-fblocks", "-Wall", "-Wextra", "-Werror"]
+    run_native("kms_surface_options", src, "c", flags + ["-DOVERRIDE=1"])
+    return run_native("kms_surface_options", src, "c", flags + ["-DOVERRIDE=0"])
+
+
+def test_submit_tickets() -> str:
+    """Check the ticket and reentry paths, including the fifth-review CPU signal case."""
+    if __package__:
+        from . import test_submit_ahead
+    else:
+        import test_submit_ahead
+
+    test_submit_ahead.test_lock_contention(test_submit_ahead.test_static_invariants())
+    obj = patch_source("12-xemtl-submit-tickets.patch", "plugin/NVMTLObjects.m")
+    submit = obj.split("- (BOOL)commitAndWaitUntilSubmitted {", 1)[1].split("\n}", 1)[0]
+    assert "if (ws && !kernel_waits && !no_wait) [self waitUntilCompleted]; else [self waitUntilScheduled];" in submit
+    assert "_executionDone" not in submit and "[_completionCondition wait]" not in submit
+    assert re.search(r"\[_completionCondition lock\];\s+const BOOL failed = _executionFailed;\s+"
+                     r"\[_completionCondition unlock\];\s+return !failed;", submit)
+    assert "while (!(reentrant ? _executionDone : _completionReady))" in obj
+    assert "if (!reentrant) dispatch_group_wait(_callbackGroup" in obj
+    return "PASS: ticketed submit, ordered reentry and scheduling without waiting for CPU signals"
+
+
+def test_surface_lifetime() -> str:
+    sampler = "11-xemtl-static-samplers.patch"
+    assert "nvmtl_static_sampler_from(fn.device, st)" in patch_source(sampler, "plugin/NVMTLEmbedded.m")
+    assert "s = nvmtl_normalize_air_samplers(s);" in patch_source(sampler, "plugin/NVMTLLibraryLoad.m")
+    assert "if (err) *err = ff->_translationError;" in patch_source(sampler, "plugin/XeMTLDevice.m")
+    patch = "13-xemtl-surface-lifetime.patch"
+    obj = patch_source(patch, "plugin/NVMTLObjects.m")
+    assert "owner == cb && snap->_snapPart == cb->_parts.count" in obj
+    assert "snap->_snapOwner = cb; snap->_snapPart = cb->_parts.count; snap->_snapValid = 0;" in obj
+    assert "prior + 1 == _snap->_snapValid + _snapDraws" in obj
+    assert "_scUInit = 0; _snapDraws = 0;" in obj
+    assert "atomic_fetch_add(&root->_recordingRefs, 1)" in obj
+    assert "if (cb->_uncertainSubmission) (void)CFBridgingRetain(cb->_recordedRoots);" in obj
+    assert "else for (XeMTLTexture *r in cb->_recordedRoots) atomic_fetch_sub(&r->_recordingRefs, 1);" in obj
+    sync = patch_source(patch, "plugin/NVMTLEventSync.m")
+    assert "if (seq) nvmtl_vk_surface_mark_failed(sid, seq);" in sync
+    assert "nvmtl_vk_image_upload_barrier(&dstRoot->_i)" in sync
+    assert "r->_ccsRetryAfter" in sync and "if (r->_ccsBusy < 4) ++r->_ccsBusy;" in sync
+    return "PASS: device samplers, translation errors, per-segment snapshots, recording pins and CCS backoff"
+
+
+def test_failed_mark_protocol() -> str:
+    vk = patch_source("13-xemtl-surface-lifetime.patch", "plugin/nvmtl_vk.c")
+    start = vk.index("void nvmtl_vk_surface_mark_failed(")
+    function = vk[start:vk.index("\n}", start) + 2]
+    src = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef int kern_return_t;
+enum { KERN_SUCCESS, kIOReturnUnsupported, kIOReturnBadArgument, g_mark_conn = 7 };
+static int calls, mode;
+static int nvmtl_mark_conn(void) { return 1; }
+#define nvlog(...) ((void)0)
+static int IOConnectCallScalarMethod(int conn, int sel, const uint64_t *in, int n,
+                                     uint64_t *out, uint32_t *count) {
+    assert(conn == 7 && sel == 13 && n == 4 && *count == 2 && !in[2]);
+    if (++calls == 1) {
+        assert(!in[0] && in[1] == 3 && !in[3]);
+        if (mode == 1) return 0;  // legacy successful no-op
+        if (mode == 2) return 99; // ambiguous error
+        out[1] = 1;
+        return 0;
+    }
+    assert(calls == 2 && in[0] == 17 && in[1] == (mode == 1 ? 0u : 3u) && in[3] == 42);
+    out[1] = mode == 3 ? 43 : 42; // rejected echo must not retry as success
+    return 0;
+}
+""" + function + r"""
+int main(void) {
+    nvmtl_vk_surface_mark_failed(0, 42);
+    nvmtl_vk_surface_mark_failed(17, 0);
+    assert(!calls);
+    for (mode = 0; mode < 4; ++mode) {
+        calls = 0;
+        nvmtl_vk_surface_mark_failed(17, 42);
+        assert(calls == (mode == 2 ? 1 : 2));
+    }
+    puts("PASS: selector 13 numbered failure, legacy release, ambiguous probe and rejected ACK");
+}
+"""
+    return run_native("kms_failed_mark", src, "c", ["-Wall", "-Wextra", "-Werror"])
+
+
+SNOW_PATCH = "17-xemtl-snow-empty-asm.patch"
+
+
+def test_snow_cache_key() -> str:
+    air = patch_source(SNOW_PATCH, "plugin/NVMTLLibraryLoad.m")
+    normalize = air[air.index("static const void *NVMTL_CALLS_KEY"):air.index("static NSString *nvmtl_air_text_made")]
+    assert "nvmtl_normalize_air_calls(nvmtl_normalize_air_samplers(s))" in air
+    assert air.count("nvmtl_call_cache_stage(stage, ad->_callsNormalized)") == 2
+    assert "nvmtl_spvcache_path(air, keyStage)" in air
+    src = r"""
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+#include <assert.h>
+""" + normalize + r"""
+static NSString *key(NSString *s) {
+    return nvmtl_call_cache_stage(@"fc1", objc_getAssociatedObject(s, NVMTL_CALLS_KEY) != nil);
+}
+int main(void) { @autoreleasepool {
+    NSString *call = @"  %65 = tail call i1 @air.is_function_constant_defined(ptr addrspace(2) %p) #21\n";
+    NSString *ws = [@"define void @fixed_frag_lph_cph() {\n" stringByAppendingString:call];
+    assert(nvmtl_normalize_air_calls(ws) == ws && [key(ws) isEqual:@"fc1"]);
+    NSString *prefix = [@"%struct.ANGLE_X = type {}\ndefine void @main0() {\n" stringByAppendingString:call];
+    NSString *suffix = @"\n}\nattributes #5 = { convergent nounwind }\n!air.fragment = !{}\n";
+    NSString *marker = @"  tail call void asm sideeffect \"\", \"\"() #5, !srcloc !37";
+    NSString *source = [[prefix stringByAppendingString:marker] stringByAppendingString:suffix];
+    NSString *clean = nvmtl_normalize_air_calls(source);
+    assert([clean isEqual:[prefix stringByAppendingString:suffix]] && [key(clean) isEqual:@"fc1-call1"]);
+    assert(nvmtl_normalize_air_calls(clean) == clean);
+    for (NSString *other in @[@"call", @"notail call", @"musttail call"]) {
+        NSString *s = [source stringByReplacingOccurrencesOfString:@"tail call void" withString:[other stringByAppendingString:@" void"]];
+        assert(nvmtl_normalize_air_calls(s) == s && [key(s) isEqual:@"fc1"]);
+    }
+    puts("PASS: fixed_frag_lph_cph keeps its key, only the empty ANGLE marker changes it");
+} }
+"""
+    return run_native("kms_snow_cache", src, "m", ["-fobjc-arc", "-framework", "Foundation", "-Werror"])
+
+
+def test_fetch_layout_oom() -> str:
+    vk = patch_source(SNOW_PATCH, "plugin/nvmtl_vk.c")
+    assert re.search(r"if \(fl\) \{[^}]*goto pipeline_failed;", vk)
+    create = vk[vk.index("VkDescriptorSetLayout fetch, empty;"):vk.index("static void nvmtl_fetch_barrier")]
+    src = r"""
+#include <assert.h>
+#include <stdio.h>
+typedef int VkDescriptorSetLayout;
+enum { VK_SUCCESS, g_dev }; static int fli, eli;
+static int g_emptyLayout, g_fetchLayout, fail, calls, live;
+static int pvkCreateDescriptorSetLayout(int d, const int *info, void *a, int *out) {
+    assert(!g_emptyLayout && !g_fetchLayout);
+    *out = -1;
+    if (++calls == fail) return -1;
+    *out = calls; live++; return VK_SUCCESS;
+}
+static void pvkDestroyDescriptorSetLayout(int d, int layout, void *a) {
+    assert(layout == 1 && live == 1); live--;
+}
+static int create(void) {
+""" + create + r"""
+int main(void) {
+    for (fail = 1; fail <= 2; fail++) {
+        calls = 0;
+        assert(create() == -1 && !live && !g_fetchLayout && !g_emptyLayout);
+    }
+    calls = 0;
+    assert(create() == 0 && live == 2 && g_fetchLayout == 1 && g_emptyLayout == 2);
+    puts("PASS: fetch layout failures leave no published or leaked handles");
+}
+"""
+    return run_native("kms_fetch_oom", src, "c", ["-Wall", "-Werror"])
+
+
+def test_heap_oom() -> str:
+    vk = patch_source(SNOW_PATCH, "plugin/nvmtl_vk.c")
+    start = vk.index("if (hr == VK_SUCCESS || hnb == 1")
+    stop = vk[start:vk.index("break;", start) + len("break;")]
+    start = vk.index("static int nvmtl_spirv_missing_heap(")
+    check = vk[start:vk.index("\n}", start) + 2]
+    for shader in ("vs", "fs", "cs"):
+        assert f"nvmtl_spirv_missing_heap({shader}," in vk
+    src = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+enum { VK_SUCCESS, VK_ERROR_OUT_OF_POOL_MEMORY, VK_ERROR_FRAGMENTED_POOL,
+       VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_FEATURE_NOT_PRESENT };
+static int fallback(int hr, int hnb) {
+    do {
+""" + stop + r"""
+        return 1;
+    } while (0);
+    return 0;
+}
+static int g_heapSet, g_heap_sampler_binding;
+""" + check + r"""
+#define DEC(id, kind, value) (4u << 16) | 71, id, kind, value
+#define MISSING(...) nvmtl_spirv_missing_heap((uint32_t[]){0x07230203,0,0,16,0,__VA_ARGS__}, \
+    5 + sizeof((uint32_t[]){__VA_ARGS__}) / sizeof(uint32_t))
+int main(void) {
+    for (int r = VK_SUCCESS; r <= VK_ERROR_OUT_OF_DEVICE_MEMORY; r++) assert(!fallback(r, 2));
+    assert(fallback(VK_ERROR_FEATURE_NOT_PRESENT, 2) && !fallback(VK_ERROR_FEATURE_NOT_PRESENT, 1));
+    assert(MISSING(DEC(5,34,2), DEC(5,33,0)));
+    g_heapSet = 1;
+    assert(!MISSING(DEC(5,34,2), DEC(6,33,1), DEC(6,34,0), DEC(5,33,0)));
+    assert(MISSING(DEC(5,34,2), DEC(5,33,1)));
+    assert(MISSING(DEC(5,33,1), DEC(5,34,2)));
+    g_heap_sampler_binding = 1;
+    assert(!MISSING(DEC(5,34,2), DEC(5,33,1)));
+    puts("PASS: heap OOM prevents fallback, set and binding must match the same SPIR-V ID");
+}
+"""
+    return run_native("kms_heap_oom", src, "c", ["-Wall", "-Werror"])
+
+
+def test_selfsnap_reuse() -> str:
+    """Compile slice 18's eligibility checks. Only a fresh, isolated target may skip a copy."""
+    patch = "18-xemtl-selfsnap-opt.patch"
+    files = re.findall(r"^\+\+\+ b/(.+)$", (SLICES / patch).read_text(), re.M)
+    assert files == ["plugin/" + name for name in (
+        "NVMTLEmbedded.m", "NVMTLEventSync.m", "NVMTLObjects.h", "NVMTLObjects.m",
+        "nvmtl_vk.c", "nvmtl_vk.h")]
+    obj = patch_source(patch, "plugin/NVMTLObjects.m")
+    tracked = obj[obj.index("static BOOL nvmtl_snap_tracked"):obj.index("static BOOL nvmtl_snap_current")]
+    start = obj.index("const BOOL tracked = nvmtl_snap_tracked(root);")
+    decision = obj[start:obj.index("const BOOL restart = _begun;", start)]
+    # Access the Objective-C property through the fixture's plain C struct.
+    decision = decision.replace("root.storageMode", "root->storageMode")
+    assert "beforeStages:(MTLRenderStages)st { [self nvmtlBarrierRefreshSnap:NO]; }" in obj
+    assert "nvmtlBarrierRefreshSnap:!(scope & ~textures)" in obj
+    assert "nvmtlBarrierRefreshSnap:n == 1" in obj
+    assert obj.index("if (restart && ![self nvmtlResumePass]) return NO;") < obj.index("_snap->_snapValid = epoch + 1;")
+    src = r"""
+#include <assert.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef int BOOL;
+enum { NO, YES, PARTIAL, NVMTL_NCOL = 8, MTLStorageModePrivate = 2, MTLTextureUsageShaderWrite = 2 };
+#define NVMTL_SNAP_COUNT(k) ((void)0)
+typedef struct {
+    int _surf, _backBuf, _subHeap, _heap, _shareable, _stex, _usage, storageMode;
+    _Atomic int _bindlessBound;
+    struct { int host_dirty, up_token; } _i;
+} XeMTLTexture;
+static XeMTLTexture tex, *root = &tex;
+static struct { struct { unsigned count; } _parts; } cb, *_cb = &cb;
+static struct { void *_snapOwner; unsigned _snapPart; uint64_t _snapValid; } snap, *_snap = &snap;
+static struct { int ds, col[NVMTL_NCOL]; } _pass;
+static unsigned _snapPend, _snapFresh, _snapDraws, _scUInit;
+""" + tracked + r"""
+static int refresh_kind(BOOL refresh, BOOL allowSkip, uint64_t epoch) {
+""" + decision + r"""
+    return partial ? PARTIAL : NO;
+}
+int main(void) {
+    tex.storageMode = MTLStorageModePrivate;
+    snap._snapOwner = _cb;
+    snap._snapValid = 5;
+    _snapFresh = 1;
+    assert(refresh_kind(1, 1, 4) == YES);
+    assert(refresh_kind(0, 1, 4) == NO && refresh_kind(1, 0, 4) == NO);
+    assert(refresh_kind(1, 1, 5) == NO);
+#define BLOCK(field) do { field = 1; assert(refresh_kind(1, 1, 4 + _snapDraws) == NO); field = 0; } while (0)
+    for (int drawn = 0; drawn <= 1; ++drawn) {
+        _snapDraws = _scUInit = drawn;
+        assert(refresh_kind(1, 1, 4 + drawn) == (drawn ? PARTIAL : YES));
+        BLOCK(_pass.ds); BLOCK(_pass.col[1]); BLOCK(_snapPend); BLOCK(snap._snapPart);
+        BLOCK(tex._surf); BLOCK(tex._heap); BLOCK(tex._bindlessBound);
+        BLOCK(tex._i.host_dirty); BLOCK(tex._i.up_token);
+        tex._usage = MTLTextureUsageShaderWrite;
+        assert(refresh_kind(1, 1, 4 + drawn) == NO);
+        tex._usage = 0;
+    }
+    _scUInit = 0;
+    assert(refresh_kind(1, 1, 5) == NO);
+    _snapDraws = _snapFresh = 0;
+    assert(refresh_kind(1, 1, 4) == NO);
+    puts("PASS: selfsnap redundant barrier, scissor refresh and full-copy guards");
+}
+"""
+    return run_native("kms_selfsnap_reuse", src, "c", ["-std=c11", "-Wall", "-Werror"])
+
+
+def test_stencil_emu_detect() -> str:
+    """Run slice 19's detector on SPIR-V declarations, without Vulkan or a translator."""
+    patch = "19-xemtl-stencil-emu-detect.patch"
+    vk = patch_source(patch, "plugin/nvmtl_vk.c")
+    detector = vk[vk.index("#define NVMTL_STENCIL_EMU_OFFSET"):]
+    src = r"""
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+""" + detector + r"""
+#define HEADER 0x07230203u, 0x00010400u, 0, 256, 0
+#define OP(words, opcode) (((words) << 16) | (opcode))
+#define DETECT(module) nvmtl_spirv_stencil_emu(module, sizeof(module))
+enum { TypeInt = 21, TypeStruct = 30, TypePointer = 32, Variable = 59,
+       Decorate = 71, MemberDecorate = 72, DecorationGroup = 73,
+       GroupDecorate = 74, GroupMemberDecorate = 75,
+       PushConstant = 9, StorageBuffer = 12, Block = 2, Offset = 35 };
+
+static uint32_t direct_export(uint32_t storage) {
+    // Relevant declarations from the translated stencil export shader (%17 -> %14 -> %13).
+    const uint32_t direct[] = {
+        HEADER,
+        OP(3, Decorate), 13, Block, OP(5, MemberDecorate), 13, 0, Offset, 160,
+        OP(4, TypeInt), 1, 32, 0, OP(3, TypeStruct), 13, 1,
+        OP(4, TypePointer), 14, storage, 13, OP(4, Variable), 14, 17, storage,
+    };
+    assert(nvmtl_spirv_stencil_emu(direct, sizeof(direct) - sizeof(uint32_t)) == 0);
+    return DETECT(direct);
+}
+
+int main(void) {
+    // Graphite SVG: member 12 at byte 160 in a StorageBuffer, plus an unrelated push constant.
+    const uint32_t graphite[] = {
+        HEADER,
+        OP(3, Decorate), 31, Block, OP(5, MemberDecorate), 31, 12, Offset, 160,
+        OP(3, Decorate), 30, Block, OP(5, MemberDecorate), 30, 0, Offset, 0,
+        OP(4, TypeInt), 1, 32, 0,
+        OP(15, TypeStruct), 31, 1,1,1,1,1,1,1,1,1,1,1,1,1,
+        OP(4, TypePointer), 191, StorageBuffer, 31, OP(4, Variable), 191, 192, StorageBuffer,
+        OP(3, TypeStruct), 30, 1,
+        OP(4, TypePointer), 32, PushConstant, 30, OP(4, Variable), 32, 33, PushConstant,
+    };
+    assert(DETECT(graphite) == 0);
+
+    assert(direct_export(PushConstant) == 1);
+    assert(direct_export(StorageBuffer) == 0);
+
+    // The matching block follows another ID and another (ID, member) pair.
+    // An unused push constant can appear before or after the real one.
+    const uint32_t grouped[] = {
+        HEADER,
+        OP(2, DecorationGroup), 28, OP(3, Decorate), 28, Block,
+        OP(4, GroupDecorate), 28, 30, 13,
+        OP(2, DecorationGroup), 29, OP(4, Decorate), 29, Offset, 160,
+        OP(6, GroupMemberDecorate), 29, 20, 0, 13, 0,
+        OP(5, MemberDecorate), 30, 0, Offset, 0,
+        OP(4, TypeInt), 1, 32, 0,
+        OP(3, TypeStruct), 13, 1, OP(3, TypeStruct), 20, 1, OP(3, TypeStruct), 30, 1,
+        OP(4, TypePointer), 14, PushConstant, 13, OP(4, TypePointer), 31, PushConstant, 30,
+        OP(4, Variable), 31, 33, PushConstant, OP(4, Variable), 14, 17, PushConstant,
+        OP(4, Variable), 31, 32, PushConstant,
+    };
+    assert(DETECT(grouped) == 1);
+    puts("PASS: Graphite StorageBuffer, stencil export, multiple push constants and decoration groups");
+}
+"""
+    return run_native("kms_stencil_emu", src, "c", ["-std=c11", "-Wall", "-Werror"])
+
+
 CASES = (
+    test_stencil_emu_detect,
+    test_selfsnap_reuse,
+    test_snow_cache_key,
+    test_fetch_layout_oom,
+    test_heap_oom,
+    test_submit_tickets,
+    test_surface_lifetime,
+    test_failed_mark_protocol,
+    test_sleep_gate,
+    test_runtime_qos,
+    test_surface_options,
     test_kms_xemtl_opt,
     test_kms_xemtl_ccs_retry,
     test_kms_xemtl_selfsnap,

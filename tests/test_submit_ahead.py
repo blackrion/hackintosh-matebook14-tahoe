@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline checks for NVMTLEventSync.m submit-ahead locking and inflight order (host pthread only, no GPU)."""
+"""Offline checks for NVMTLEventSync.m submit-ahead locking and inflight order (host pthread and dispatch, no GPU)."""
 from __future__ import annotations
 
 import pathlib
@@ -11,7 +11,7 @@ REPO = HERE.parent
 sys.path.insert(0, str(HERE))
 from _native import run_native  # noqa: E402
 
-PATCH = REPO / "subsystems/display-kms/patches/slices/06-xemtl-buffer-pool.patch"
+PATCH = REPO / "subsystems/display-kms/patches/slices/12-xemtl-submit-tickets.patch"
 CLASS_LOCK = r"@synchronized\s*\(\s*\[XeMTLCommandBuffer\s+class\]\s*\)"
 
 
@@ -49,148 +49,169 @@ def _brace_block(code: str, start: int) -> tuple[str, int]:
     raise AssertionError("unbalanced braces")
 
 
-def test_static_invariants() -> tuple[str, str, str, str, str, str]:
-    clean_hunks = [_strip_comments(b) for _, b in _extract_hunks(PATCH.read_text(encoding="utf-8"), "plugin/NVMTLEventSync.m")]
-    all_clean = "\n".join(clean_hunks)
-    for banned in ("nvmtl_ahead_rerun", "nvmtl_gsub_ahead_pass_ex", "pthread_mutex_trylock"):
-        assert banned not in all_clean, f"legacy submit-ahead symbol remained: {banned}"
-
-    m_decl = re.search(r"^\s*(static\s+pthread_mutex_t\s+nvmtl_ahead_lock\s*=\s*PTHREAD_MUTEX_INITIALIZER\s*;)", all_clean, re.M)
-    m_bar = re.search(r"\bstatic\s+void\s+nvmtl_ahead_barrier\s*\(\s*void\s*\)", all_clean)
-    assert m_decl and m_bar, "missing nvmtl_ahead_lock or nvmtl_ahead_barrier"
-    bar_blk, _ = _brace_block(all_clean, m_bar.end())
-    m_bl = re.search(r"(pthread_mutex_lock\s*\(\s*&nvmtl_ahead_lock\s*\)\s*;)", bar_blk)
-    m_bu = re.search(r"(pthread_mutex_unlock\s*\(\s*&nvmtl_ahead_lock\s*\)\s*;)", bar_blk)
-    assert m_bl and m_bu and m_bl.end() < m_bu.start(), "barrier must lock/unlock nvmtl_ahead_lock"
-
-    m_pass = re.search(r"\bstatic\s+void\s+nvmtl_gsub_ahead_pass\s*\(\s*void\s*\)", all_clean)
-    assert m_pass, "missing unified static void nvmtl_gsub_ahead_pass(void)"
-    pass_blk, _ = _brace_block(all_clean, m_pass.end())
-    locks = list(re.finditer(r"(pthread_mutex_lock\s*\(\s*&nvmtl_ahead_lock\s*\)\s*;)", pass_blk))
-    unlocks = list(re.finditer(r"(pthread_mutex_unlock\s*\(\s*&nvmtl_ahead_lock\s*\)\s*;)", pass_blk))
-    assert len(locks) == 1 and len(unlocks) == 1 and locks[0].end() < unlocks[0].start()
-    assert not re.search(r"\breturn\b", pass_blk[locks[0].end() : unlocks[0].start()])
-    assert pass_blk[unlocks[0].end() :].strip() == "}", "nvmtl_gsub_ahead_pass must unlock at end"
-    m_hold = re.search(r"\bstatic\s+int\s+hold\s*=\s*-1\s*;\s*if\s*\(\s*hold\s*<\s*0\s*\)", pass_blk)
-    assert m_hold and locks[0].end() < m_hold.start()
-    hold_blk, hold_end = _brace_block(pass_blk, m_hold.end())
-    assert hold_end < unlocks[0].start() and re.search(r"\bhold\s*=", hold_blk)
-    syncs = [m.start() for m in re.finditer(CLASS_LOCK, pass_blk)]
-    assert syncs and locks[0].end() < syncs[0] and _brace_block(pass_blk, syncs[-1])[1] < unlocks[0].start()
-
-    m_sub = re.search(r"\b(\w+)\s*=\s*nvmtl_vk_submit_begin\s*\(", pass_blk)
-    inc_re = r"atomic_fetch_add(?:_explicit)?\s*\(\s*&gsub_inflight\s*,\s*1\b"
-    incs = list(re.finditer(inc_re, pass_blk))
-    m_pub = re.search(r"pickPart->inflight\s*=\s*f\s*;", pass_blk)
-    assert m_sub and len(incs) == 1 and m_pub and m_sub.end() < incs[0].start() < m_pub.start()
-    assert re.search(rf"\bif\s*\(\s*!\s*{re.escape(m_sub.group(1))}\s*\)\s*n\s*=\s*{inc_re}", pass_blk[m_sub.end() : m_pub.start()])
-
-    kick = next((c for c in clean_hunks if "dispatch_async(ahead," in c), "")
-    m_ks = re.search(CLASS_LOCK, kick)
-    assert "dispatch_async(ahead," in kick and m_ks
-    ks_blk, ks_end = _brace_block(kick, m_ks.end())
-    assert re.search(r"\bpumping\s*=\s*nvmtl_pumping\s*;", ks_blk) and "nvmtl_gsub_ahead_pass" not in ks_blk
-    m_kc = re.search(r"(if\s*\(\s*pumping\s*\)\s*nvmtl_gsub_ahead_pass\s*\(\s*\)\s*;)", kick[ks_end:])
-    assert m_kc and len(re.findall(r"\bnvmtl_gsub_ahead_pass\s*\(\s*\)", kick)) == 1
-
-    worker = next((c for c in clean_hunks if "dispatch_async(worker," in c), "")
-    m_wp = re.search(r"if\s*\(\s*nvmtl_gsub_ahead_on\s*\(\s*\)\s*\)\s*nvmtl_gsub_ahead_pass\s*\(\s*\)\s*;", worker)
-    m_ws = re.search(CLASS_LOCK, worker)
-    assert m_wp and m_ws and m_wp.end() < m_ws.start() and len(re.findall(r"\bnvmtl_gsub_ahead_pass\s*\(\s*\)", worker)) == 1
-
-    return m_decl.group(1), locks[0].group(1), unlocks[0].group(1), m_bl.group(1), m_bu.group(1), m_kc.group(1)
+def _ordered(code: str, *tokens: str) -> None:
+    pos = 0
+    for token in tokens:
+        pos = code.index(token, pos) + len(token)
 
 
-def test_lock_contention(stmts: tuple[str, str, str, str, str, str]) -> None:
-    lock_decl, pass_lock, pass_unlock, bar_lock, bar_unlock, kick_call = stmts
-    c_src = f"""#define _POSIX_C_SOURCE 200809L
-#include <errno.h>
+def test_static_invariants() -> tuple[str, str, str]:
+    code = "\n".join(_strip_comments(body) for _, body in
+                     _extract_hunks(PATCH.read_text(), "plugin/NVMTLEventSync.m"))
+    for banned in ("nvmtl_ahead_rerun", "nvmtl_gsub_ahead_pass_ex", "pthread_mutex_trylock",
+                   "nvmtl_evfold_promised", "nvmtl_ahead_barrier()"):
+        assert banned not in code, banned
+
+    def function(signature: str) -> str:
+        start = code.index(signature)
+        return code[start:_brace_block(code, start)[1]]
+
+    init = function("static void nvmtl_ahead_init(")
+    assert "DISPATCH_QUEUE_SERIAL" in init
+    assert 'nvmtl_ahead = dispatch_queue_create("nvmtl.ahead", attr)' in init
+    assert 'nvmtl_begins = dispatch_queue_create("nvmtl.begins", attr)' in init
+    barrier = function("static void nvmtl_ahead_barrier(uint64_t ticket)")
+    lock = "pthread_mutex_lock(&nvmtl_ahead_lock);"
+    unlock = "pthread_mutex_unlock(&nvmtl_ahead_lock);"
+    _ordered(barrier, lock, "while (nvmtl_ahead_published < ticket)",
+             "pthread_cond_wait(&nvmtl_ahead_changed, &nvmtl_ahead_lock);", unlock)
+    assert code.count(lock) == code.count(unlock) == 2
+    assert not re.search(CLASS_LOCK, barrier)
+
+    picker = function("static uint64_t nvmtl_gsub_ahead_pass(")
+    assert "pthread_mutex_" not in picker and "nvmtl_vk_submit_begin" not in picker
+    assert "static int hold = -1;" in picker and "if (hold < 0)" in picker
+    cap = "gsub_pending + atomic_load(&gsub_inflight) >= nvmtl_gsub_cap()"
+    selections = [_brace_block(picker, m.end())[0] for m in re.finditer(CLASS_LOCK, picker)]
+    prefix, pick, fallback = selections
+    assert "p->aheadBusy) waitFor = p->aheadTicket" in prefix
+    _ordered(pick, cap, "++gsub_pending;", "part->aheadBusy = YES;", "pickPart = part;")
+    _ordered(fallback, "--gsub_pending;", "nvmtl_space_changed_locked();",
+             "pickPart->aheadFallback = YES;", "pickPart->aheadBusy = NO;")
+    _ordered(picker, pick, "nvmtl_prepare_submission_copies(pickPart)", fallback,
+             "pickPart->aheadTicket = ++nvmtl_ahead_issued;", "pickCb->_queue == flush->_queue",
+             "waitFor = pickPart->aheadTicket;", "dispatch_async(nvmtl_begins,",
+             "nvmtl_ahead_begin(pickCb, pickPart, f);", "return waitFor;")
+    assert code.count("++nvmtl_ahead_issued") == 1
+
+    begin = function("static void nvmtl_ahead_begin(")
+    sync, = re.finditer(CLASS_LOCK, begin)
+    publish = _brace_block(begin, sync.end())[0]
+    assert begin.count("atomic_fetch_add(&gsub_inflight") == 1
+    _ordered(publish, "--gsub_pending;", "if (r)", "part->aheadFailed = r;",
+             "nvmtl_space_changed_locked();", "else", "atomic_fetch_add(&gsub_inflight, 1)",
+             "part->inflight = f;", "cb->_nextSubmit++;", "part->aheadBusy = NO;")
+    _ordered(begin, "nvmtl_vk_submit_begin(", "ticket = part->aheadTicket;", publish, lock,
+             "nvmtl_ahead_published = ticket;", "pthread_cond_broadcast(&nvmtl_ahead_changed);",
+             unlock, "nvmtl_pump_buffers();")
+    assert "return" not in begin and "pthread_mutex_" not in publish
+    assert code.count("nvmtl_ahead_published =") == 1
+    retry = function("- (BOOL)nvmtlFlushRetry:")
+    _ordered(retry, "NVPickBlocked) return NO", "NVPickBusy) return YES", cap,
+             "nvmtl_on_execution_worker()) return NO", "dispatch_group_enter", "*space = nvmtl_space_waiters")
+    flush = _brace_block(code, code.index("if (flushAppSurf) {"))[0]
+    _ordered(flush, "dispatch_sync(nvmtl_ahead,", "ticket = nvmtl_gsub_ahead_pass(self)",
+             "if (ticket)", "nvmtl_ahead_barrier(ticket)", "nvmtlFlushRetry:&space",
+             "dispatch_group_wait(space", "_commitFlushing = NO;")
+    for m in re.finditer(CLASS_LOCK, flush):
+        block = _brace_block(flush, m.end())[0]
+        assert not any(x in block for x in ("dispatch_sync", "dispatch_group_wait", "nvmtl_ahead_barrier"))
+
+    kick = function("static void nvmtl_ahead_kick(")
+    sync, = re.finditer(CLASS_LOCK, kick)
+    pumping = _brace_block(kick, sync.end())[0]
+    assert "pumping = nvmtl_pumping;" in pumping
+    _ordered(kick, "dispatch_async(nvmtl_ahead,", pumping, "if (pumping) nvmtl_gsub_ahead_pass(nil);",
+             "atomic_compare_exchange_strong")
+    worker = code[code.index("dispatch_async(worker,"):]
+    snap = _brace_block(worker, re.search(CLASS_LOCK, worker).end())[0]
+    assert "generation = nvmtl_pump_generation;" in snap
+    _ordered(worker, snap, "if (nvmtl_gsub_ahead_on())", "dispatch_sync(nvmtl_ahead,",
+             "nvmtl_gsub_ahead_pass(nil);", "for (XeMTLCommandBuffer *cb in batch)")
+    assert code.count("nvmtl_gsub_ahead_pass(") == 4  # definition, flush, kick, worker
+
+    declarations = code[code.index("static pthread_mutex_t nvmtl_ahead_lock"):code.index("static _Atomic unsigned gsub_inflight")]
+    return declarations, begin[begin.index(lock):begin.index(unlock) + len(unlock)], kick
+
+
+def test_lock_contention(parts: tuple[str, str, str]) -> None:
+    """Run the real queues, barrier, publication and kick loop with a blocked fake picker."""
+    declarations, publish, kick = parts
+    src = r"""
+#import <Foundation/Foundation.h>
+#include <assert.h>
 #include <pthread.h>
-#include <sched.h>
 #include <stdatomic.h>
-#include <stdio.h>
-#include <time.h>
 #include <unistd.h>
-{lock_decl}
-static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
-static _Atomic int g_holder_slot, g_pending, g_runs, g_releasing;
-static int g_in_cs, g_arrived, g_hdone, g_kdone;
-static void fail(const char *m) {{ fprintf(stderr, "FAIL: %s\\n", m); _exit(1); }}
-static void set_flag(int *f) {{
-    pthread_mutex_lock(&g_mu); *f = 1; pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu);
-}}
-static void wait_flag(const int *f, const char *w) {{
-    struct timespec dl; if (clock_gettime(CLOCK_REALTIME, &dl) != 0) fail("clock");
-    dl.tv_sec += 10;
-    pthread_mutex_lock(&g_mu);
-    while (!*f) {{
-        int rc = pthread_cond_timedwait(&g_cv, &g_mu, &dl);
-        if (rc != 0) {{ pthread_mutex_unlock(&g_mu); fail(rc == ETIMEDOUT ? w : "cond"); }}
-    }}
-    pthread_mutex_unlock(&g_mu);
-}}
-static void hold_cs(void) {{
-    if (atomic_load(&g_pending) != 0) fail("work before kick");
-    set_flag(&g_in_cs);
-    wait_flag(&g_arrived, "timeout: kick arrival");
-    for (int i = 0; i < 4; i++) sched_yield();
-    if (atomic_load(&g_runs) != 0) fail("kick ran while lock held");
-    atomic_store(&g_releasing, 1);
-}}
-static void nvmtl_gsub_ahead_pass(void) {{
-    {pass_lock}
-    if (atomic_exchange(&g_holder_slot, 0) == 1) hold_cs();
-    else {{
-        if (atomic_load(&g_releasing) != 1) fail("kick entered before release");
-        if (atomic_exchange(&g_pending, 0) == 1) atomic_fetch_add(&g_runs, 1);
-    }}
-    {pass_unlock}
-}}
-static void *holder_fn(void *arg) {{
-    if (*(int *)arg) {{ {bar_lock} hold_cs(); {bar_unlock} }}
-    else nvmtl_gsub_ahead_pass();
-    set_flag(&g_hdone); return NULL;
-}}
-static void *kick_fn(void *arg) {{
-    (void)arg;
-    wait_flag(&g_in_cs, "timeout: holder cs");
-    int tr = pthread_mutex_trylock(&nvmtl_ahead_lock);
-    if (tr == 0) {{ pthread_mutex_unlock(&nvmtl_ahead_lock); fail("lock unexpectedly free"); }}
-    if (tr != EBUSY) fail("expected EBUSY");
-    atomic_store(&g_pending, 1);
-    set_flag(&g_arrived);
-    int pumping = 1;
-    {kick_call}
-    set_flag(&g_kdone); return NULL;
-}}
-static void run_case(int is_barrier) {{
-    g_in_cs = g_arrived = g_hdone = g_kdone = 0;
-    atomic_store(&g_holder_slot, is_barrier ? 0 : 1);
-    atomic_store(&g_pending, 0); atomic_store(&g_runs, 0); atomic_store(&g_releasing, 0);
-    pthread_t th, tk;
-    if (pthread_create(&th, NULL, holder_fn, &is_barrier) || pthread_create(&tk, NULL, kick_fn, NULL)) fail("create");
-    wait_flag(&g_hdone, "timeout: holder"); wait_flag(&g_kdone, "timeout: kick");
-    if (pthread_join(th, NULL) || pthread_join(tk, NULL)) fail("join");
-    if (atomic_load(&g_pending) != 0 || atomic_load(&g_runs) != 1) fail("kick must run exactly once");
-}}
-int main(void) {{
+#define XeMTLCommandBuffer NSObject
+static dispatch_semaphore_t entered, resume, waiting, done;
+static atomic_int nvmtl_ahead_state, runs;
+static BOOL nvmtl_pumping = YES;
+static void wait_for(dispatch_semaphore_t s) {
+    assert(!dispatch_semaphore_wait(s, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)));
+}
+static int observed_wait(pthread_cond_t *c, pthread_mutex_t *m) {
+    dispatch_semaphore_signal(waiting);
+    return pthread_cond_wait(c, m);
+}
+#define pthread_cond_wait observed_wait
+""" + declarations + r"""
+static void publish(uint64_t ticket) {
+""" + publish + r"""
+}
+static uint64_t nvmtl_gsub_ahead_pass(id flush) {
+    assert(!flush);
+    if (++runs % 2 == 1) {
+        dispatch_semaphore_signal(entered);
+        wait_for(resume);
+    }
+    return 0;
+}
+""" + kick + r"""
+int main(void) {
     alarm(30);
-    for (int i = 0; i < 4; i++) {{ run_case(0); run_case(1); }}
-    int pumping = 0; atomic_store(&g_pending, 1); atomic_store(&g_runs, 0); atomic_store(&g_releasing, 1);
-    {kick_call}
-    if (atomic_load(&g_runs) != 0) fail("kick ran when pumping=0");
+    nvmtl_ahead_init();
+    entered = dispatch_semaphore_create(0);
+    resume = dispatch_semaphore_create(0);
+    waiting = dispatch_semaphore_create(0);
+    done = dispatch_semaphore_create(0);
+    for (int i = 1; i <= 8; ++i) {
+        uint64_t first = ++nvmtl_ahead_issued, last = ++nvmtl_ahead_issued;
+        dispatch_async(dispatch_get_global_queue(0, 0), ^{
+            nvmtl_ahead_barrier(last);
+            dispatch_semaphore_signal(done);
+        });
+        wait_for(waiting);
+        dispatch_sync(nvmtl_begins, ^{ publish(first); });
+        wait_for(waiting);  // a broadcast for an earlier ticket must re-park this waiter
+        nvmtl_ahead_barrier(first);
+        assert(dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) != 0);
+        nvmtl_ahead_kick();
+        wait_for(entered);
+        // A blocked scan cannot hold the ticket mutex or stop publication.
+        dispatch_sync(nvmtl_begins, ^{ publish(last); });
+        wait_for(done);
+        for (int k = 0; k < 10; ++k) nvmtl_ahead_kick();
+        assert(runs == 2*i-1);
+        dispatch_semaphore_signal(resume);
+        dispatch_sync(nvmtl_ahead, ^{});
+        assert(runs == 2*i && nvmtl_ahead_state == 0 && !gsub_pending);
+    }
+    nvmtl_pumping = NO;
+    nvmtl_ahead_kick();
+    dispatch_sync(nvmtl_ahead, ^{});
+    assert(runs == 16 && !nvmtl_ahead_state);
     puts("PASS");
     return 0;
-}}
+}
 """
-    out = run_native("submit_ahead_lock", c_src, "c", ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread"])
-    assert out == "PASS", out
+    assert run_native("submit_ahead_lock", src, "m", ["-std=c11", "-fobjc-arc", "-framework",
+                      "Foundation", "-O2", "-Wall", "-Wextra", "-Werror"]) == "PASS"
 
 
 def main() -> int:
     test_lock_contention(test_static_invariants())
-    print("PASS: submit-ahead static patch checks & host pthread contention (no GPU tested)")
+    print("PASS: submit-ahead lock order, capacity, ticket barrier and concurrent kick coalescing")
     return 0
 
 
