@@ -7,7 +7,7 @@ Use [platform/architecture.md](platform/architecture.md) for subsystem boundarie
 **我们应该坚持的是苹果原生系统的接口、语义、行为和体验，而不是坚持某个社区组件的实现。**
 
 Explicit user instructions override skill guidance. Examples, roadmaps and green checks grant no permission.
-Require explicit owner approval for external/irreversible actions: git push, PR publication, merge, destructive file deletion outside git, NVRAM or `pmset` changes, and internal `OC_ESP` writes. For explicitly authorized local single-layer staging, follow §3 directly. Examples include external USB test EFI staging and userland-only `XeMTLDriver` replacement with `XEMTL_SWAP_NO_SYNC=1` (§5). Absolute physical safety bans still apply without exception.
+Require explicit owner approval for destructive file deletion outside git, NVRAM or `pmset` changes, and internal `OC_ESP` writes. For topic-branch PRs, squash/merge automatically once GitHub Actions is green; if CI fails, fix and re-run until green. For explicitly authorized local single-layer staging, follow §3 directly. Examples include external USB test EFI staging and userland-only `XeMTLDriver` replacement with `XEMTL_SWAP_NO_SYNC=1` (§5). Absolute physical safety bans still apply without exception.
 
 ## 1. Physical Safety Red Lines (Non-Negotiable)
 
@@ -30,7 +30,7 @@ For pins and patch order use [platform/manifest.json](platform/manifest.json), f
 
 ## 3. Collaboration & Release Workflow
 
-- Never push directly to `main`. All changes require a phase/topic branch → PR → green GitHub Actions → owner hardware verification → squash/merge.
+- Never push directly to `main`. Use a phase/topic branch → PR → GitHub Actions: squash/merge automatically once CI is green; if CI fails, fix and re-run. Keep hardware verification as a separate gate before live internal deployment (§5).
 - **Upstream-first** as a means (replaceable when native behavior requires it). Keep upstream trees clean. Apply the single-variable USB rule in §5.
 - Build in staging. When the owner asks to apply/deploy a verified single-layer build, automatically run and verify `tmutil localsnapshot` (confirming the new snapshot entry in `tmutil listlocalsnapshots /`), back up, install or stage, verify read-only, print rollback commands, and leave the manual reboot to the owner.
 
