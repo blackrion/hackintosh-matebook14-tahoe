@@ -1,21 +1,12 @@
 #!/usr/bin/env python3
-"""Read-only docs checker and redacted reference evidence CLI for FLMH-XX-PCB.
-
-Markdown subset (repo docs only): skips ```/~~~ fences, inline code, #anchors,
-and http/https/mailto URLs; checks [text](target), [text](<target>), [id]: target;
-rejects file: URIs, / paths, repo escapes, external/loop symlinks, and bad #L ranges.
-"""
+"""Validate repository Markdown links without following paths outside the tree."""
 from __future__ import annotations
 
 import argparse
-import errno
-import hashlib
-import json
 import os
 import pathlib
 import posixpath
 import re
-import stat
 import subprocess
 import sys
 import urllib.parse
@@ -28,160 +19,26 @@ INLINE_LINK_RE = re.compile(r"\[[^\]\n]+\]\(\s*(?:<([^>\n]+)>|([^\s)\n]+))(?:\s+
 REF_LINK_RE = re.compile(r"^\s*\[[^\]\n]+\]:\s*(?:<([^>\n]+)>|(\S+))")
 SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*):")
 LINE_FRAG_RE = re.compile(r"^L(\d+)(?:-L?(\d+))?$")
-SHA40_RE = re.compile(r"[0-9a-f]{40}")
-BOARD_RE = re.compile(r"[A-Z0-9][A-Z0-9_-]{1,31}")
-OS_BASELINE_RE = re.compile(
-    r"macOS\s+(\d+(?:\.\d+){1,2})\s+([A-Za-z][A-Za-z0-9]{0,15})\s+\(([0-9A-Za-z]{4,12})\)"
-)
 
 
-def _inside(child: pathlib.Path, parent: pathlib.Path) -> bool:
-    try:
-        child.relative_to(parent)
-        return True
-    except ValueError:
-        return False
-
-
-def _os_err(exc: OSError) -> str:
-    if isinstance(exc, FileNotFoundError) or exc.errno == errno.ENOENT:
-        return "not_found"
-    if isinstance(exc, PermissionError) or exc.errno in (errno.EACCES, errno.EPERM):
-        return "permission_denied"
-    if exc.errno == errno.ELOOP:
-        return "symlink_loop"
-    if isinstance(exc, (IsADirectoryError, NotADirectoryError)) or exc.errno in (errno.EISDIR, errno.ENOTDIR):
-        return "not_regular_file"
-    if exc.errno in (errno.EINVAL, errno.ENAMETOOLONG):
-        return "invalid_path"
-    return "unreadable"
-
-
-def _to_path(raw: object) -> pathlib.Path | None:
-    if not isinstance(raw, (str, os.PathLike)):
-        return None
-    fspath = os.fspath(raw)
-    if not isinstance(fspath, str) or not fspath.strip() or "\x00" in fspath:
-        return None
-    return pathlib.Path(fspath)
-
-
-def _resolve_root(repo_root: object) -> tuple[pathlib.Path | None, str | None]:
-    path = _to_path(repo_root)
-    if path is None:
-        return None, "invalid_path"
-    try:
-        resolved = path.resolve(strict=True)
-        return (resolved, None) if resolved.is_dir() else (None, "not_a_directory")
-    except RuntimeError:
-        return None, "symlink_loop"
-    except OSError as exc:
-        return None, _os_err(exc)
-
-
-def _read_regular_file(
-    raw_path: object,
-    *,
-    root: pathlib.Path | None = None,
-    want_bytes: bool = False,
-) -> tuple[str | None, bytes | None, str | None]:
-    path = _to_path(raw_path)
-    if path is None:
-        return None, None, "invalid_path"
-    try:
-        st = os.lstat(path)
-        if stat.S_ISLNK(st.st_mode):
-            return None, None, "symlink_rejected"
-        if not stat.S_ISREG(st.st_mode):
-            return None, None, "not_regular_file"
-        if root is not None and not _inside(path.resolve(strict=True), root):
-            return None, None, "symlink_outside_repo"
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        with os.fdopen(os.open(path, flags), "rb") as fh:
-            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                return None, None, "not_regular_file"
-            digest = hashlib.sha256()
-            buf = bytearray() if want_bytes else None
-            for chunk in iter(lambda: fh.read(65536), b""):
-                digest.update(chunk)
-                if buf is not None:
-                    buf.extend(chunk)
-            return digest.hexdigest(), (bytes(buf) if buf is not None else None), None
-    except RuntimeError:
-        return None, None, "symlink_loop"
-    except OSError as exc:
-        return None, None, _os_err(exc)
-
-
-def _git(root: pathlib.Path, *args: str, binary: bool = False) -> subprocess.CompletedProcess | None:
-    try:
-        return subprocess.run(
-            ["git", "--no-optional-locks", "-C", str(root), *args],
-            capture_output=True,
-            text=not binary,
-            check=False,
-            timeout=15,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-
-
-def _has_git(root: pathlib.Path) -> bool:
-    return os.path.lexists(root / ".git")
-
-
-def _list_markdown(root: pathlib.Path) -> tuple[list[tuple[str, pathlib.Path]], list[str]]:
-    errors: list[str] = []
-    rels: list[str] = []
-    cp = _git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", binary=True) if _has_git(root) else None
-    if cp is not None and cp.returncode == 0:
-        rels = [p.decode("utf-8", errors="surrogateescape") for p in cp.stdout.split(b"\x00") if p]
+def markdown(root):
+    if (root / ".git").exists():
+        files = subprocess.check_output(
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.md"], cwd=root)
+        for rel in sorted(set(os.fsdecode(files).split("\0"))):
+            if rel and not rel.startswith("platform/reports/") and os.path.lexists(root / rel):
+                yield root / rel
     else:
-        for entry in sorted(root.iterdir(), key=lambda p: p.name):
-            if entry.name.endswith(".md") and (entry.is_file() or entry.is_symlink()):
-                rels.append(entry.name)
-        for base_name in DOC_DIRS:
-            base = root / base_name
-            if not base.is_dir() or base.is_symlink():
-                continue
-            for dp, dns, fns in os.walk(base, followlinks=False):
-                dp_path = pathlib.Path(dp)
-                dns[:] = sorted(
-                    d for d in dns
-                    if not (dp_path / d).is_symlink()
-                    and (dp_path / d).relative_to(root).as_posix() != "platform/reports"
-                )
-                for fn in fns:
-                    if fn.endswith(".md"):
-                        rels.append((dp_path / fn).relative_to(root).as_posix())
-
-    files: list[tuple[str, pathlib.Path]] = []
-    for rel in sorted(set(rels)):
-        if not rel.endswith(".md") or rel.startswith("platform/reports/"):
-            continue
-        md_path = root / rel
-        if not os.path.lexists(md_path):
-            continue
-        try:
-            resolved = md_path.resolve(strict=False)
-            if not _inside(resolved, root):
-                errors.append(f"{rel}:1: 拒绝指向仓库外的符号链接")
-                continue
-            resolved = md_path.resolve(strict=True)
-            if not _inside(resolved, root):
-                errors.append(f"{rel}:1: 拒绝指向仓库外的符号链接")
-                continue
-            if resolved.is_file():
-                files.append((rel, md_path))
-        except RuntimeError:
-            errors.append(f"{rel}:1: 拒绝循环符号链接")
-        except OSError as exc:
-            errors.append(f"{rel}:1: 文档不可读取（{_os_err(exc)}）")
-    return files, errors
+        yield from root.glob("*.md")
+        for folder in DOC_DIRS:
+            base = root / folder
+            if not base.is_symlink():
+                for path in base.rglob("*.md"):
+                    if "platform/reports" not in path.relative_to(root).as_posix():
+                        yield path
 
 
-def _non_fenced(text: str) -> list[tuple[int, str]]:
-    out: list[tuple[int, str]] = []
+def _non_fenced(text):
     fence_char, fence_len = "", 0
     for lineno, line in enumerate(text.splitlines(), 1):
         if fence_char:
@@ -192,202 +49,84 @@ def _non_fenced(text: str) -> list[tuple[int, str]]:
         if m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
             fence_char, fence_len = m.group(1)[0], len(m.group(1))
         else:
-            out.append((lineno, line))
-    return out
+            yield lineno, line
 
 
-def _validate_link(
-    raw: str,
-    md_path: pathlib.Path,
-    root: pathlib.Path,
-    cache: dict[pathlib.Path, int],
-) -> tuple[str | None, str | None]:
+def validate(raw, md, root, cache):
     if not raw or raw.startswith("#"):
-        return None, None
-    if "\x00" in raw:
-        return None, f"链接包含非法空字符 '{raw}'"
-    m_scheme = SCHEME_RE.match(raw)
-    if m_scheme:
-        return (None, f"禁止使用 file: 本机链接 '{raw}'") if m_scheme.group(1).lower() == "file" else (None, None)
-
-    path_raw, _, frag = raw.partition("#")
-    path_part = urllib.parse.unquote(path_raw.split("?", 1)[0]).strip()
-    if not path_part:
-        return None, None
-    if "\x00" in path_part or path_part.startswith("/"):
-        return None, f"禁止使用绝对路径或非法链接 '{raw}'"
-
-    rel_dir = md_path.parent.relative_to(root).as_posix()
-    norm = posixpath.normpath(posixpath.join(rel_dir, path_part))
+        return
+    if SCHEME_RE.match(raw):
+        if raw.lower().startswith("file:"):
+            return "禁止使用 file: 本机链接"
+        return
+    path, _, frag = raw.partition("#")
+    path = urllib.parse.unquote(path.split("?", 1)[0]).strip()
+    if not path:
+        return
+    if path.startswith("/") or "\0" in path or path.lower().startswith("file:"):
+        return "禁止使用绝对路径或非法链接"
+    norm = posixpath.normpath(posixpath.join(md.parent.relative_to(root).as_posix(), path))
     if norm == ".." or norm.startswith("../"):
-        return None, f"链接越出仓库范围 '{raw}'"
-
-    cand = md_path.parent / path_part
+        return "链接越出仓库范围"
     try:
-        if not _inside(cand.resolve(strict=False), root):
-            return None, f"链接指向仓库外符号链接 '{raw}'"
-        res = cand.resolve(strict=True)
-        if not _inside(res, root):
-            return None, f"链接指向仓库外符号链接 '{raw}'"
-    except RuntimeError:
-        return None, f"链接遇到循环符号链接 '{raw}'"
-    except OSError as exc:
-        code = _os_err(exc)
-        return None, f"失效链接 '{raw}'" if code == "not_found" else f"无法访问链接目标 '{raw}'（{code}）"
-
-    m_line = LINE_FRAG_RE.match(frag) if frag else None
-    if m_line:
-        if not res.is_file():
-            return None, f"不能对非文件目标使用行号锚点 '{raw}'"
-        start, end = int(m_line.group(1)), int(m_line.group(2) or m_line.group(1))
-        if start < 1 or end < start:
-            return None, f"无效行号范围 '{raw}'"
-        total = cache.get(res)
-        if total is None:
-            try:
-                total = len(res.read_text(encoding="utf-8", errors="replace").splitlines())
-            except OSError as exc:
-                return None, f"无法读取目标行号 '{raw}'（{_os_err(exc)}）"
-            cache[res] = total
-        if end > total:
-            return None, f"行号超出目标范围 '{raw}'（共 {total} 行）"
-    return res.relative_to(root).as_posix(), None
+        target = (md.parent / path).resolve(strict=True)
+        if not target.is_relative_to(root):
+            return "链接指向仓库外符号链接"
+        match = LINE_FRAG_RE.fullmatch(frag)
+        if match:
+            if not target.is_file():
+                return "不能对非文件目标使用行号锚点"
+            start, end = int(match[1]), int(match[2] or match[1])
+            if not 1 <= start <= end:
+                return "无效行号范围"
+            if target not in cache:
+                cache[target] = len(target.read_bytes().splitlines())
+            if end > cache[target]:
+                return "行号超出目标范围"
+    except (OSError, RuntimeError, ValueError):
+        return "失效链接"
 
 
-def check_docs(repo_root: pathlib.Path | str) -> tuple[list[str], str]:
-    root, root_err = _resolve_root(repo_root)
-    if root_err or root is None:
-        return [f"repo_root: 无效的仓库根目录（{root_err}）"], "0 markdown files"
+def check_docs(repo_root):
+    errors, cache = [], {}
+    try:
+        root = pathlib.Path(repo_root).resolve(strict=True)
+        if not root.is_dir():
+            raise NotADirectoryError
+        files = list(markdown(root))
+    except (TypeError, ValueError, RuntimeError, OSError, subprocess.CalledProcessError):
+        return ["repo_root: 无效的仓库根目录或文件列表"], "0 markdown files"
 
-    md_files, errors = _list_markdown(root)
-    texts: dict[str, str] = {}
-    links: dict[str, set[str]] = {}
-    line_cache: dict[pathlib.Path, int] = {}
-
-    for rel, md_path in md_files:
+    for md in files:
+        rel = md.relative_to(root)
         try:
-            res = md_path.resolve(strict=True)
-            content = res.read_text(encoding="utf-8", errors="replace")
-        except (RuntimeError, OSError) as exc:
-            code = "symlink_loop" if isinstance(exc, RuntimeError) else _os_err(exc)
-            errors.append(f"{rel}:1: 无法读取文档内容（{code}）")
+            src = md.resolve(strict=True)
+            if not src.is_relative_to(root) or not src.is_file():
+                raise ValueError
+            content = src.read_text(encoding="utf-8", errors="replace")
+        except (ValueError, OSError, RuntimeError):
+            errors.append(f"{rel}:1: 无法读取仓库内文档")
             continue
-        texts[rel] = content
-        line_cache[res] = len(content.splitlines())
-        targets = links.setdefault(rel, set())
-        for lineno, line in _non_fenced(content):
-            cleaned = INLINE_CODE_RE.sub(" ", line)
-            raws = [(m.group(1) or m.group(2)).strip() for m in INLINE_LINK_RE.finditer(cleaned)]
-            raws.extend((m.group(1) or m.group(2)).strip() for m in REF_LINK_RE.finditer(cleaned))
-            for raw in raws:
-                target, lerr = _validate_link(raw, md_path, root, line_cache)
-                if lerr:
-                    errors.append(f"{rel}:{lineno}: {lerr}")
-                elif target:
-                    targets.add(target)
-
-    return errors, f"{len(md_files)} markdown files, relative links OK"
+        for number, line in _non_fenced(content):
+            line = INLINE_CODE_RE.sub(" ", line)
+            for pattern in (INLINE_LINK_RE, REF_LINK_RE):
+                for match in pattern.finditer(line):
+                    raw = (match[1] or match[2]).strip()
+                    error = validate(raw, md, root, cache)
+                    if error:
+                        errors.append(f"{rel}:{number}: {error} '{raw}'")
+    return errors, f"{len(files)} markdown files"
 
 
-def _git_summary(root: pathlib.Path) -> dict[str, object]:
-    unknown: dict[str, object] = {"commit_sha": "unknown", "dirty": None, "status": "unknown"}
-    if not _has_git(root):
-        return unknown
-    st = _git(root, "status", "--porcelain", "--untracked-files=normal")
-    if st is None or st.returncode != 0:
-        return unknown
-    dirty = bool(st.stdout.strip())
-    head = _git(root, "rev-parse", "--verify", "HEAD")
-    if head is None or head.returncode != 0:
-        return {"commit_sha": "unknown", "dirty": dirty, "status": "unknown"}
-    sha = head.stdout.strip().lower()
-    if not SHA40_RE.fullmatch(sha):
-        return {"commit_sha": "unknown", "dirty": dirty, "status": "unknown"}
-    return {"commit_sha": sha, "dirty": dirty, "status": "ok"}
-
-
-def collect_evidence(
-    repo_root: pathlib.Path | str,
-    artifact: pathlib.Path | str | None = None,
-) -> tuple[dict[str, object] | None, str | None]:
-    root, root_err = _resolve_root(repo_root)
-    if root_err or root is None:
-        return None, f"repo_root_{root_err}"
-
-    man_sha, man_bytes, man_err = _read_regular_file(root / "platform/manifest.json", root=root, want_bytes=True)
-    if man_err or man_sha is None or man_bytes is None:
-        return None, "missing_manifest" if man_err == "not_found" else f"manifest_{man_err or 'unreadable'}"
-
-    plist_sha, _, plist_err = _read_regular_file(root / "efi/reference/OC/config.plist", root=root)
-    if plist_err or plist_sha is None:
-        return None, "missing_reference_config_plist" if plist_err == "not_found" else f"reference_config_plist_{plist_err or 'unreadable'}"
-
-    try:
-        manifest = json.loads(man_bytes.decode("utf-8"))
-        if not isinstance(manifest, dict):
-            return None, "invalid_manifest_json"
-    except (UnicodeDecodeError, ValueError):
-        return None, "invalid_manifest_json"
-
-    art_sha: str | None = None
-    if artifact is not None:
-        art_sha, _, art_err = _read_regular_file(artifact)
-        if art_err or art_sha is None:
-            return None, f"artifact_{art_err or 'unreadable'}"
-
-    meta = manifest.get("platform") if isinstance(manifest.get("platform"), dict) else {}
-    raw_board = meta.get("board")
-    board = raw_board if isinstance(raw_board, str) and BOARD_RE.fullmatch(raw_board) else "unknown"
-    raw_os = meta.get("os_baseline")
-    m_os = OS_BASELINE_RE.fullmatch(raw_os) if isinstance(raw_os, str) else None
-    os_baseline = f"macOS {m_os.group(1)} {m_os.group(2)} ({m_os.group(3)})" if m_os else "unknown"
-    os_build = m_os.group(3) if m_os else "unknown"
-
-    payload: dict[str, object] = {
-        "schema_version": 1,
-        "scope": "reference",
-        "hardware_verified": False,
-        "verification_status": "unverified_reference_only",
-        "git": _git_summary(root),
-        "digests": {
-            "manifest_sha256": man_sha,
-            "reference_config_plist_sha256": plist_sha,
-        },
-        "target": {
-            "board": board,
-            "os_baseline": os_baseline,
-            "os_build": os_build,
-        },
-    }
-    if art_sha is not None:
-        payload["artifact"] = {"sha256": art_sha}
-    return payload, None
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="FLMH read-only docs checker and redacted evidence baseline")
-    sub = parser.add_subparsers(dest="cmd", required=True)
-    p_docs = sub.add_parser("docs")
-    p_docs.add_argument("repo_root", type=str, nargs="?", default=None)
-    p_ev = sub.add_parser("evidence")
-    p_ev.add_argument("--repo", type=str, default=None, help=argparse.SUPPRESS)
-    p_ev.add_argument("--artifact", type=str, default=None)
-
-    args = parser.parse_args(argv)
-    if args.cmd == "docs":
-        errors, summary = check_docs(DEFAULT_ROOT if args.repo_root is None else args.repo_root)
-        if errors:
-            print("FAIL: docs:\n" + "\n".join(f"  - {e}" for e in errors), file=sys.stderr)
-            return 1
-        print(f"PASS: docs ({summary})")
-        return 0
-
-    payload, err = collect_evidence(DEFAULT_ROOT if args.repo is None else args.repo, artifact=args.artifact)
-    if err or payload is None:
-        print(f"ERROR: evidence failed ({err})", file=sys.stderr)
-        return 1
-    print(json.dumps(payload, indent=2))
-    return 0
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("cmd", choices=["docs"])
+    parser.add_argument("repo_root", nargs="?", default=DEFAULT_ROOT)
+    errors, summary = check_docs(parser.parse_args(argv).repo_root)
+    for error in errors:
+        print(error, file=sys.stderr)
+    print(f"{'FAIL' if errors else 'PASS'}: docs: {summary}")
+    return int(bool(errors))
 
 
 if __name__ == "__main__":

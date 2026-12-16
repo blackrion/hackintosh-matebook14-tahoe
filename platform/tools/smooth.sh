@@ -1,15 +1,5 @@
 #!/bin/bash
-# smooth.sh -- desktop smoothness KPI and the two user-side levers that move it on FLMH (MTL 7D55, 120 Hz OLED).
-#
-# Where a frame's time goes is read from the accel's per-frame flip timeline (debug.nvaccel_iop_xe_tl, last 200 flips)
-# and its counters; nothing here needs root or touches the driver.  Findings behind the advice (2026-12-10, 25G342):
-#   * a scaled HiDPI desktop (e.g. 1536x1024 -> 3072x2048 backing) makes every composite and every full-screen blur
-#     buffer 14% larger (the downscale to the panel itself is done by the display plane scaler, not by a GPU pass);
-#     native 2x (1440x960 -> 2880x1920) cut WindowServer composite time p50 3.7 -> 2.2 ms and raised Genie from 88 to
-#     98 fps at the same 2200 MHz;
-#   * a maximized translucent window that redraws continuously makes WindowServer re-blur the whole screen every frame
-#     (4-5 full-screen passes, ~5 of ~7.7 ms per composite); "Reduce transparency" removes them.
-#
+
 # Usage:
 #   bash platform/tools/smooth.sh [report]            live desktop snapshot (mixed/idle): enqueue gap, pop->mark, latch est., GPU clock, display mode
 #   bash platform/tools/smooth.sh bench [seconds]     continuous animation (steady + Genie; builds upstream genie-fps once, opens a window)
@@ -54,7 +44,7 @@ tl_summary() {
     { print }
   ' |
   python3 -I -c '
-import io, math, sys
+import math, sys
 try:
     hz = float(sys.argv[1])
 except ValueError:
@@ -71,68 +61,44 @@ budget = 1e6 / hz
 _, rows = parse_tl_lines(raw_lines)
 ft = summarize_rows(rows)
 
-def _int_or_none(tok):
-    try:
-        return int(tok)
-    except ValueError:
-        return None
-
-# Parse per-column valid values independently so a single n/a column (e.g. missing
-# composite timestamp) never drops a real long gap from the percentile summary,
-# while summarize_rows(rows) still treats malformed rows as pairing barriers.
+# Partial rows contribute individual timings but never bridge adjacent frame pairs.
+cols = {"gap": [], "composite": [], "latch": []}
 frame_count = 0
-gaps, comps, latches = [], [], []
 in_rows = False
-for ln in raw_lines:
-    s = ln.strip()
-    if not s:
-        continue
-    if "frames" in s and "(us)" in s:
+for line in raw_lines:
+    if "frames" in line and "(us)" in line:
         in_rows = True
         continue
-    if not in_rows or s.startswith("gap"):
+    toks = line.split()
+    if not in_rows or len(toks) < 10 or line.strip().startswith("gap"):
         continue
-    toks = s.split()
-    if len(toks) < 10:
-        continue
-    ok = _int_or_none(toks[9])
-    if ok is None:
+    try:
+        ok = int(toks[9])
+    except ValueError:
         continue
     frame_count += 1
-    if ok != 1:
-        continue
-    g = _int_or_none(toks[0])
-    c = _int_or_none(toks[2])
-    l = _int_or_none(toks[4])
-    if g is not None and g > 0:
-        gaps.append(g)
-    if c is not None and c >= 0:
-        comps.append(c)
-    if l is not None and l >= 0:
-        latches.append(l)
-
-cols = {
-    "gap": sorted(gaps),
-    "composite": sorted(comps),
-    "latch": sorted(latches),
-}
-
-def fmt_opt(val):
-    return "n/a" if val is None else "%d" % val
+    if ok == 1:
+        for name, idx in zip(cols, (0, 2, 4)):
+            try:
+                value = int(toks[idx])
+            except ValueError:
+                continue
+            if value >= (1 if idx == 0 else 0):
+                cols[name].append(value)
 
 print("frames=%d" % frame_count)
 for k, values in cols.items():
+    values.sort()
     print("%s_valid=%d" % (k, len(values)))
     for p in (50, 90, 95, 99):
         value = _nearest_rank(values, p)
         print("%s_p%d_us=%d" % (k, p, -1 if value is None else value))
-print("over_budget_pct=%.1f" % (100.0 * sum(g > budget * 1.5 for g in cols["gap"]) / len(cols["gap"]) if cols["gap"] else -1.0))
-print("composite_over_budget_pct=%.1f" % (100.0 * sum(c > budget for c in cols["composite"]) / len(cols["composite"]) if cols["composite"] else -1.0))
-print("latch_interval_p95_us=%s" % fmt_opt(ft.get("latch_p95_us")))
-print("latch_pairs=%s" % fmt_opt(ft.get("latch_pairs")))
-print("turn_pairs=%s" % fmt_opt(ft.get("turn_pairs")))
-print("turn_p50_us=%s" % fmt_opt(ft.get("turn_p50_us")))
-print("latch_over_50ms=%s" % fmt_opt(ft.get("latch_over_50ms")))
+for key, col, limit in (("over_budget_pct", "gap", budget * 1.5), ("composite_over_budget_pct", "composite", budget)):
+    values = cols[col]
+    print("%s=%.1f" % (key, 100 * sum(v > limit for v in values) / len(values) if values else -1))
+for key in ("latch_interval_p95_us", "latch_pairs", "turn_pairs", "turn_p50_us", "latch_over_50ms"):
+    val = ft[key.replace("interval_", "")]
+    print("%s=%s" % (key, "n/a" if val is None else val))
 ' "$PANEL_HZ" "$SCRIPT_DIR"
 }
 
@@ -228,24 +194,17 @@ cmd_report() {
   echo "=== Desktop smoothness (live desktop snapshot, panel ${PANEL_HZ} Hz, frame budget ${budget_us} us) ==="
   printf '  %-30s %s\n' "workload context" "$scene"
   printf '  %-30s %s\n' "flips/s right now" "$flips"
-  if is_nonneg_int "$gap_valid" && [ $(( 10#$gap_valid )) -gt 0 ]; then
-    printf '  %-30s %s us p50, %s us p90, %s us p95 (%s%% >1.5 budget, n=%s/%s; enqueue flip gap, not panel drops)\n' \
-      "enqueue interval (gap)" "$gap_p50" "$gap_p90" "$gap_p95" "$over_pct" "$gap_valid" "$frames"
-  else
-    printf '  %-30s n/a (n=0/%s; enqueue flip gap, not panel drops)\n' "enqueue interval (gap)" "${frames:-0}"
-  fi
-  if is_nonneg_int "$comp_valid" && [ $(( 10#$comp_valid )) -gt 0 ]; then
-    printf '  %-30s %s us p50, %s us p90, %s us p95 (%s%% over budget, n=%s/%s; host/queue span, not GPU time)\n' \
-      "composite span (pop->mark)" "$comp_p50" "$comp_p90" "$comp_p95" "$comp_over_pct" "$comp_valid" "$frames"
-  else
-    printf '  %-30s n/a (n=0/%s; host/queue span, not GPU time)\n' "composite span (pop->mark)" "${frames:-0}"
-  fi
-  if is_nonneg_int "$latch_valid" && [ $(( 10#$latch_valid )) -gt 0 ]; then
-    printf '  %-30s %s us p50, %s us p90, %s us p95 (n=%s/%s; arm->latch wait, not latch interval)\n' \
-      "vblank wait (arm->latch)" "$latch_p50" "$latch_p90" "$latch_p95" "$latch_valid" "$frames"
-  else
-    printf '  %-30s n/a (n=0/%s; arm->latch wait, not latch interval)\n' "vblank wait (arm->latch)" "${frames:-0}"
-  fi
+  timing_row() {
+    local label="$1" note="$2" n="$3"
+    if is_nonneg_int "$n" && [ $((10#$n)) -gt 0 ]; then
+      printf '  %-30s %s us p50, %s us p90, %s us p95 (%sn=%s/%s; %s)\n' "$label" "$4" "$5" "$6" "$7" "$n" "$frames" "$note"
+    else
+      printf '  %-30s n/a (n=0/%s; %s)\n' "$label" "${frames:-0}" "$note"
+    fi
+  }
+  timing_row "enqueue interval (gap)" "enqueue flip gap, not panel drops" "$gap_valid" "$gap_p50" "$gap_p90" "$gap_p95" "$over_pct% >1.5 budget, "
+  timing_row "composite span (pop->mark)" "host/queue span, not GPU time" "$comp_valid" "$comp_p50" "$comp_p90" "$comp_p95" "$comp_over_pct% over budget, "
+  timing_row "vblank wait (arm->latch)" "arm->latch wait, not latch interval" "$latch_valid" "$latch_p50" "$latch_p90" "$latch_p95" ""
   if is_nonneg_int "$latch_pairs" && [ $(( 10#$latch_pairs )) -gt 0 ] && is_signed_int "$latch_iv_p95"; then
     printf '  %-30s %s us p95 (%s pairs, >50ms=%s; driver latch est., not panel frame)\n' \
       "latch interval (est.)" "$latch_iv_p95" "$latch_pairs" "${latch_over_50ms:-0}"
