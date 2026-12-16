@@ -8,12 +8,17 @@ import re
 import tempfile
 import unittest
 
-from _native import run_native
-from _paths import REPO
+from _native import run_native, headers, WARN, SANITIZE
+from _paths import REPO, postimage
 import build_libdrm_flmh as libdrm_mod
 import build_mesa_anv_flmh as mesa_mod
 import build_videotoolbox_flmh as vt_mod
 
+WIFI_FLAGS = ["-std=c++17", *WARN, *SANITIZE]
+
+def require(text, *tokens):
+    for token in tokens:
+        assert token in text, token
 
 def test_wifi_p15() -> str:
     patch = (REPO / "subsystems/wireless/patches/tahoe-ax201.patch").read_text(encoding="utf-8")
@@ -24,15 +29,8 @@ def test_wifi_p15() -> str:
     assert not any("wclLqmBeacons" in l or "shouldSendLqmUpdate" in l for l in added + removed)
     assert not any("getTxQueueSize" in l or "ring->cur % ring_count" in l for l in added + removed)
 
-    def extract(suf: str) -> str:
-        out, active = [], False
-        for l in lines:
-            if l.startswith("diff --git "):
-                active = l.endswith(f" b/{suf}")
-                continue
-            if active and l.startswith("+") and not l.startswith("+++"):
-                out.append(l[1:])
-        return "\n".join(out)
+    def extract(path):
+        return postimage(patch, path, "+")
 
     m_fn = re.search(r"(static constexpr uint32_t kAssociatedBeaconPublishPeriod = .*?inline bool shouldPublishAssociatedBeacon\(.*?\n\})", extract("tahoe-port/Sources/Network/AirportItlwm/WCL/WCL.hpp"), re.S)
     m_per = re.search(r"(static uint32_t wclAssociatedBeaconPeriod\(\)\n\{.*?\n\})", extract("tahoe-port/Sources/Network/AirportItlwm/WCL/WCL.cpp"), re.S)
@@ -41,10 +39,7 @@ def test_wifi_p15() -> str:
     m_05f8 = re.search(r"case IWX_WIDE_ID\(IWX_DATA_PATH_GROUP,\s*0xf8\):.*?break;", iwx_added, re.S)
     assert m_05f8 and "handled = 0;" in m_05f8.group(0) and not re.search(r"\b(?:XYLog|IOLog|kprintf)\s*\(", m_05f8.group(0))
     per_body = m_per.group(1).replace("static uint32_t period = 0;", "uint32_t period = 0;")
-    cpp = f"""#include <cassert>
-#include <cstdint>
-#include <cstdio>
-#include <cstring>
+    cpp = headers("cassert cstdint cstdio cstring") + f"""
 static bool g_has_full = false, g_has_period = false; static uint32_t g_full_val = 0, g_period_val = 0;
 static bool PE_parse_boot_argn(const char *arg, void *out, int len) {{
     if (len != 4) return false;
@@ -55,12 +50,10 @@ static bool PE_parse_boot_argn(const char *arg, void *out, int len) {{
 namespace AirportWCL {{ {m_fn.group(1)} }}
 {per_body}
 int main() {{
-    assert(wclAssociatedBeaconPeriod() == 64u);
-    bool bssValid = false; uint32_t published = 0;
+    assert(wclAssociatedBeaconPeriod() == 64u); bool bssValid = false; uint32_t published = 0;
     for (uint32_t b = 1; b <= 600; ++b)
         if (AirportWCL::shouldPublishAssociatedBeacon(bssValid, true, b, wclAssociatedBeaconPeriod())) {{ ++published; bssValid = true; }}
-    assert(published == 10u);
-    g_has_full = true; g_full_val = 1; assert(wclAssociatedBeaconPeriod() == 1u);
+    assert(published == 10u); g_has_full = true; g_full_val = 1; assert(wclAssociatedBeaconPeriod() == 1u);
     uint32_t full_pub = 0;
     for (uint32_t b = 1; b <= 600; ++b) if (AirportWCL::shouldPublishAssociatedBeacon(true, true, b, wclAssociatedBeaconPeriod())) ++full_pub;
     assert(full_pub == 600u && AirportWCL::shouldPublishAssociatedBeacon(true, false, 1, wclAssociatedBeaconPeriod()));
@@ -80,8 +73,8 @@ int main() {{
         "(ic->ic_bss->ni_flags & IEEE80211_NODE_HE) && ic->ic_bss->ni_he_txrate_kbps > 0",
     ):
         assert needle in he_txt, f"tahoe-ax201-he-and-cmd-safety.patch missing {needle}"
-    return run_native("wifi_p15", cpp, "cpp", ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
 
+    return run_native("wifi_p15", cpp, "cpp", WIFI_FLAGS)
 
 def test_wifi_bt_coex() -> str:
     """Run the actual mode selection and RX log guards without a VedCloud checkout."""
@@ -103,11 +96,7 @@ def test_wifi_bt_coex() -> str:
     assert "IWX_BT_CONFIG, 0, sizeof(bt_cmd)" in post
     assert "configRead16" not in debug + default
     # Constants from the pinned if_iwxreg.h. Trap any log on the quiet path.
-    cpp = r"""
-#include <cassert>
-#include <cstdint>
-#include <cstdio>
-#include <cstring>
+    cpp = headers("cassert cstdint cstdio cstring") + r"""
 enum { IWX_BT_COEX_NW = 1, IWX_BT_COEX_WIFI = 3, IWX_BT_COEX_SYNC2SCO_ENABLED = 4,
        IWX_BT_COEX_HIGH_BAND_RET = 16, IWX_BT_COEX_MPLUT_ENABLED = 1,
        IWX_UCODE_TLV_CAPA_BT_MPLUT_SUPPORT = 67, kIOPCIConfigDeviceID = 2,
@@ -125,8 +114,7 @@ static void check(Device *sc, unsigned expectedMode, unsigned expectedModules) {
 #define DPRINTFN(...) (++logs)
 static void receive(Device *sc, unsigned group, unsigned cmd, unsigned expectedLogs) {
     struct Packet { struct { unsigned group_id, cmd; } hdr; } packet{{group, cmd}}, *pkt = &packet;
-    unsigned logs = 0;
-    int handled = 1;
+    unsigned logs = 0; int handled = 1;
 """ + debug + r"""
     switch (cmd) {
 """ + default + r"""
@@ -135,36 +123,19 @@ static void receive(Device *sc, unsigned group, unsigned cmd, unsigned expectedL
     assert(!handled && logs == expectedLogs);
 }
 int main() {
-    PCI pci{0x7e40};
-    Device d{&pci, "iwlwifi-ma-b0-hr-b0-83.ucode", 0x7e400074, {}};
-    d.sc_enabled_capa[8] = 8;
-    check(&d, 1, 0x15);
-    d.sc_enabled_capa[8] = 0xf7;
-    check(&d, 1, 0x14);
-    d.sc_pcitag = nullptr;
-    check(&d, 3, 0);
-    receive(&d, 0, 0xce, 0);
-    receive(&d, 1, 0xce, 0);
-    receive(&d, 2, 0xce, 2);
-    receive(&d, 0, 0xcf, 2);
-    d.sc_pcitag = &pci;
-    pci.id = 0x7e41;
-    d.sc_hw_id = 0x7e410074;
-    check(&d, 3, 0);
-    receive(&d, 0, 0xce, 2);
-    pci.id = 0x7e40;
-    d.sc_hw_id = 0x7e400074;
-    d.sc_fwname = "iwlwifi-ma-b0-hr-b0-83.ucode.bak";
-    check(&d, 3, 0);
-    receive(&d, 1, 0xce, 2);
-    d.sc_fwname = nullptr;
-    check(&d, 3, 0);
+    PCI pci{0x7e40}; Device d{&pci, "iwlwifi-ma-b0-hr-b0-83.ucode", 0x7e400074, {}}; d.sc_enabled_capa[8] = 8;
+    check(&d, 1, 0x15); d.sc_enabled_capa[8] = 0xf7; check(&d, 1, 0x14);
+    d.sc_pcitag = nullptr; check(&d, 3, 0); receive(&d, 0, 0xce, 0);
+    receive(&d, 1, 0xce, 0); receive(&d, 2, 0xce, 2); receive(&d, 0, 0xcf, 2);
+    d.sc_pcitag = &pci; pci.id = 0x7e41; d.sc_hw_id = 0x7e410074;
+    check(&d, 3, 0); receive(&d, 0, 0xce, 2); pci.id = 0x7e40;
+    d.sc_hw_id = 0x7e400074; d.sc_fwname = "iwlwifi-ma-b0-hr-b0-83.ucode.bak"; check(&d, 3, 0);
+    receive(&d, 1, 0xce, 2); d.sc_fwname = nullptr; check(&d, 3, 0);
     puts("PASS: AX201 NW + 0x15/0x14, WIFI + 0 fallback and scoped silent 0xce");
 }
 """
-    return run_native("wifi_bt_coex", cpp, "cpp", ["-std=c++17", "-Wall", "-Wextra", "-Werror",
-                                                  "-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
 
+    return run_native("wifi_bt_coex", cpp, "cpp", WIFI_FLAGS)
 
 def test_libdrm_xgdr() -> str:
     assert libdrm_mod.INSTALL_ID == "@loader_path/libdrm.2.dylib"
@@ -192,16 +163,12 @@ def test_libdrm_xgdr() -> str:
             "    /* stand-ins the caller has closed since: their numbers now name something else, or nothing */\n"
             "    for (i = xg_n - 1; i >= 0; i--)\n        if (!still_ours(&xg_tab[i]))\n            drop(i);\n"
             "    if (xg_n == xg_cap) {\n        int cap = xg_cap ? 2 * xg_cap : 8;\n        xg_tab = realloc(xg_tab, (size_t)cap * sizeof(*xg_tab));\n        xg_cap = cap;\n    }\n"
-            "    xg_tab[xg_n++] = e;\n    pthread_mutex_unlock(&xg_lock);\n    return e.fd;\n}\n",
-            encoding="utf-8",
-        )
+            "    xg_tab[xg_n++] = e;\n    pthread_mutex_unlock(&xg_lock);\n    return e.fd;\n}\n", encoding="utf-8")
         (drm / "xf86drm.c").write_text(
             "static int mock_from_devid(void)\n{\n    DIR *sysdir;\n    sysdir = opendir(DRM_DIR_NAME);\n    if (!sysdir)\n        return -errno;\n    closedir(sysdir);\n    return 0;\n}\n"
             "drm_public int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device)\n{\n    struct stat sbuf;\n\n    if (fd == -1)\n        return -EINVAL;\n    (void)sbuf; (void)flags; (void)device; return 0;\n}\n"
             "drm_public int drmGetDevices2(uint32_t flags, drmDevicePtr devices[], int max_devices)\n{\n    DIR *sysdir;\n    int ret;\n    if (drm_device_validate_flags(flags))\n        return -EINVAL;\n\n    sysdir = opendir(DRM_DIR_NAME);\n    if (!sysdir)\n        return -errno;\n    closedir(sysdir);\n    (void)ret; (void)devices; (void)max_devices;\n    return 0;\n}\n"
-            "drm_public char *drmGetDeviceNameFromFd2(int fd)\n{\n    (void)fd;\n    return NULL;\n}\n",
-            encoding="utf-8",
-        )
+            "drm_public char *drmGetDeviceNameFromFd2(int fd)\n{\n    (void)fd;\n    return NULL;\n}\n", encoding="utf-8")
         libdrm_mod.patch_sandbox_xgdr_libdrm(drm)
         libdrm_mod.patch_stale_export_fd_libdrm(drm)
         xgc = (drm / "xf86drm_xegfx.c").read_text(encoding="utf-8")
@@ -210,13 +177,7 @@ def test_libdrm_xgdr() -> str:
         assert "drmXeGfxBuildVirtualDevice" in drm_c and "drmXeGfxProbeRenderPciInfo" in drm_c
         assert drm_c.count("drmXeGfxVirtualMinor(fd) >= 0") == 2
         assert drm_c.index("drmXeGfxProbeRenderPciInfo") > drm_c.index("drmGetDevices2(")
-    c_src = """#include <assert.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <pthread.h>
-#include <stdio.h>
-#include <sys/stat.h>
-#include <unistd.h>
+    c_src = headers("assert.h errno.h fcntl.h pthread.h stdio.h sys/stat.h unistd.h") + """
 #define drm_public
 #define XG_FD_INST_FLAG 0x800000
 #define KERN_SUCCESS 0
@@ -255,7 +216,6 @@ int main(void) {
 }"""
     return run_native("libdrm", c_src, "c", ["-std=c11", "-O1", "-g", "-fsanitize=address,undefined", "-Wall", "-Wextra", "-Wno-unused-function"], {"xg_libdrm.inc": xgc})
 
-
 def test_mesa_zero_weak() -> str:
     sample = (
         "__DATA_CONST __const 0x0010 pointer 0 flat-namespace _foo\n"
@@ -273,9 +233,7 @@ def test_mesa_zero_weak() -> str:
             "  .CreateDevice = anv_CreateDevice,\n"
             "  .CmdFoo = vk_common_CmdFoo,\n"
             "  .CreateBar = (PFN_vkVoidFunction)anv_CreateBar,\n"
-            "  .CmdBaz = vk_common_CmdBaz,\n};\n",
-            encoding="utf-8",
-        )
+            "  .CmdBaz = vk_common_CmdBaz,\n};\n", encoding="utf-8")
         touched, reps = mesa_mod.rewrite_entrypoints_zero_weak(root, {"vk_common_CmdFoo", "anv_CreateBar"})
         assert (touched, reps) == (1, 2), f"Expected (1, 2), got {(touched, reps)}"
         out = ep.read_text(encoding="utf-8")
@@ -286,9 +244,7 @@ def test_mesa_zero_weak() -> str:
             "libvulkan_intel = shared_library(\n  'vulkan_intel',\n"
             "  # macOS: the generated entrypoint tables reference every Vulkan entrypoint weakly;\n"
             "  # wants a definition at link time\n"
-            "  override_options : ['b_lundef=@0@'.format(host_machine.system() != 'darwin')],\n)\n",
-            encoding="utf-8",
-        )
+            "  override_options : ['b_lundef=@0@'.format(host_machine.system() != 'darwin')],\n)\n", encoding="utf-8")
         mesa_mod.strip_darwin_b_lundef_override(mf)
         assert "b_lundef" not in mf.read_text(encoding="utf-8")
     # Also verify Mesa ANV AW 0033 + FN 0025 + FN 0027 (offscreen fast-clear) invariants
@@ -300,24 +256,12 @@ def test_mesa_zero_weak() -> str:
         assert sym.lstrip("_") in aw0033_patch, f"Missing AW 0033 symbol in patch: {sym}"
     assert "VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC" in fn0025_patch, "Missing FN 0025 dynamic SSBO push"
     assert mesa_mod.INSTALL_ID == "@loader_path/libvulkan_intel.dylib" and mesa_mod.LIBDRM_INSTALL_ID == "@loader_path/libdrm.2.dylib"
-    for needle in (
-        "--- a/src/intel/vulkan/anv_image.c",
-        "--- a/src/intel/vulkan/anv_blorp.c",
-        "anv_xemtl_disable_fast_clear",
-        "/Library/GPUBundles/anv-force-nofc",
-        "VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT",
-    ):
-        assert needle in perf_patch, f"Missing Mesa ANV offscreen fast-clear needle: {needle}"
+    require(perf_patch, "--- a/src/intel/vulkan/anv_image.c", "--- a/src/intel/vulkan/anv_blorp.c",
+            "anv_xemtl_disable_fast_clear", "/Library/GPUBundles/anv-force-nofc", "VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT")
     bopool_patch = (REPO / "subsystems/graphics-metal/patches/mesa-anv-bo-pool-cap.patch").read_text(encoding="utf-8")
     assert b"ANV_BO_POOL_BUCKET_MAX" in mesa_mod.REQUIRED_STRINGS
-    for needle in ("free_count[16]", "anv_bo_pool_bucket_limit", "anv_device_release_bo(pool->device, bo);"):
-        assert needle in bopool_patch, f"Missing Mesa ANV bo_pool cap needle: {needle}"
+    require(bopool_patch, "free_count[16]", "anv_bo_pool_bucket_limit", "anv_device_release_bo(pool->device, bo);")
     return "PASS: Mesa ANV zero-weak-import + AW 0033 + FN 0025/0027 fast-clear + bo_pool cap + @loader_path"
-
-
-
-
-
 
 def test_mesa_video_decode_and_vt_builder() -> str:
     assert mesa_mod.VIDEO_CODECS == ("h264dec", "h265dec", "av1dec", "vp9dec", "h264enc", "h265enc", "av1enc")
@@ -326,8 +270,8 @@ def test_mesa_video_decode_and_vt_builder() -> str:
     assert b"VK_KHR_video_encode_h265" in mesa_mod.REQUIRED_STRINGS
     assert b"a DPB slot index at or above" in mesa_mod.REQUIRED_STRINGS
     mp = mesa_mod.VIDEO_PATCH.read_text(encoding="utf-8")
-    for needle in ("ANV_DEBUG_VIDEO_DECODE", "ANV_DEBUG_VIDEO_ENCODE", "INTEL_ENGINE_CLASS_VIDEO", "anv_video_decode_sanitize", "ANV_VIDEO_DECODE_SLOT_KEYS"):
-        assert needle in mp, f"mesa video patch missing {needle}"
+    require(mp, "ANV_DEBUG_VIDEO_DECODE", "ANV_DEBUG_VIDEO_ENCODE", "INTEL_ENGINE_CLASS_VIDEO",
+            "anv_video_decode_sanitize", "ANV_VIDEO_DECODE_SLOT_KEYS")
 
     assert len(vt_mod.IGPU_REV) == 40 and len(vt_mod.MESA_REV) == 40
     assert len(vt_mod.FFMPEG_SHA256) == 64
@@ -338,27 +282,14 @@ def test_mesa_video_decode_and_vt_builder() -> str:
     assert vt_mod.LIBAVCODEC_ID == "@loader_path/libavcodec.63.dylib"
     assert vt_mod.LIBAVUTIL_ID == "@loader_path/libavutil.61.dylib"
     assert callable(vt_mod.retarget_dylib_install_names)
-    assert vt_mod.REQUIRED_DEC_EXPORTS == {
-        "_IntelXeAV1_CreateInstance",
-        "_IntelXeH264Dec_CreateInstance",
-        "_IntelXeHEVCDec_CreateInstance",
-        "_IntelXeVP9Dec_CreateInstance",
-    }
-    assert vt_mod.REQUIRED_ENC_EXPORTS == {
-        "_IntelXeHEVC_CreateInstance",
-        "_IntelXeH264_CreateInstance",
-        "_IntelXeAV1_CreateInstance",
-        "_IntelXeVEnc_Register",
-        "_IntelXeVEnc_LastStats",
-    }
+    assert vt_mod.REQUIRED_DEC_EXPORTS == {f"_IntelXe{c}_CreateInstance" for c in ("AV1", "H264Dec", "HEVCDec", "VP9Dec")}
+    assert vt_mod.REQUIRED_ENC_EXPORTS == {f"_IntelXe{c}_CreateInstance" for c in ("AV1", "H264", "HEVC")} | {
+        "_IntelXeVEnc_Register", "_IntelXeVEnc_LastStats"}
     vp = vt_mod.VT_PATCH.read_text(encoding="utf-8")
-    for needle in ("smem[64]", "req[64]", "bind[64]", "v->av1prof.filmGrainSupport = VK_FALSE", "AV_CODEC_EXPORT_DATA_FILM_GRAIN"):
-        assert needle in vp, f"videotoolbox patch missing {needle}"
+    require(vp, "smem[64]", "req[64]", "bind[64]", "v->av1prof.filmGrainSupport = VK_FALSE", "AV_CODEC_EXPORT_DATA_FILM_GRAIN")
     vep = vt_mod.VT_ENC_PATCH.read_text(encoding="utf-8")
-    for needle in ("#ifndef INTELXE_ANV_DEFAULT", "-DINTELXE_ANV_DEFAULT"):
-        assert needle in vep, f"videotoolbox encoder patch missing {needle}"
+    require(vep, "#ifndef INTELXE_ANV_DEFAULT", "-DINTELXE_ANV_DEFAULT")
     return "PASS: Mesa ANV 4-dec/3-enc video & VideoToolbox Gen12 builder invariants"
-
 
 def test_wifi_quiet_lqm() -> str:
     import patch_and_build_tahoe_ax201 as wifi_mod
@@ -371,29 +302,9 @@ def test_wifi_quiet_lqm() -> str:
     assert wifi_mod.QUIET_LQM_PATCH == patch_path
     assert b"itlwm_lqm_period" in wifi_mod.REQUIRED_MARKERS
 
-    lines = patch.splitlines()
-
-    def extract_post(suf: str) -> str:
-        out, active, in_hunk = [], False, False
-        for l in lines:
-            if l.startswith("diff --git "):
-                active = l.endswith(f" b/{suf}")
-                in_hunk = False
-                continue
-            if not active:
-                continue
-            if l.startswith("@@ "):
-                in_hunk = True
-                continue
-            if not in_hunk or l.startswith("-"):
-                continue
-            out.append(l[1:] if l.startswith(("+", " ")) else l)
-        return "\n".join(out)
-
-    wcl_hpp = extract_post("tahoe-port/Sources/Network/AirportItlwm/WCL/WCL.hpp")
-    wcl_cpp = extract_post("tahoe-port/Sources/Network/AirportItlwm/WCL/WCL.cpp")
-    sky_hpp = extract_post("tahoe-port/Sources/Network/AirportItlwm/AirportItlwmSkywalkInterface.hpp")
-
+    base = "tahoe-port/Sources/Network/AirportItlwm/"
+    wcl_hpp, wcl_cpp, sky_hpp = (postimage(patch, base + path) for path in
+                                ("WCL/WCL.hpp", "WCL/WCL.cpp", "AirportItlwmSkywalkInterface.hpp"))
     assert "getWCL_LOW_LATENCY_INFO_STATS(apple80211_wcl_low_latency_stats *) override;" in sky_hpp
     assert "bzero(data, AirportWCL::kLowLatencyStatsSize);" in wcl_cpp
     assert "AirportWCL::shouldSendLqmUpdate(" in wcl_cpp
@@ -410,17 +321,11 @@ def test_wifi_quiet_lqm() -> str:
     )
     per_body = m_per.group(1).replace("static uint32_t period = 0;", "uint32_t period = 0;")
 
-    cpp = f"""#include <cassert>
-#include <cstddef>
-#include <cstdint>
-#include <cstdio>
-#include <cstring>
-static bool g_has_lqm_period = false;
-static uint32_t g_lqm_period = 0;
+    cpp = headers("cassert cstddef cstdint cstdio cstring") + f"""
+static bool g_has_lqm_period = false; static uint32_t g_lqm_period = 0;
 static bool PE_parse_boot_argn(const char *arg, void *out, int len) {{
     if (strcmp(arg, "itlwm_lqm_period") == 0 && g_has_lqm_period && len == 4) {{
-        memcpy(out, &g_lqm_period, 4);
-        return true;
+        memcpy(out, &g_lqm_period, 4); return true;
     }}
     return false;
 }}
@@ -429,8 +334,7 @@ namespace AirportWCL {{
 }}
 {per_body}
 int main() {{
-    assert(AirportWCL::kLqmBeaconUpdatePeriod == 48u);
-    assert(AirportWCL::kLowLatencyStatsSize == 0x7cu);
+    assert(AirportWCL::kLqmBeaconUpdatePeriod == 48u); assert(AirportWCL::kLowLatencyStatsSize == 0x7cu);
     assert(wclLqmBeaconPeriod() == 48u);
     g_has_lqm_period = true; g_lqm_period = 8u; assert(wclLqmBeaconPeriod() == 8u);
     g_lqm_period = 0u; assert(wclLqmBeaconPeriod() == 1u);
@@ -439,27 +343,18 @@ int main() {{
     assert(!AirportWCL::shouldSendLqmUpdate(true, 48, 0, 0));
     assert(!AirportWCL::shouldSendLqmUpdate(true, 8, -60, -90));
     assert(AirportWCL::shouldSendLqmUpdate(true, 48, -60, -90));
-    assert(AirportWCL::shouldSendLqmUpdate(true, 8, -60, -90, 8));
-    AirportWCL::LqmBeaconUpdate u{{}};
-    assert(!AirportWCL::makeBeaconUpdate(0, u, -60, -90));
-    assert(AirportWCL::makeBeaconUpdate(48, u, -60, -92));
+    assert(AirportWCL::shouldSendLqmUpdate(true, 8, -60, -90, 8)); AirportWCL::LqmBeaconUpdate u{{}};
+    assert(!AirportWCL::makeBeaconUpdate(0, u, -60, -90)); assert(AirportWCL::makeBeaconUpdate(48, u, -60, -92));
     assert(u.rssiValid == 1 && u.rssi == -60 && u.core0Rssi == -60 && u.core1Rssi == -60);
     assert(u.noiseValid == 1 && u.noise == -92 && u.snrValid == 1 && u.snr == 32);
     assert(u.receivedDelta == 48u && u.beaconValid == 1 && u.snapshotValid == 1 && u.countersValid == 1);
-    AirportWCL::LqmBeaconUpdate u2{{}};
-    assert(AirportWCL::makeBeaconUpdate(12, u2));
+    AirportWCL::LqmBeaconUpdate u2{{}}; assert(AirportWCL::makeBeaconUpdate(12, u2));
     assert(u2.rssiValid == 0 && u2.noiseValid == 0 && u2.snrValid == 0 && u2.receivedDelta == 12u);
     std::puts("PASS: AirportItlwm quiet-LQM patch (48-beacon cadence, zero-RSSI skip, 0x7c WCL_LOW_LATENCY_INFO_STATS)");
     return 0;
 }}
 """
-    return run_native(
-        "wifi_quiet_lqm",
-        cpp,
-        "cpp",
-        ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"],
-    )
-
+    return run_native("wifi_quiet_lqm", cpp, "cpp", WIFI_FLAGS)
 
 def test_xegfx_kms_pg_and_mediagt() -> str:
     patch_path = REPO / "subsystems/display-kms/patches/kernel/xegfx-kms-mtl-pg-and-mediagt.patch"
@@ -470,60 +365,28 @@ def test_xegfx_kms_pg_and_mediagt() -> str:
     assert all(all(ord(c) < 128 for c in l) for l in added_lines), "xegfx-kms-mtl-pg-and-mediagt.patch added lines must be pure ASCII"
     assert "/Users/" not in patch, "Hardcoded /Users/ path forbidden in patch"
     assert "OSDynamicCast(OSData" not in patch and "OSDynamicCast(OSNumber" not in patch
-    for needle in (
-        "diff --git a/gpu/xegfx/shim/include/xg_i915.h b/gpu/xegfx/shim/include/xg_i915.h",
-        "diff --git a/gpu/xegfx/shim/src/xnu/xg_kext.cpp b/gpu/xegfx/shim/src/xnu/xg_kext.cpp",
-        "diff --git a/gpu/xegfx/shim/src/fbsd/xg_vm.c b/gpu/xegfx/shim/src/fbsd/xg_vm.c",
-        "diff --git a/gpu/xegfx/tools/link.sh b/gpu/xegfx/tools/link.sh",
-        "diff --git a/gpu/xkpi/src/i915/xg_i915_exec.c b/gpu/xkpi/src/i915/xg_i915_exec.c",
-        "diff --git a/gpu/xkpi/src/lkpi/linux_page.c b/gpu/xkpi/src/lkpi/linux_page.c",
-        "diff --git a/drivers/gpu/drm/i915/gt/intel_rc6.c b/drivers/gpu/drm/i915/gt/intel_rc6.c",
-        "diff --git a/drivers/gpu/drm/i915/gt/uc/intel_guc_slpc.c b/drivers/gpu/drm/i915/gt/uc/intel_guc_slpc.c",
-        "diff --git a/drivers/gpu/drm/i915/gt/intel_gt.c b/drivers/gpu/drm/i915/gt/intel_gt.c",
-        "diff --git a/drivers/gpu/drm/i915/gt/uc/intel_guc_ads.c b/drivers/gpu/drm/i915/gt/uc/intel_guc_ads.c",
-        "diff --git a/drivers/gpu/drm/i915/gt/uc/intel_guc_ct.c b/drivers/gpu/drm/i915/gt/uc/intel_guc_ct.c",
-        "diff --git a/drivers/gpu/drm/i915/i915_gem.c b/drivers/gpu/drm/i915/i915_gem.c",
-        "diff --git a/drivers/gpu/drm/i915/gem/i915_gem_shmem.c b/drivers/gpu/drm/i915/gem/i915_gem_shmem.c",
-        "xg_p11_rpg_enabled",
-        "xg_p11_slpc_mtl_enabled",
-        'PE_parse_boot_argn("xegfx_rpg"',
-        'PE_parse_boot_argn("xegfx_slpc_mtl"',
-        'xg_nvram_u32("xegfx-media-gt", 0)',
-        'xg_nvram_put_u32("xegfx-media-gt", 2)',
-        "mtl_guc_70.bin mtl_dmc.bin mtl_huc_gsc.bin mtl_gsc_1.bin",
-        "xg_vm_shmem_prealloc_contig",
-        "SLPC_PARAM_TASK_ENABLE_BALANCER",
-        "SLPC_PARAM_TASK_ENABLE_DCC",
-        "GEN9_RENDER_PG_ENABLE",
-        "isolating GT1, keeping GT0 desktop active",
-    ):
-        assert needle in patch, f"xegfx-kms-mtl-pg-and-mediagt.patch missing {needle}"
+    for prefix, names in [
+        ("gpu/xegfx/", "shim/include/xg_i915.h shim/src/xnu/xg_kext.cpp shim/src/fbsd/xg_vm.c tools/link.sh"),
+        ("gpu/xkpi/src/", "i915/xg_i915_exec.c lkpi/linux_page.c"),
+        ("drivers/gpu/drm/i915/", "gt/intel_rc6.c gt/uc/intel_guc_slpc.c gt/intel_gt.c gt/uc/intel_guc_ads.c "
+                                  "gt/uc/intel_guc_ct.c i915_gem.c gem/i915_gem_shmem.c"),
+    ]:
+        for name in names.split():
+            assert f"diff --git a/{prefix}{name} b/{prefix}{name}" in patch, name
+    require(patch, "xg_p11_rpg_enabled", "xg_p11_slpc_mtl_enabled", 'PE_parse_boot_argn("xegfx_rpg"',
+            'PE_parse_boot_argn("xegfx_slpc_mtl"', 'xg_nvram_u32("xegfx-media-gt", 0)',
+            'xg_nvram_put_u32("xegfx-media-gt", 2)', "mtl_guc_70.bin mtl_dmc.bin mtl_huc_gsc.bin mtl_gsc_1.bin",
+            "xg_vm_shmem_prealloc_contig", "SLPC_PARAM_TASK_ENABLE_BALANCER", "SLPC_PARAM_TASK_ENABLE_DCC",
+            "GEN9_RENDER_PG_ENABLE", "isolating GT1, keeping GT0 desktop active")
     return "PASS: KMS XeGfx 0.0.44 MTL Render PG (9d3d9776bd3b) + SLPC Balancer/DCC (4f7fad42aa1a) + Media GT1 patch invariants"
 
-
-CASES = (
-    test_wifi_p15,
-    test_wifi_quiet_lqm,
-    test_wifi_bt_coex,
-    test_libdrm_xgdr,
-    test_mesa_zero_weak,
-    test_xegfx_kms_pg_and_mediagt,
-    test_mesa_video_decode_and_vt_builder,
-)
-
+CASES = [fn for name, fn in globals().items() if name.startswith("test_")]
 
 def load_tests(loader, tests, pattern):
     tests.addTests(unittest.FunctionTestCase(case) for case in CASES)
     return tests
 
-
-def main() -> int:
-    with ThreadPoolExecutor(max_workers=len(CASES)) as pool:
-        futs = [pool.submit(fn) for fn in CASES]
-        for fut in futs:
-            print(fut.result())
-    return 0
-
-
 if __name__ == "__main__":
-    raise SystemExit(main())
+    with ThreadPoolExecutor(max_workers=len(CASES)) as pool:
+        for result in pool.map(lambda fn: fn(), CASES):
+            print(result)

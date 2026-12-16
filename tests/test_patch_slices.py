@@ -9,16 +9,13 @@ import tempfile
 import unittest
 from unittest import mock
 
-if __package__:
-    from ._paths import REPO
-    from ._native import run_native
-else:
-    from _paths import REPO
-    from _native import run_native
+from _paths import REPO
+from _native import run_native, headers, ARC
 
 import stack_build as stack
 import upstream_canary as canary
 
+CPP_FLAGS = ["-std=c++17", "-Wall", "-Werror"]
 SLICES = Path("subsystems/display-kms/patches/slices")
 ROUTES = {
     "kms_core": (stack.CORE_INCLUDES, [1, 2, 3, 4, 5, 14, 15, 16]),
@@ -26,22 +23,16 @@ ROUTES = {
     "kms_plugin": (stack.PLUGIN_INCLUDES, [1, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19]),
 }
 
-
-def additions(name, directory=SLICES):
-    text = (REPO / directory / name).read_text()
-    return "\n".join(line[1:] for line in text.splitlines()
-                     if line.startswith("+") and not line.startswith("+++ "))
-
+def additions(name, directory=SLICES, markers="+"):
+    lines = (REPO / directory / name).read_text().splitlines()
+    return "\n".join(l[1:] for l in lines if l and l[0] in markers and not l.startswith("+++ "))
 
 def patched(name):
-    return "\n".join(line[1:] for line in (REPO / SLICES / name).read_text().splitlines()
-                     if line.startswith((" ", "+")) and not line.startswith("+++ "))
-
+    return additions(name, markers="+ ")
 
 def section(code, start, end):
     i = code.index(start)
     return code[i:code.index(end, i)]
-
 
 class PatchSlices(unittest.TestCase):
     def test_late_frame_floor_expires(self):
@@ -58,29 +49,22 @@ class PatchSlices(unittest.TestCase):
         src = r"""
 #include <stdint.h>
 #include <assert.h>
-using IOLock = bool;
-using thread_call_t = void (*)(void *, void *);
-using SInt64 = int64_t;
-static IOLock locked;
-static uint64_t tick, armed;
-static int mhz = 350, raises, restores;
-static SInt64 gCntXeBoosts;
-enum { kIOReturnSuccess = 0, gIopXeBoostUs = 5800 };
+using IOLock = bool; using thread_call_t = void (*)(void *, void *); using SInt64 = int64_t;
+static IOLock locked; static uint64_t tick, armed; static int mhz = 350, raises, restores;
+static SInt64 gCntXeBoosts; enum { kIOReturnSuccess = 0, gIopXeBoostUs = 5800 };
 #define ALOG(...) ((void)0)
 #define OSAddAtomic64(n,p) (*(p) += (n))
 static IOLock *IOLockAlloc() { return &locked; }
 static void IOLockFree(IOLock *) { assert(false); }
 static bool OSCompareAndSwapPtr(void *old, void *value, void *volatile *slot) {
     if (*slot != old) return false;
-    *slot = value;
-    return true;
+    *slot = value; return true;
 }
 static void IOLockLock(IOLock *l) { assert(l && !*l); *l = true; }
 static void IOLockUnlock(IOLock *l) { assert(l && *l); *l = false; }
 static thread_call_t thread_call_allocate(thread_call_t fn, void *) { return fn; }
 static void thread_call_enter_delayed(thread_call_t fn, uint64_t deadline) {
-    assert(locked && fn && !armed && deadline > tick);
-    armed = deadline;
+    assert(locked && fn && !armed && deadline > tick); armed = deadline;
 }
 static uint64_t mach_absolute_time() { return tick; }
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) { *out = ns / 1000000; }
@@ -93,23 +77,18 @@ static int nvAccelResidentCall(const char *, void *want, int *actual, int *max, 
         else { assert(mhz == 350); ++restores; }
     }
     if (max) *max = 2200;
-    *actual = mhz;
-    return 0;
+    *actual = mhz; return 0;
 }
 """ + state + section(code, "static int gIopXeBoostHoldMs", "static int gIopXeMarkMs") + r"""
-static void nvXeBoostExpire(void *, void *)
-{
+static void nvXeBoostExpire(void *, void *) {
     if (!gXeBoostLock) return;
     IOLockLock(gXeBoostLock);
     if (gXeBoostFloor && mach_absolute_time() < gXeBoostUntil) {
-        thread_call_enter_delayed(gXeBoostCall, gXeBoostUntil);
-        IOLockUnlock(gXeBoostLock);
-        return;
+        thread_call_enter_delayed(gXeBoostCall, gXeBoostUntil); IOLockUnlock(gXeBoostLock); return;
     }
     if (gXeBoostFloor) {
 """ + expire + r"""
-static void nvXeBoostLate(void)
-{
+static void nvXeBoostLate(void) {
     if (gIopXeBoostUs <= 0) return;
     if (!gXeBoostLock) {
         IOLock *l = IOLockAlloc();
@@ -124,28 +103,19 @@ static void nvXeBoostLate(void)
             }
         }
 """ + late[log_end:] + streak + r"""
-enum NVSurfResult { kSurfReady, kSurfTimeout, kSurfFailed };
-static SInt64 gCntXeLate;
+enum NVSurfResult { kSurfReady, kSurfTimeout, kSurfFailed }; static SInt64 gCntXeLate;
 static NVSurfResult result;
 static NVSurfResult nvSurfWaitReadyEx(unsigned, unsigned us, bool, uint64_t) {
-    assert(us == 5800);
-    return result;
+    assert(us == 5800); return result;
 }
-struct FakeSurf { unsigned getSurfaceID() const { return 1; } };
-static FakeSurf fakeSurf;
+struct FakeSurf { unsigned getSurfaceID() const { return 1; } }; static FakeSurf fakeSurf;
 static void frame(NVSurfResult next) {
-    result = next;
-    FakeSurf *s = &fakeSurf;
-    unsigned gXeArmSeq = 1;
+    result = next; FakeSurf *s = &fakeSurf; unsigned gXeArmSeq = 1;
 """ + wait + r"""
 }
 static void fire(uint64_t when) {
-    assert(!locked && armed && armed <= when && tick <= when);
-    tick = when;
-    armed = 0;
-    assert(gXeBoostCall == nvXeBoostExpire);
-    gXeBoostCall(nullptr, nullptr);
-    assert(!locked);
+    assert(!locked && armed && armed <= when && tick <= when); tick = when; armed = 0;
+    assert(gXeBoostCall == nvXeBoostExpire); gXeBoostCall(nullptr, nullptr); assert(!locked);
 }
 static void advance(uint64_t ms) {
     assert(!locked && ms >= tick);
@@ -154,63 +124,47 @@ static void advance(uint64_t ms) {
 }
 static void capped_run(uint64_t start, uint64_t delay, int hold) {
     const int before = raises;
-    const uint64_t cap = start + 15000, restored = cap + delay;
-    const uint64_t previousCooldown = gXeBoostCooldownTil;
+    const uint64_t cap = start + 15000, restored = cap + delay, previousCooldown = gXeBoostCooldownTil;
     gIopXeBoostHoldMs = hold;
     for (uint64_t t = start; t < cap; t += 10) {
-        advance(t);
-        nvXeBoostLate();
-        assert(!locked && raises == before+1 && mhz == 2200);
+        advance(t); nvXeBoostLate(); assert(!locked && raises == before+1 && mhz == 2200);
         assert(gXeBoostSince == start && gXeBoostUntil == (t+hold < cap ? t+hold : cap));
-        assert(gXeBoostCapped == (t+hold >= cap));
-        assert(gXeBoostCooldownTil == previousCooldown);
+        assert(gXeBoostCapped == (t+hold >= cap)); assert(gXeBoostCooldownTil == previousCooldown);
     }
-    advance(cap-1);
-    assert(armed == cap && gXeBoostCapped && mhz == 2200);
+    advance(cap-1); assert(armed == cap && gXeBoostCapped && mhz == 2200);
     for (tick = cap; tick < restored; ++tick) {
-        nvXeBoostLate();
-        assert(!locked && armed == cap && gXeBoostUntil == cap && gXeBoostCapped);
+        nvXeBoostLate(); assert(!locked && armed == cap && gXeBoostUntil == cap && gXeBoostCapped);
         assert(mhz == 2200 && raises == before+1 && restores == before);
         assert(gXeBoostCooldownTil == previousCooldown);
     }
-    fire(restored);
-    assert(mhz == 350 && !gXeBoostFloor && !gXeBoostCapped && restores == before+1);
+    fire(restored); assert(mhz == 350 && !gXeBoostFloor && !gXeBoostCapped && restores == before+1);
     assert(gXeBoostCooldownTil == restored+250);
     for (uint64_t t = restored; t < restored+250; ++t) {
-        advance(t); nvXeBoostLate();
-        assert(!locked && !armed && mhz == 350 && raises == before+1);
+        advance(t); nvXeBoostLate(); assert(!locked && !armed && mhz == 350 && raises == before+1);
     }
-    gIopXeBoostHoldMs = 250;
-    advance(restored+250); nvXeBoostLate();
-    assert(mhz == 2200 && raises == before+2 && armed == restored+500);
-    advance(restored+500);
+    gIopXeBoostHoldMs = 250; advance(restored+250); nvXeBoostLate();
+    assert(mhz == 2200 && raises == before+2 && armed == restored+500); advance(restored+500);
     assert(mhz == 350 && restores == raises && gXeBoostCooldownTil == restored+250);
 }
 int main() {
     // 1. Solitary 10 Hz idle ticks (100 ms gap >= 25 ms) never trigger boost.
     for (uint64_t t = 1000; t <= 1500; t += 100) {
-        advance(t); frame(kSurfTimeout);
-        assert(!raises && mhz == 350);
+        advance(t); frame(kSurfTimeout); assert(!raises && mhz == 350);
     }
     // 2. Active animation cadence (< 25 ms gap) boosts immediately on 1 slow frame.
-    advance(1516); frame(kSurfTimeout);
-    assert(raises == 1 && mhz == 2200);
+    advance(1516); frame(kSurfTimeout); assert(raises == 1 && mhz == 2200);
     // 3. Fast 120 Hz frames (< 5.8 ms) keep boost alive for 5 s with zero sawtooth drop.
     for (uint64_t t = 1524; t <= 6500; t += 8) {
-        advance(t); frame(kSurfReady);
-        assert(mhz == 2200 && raises == 1 && restores == 0);
+        advance(t); frame(kSurfReady); assert(mhz == 2200 && raises == 1 && restores == 0);
     }
     // 4. Going idle expires and restores base clock after hold_ms (250 ms).
-    advance(6749); assert(mhz == 2200);
-    advance(6750); assert(mhz == 350 && restores == 1 && !gXeBoostFloor);
+    advance(6749); assert(mhz == 2200); advance(6750); assert(mhz == 350 && restores == 1 && !gXeBoostFloor);
     // 5. Runaway continuous boost hits 15 s cap + 250 ms cooldown.
-    capped_run(10000, 0, 250);
-    capped_run(30000, 50, 250);
-    capped_run(50000, 350, 250);
+    capped_run(10000, 0, 250); capped_run(30000, 50, 250); capped_run(50000, 350, 250);
     capped_run(70000, 350, 60000);
 }
 """
-        run_native("late_floor", src, "cpp", ["-std=c++17", "-Wall", "-Werror"])
+        run_native("late_floor", src, "cpp", CPP_FLAGS)
 
     def test_ccs_demote_window_recovery(self):
         code = patched("13-xemtl-surface-lifetime.patch")
@@ -228,11 +182,8 @@ static int nvmtl_vk_ccs_on(void) { return 1; }
 static int diag22 = 0;
 extern "C" void nvmtl_po_diag_inc(unsigned idx) { if (idx == 22) ++diag22; }
 struct Tex {
-    uint8_t _ccsDemotes = 0;
-    uint16_t _ccsDefer = 0;
-    BOOL _ccsTried = YES;
-    uint64_t _ccsRetryAfter = 0;
-    uint64_t _ccsLastDemoteNs = 0;
+    uint8_t _ccsDemotes = 0; uint16_t _ccsDefer = 0; BOOL _ccsTried = YES;
+    uint64_t _ccsRetryAfter = 0, _ccsLastDemoteNs = 0;
 };
 static void on_demote(Tex *r, BOOL wasCcs) {
 """ + demote + r"""
@@ -244,32 +195,21 @@ int main() {
     Tex t;
     // 1. Occasional screenshots spaced 35 s apart never permanently kill CCS.
     for (int i = 0; i < 10; ++i) {
-        t._ccsTried = YES;
-        on_demote(&t, YES);
-        assert(can_promote(&t));
-        assert(t._ccsRetryAfter == 0);
-        now_ns += 35000000000ull;
+        t._ccsTried = YES; on_demote(&t, YES); assert(can_promote(&t));
+        assert(t._ccsRetryAfter == 0); now_ns += 35000000000ull;
     }
     // 2. Rapid thrash (>= 5 demotes within 30 s) enters 30 s cooldown, then recovers.
     t = Tex{};
     for (int i = 0; i < 4; ++i) {
-        now_ns += 1000000000ull;
-        on_demote(&t, YES);
-        assert(can_promote(&t));
+        now_ns += 1000000000ull; on_demote(&t, YES); assert(can_promote(&t));
     }
-    now_ns += 1000000000ull;
-    on_demote(&t, YES);
-    assert(!can_promote(&t));
-    assert(t._ccsRetryAfter == now_ns + 30000000000ull);
-    now_ns += 29000000000ull;
-    assert(!can_promote(&t));
-    now_ns += 1000000000ull;
-    assert(can_promote(&t));
-    assert(diag22 == 15);
+    now_ns += 1000000000ull; on_demote(&t, YES); assert(!can_promote(&t));
+    assert(t._ccsRetryAfter == now_ns + 30000000000ull); now_ns += 29000000000ull; assert(!can_promote(&t));
+    now_ns += 1000000000ull; assert(can_promote(&t)); assert(diag22 == 15);
     return 0;
 }
 """
-        run_native("ccs_demote_window", src, "cpp", ["-std=c++17", "-Wall", "-Werror"])
+        run_native("ccs_demote_window", src, "cpp", CPP_FLAGS)
 
     def test_sleep_gate_and_flip_cache(self):
         code = patched("14-kernel-flip-timeout.patch")
@@ -280,18 +220,12 @@ int main() {
         latch = section(code, "if (!atomicArmed)", "nvXeScanoutNote")
         # Supply IOKit, one physical page and display registers. Exercise the
         # ordinary arm path including its real wait, timeout and pin retirement.
-        src = r"""
-#include <assert.h>
-#include <stdint.h>
-#include <string.h>
-using SInt64 = int64_t;
-using IOReturn = int;
+        src = headers("assert.h stdint.h string.h") + r"""
+using SInt64 = int64_t; using IOReturn = int;
 enum { kIOReturnSuccess, kIOReturnUnsupported, kIOReturnBusy, kIOReturnNoSpace };
 constexpr int kIODirectionNone = 0;
 #define OSAddAtomic64(n,p) (*(p) += (n))
-static bool locked;
-static int kicks;
-using IOLock = bool;
+static bool locked; static int kicks; using IOLock = bool;
 IOLock *IOLockAlloc() { return &locked; }
 void IOLockFree(IOLock *) { assert(false); }
 void IOLockLock(IOLock *l) { assert(!*l); *l = true; }
@@ -308,28 +242,22 @@ struct IOMemoryDescriptor : OSObject {
     void complete(int) { assert(pins > 0); --pins; }
 };
 struct IOSurface : OSObject {
-    unsigned id;
-    IOMemoryDescriptor md;
+    unsigned id; IOMemoryDescriptor md;
     IOSurface(unsigned n): id(n) {}
     unsigned getSurfaceID() { return id; }
     IOMemoryDescriptor *getMemoryDescriptor() { return &md; }
     void check(int n) { assert(refs == n && md.refs == n && md.pins == n); }
-};
-static int admission, leaves, symbols, maps, mapRc;
-static uint64_t gXeFlipEpoch = 1;
+}; static int admission, leaves, symbols, maps, mapRc; static uint64_t gXeFlipEpoch = 1;
 struct OSSymbol {
     static const OSSymbol *withCStringNoCopy(const char *name) {
-        static OSSymbol sym;
-        assert(!strcmp(name, "xgSleepGateLeave") && !symbols);
-        ++symbols;
+        static OSSymbol sym; assert(!strcmp(name, "xgSleepGateLeave") && !symbols); ++symbols;
         return &sym;
     }
     void release() const { assert(symbols == 1); --symbols; }
 };
 struct IOService {
     void callPlatformFunction(const OSSymbol *sym, bool, void*, void*, void*, void*) {
-        assert(locked && sym && symbols && admission == kIOReturnSuccess);
-        ++leaves;
+        assert(locked && sym && symbols && admission == kIOReturnSuccess); ++leaves;
     }
 };
 IOService *nvAccelResident() { static IOService service; return &service; }
@@ -337,17 +265,14 @@ int nvAccelResidentCall(const char *name, void*, void*, void*, void*) {
     assert(locked);
     if (!strcmp(name, "xgSleepGateEnter")) return admission;
     if (!strcmp(name, "xgFlipKick")) { ++kicks; return kIOReturnUnsupported; }
-    assert(!strcmp(name, "xgFlipMap"));
-    ++maps;
-    return mapRc;
+    assert(!strcmp(name, "xgFlipMap")); ++maps; return mapRc;
 }
 """ + state + r"""
 static int gCntXeFlipMiss, gCntXeCcsFail, gCntXeFlipFail;
 enum { NV_PLANE_SURF_A, NV_PLANE_SURFLIVE_A, NV_PLANE_SURFLIVE_B, NV_DISP_FRAME_COUNTER };
 static uint32_t regs[4], gXeFlipGgtt[] = {0x1000, 0x2000, 0x3000};
 static unsigned gXeJoined, gXeJoinerDelta, gXeCcsUncertainTok, gXeCcsFrontTok, gXeCcsPrevTok;
-static IOSurface *gXeFlipUncertain, *gXeFlipPrev, *gXeFlipFront;
-static int gIopXeFlip, gIopXeDefer;
+static IOSurface *gXeFlipUncertain, *gXeFlipPrev, *gXeFlipFront; static int gIopXeFlip, gIopXeDefer;
 static uint64_t tick;
 static uint64_t mach_absolute_time() { return tick; }
 static uint64_t nvIopUsBetween(uint64_t start, uint64_t end) { return end - start; }
@@ -361,17 +286,13 @@ static void nvXeSurfWrite(uint32_t address) {
     if (!onDelay) regs[NV_PLANE_SURFLIVE_A] = address;
 }
 static void IODelay(unsigned us) {
-    tick += us;
-    assert(onDelay && tick <= 25000);
-    onDelay();
+    tick += us; assert(onDelay && tick <= 25000); onDelay();
 }
 """ + live + r"""
 static bool arm(IOSurface *s, bool *kept, unsigned bytes, bool useCcs, uint64_t epoch) {
-    void (*armed)(void *) = nullptr;
-    void *armedArg = nullptr;
+    void (*armed)(void *) = nullptr; void *armedArg = nullptr;
     struct { void *phys; unsigned npages, token; } ccs = {nullptr, 1, 0};
-    void *phys = nullptr;
-    unsigned npages = 1, need = 1;
+    void *phys = nullptr; unsigned npages = 1, need = 1;
 """ + gate + mapping + latch + r"""
     return true;
 }
@@ -383,73 +304,40 @@ static bool flip(IOSurface *s, bool *kept, unsigned bytes = 4096, bool useCcs = 
 }
 static unsigned f0, oldSlot;
 static void checkPending() {
-    assert(nvXeRd(NV_DISP_FRAME_COUNTER) != f0);
-    assert(nvXeRd(NV_PLANE_SURF_A) == gXeFlipGgtt[gXeFlipNext]);
+    assert(nvXeRd(NV_DISP_FRAME_COUNTER) != f0); assert(nvXeRd(NV_PLANE_SURF_A) == gXeFlipGgtt[gXeFlipNext]);
     assert(nvXeRd(NV_PLANE_SURFLIVE_A) == gXeFlipGgtt[oldSlot]);
-    assert(gXeFlipLive == oldSlot && gXeHeldLive.valid);
-    gXeHeldLive.surf->check(1);
-    assert(gXeFlipCache[gXeFlipNext].valid);
-    gXeFlipCache[gXeFlipNext].surf->check(1);
+    assert(gXeFlipLive == oldSlot && gXeHeldLive.valid); gXeHeldLive.surf->check(1);
+    assert(gXeFlipCache[gXeFlipNext].valid); gXeFlipCache[gXeFlipNext].surf->check(1);
 }
 int main() {
-    static_assert(NV_XE_FLIP_SLOTS == 3);
-    gXeFlipSlots = NV_XE_FLIP_SLOTS;
-    IOSurface a(1), b(2), alias(1);
-    bool kept = true;
-    admission = kIOReturnUnsupported;
-    assert(flip(&a, &kept) && !kept && !leaves && !symbols && !locked);
-    admission = kIOReturnSuccess;
+    static_assert(NV_XE_FLIP_SLOTS == 3); gXeFlipSlots = NV_XE_FLIP_SLOTS; IOSurface a(1), b(2), alias(1);
+    bool kept = true; admission = kIOReturnUnsupported;
+    assert(flip(&a, &kept) && !kept && !leaves && !symbols && !locked); admission = kIOReturnSuccess;
     assert(!flip(&b, &kept, 4096, false, 2) && kept && leaves == 1 && !symbols);
-    assert(flip(&b, &kept) && flip(&a, &kept));
-    assert(!kept && leaves == 3 && maps == 2 && gXeFlipLive == 0);
-    assert(kicks == 1 && gCntXeFlipMapHits == 1 && gCntXeFlipMapMisses == 2);
-    a.check(1); b.check(1);
+    assert(flip(&b, &kept) && flip(&a, &kept)); assert(!kept && leaves == 3 && maps == 2 && gXeFlipLive == 0);
+    assert(kicks == 1 && gCntXeFlipMapHits == 1 && gCntXeFlipMapMisses == 2); a.check(1); b.check(1);
     assert(flip(&a, &kept) && maps == 3 && gXeFlipLive == 1); // live slot excluded
-    b.check(0); a.check(2);
-    assert(flip(&alias, &kept) && maps == 4);
-    assert(flip(&a, &kept, 2048) && maps == 5);
-    a.id = 3;
-    assert(flip(&a, &kept) && maps == 6);
-    a.id = 1;
-    assert(flip(&a, &kept, 2048, true) && maps == 7);
-    alias.check(0);
-    mapRc = kIOReturnNoSpace;
-    assert(!flip(&b, &kept) && !kept && !gXeFlipCache[0].valid);
-    b.check(0); a.check(1);
-    mapRc = 0;
-    assert(flip(&a, &kept));
-    assert(flip(&b, &kept));
-    unsigned previous = gXeFlipLive;
-    assert(flip(&alias, &kept));
-    gXeUncertainSlot = previous;
-    a.check(1); b.check(1); alias.check(1);
-    gXeLateStreak = 2;
-    admission = kIOReturnBusy;
-    int before = leaves;
+    b.check(0); a.check(2); assert(flip(&alias, &kept) && maps == 4);
+    assert(flip(&a, &kept, 2048) && maps == 5); a.id = 3; assert(flip(&a, &kept) && maps == 6);
+    a.id = 1; assert(flip(&a, &kept, 2048, true) && maps == 7); alias.check(0);
+    mapRc = kIOReturnNoSpace; assert(!flip(&b, &kept) && !kept && !gXeFlipCache[0].valid);
+    b.check(0); a.check(1); mapRc = 0;
+    assert(flip(&a, &kept)); assert(flip(&b, &kept)); unsigned previous = gXeFlipLive;
+    assert(flip(&alias, &kept)); gXeUncertainSlot = previous; a.check(1); b.check(1); alias.check(1);
+    gXeLateStreak = 2; admission = kIOReturnBusy; int before = leaves;
     assert(!flip(&a, &kept) && kept && leaves == before && !symbols && !locked);
     for (auto &m : gXeFlipCache) assert(!m.valid);
     assert(!gXeLateStreak && gXeHeldLive.surf == &alias && gXeHeldUncertain.surf == &b);
     a.check(0); b.check(1); alias.check(1);
-    admission = kIOReturnSuccess;
-    oldSlot = gXeFlipLive;
-    f0 = nvXeRd(NV_DISP_FRAME_COUNTER);
+    admission = kIOReturnSuccess; oldSlot = gXeFlipLive; f0 = nvXeRd(NV_DISP_FRAME_COUNTER);
     unsigned target = gXeFlipNext;
     onDelay = [] {
-        checkPending();
-        regs[NV_PLANE_SURFLIVE_A] = regs[NV_PLANE_SURF_A];
-    };
-    assert(flip(&a, &kept));
-    assert(tick > 0 && gXeFlipLive == target && !gXeHeldLive.valid);
-    assert(gXeFlipCache[target].surf == &a);
-    alias.check(0); b.check(1); a.check(1);
-
+        checkPending(); regs[NV_PLANE_SURFLIVE_A] = regs[NV_PLANE_SURF_A];
+    }; assert(flip(&a, &kept)); assert(tick > 0 && gXeFlipLive == target && !gXeHeldLive.valid);
+    assert(gXeFlipCache[target].surf == &a); alias.check(0); b.check(1); a.check(1);
     // A second pre-arm vblank with no subsequent latch must time out safely.
-    nvXeFlipCacheClearAll();
-    oldSlot = gXeFlipLive;
-    f0 = nvXeRd(NV_DISP_FRAME_COUNTER);
-    tick = 0;
-    onDelay = checkPending;
-    assert(!flip(&alias, &kept) && tick == 25000);
+    nvXeFlipCacheClearAll(); oldSlot = gXeFlipLive; f0 = nvXeRd(NV_DISP_FRAME_COUNTER);
+    tick = 0; onDelay = checkPending; assert(!flip(&alias, &kept) && tick == 25000);
     assert(gXeFlipLive == oldSlot && gXeHeldLive.surf == &a);
     assert(nvXeRd(NV_PLANE_SURF_A) == gXeFlipGgtt[oldSlot]);
     assert(gXeUncertainSlot < NV_XE_FLIP_SLOTS && gXeFlipCache[gXeUncertainSlot].surf == &alias);
@@ -465,13 +353,8 @@ int main() {
         finish = section(code, "const u64 dep =", "xg_duration_add(c, XG_TOTAL")
         report = section(code[code.index("if (n < max)", code.index("r->proc_idx =")):],
                          "if (n < max)", "\n};")
-        src = r"""
-#include <assert.h>
-#include <stdio.h>
-#include <string.h>
-typedef unsigned char u8;
-typedef unsigned long long u64;
-typedef long long s64, atomic64_t;
+        src = headers("assert.h stdio.h string.h") + r"""
+typedef unsigned char u8; typedef unsigned long long u64; typedef long long s64, atomic64_t;
 #define NSEC_PER_MSEC 1000000ULL
 #define atomic64_add(v,p) (*(p) += (v))
 #define atomic64_inc(p) (++*(p))
@@ -494,28 +377,16 @@ static int dump(char *out, int max) {
     int n = 0;
 """ + report + r"""
 int main(void) {
-    _Static_assert(XG_RQ_PROCS == 16, "process slots");
-    struct record a = {0, 0, 10000000}, b = {0}, next = {0};
+    _Static_assert(XG_RQ_PROCS == 16, "process slots"); struct record a = {0, 0, 10000000}, b = {0}, next = {0};
     submit(&a, "A"); submit(&b, "B"); submit(&next, "A");
-    assert(a.proc_idx == next.proc_idx && a.proc_idx != b.proc_idx);
-    char buf[2048];
+    assert(a.proc_idx == next.proc_idx && a.proc_idx != b.proc_idx); char buf[2048];
     for (int i = 2; i < 15; ++i) {
-        snprintf(buf, sizeof(buf), "job%d", i);
-        submit(&next, buf);
-        assert(next.proc_idx == i);
+        snprintf(buf, sizeof(buf), "job%d", i); submit(&next, buf); assert(next.proc_idx == i);
     }
-    submit(&next, "overflow");
-    assert(next.proc_idx == 15);
-    complete(&next, 2000);
-    submit(&next, "");
-    assert(next.proc_idx == 15);
-    complete(&next, 4000);
-    complete(&a, 50000000);
-    complete(&b, 1000);
-    submit(&next, "A");
-    assert(next.proc_idx == a.proc_idx);
-    complete(&next, 50000001);
-    const int n = dump(buf, sizeof(buf));
+    submit(&next, "overflow"); assert(next.proc_idx == 15); complete(&next, 2000);
+    submit(&next, ""); assert(next.proc_idx == 15); complete(&next, 4000);
+    complete(&a, 50000000); complete(&b, 1000); submit(&next, "A");
+    assert(next.proc_idx == a.proc_idx); complete(&next, 50000001); const int n = dump(buf, sizeof(buf));
     assert(n == strlen(buf));
     assert(!strcmp(buf, "by proc:\nA n=2 run_avg=45000us >50ms=1\n"
                         "B n=1 run_avg=1us >50ms=0\n<other> n=2 run_avg=3us >50ms=0\n"));
@@ -531,30 +402,21 @@ int main(void) {
         done = section(code, "_surfOverwrites = nil;", "[self nvmtlReleaseCapacity];")
         enter = section(code, "static uint64_t nvmtl_ep_enter(void)", "static _Atomic unsigned gGraveN")
         tail = section(code, "gRes2InPass = 1;", "os_unfair_lock_unlock(&gRes2PassLock);")
-        src = r"""
-#include <assert.h>
-#include <stdint.h>
-#include <stdatomic.h>
-#include <os/lock.h>
-#include <stdlib.h>
+        src = headers("assert.h stdint.h stdatomic.h os/lock.h stdlib.h") + r"""
 #define NVMTL_EPN 256
 #define nil NULL
 #define nvlog(...) ((void)0)
-typedef int BOOL;
-typedef struct { uint64_t _rep; } NVMTLCommandBuffer;
+typedef int BOOL; typedef struct { uint64_t _rep; } NVMTLCommandBuffer;
 typedef struct { uint64_t alloc; int sysmem; } nvk_image;
 static _Atomic uint64_t gRes2Epoch = 255, gRes2Drained = 254;
-static _Atomic int gRes2EpLive[NVMTL_EPN], gRes2Scan;
-static int moves = 2, kicks, freed, gRes2InPass;
+static _Atomic int gRes2EpLive[NVMTL_EPN], gRes2Scan; static int moves = 2, kicks, freed, gRes2InPass;
 static void nvmtl_res2_kick(int scan) { assert(!scan); ++kicks; }
 static void nvmtl_vk_image_free_backing(nvk_image *img) {
-    assert(gRes2InPass && img->alloc == 4096);
-    ++freed;
+    assert(gRes2InPass && img->alloc == 4096); ++freed;
 }
 // Force two concurrent epoch changes between reservation and validation, across wrap.
 static void reserve(_Atomic int *slot, int n) {
-    assert(n == 1);
-    atomic_fetch_add(slot, n);
+    assert(n == 1); atomic_fetch_add(slot, n);
     if (moves) { --moves; ++gRes2Epoch; }
 }
 #pragma push_macro("atomic_fetch_add")
@@ -582,9 +444,7 @@ typedef struct { nvk_image img; uint64_t ep; } nvmtl_grave;
 static os_unfair_lock gGraveLock = OS_UNFAIR_LOCK_INIT;
 static nvmtl_grave *gGrave; static unsigned gGraveCap; static uint64_t gGraveBytes, gGraveVram, gGraveFreed;
 static void nvmtl_res2_reap(void) {
-    nvmtl_ep_drain();
-    const uint64_t d = atomic_load(&gRes2Drained);
-    os_unfair_lock_lock(&gGraveLock);
+    nvmtl_ep_drain(); const uint64_t d = atomic_load(&gRes2Drained); os_unfair_lock_lock(&gGraveLock);
     unsigned n = atomic_load(&gGraveN), k = 0;
     for (unsigned j = 0; j < n; j++) {
         if (gGrave[j].ep <= d) {
@@ -592,17 +452,14 @@ static void nvmtl_res2_reap(void) {
             nvmtl_vk_image_free_backing(&gGrave[j].img); gGraveFreed++;
         } else gGrave[k++] = gGrave[j];
     }
-    atomic_store(&gGraveN, k);
-    os_unfair_lock_unlock(&gGraveLock);
+    atomic_store(&gGraveN, k); os_unfair_lock_unlock(&gGraveLock);
 }
 static void nvmtl_grave_put(const nvk_image *old) {
-    os_unfair_lock_lock(&gGraveLock);
-    unsigned n = atomic_load(&gGraveN);
+    os_unfair_lock_lock(&gGraveLock); unsigned n = atomic_load(&gGraveN);
     if (n == gGraveCap) { unsigned c = gGraveCap ? gGraveCap * 2 : 64; nvmtl_grave *g = realloc(gGrave, c * sizeof *g); if (g) { gGrave = g; gGraveCap = c; } }
     if (n < gGraveCap) {
         gGrave[n].img = *old; gGrave[n].ep = atomic_load(&gRes2Epoch);
-        gGraveBytes += old->alloc; if (!old->sysmem) gGraveVram += old->alloc;
-        atomic_store(&gGraveN, n + 1);
+        gGraveBytes += old->alloc; if (!old->sysmem) gGraveVram += old->alloc; atomic_store(&gGraveN, n + 1);
     } else { nvk_image leak = *old; (void)leak;
         nvlog("residency (res2): graveyard realloc FAILED - an old %llu MB backing is LEAKED, not freed in use", (unsigned long long)(old->alloc >> 20)); }
     os_unfair_lock_unlock(&gGraveLock);
@@ -622,34 +479,23 @@ static os_unfair_lock gRes2PassLock = OS_UNFAIR_LOCK_INIT;
 static void guarded(void) {
     os_unfair_lock_lock(&gRes2PassLock);
 """ + tail + r"""
-    os_unfair_lock_unlock(&gRes2PassLock);
-    assert(!gRes2InPass);
+    os_unfair_lock_unlock(&gRes2PassLock); assert(!gRes2InPass);
 }
 int main(void) {
-    NVMTLCommandBuffer cb = { nvmtl_ep_enter() };
-    assert(cb._rep == 257 && !moves);
+    NVMTLCommandBuffer cb = { nvmtl_ep_enter() }; assert(cb._rep == 257 && !moves);
     for (int i = 0; i < NVMTL_EPN; ++i) assert(gRes2EpLive[i] == (i == 1));
-    guarded(); assert(gRes2Epoch == 257 && gRes2Drained == 256);
-    nvk_image old = {4096, 0};
-    nvmtl_grave_put(&old);
-    complete(&cb, 1);
-    assert(!cb._rep && !gRes2EpLive[1] && kicks == 1);
+    guarded(); assert(gRes2Epoch == 257 && gRes2Drained == 256); nvk_image old = {4096, 0};
+    nvmtl_grave_put(&old); complete(&cb, 1); assert(!cb._rep && !gRes2EpLive[1] && kicks == 1);
     nvmtl_res2_cb_done(&cb); // dealloc after failed completion
     for (int i = 0; i < NVMTL_EPN; ++i) assert(!gRes2EpLive[i]);
-    assert(kicks == 1 && gGraveN == 1 && gGraveBytes == 4096 && !freed);
-    guarded();
+    assert(kicks == 1 && gGraveN == 1 && gGraveBytes == 4096 && !freed); guarded();
     assert(gRes2Epoch == 258 && gRes2Drained == 257 && !gGraveN);
-    assert(!gGraveBytes && !gGraveVram && gGraveFreed == 1 && freed == 1);
-    cb._rep = nvmtl_ep_enter();
-    nvmtl_grave_put(&old);
-    gRes2Scan = 1;
-    guarded(); assert(gRes2Epoch == 259 && gGraveN == 1 && freed == 1);
+    assert(!gGraveBytes && !gGraveVram && gGraveFreed == 1 && freed == 1); cb._rep = nvmtl_ep_enter();
+    nvmtl_grave_put(&old); gRes2Scan = 1; guarded(); assert(gRes2Epoch == 259 && gGraveN == 1 && freed == 1);
     for (int i = 0; i < 252; ++i) guarded();
     assert(gRes2Epoch == 511 && gRes2Drained == 257 && !nvmtl_ep_room());
-    guarded(); assert(gRes2Epoch == 511 && gGraveN == 1 && freed == 1);
-    complete(&cb, 1); guarded();
-    assert(!gGraveN && freed == 2 && gGraveFreed == 2 && gRes2Epoch == 511);
-    free(gGrave);
+    guarded(); assert(gRes2Epoch == 511 && gGraveN == 1 && freed == 1); complete(&cb, 1); guarded();
+    assert(!gGraveN && freed == 2 && gGraveFreed == 2 && gRes2Epoch == 511); free(gGrave);
 }
 """
         run_native("submit_epoch", src, "c", ["-std=c11", "-Wall", "-Werror"])
@@ -684,9 +530,7 @@ typedef struct { nvk_cmdbuf cb; unsigned begun; } nvmtl_prologue;
 typedef struct { nvk_cmdbuf commands; } Part;
 @interface XeMTLCommandBuffer : NSObject {
 @public
-    NSMapTable *_mipUploads;
-    NSMutableArray *_scratch;
-    NSError *failure;
+    NSMapTable *_mipUploads; NSMutableArray *_scratch; NSError *failure;
 }
 @end
 @implementation XeMTLCommandBuffer
@@ -697,23 +541,17 @@ typedef struct { nvk_cmdbuf commands; } Part;
 @end
 @interface XeMTLBuffer : NSObject {
 @public
-    nvk_buffer _b;
-    int _storage, accesses;
-    BOOL deferredZero;
+    nvk_buffer _b; int _storage, accesses; BOOL deferredZero;
     uint8_t *external;
 }
-- (void *)contents;
-- (instancetype)device;
+- (void *)contents; - (instancetype)device;
 - (instancetype)newBufferWithLength:(NSUInteger)n options:(NSUInteger)options;
 @end
 @interface XeMTLTexture : NSObject {
 @public
-    XeMTLBuffer *_mipSource, *_backBuf;
-    NSUInteger _mipOffset, _mipPitch, _mipRow, _backBPR, _backOff;
-    XeMTLTexture *_parent, *_viewParent;
-    struct { size_t h; } _i;
-    int _surf, _plane, _vramOn, _surfSynced;
-    uint32_t _surfSeed;
+    XeMTLBuffer *_mipSource, *_backBuf; NSUInteger _mipOffset, _mipPitch, _mipRow, _backBPR, _backOff;
+    XeMTLTexture *_parent, *_viewParent; struct { size_t h; } _i;
+    int _surf, _plane, _vramOn, _surfSynced; uint32_t _surfSeed;
 }
 @end
 @implementation XeMTLTexture
@@ -721,24 +559,18 @@ typedef struct { nvk_cmdbuf commands; } Part;
 """ + snapshot + r"""
 @implementation XeMTLBuffer
 - (void *)contents {
-    ++accesses;
-    assert(_storage != MTLStorageModePrivate);
+    ++accesses; assert(_storage != MTLStorageModePrivate);
     if (deferredZero) { memset(_b.map, 0, _b.size); deferredZero = NO; }
     return external ?: _b.map;
 }
 - (void)dealloc { free(_b.map); }
 - (instancetype)device { return self; }
 - (instancetype)newBufferWithLength:(NSUInteger)n options:(NSUInteger)options {
-    assert(options == 0);
-    XeMTLBuffer *b = [XeMTLBuffer new];
-    b->_b.size = n;
-    b->_b.map = malloc(n);
-    memset(b->_b.map, 0xa5, n);
-    return b;
+    assert(options == 0); XeMTLBuffer *b = [XeMTLBuffer new]; b->_b.size = n;
+    b->_b.map = malloc(n); memset(b->_b.map, 0xa5, n); return b;
 }
 - (XeMTLTexture *)view:(size_t)w height:(size_t)h offset:(size_t)offset pitch:(size_t)bpr {
-    BOOL roMipView = YES;
-    size_t bpp = 4;
+    BOOL roMipView = YES; size_t bpp = 4;
 """ + alias + """
     t->_i.h = h;
 """ + backing + r"""
@@ -752,24 +584,19 @@ static int nvmtl_vk_cmd_begin(void *unused, nvk_cmdbuf *pre) { return 0; }
 static void nvmtl_vk_cmd_use_import(nvk_cmdbuf *pre, nvk_buffer *b) { assert(b->map); ++imports; }
 static int nvmtl_vk_cmd_copy_buffer(nvk_cmdbuf *pre, nvk_buffer *src, size_t so,
                                     nvk_buffer *dst, size_t off, size_t size) {
-    assert(!so && !off && size == src->size && size == dst->size);
-    assert(imports == 2); imports = 0;
+    assert(!so && !off && size == src->size && size == dst->size); assert(imports == 2); imports = 0;
     if (failCopy) return -1;
-    memcpy(dst->map, src->map, size); ++transfers;
-    return 0;
+    memcpy(dst->map, src->map, size); ++transfers; return 0;
 }
 """ + encode + prepare + r"""
     return 0;
 }
-static int reads, tag, g_surfin_skip, copies;
-static uint32_t second;
+static int reads, tag, g_surfin_skip, copies; static uint32_t second;
 static uint32_t IOSurfaceGetSeed(int surf) {
-    assert(surf == 1 && reads < 2);
-    return reads++ ? second : 17;
+    assert(surf == 1 && reads < 2); return reads++ ? second : 17;
 }
 static int nvmtl_vram_tag_current(int surf, int plane, uint32_t now) {
-    assert(reads == 1 && surf == 1 && plane == 2 && now == 17);
-    return tag;
+    assert(reads == 1 && surf == 1 && plane == 2 && now == 17); return tag;
 }
 static void surface(XeMTLTexture *r) {
 """ + seed + r"""
@@ -782,41 +609,27 @@ static void verify(size_t w, size_t pitch, size_t avail) {
     assert(![src view:w height:w offset:7 pitch:row-1]);
     XeMTLTexture *t = [src view:w height:w offset:7 pitch:pitch];
     assert(t && t->_backBuf != src && !t->_backOff && t->_backBPR == stride);
-    assert(t->_backBuf->_b.size == stride*w);
-    uint8_t *dst = t->_backBuf->_b.map;
+    assert(t->_backBuf->_b.size == stride*w); uint8_t *dst = t->_backBuf->_b.map;
     for (size_t y = 0; y < w; ++y) {
         for (size_t x = 0; x < stride; ++x) {
-            size_t i = y*pitch+x;
-            assert(dst[y*stride+x] == (x < row && i < avail ? 1+i%251 : 0));
+            size_t i = y*pitch+x; assert(dst[y*stride+x] == (x < row && i < avail ? 1+i%251 : 0));
         }
     }
     if (avail <= pitch) return;
-    XeMTLTexture *view = [XeMTLTexture new];
-    view->_viewParent = t;
+    XeMTLTexture *view = [XeMTLTexture new]; view->_viewParent = t;
     XeMTLCommandBuffer *a = [XeMTLCommandBuffer new], *b = [XeMTLCommandBuffer new];
-    Part first = {0}, other = {0}, again = {0};
-    uint8_t original = dst[stride];
-    src->_b.map[7+pitch] = 253;
-    nvmtl_record_texture(a, view); [a seal:&first];
-    XeMTLBuffer *stageA = [a->_mipUploads objectForKey:t];
-    assert(stageA->_b.map[stride] == 253 && dst[stride] == original);
-    src->_b.map[7+pitch] = 254;
-    nvmtl_record_texture(b, t); [b seal:&other];
-    XeMTLBuffer *stageB = [b->_mipUploads objectForKey:t];
+    Part first = {0}, other = {0}, again = {0}; uint8_t original = dst[stride]; src->_b.map[7+pitch] = 253;
+    nvmtl_record_texture(a, view); [a seal:&first]; XeMTLBuffer *stageA = [a->_mipUploads objectForKey:t];
+    assert(stageA->_b.map[stride] == 253 && dst[stride] == original); src->_b.map[7+pitch] = 254;
+    nvmtl_record_texture(b, t); [b seal:&other]; XeMTLBuffer *stageB = [b->_mipUploads objectForKey:t];
     assert(stageB != stageA && stageB->_b.map[stride] == 254 && stageA->_b.map[stride] == 253);
-    src->_b.map[7+pitch] = 255;
-    nvmtl_record_texture(a, t); [a seal:&again];
+    src->_b.map[7+pitch] = 255; nvmtl_record_texture(a, t); [a seal:&again];
     assert([a->_mipUploads objectForKey:t] == stageA && src->accesses == 3);
     assert(dst[stride] == original && a->_scratch.count == 2 && b->_scratch.count == 1);
-    [a->_mipUploads removeAllObjects]; [b->_mipUploads removeAllObjects];
-    nvmtl_prologue pre = {0};
-    transfers = 0;
-    first.commands.encoding_error = 1;
-    assert(nvmtl_prepare_layouts(&first.commands, &pre) == -1 && !pre.begun);
-    first.commands.encoding_error = 0;
-    failCopy = 1;
-    assert(nvmtl_prepare_layouts(&first.commands, &pre) == -1 && !transfers);
-    failCopy = 0;
+    [a->_mipUploads removeAllObjects]; [b->_mipUploads removeAllObjects]; nvmtl_prologue pre = {0};
+    transfers = 0; first.commands.encoding_error = 1;
+    assert(nvmtl_prepare_layouts(&first.commands, &pre) == -1 && !pre.begun); first.commands.encoding_error = 0;
+    failCopy = 1; assert(nvmtl_prepare_layouts(&first.commands, &pre) == -1 && !transfers); failCopy = 0;
     assert(!nvmtl_prepare_layouts(&first.commands, &pre) && pre.begun && dst[stride] == 253);
     assert(!nvmtl_prepare_layouts(&other.commands, &pre) && dst[stride] == 254);
     assert(!nvmtl_prepare_layouts(&again.commands, &pre) && dst[stride] == 253);
@@ -825,32 +638,24 @@ static void verify(size_t w, size_t pitch, size_t avail) {
 }
 int main(void) {
     @autoreleasepool {
-        verify(500, 2000, 1000000);
-        verify(300, 1200, 360000);
-        verify(140, 560, 78400);
-        verify(140, 565, 565+13);
-        verify(140, 576, 559);
-        verify(140, 560, 0);
+        verify(500, 2000, 1000000); verify(300, 1200, 360000); verify(140, 560, 78400);
+        verify(140, 565, 565+13); verify(140, 576, 559); verify(140, 560, 0);
         XeMTLBuffer *src = [[XeMTLBuffer new] newBufferWithLength:64 options:0];
         XeMTLTexture *alias = [src view:8 height:2 offset:0 pitch:32];
         assert(alias->_backBuf == src && !alias->_mipSource);
         assert(![src view:SIZE_MAX/4 height:1 offset:0 pitch:SIZE_MAX]);
         assert(![src view:UINT32_MAX height:UINT32_MAX offset:0 pitch:SIZE_MAX]);
-        assert(!nvmtl_mip_snapshot(src, 0, 4, 4, 0, 1) && !src->accesses);
-        src->_storage = MTLStorageModePrivate;
+        assert(!nvmtl_mip_snapshot(src, 0, 4, 4, 0, 1) && !src->accesses); src->_storage = MTLStorageModePrivate;
         assert(![src view:3 height:2 offset:0 pitch:12] && !src->accesses);
         src->_storage = MTLStorageModeManaged; src->deferredZero = YES;
         XeMTLTexture *managed = [src view:3 height:2 offset:0 pitch:12];
         assert(!src->deferredZero && src->accesses == 1);
         for (int i = 0; i < 64; ++i) assert(!managed->_backBuf->_b.map[i]);
-        uint8_t bytes[64] = { [0]=73, [12]=84 };
-        src->_storage = 0; src->external = bytes;
+        uint8_t bytes[64] = { [0]=73, [12]=84 }; src->_storage = 0; src->external = bytes;
         XeMTLTexture *external = [src view:3 height:2 offset:0 pitch:12];
         assert(external->_backBuf->_b.map[0] == 73 && external->_backBuf->_b.map[32] == 84);
-        XeMTLTexture *r = [XeMTLTexture new];
-        r->_surf = r->_vramOn = 1; r->_plane = 2;
-        second = 17; surface(r);
-        assert(copies == 1 && reads == 1 && !r->_surfSynced && !g_surfin_skip);
+        XeMTLTexture *r = [XeMTLTexture new]; r->_surf = r->_vramOn = 1; r->_plane = 2;
+        second = 17; surface(r); assert(copies == 1 && reads == 1 && !r->_surfSynced && !g_surfin_skip);
         reads = 0; tag = 1; second = 18; surface(r);
         assert(copies == 2 && reads == 2 && !r->_surfSynced && !r->_surfSeed && !g_surfin_skip);
         reads = 0; second = 17; surface(r);
@@ -858,7 +663,7 @@ int main(void) {
     }
 }
 """
-        run_native("mip_seed", src, "m", ["-fobjc-arc", "-framework", "Foundation",
+        run_native("mip_seed", src, "m", [*ARC,
                                           "-fsanitize=address,undefined", "-Wall", "-Werror"])
 
     def test_ccs_padded_pitch_2880(self):
@@ -877,12 +682,7 @@ int main(void) {
         self.assertIn("(rrow & 127u) == 0", t4_cond)
         self.assertIn("(to->_i.ccs_pitch & 511u) != 0", pm_gate)
 
-        src = f"""
-#include <assert.h>
-#include <stdint.h>
-#include <stdbool.h>
-#include <stdio.h>
-#include <algorithm>
+        src = headers("assert.h stdint.h stdbool.h stdio.h algorithm") + f"""
 using u64 = uint64_t;
 #define EINVAL 22
 #define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
@@ -895,23 +695,16 @@ struct cmd_s {{ unsigned int width, height, pitches[1]; }};
 static int xg_kms_layout_of(struct fb *f) {{ return f->layout; }}
 static int mutex_unlock(void *m) {{ (void)m; return 0; }}
 static void xg_disp_line(void *d, const char *s) {{ (void)d; (void)s; }}
-static void *gXgKmsDisplay;
-static int gXgKmsModeLock;
-
+static void *gXgKmsDisplay; static int gXgKmsModeLock;
 {xg_helper}
 {nv_helper}
-
 static int test_xg_ccs_size(unsigned int w, unsigned int h, unsigned int pitch,
                             unsigned int ccs_off, unsigned int ccs_pitch, u64 *need_out) {{
-    struct cmd_s cmd = {{ w, h, {{pitch}} }};
-    struct req_s rq = {{0}}, *req = &rq;
-    req->ccs_off = ccs_off; req->ccs_pitch = ccs_pitch;
-    char line[220];
+    struct cmd_s cmd = {{ w, h, {{pitch}} }}; struct req_s rq = {{0}}, *req = &rq;
+    req->ccs_off = ccs_off; req->ccs_pitch = ccs_pitch; char line[220];
 {xg_ccs_sz}
-    *need_out = need;
-    return 0;
+    *need_out = need; return 0;
 }}
-
 static int test_vk_layout(uint32_t w, uint32_t h, uint32_t bpp,
                           uint64_t l0_off, uint64_t l0_pitch, uint64_t l0_size,
                           uint64_t l1_off, uint64_t l1_pitch, uint64_t l1_size, uint64_t mr_size) {{
@@ -924,10 +717,8 @@ static int test_vk_layout(uint32_t w, uint32_t h, uint32_t bpp,
 fail:
     (void)why; return vr;
 }}
-
 static int test_xg_config(struct fb *old, unsigned int w, unsigned int h, unsigned int pitch, int want) {{
-    struct req_s rq = {{0}}, *req = &rq;
-    unsigned int base_pitch;
+    struct req_s rq = {{0}}, *req = &rq; unsigned int base_pitch;
     int geom_changed, ccs_pitch_swap, matched_pending;
 {xg_check}
     if (want == 2 ? (pitch % 512U) != 0 : (want && (pitch % 128U) != 0)) return -EINVAL;
@@ -936,7 +727,6 @@ static int test_xg_config(struct fb *old, unsigned int w, unsigned int h, unsign
     old->width = w; old->height = h; old->pitches[0] = pitch; old->layout = want;
     return 0;
 }}
-
 static bool test_nv_match(unsigned int w, unsigned int h, unsigned int pitch, unsigned int scanPitch,
                           bool useCcs, unsigned int gXePlaneW, unsigned int gXePlaneH,
                           unsigned int gXePlanePitch, int gXePlaneTile4,
@@ -945,25 +735,17 @@ static bool test_nv_match(unsigned int w, unsigned int h, unsigned int pitch, un
 {nv_match}
     return geomMatchesCur || geomMatchesPend;
 }}
-
 int main() {{
     // 1. Native 2880x1920 (1440x960@2x): IOSurface pitch 11520 -> ANV CCS pitch 11776 (512B aligned)
-    assert(xg_ccs_pitch_ok(11776, 11520));
-    assert(nvXeCcsPitchOk(11776, 11520));
+    assert(xg_ccs_pitch_ok(11776, 11520)); assert(nvXeCcsPitchOk(11776, 11520));
     // 3072x2048 (1536x1024@2x): already 512B aligned (12288)
-    assert(xg_ccs_pitch_ok(12288, 12288));
-    assert(nvXeCcsPitchOk(12288, 12288));
+    assert(xg_ccs_pitch_ok(12288, 12288)); assert(nvXeCcsPitchOk(12288, 12288));
     // Reject unaligned, smaller, or absurdly over-padded pitches
-    assert(!xg_ccs_pitch_ok(11520, 11520));
-    assert(!nvXeCcsPitchOk(11520, 11520));
-    assert(!xg_ccs_pitch_ok(11264, 11520));
-    assert(!nvXeCcsPitchOk(11264, 11520));
-    assert(!xg_ccs_pitch_ok(11520 + 8192, 11520));
-    assert(!nvXeCcsPitchOk(11520 + 8192, 11520));
-
+    assert(!xg_ccs_pitch_ok(11520, 11520)); assert(!nvXeCcsPitchOk(11520, 11520));
+    assert(!xg_ccs_pitch_ok(11264, 11520)); assert(!nvXeCcsPitchOk(11264, 11520));
+    assert(!xg_ccs_pitch_ok(11520 + 8192, 11520)); assert(!nvXeCcsPitchOk(11520 + 8192, 11520));
     // 2. Full XeGfx plane state transitions on 2880x1920
-    struct fb cur = {{ 2880, 1920, {{11520}}, 1 }};
-    gXgKmsBasePitch = 11520;
+    struct fb cur = {{ 2880, 1920, {{11520}}, 1 }}; gXgKmsBasePitch = 11520;
     // Promote Tile4(11520) -> Tile4+CCS(11776) without pending resize
     assert(test_xg_config(&cur, 2880, 1920, 11776, 2) == 0);
     assert(cur.pitches[0] == 11776 && cur.layout == 2 && gXgKmsBasePitch == 11520);
@@ -974,20 +756,16 @@ int main() {{
     // Demote Tile4+CCS(11776) -> Tile4(11520) cleanly
     assert(test_xg_config(&cur, 2880, 1920, 11520, 1) == 0);
     assert(cur.pitches[0] == 11520 && cur.layout == 1 && gXgKmsBasePitch == 11520);
-
     // 3. Pending resize 3072x2048 -> 2880x1920 directly into CCS(11776)
-    cur = (struct fb){{ 3072, 2048, {{12288}}, 2 }};
-    gXgKmsBasePitch = 12288;
+    cur = (struct fb){{ 3072, 2048, {{12288}}, 2 }}; gXgKmsBasePitch = 12288;
     gXgPendingW = 2880; gXgPendingH = 1920; gXgPendingPitch = 11520;
     assert(test_xg_config(&cur, 2880, 1920, 11776, 2) == 0);
     assert(cur.width == 2880 && cur.pitches[0] == 11776 && gXgKmsBasePitch == 11520 && gXgPendingW == 0);
-
     // 4. XeGfxAccel flip matcher across Tile4 <-> CCS pitch swap
     assert(test_nv_match(2880, 1920, 11520, 11776, true,  2880, 1920, 11520, 1, 0, 0, 0));
     assert(test_nv_match(2880, 1920, 11520, 11776, true,  2880, 1920, 11776, 2, 0, 0, 0));
     assert(test_nv_match(2880, 1920, 11520, 11520, false, 2880, 1920, 11776, 2, 0, 0, 0));
     assert(!test_nv_match(2880, 1920, 11520, 11648, false, 2880, 1920, 11520, 1, 0, 0, 0));
-
     // 5. Real ANV MTL_RC_CCS subresource layouts (2880x1920 omits 2 trailing pad tiles on last row!)
     u64 need = 0;
     assert(test_vk_layout(2880, 1920, 4, 0, 11776, 22601728, 22601728, 1472, 88288, 22690016) == 0);
@@ -995,12 +773,10 @@ int main() {{
     assert(need == 22695936ULL); // matches intel_fill_fb_info max(5520, 5518+23) * 4096
     // 3072x2048 layout continues to pass
     assert(test_vk_layout(3072, 2048, 4, 0, 12288, 25165824, 25165824, 1536, 98304, 25264128) == 0);
-    assert(test_xg_ccs_size(3072, 2048, 12288, 25165824, 1536, &need) == 0);
-    assert(need == 25264128ULL);
+    assert(test_xg_ccs_size(3072, 2048, 12288, 25165824, 1536, &need) == 0); assert(need == 25264128ULL);
     // Reject overlapping plane 1 below tile4_min
     assert(test_vk_layout(2880, 1920, 4, 0, 11776, 22601728, 22597632, 1472, 88288, 22690016) != 0);
-    assert(test_xg_ccs_size(2880, 1920, 11776, 22597632, 1472, &need) == -EINVAL);
-    return 0;
+    assert(test_xg_ccs_size(2880, 1920, 11776, 22597632, 1472, &need) == -EINVAL); return 0;
 }}
 """
         run_native("ccs_padded_pitch_2880", src, "cpp", ["-std=c++17", "-fsanitize=address,undefined", "-Wall", "-Werror"])

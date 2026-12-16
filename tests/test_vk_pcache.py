@@ -6,17 +6,12 @@ import json
 import re
 import subprocess
 import unittest
-from pathlib import Path
+from _paths import REPO, ordered
 
-if __package__:
-    from ._native import run_native
-else:
-    from _native import run_native
+from _native import run_native, headers, WARN
 
-REPO = Path(__file__).resolve().parents[1]
 PATCH = "subsystems/display-kms/patches/slices/10-xemtl-vk-pipeline-cache.patch"
-FLAGS = ["-std=c11", "-Wall", "-Wextra", "-Werror"]
-
+FLAGS = ["-std=c11", *WARN]
 
 def source(section: str, markers: str = " +") -> str:
     """Keep hunk code only, excluding diff headers, function labels and comments."""
@@ -24,13 +19,11 @@ def source(section: str, markers: str = " +") -> str:
     lines = [line[1:] for h in hunks for line in h.splitlines() if line and line[0] in markers]
     return re.sub(r"//[^\n]*|/\*.*?\*/", "", "\n".join(lines), flags=re.S)
 
-
 def function(code: str, name: str) -> str:
     match = re.search(rf"^static [^;\n]*\b{name}\([^;{{]*\)\s*\{{.*?^\}}", code, re.M | re.S)
     if not match:
         raise AssertionError(f"missing definition: {name}")
     return match[0]
-
 
 class PipelineCache(unittest.TestCase):
     @classmethod
@@ -46,36 +39,17 @@ class PipelineCache(unittest.TestCase):
         h = self.header
         src = r"""
 #define _DARWIN_C_SOURCE
-#include <assert.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <stdbool.h>
-#include <stdatomic.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/stat.h>
-#include <sys/param.h>
-#include <unistd.h>
-#include <dispatch/dispatch.h>
-#include <Block.h>
+""" + headers("assert.h errno.h fcntl.h stddef.h stdint.h stdbool.h stdatomic.h stdio.h"
+              " stdlib.h string.h sys/stat.h sys/param.h unistd.h dispatch/dispatch.h Block.h") + r"""
 #define VK_UUID_SIZE 16
-typedef int VkResult, VkPipelineCache;
-typedef uint8_t VkPipelineCacheHeaderVersionOne[32];
-typedef VkResult (*PFN_vkGetPipelineCacheData)(int, int, size_t *, void *);
-enum { VK_SUCCESS, VK_INCOMPLETE };
-static _Atomic int g_state = 1;
-static int g_dev;
+typedef int VkResult, VkPipelineCache; typedef uint8_t VkPipelineCacheHeaderVersionOne[32];
+typedef VkResult (*PFN_vkGetPipelineCacheData)(int, int, size_t *, void *); enum { VK_SUCCESS, VK_INCOMPLETE };
+static _Atomic int g_state = 1; static int g_dev;
 static void nvlog(const char *fmt, ...) { (void)fmt; }
-static uint64_t now = 100, due;
-static dispatch_block_t retry;
+static uint64_t now = 100, due; static dispatch_block_t retry;
 static uint64_t pc_now(void) { return now; }
 static void enqueue(uint64_t delay, dispatch_block_t block) {
-    assert(!retry && delay);
-    due = now + delay;
-    retry = dispatch_block_create(0, block);
+    assert(!retry && delay); due = now + delay; retry = dispatch_block_create(0, block);
 }
 #define dispatch_time(base, delay) (delay)
 #define dispatch_after(when, queue, block) enqueue(when, block)
@@ -85,107 +59,65 @@ static void enqueue(uint64_t delay, dispatch_block_t block) {
 #undef dispatch_time
 #undef dispatch_after
 static void run_retry(unsigned seconds) {
-    assert(retry && g_vkpc.pending && due == now + seconds*g_vkpc.retry_unit);
-    dispatch_block_t block = retry;
-    retry = NULL;
-    now = due;
-    block();
+    assert(retry && g_vkpc.pending && due == now + seconds*g_vkpc.retry_unit); dispatch_block_t block = retry;
+    retry = NULL; now = due; block();
     Block_release(block);
 }
-static int exports, races;
-static unsigned char content = 1;
+static int exports, races; static unsigned char content = 1;
 static VkResult snapshot(int dev, int cache, size_t *n, void *out) {
     assert(dev == g_dev && cache == 42);
     if (out) {
-        assert(*n >= 64);
-        memset(out, content, 64);
-        ++exports;
+        assert(*n >= 64); memset(out, content, 64); ++exports;
         if (races) { --races; ++content; ++g_vkpc.generation; }
     }
-    *n = 64;
-    return VK_SUCCESS;
+    *n = 64; return VK_SUCCESS;
 }
 int main(void) {
-    g_vkpc.data = snapshot;
-    g_vkpc.cache = 42;
-    g_vkpc.limit = 1024;
-    char dir[] = "/tmp/flmh-vkpc.XXXXXX";
-    assert(mkdtemp(dir));
-    g_vkpc.dir = open(dir, O_RDONLY | O_DIRECTORY);
-    assert(g_vkpc.dir >= 0);
-    struct stat first, second, changed;
-    g_vkpc.generation = 1;
-    pc_checkpoint();
-    assert(exports == 1 && g_vkpc.handled == 1);
-    int old = openat(g_vkpc.dir, PC_FILE, O_RDONLY);
-    assert(old >= 0 && !fstat(old, &first));
-    ++g_vkpc.generation;
-    pc_checkpoint();
-    assert(exports == 2 && g_vkpc.handled == 2);
+    g_vkpc.data = snapshot; g_vkpc.cache = 42; g_vkpc.limit = 1024;
+    char dir[] = "/tmp/flmh-vkpc.XXXXXX"; assert(mkdtemp(dir)); g_vkpc.dir = open(dir, O_RDONLY | O_DIRECTORY);
+    assert(g_vkpc.dir >= 0); struct stat first, second, changed; g_vkpc.generation = 1;
+    pc_checkpoint(); assert(exports == 1 && g_vkpc.handled == 1);
+    int old = openat(g_vkpc.dir, PC_FILE, O_RDONLY); assert(old >= 0 && !fstat(old, &first));
+    ++g_vkpc.generation; pc_checkpoint(); assert(exports == 2 && g_vkpc.handled == 2);
     assert(!fstatat(g_vkpc.dir, PC_FILE, &second, 0));
     assert(first.st_ino == second.st_ino &&
            first.st_mtimespec.tv_sec == second.st_mtimespec.tv_sec &&
            first.st_mtimespec.tv_nsec == second.st_mtimespec.tv_nsec);
-    pc_checkpoint();
-    assert(exports == 2);
-    ++g_vkpc.generation;
-    races = 1;
-    pc_checkpoint();
-    assert(exports == 4 && g_vkpc.handled == 4);
+    pc_checkpoint(); assert(exports == 2); ++g_vkpc.generation;
+    races = 1; pc_checkpoint(); assert(exports == 4 && g_vkpc.handled == 4);
     int fd = openat(g_vkpc.dir, PC_FILE, O_RDONLY);
-    assert(fd >= 0 && !fstat(fd, &changed) && changed.st_ino != first.st_ino);
-    unsigned char bytes[64];
+    assert(fd >= 0 && !fstat(fd, &changed) && changed.st_ino != first.st_ino); unsigned char bytes[64];
     assert(pread(fd, bytes, 64, sizeof(pc_header)) == 64);
     for (int i = 0; i < 64; ++i) assert(bytes[i] == 2);
-    ++g_vkpc.generation;
-    races = 2;
-    pc_checkpoint();
-    assert(exports == 6 && g_vkpc.handled == 6 && g_vkpc.generation == 7);
-    pc_checkpoint();
+    ++g_vkpc.generation; races = 2; pc_checkpoint();
+    assert(exports == 6 && g_vkpc.handled == 6 && g_vkpc.generation == 7); pc_checkpoint();
     assert(exports == 7 && g_vkpc.handled == 7);
     // Keep PC_TMP occupied by a directory so even a privileged test gets a
     // real openat/unlinkat failure. A pending timer must coalesce new work.
-    g_vkpc.retry_unit = NSEC_PER_MSEC;
-    assert(!mkdirat(g_vkpc.dir, PC_TMP, 0700));
-    ++content;
-    ++g_vkpc.generation;
-    pc_checkpoint();
-    assert(exports == 8 && g_vkpc.failures == 1 && !g_vkpc.saved_length);
-    assert(g_vkpc.handled == 7 && !fstatat(g_vkpc.dir, PC_FILE, &second, 0));
-    ++g_vkpc.generation;
-    pc_checkpoint();
-    assert(exports == 8 && g_vkpc.pending);
-    const unsigned delays[] = {5, 15, 30, 30, 30, 300};
+    g_vkpc.retry_unit = NSEC_PER_MSEC; assert(!mkdirat(g_vkpc.dir, PC_TMP, 0700)); ++content;
+    ++g_vkpc.generation; pc_checkpoint(); assert(exports == 8 && g_vkpc.failures == 1 && !g_vkpc.saved_length);
+    assert(g_vkpc.handled == 7 && !fstatat(g_vkpc.dir, PC_FILE, &second, 0)); ++g_vkpc.generation;
+    pc_checkpoint(); assert(exports == 8 && g_vkpc.pending); const unsigned delays[] = {5, 15, 30, 30, 30, 300};
     for (unsigned i = 0; i < 6; ++i) {
-        run_retry(delays[i]);
-        assert(exports == 9+(int)i && g_vkpc.handled == 7 && !g_vkpc.saved_length);
+        run_retry(delays[i]); assert(exports == 9+(int)i && g_vkpc.handled == 7 && !g_vkpc.saved_length);
         assert(g_vkpc.failures == (i < 4 ? i+2 : 5));
     }
-    assert(!unlinkat(g_vkpc.dir, PC_TMP, AT_REMOVEDIR));
-    run_retry(300);
+    assert(!unlinkat(g_vkpc.dir, PC_TMP, AT_REMOVEDIR)); run_retry(300);
     assert(exports == 15 && g_vkpc.handled == 9 && g_vkpc.saved_length == 64);
     assert(!g_vkpc.pending && !retry && !g_vkpc.failures);
     assert(!fstatat(g_vkpc.dir, PC_FILE, &changed, 0) && changed.st_ino != second.st_ino);
     // Oversize removes both names. Returning to identical bytes must republish.
-    assert(!linkat(g_vkpc.dir, PC_FILE, g_vkpc.dir, PC_USED, 0));
-    g_vkpc.limit = 63;
-    ++g_vkpc.generation;
-    pc_checkpoint();
-    assert(exports == 15 && g_vkpc.handled == 10 && !g_vkpc.saved_length && !retry);
+    assert(!linkat(g_vkpc.dir, PC_FILE, g_vkpc.dir, PC_USED, 0)); g_vkpc.limit = 63; ++g_vkpc.generation;
+    pc_checkpoint(); assert(exports == 15 && g_vkpc.handled == 10 && !g_vkpc.saved_length && !retry);
     assert(fstatat(g_vkpc.dir, PC_FILE, &changed, 0) == -1 && errno == ENOENT);
-    assert(fstatat(g_vkpc.dir, PC_USED, &changed, 0) == -1 && errno == ENOENT);
-    g_vkpc.limit = 64;
-    ++g_vkpc.generation;
-    pc_checkpoint();
+    assert(fstatat(g_vkpc.dir, PC_USED, &changed, 0) == -1 && errno == ENOENT); g_vkpc.limit = 64;
+    ++g_vkpc.generation; pc_checkpoint();
     assert(exports == 16 && g_vkpc.handled == 11 && g_vkpc.saved_length == 64);
     int restored = openat(g_vkpc.dir, PC_FILE, O_RDONLY);
     assert(restored >= 0 && pread(restored, bytes, 64, sizeof(pc_header)) == 64);
     for (int i = 0; i < 64; ++i) assert(bytes[i] == content);
-    close(restored);
-    close(old); close(fd);
-    assert(!unlinkat(g_vkpc.dir, PC_FILE, 0));
-    close(g_vkpc.dir);
-    assert(!rmdir(dir));
+    close(restored); close(old); close(fd);
+    assert(!unlinkat(g_vkpc.dir, PC_FILE, 0)); close(g_vkpc.dir); assert(!rmdir(dir));
 }
 """
         run_native("vkpc_checkpoint", src, "c", FLAGS + ["-fblocks"])
@@ -220,10 +152,7 @@ int main(void) {
         self.assertLess(digest, init.index("pc_directory(test)"))
         src = r"""
 #define _POSIX_C_SOURCE 200809L
-#include <assert.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <string.h>
+""" + headers("assert.h stddef.h stdint.h string.h") + r"""
 enum { VK_UUID_SIZE = 16, CC_SHA256_DIGEST_LENGTH = 32 };
 """ + layout + r"""
 static int debug_size(const char *debug) {
@@ -233,12 +162,8 @@ disabled:
     return -1;
 }
 int main(void) {
-    assert(sizeof(pc_header) == 144);
-    char value[65538];
-    memset(value, 'a', sizeof value);
-    value[65537] = 0;
-    assert(debug_size(value) == -1);
-    assert(debug_size(value + 1) == 65536);
+    assert(sizeof(pc_header) == 144); char value[65538]; memset(value, 'a', sizeof value);
+    value[65537] = 0; assert(debug_size(value) == -1); assert(debug_size(value + 1) == 65536);
     assert(debug_size("") == 0);
 }
 """
@@ -252,35 +177,22 @@ int main(void) {
         oversize = save[save.index("if (n > g_vkpc.limit)"):save.index("size_t capacity")]
         src = r"""
 #define _POSIX_C_SOURCE 200809L
-#include <assert.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <stdbool.h>
-#include <stdatomic.h>
-#include <string.h>
-#include <sys/stat.h>
-enum { PC_TMP, PC_FILE, PC_USED };
-enum { PC_SAVE_RETRYABLE, PC_SAVE_PERMANENT_SKIP };
+""" + headers("assert.h errno.h fcntl.h stdbool.h stdatomic.h string.h sys/stat.h") + r"""
+enum { PC_TMP, PC_FILE, PC_USED }; enum { PC_SAVE_RETRYABLE, PC_SAVE_PERMANENT_SKIP };
 static struct { int dir; size_t limit; } g_vkpc = { 7, 100 };
-static _Atomic int g_state = 1;
-static int stat_error, errors[3], removed[3], renamed, checked;
+static _Atomic int g_state = 1; static int stat_error, errors[3], removed[3], renamed, checked;
 #define nvlog(...) ((void)0)
 static int fake_unlink(int dir, int file, int flags) {
-    assert(dir == g_vkpc.dir && !flags);
-    removed[file]++;
-    errno = errors[file];
+    assert(dir == g_vkpc.dir && !flags); removed[file]++; errno = errors[file];
     return errno ? -1 : 0;
 }
 static int fake_stat(int dir, int file, struct stat *st, int flags) {
     assert(dir == g_vkpc.dir && file == PC_USED && st && flags == AT_SYMLINK_NOFOLLOW);
-    assert(!renamed && !removed[PC_FILE] && !removed[PC_USED]);
-    checked++;
-    errno = stat_error;
+    assert(!renamed && !removed[PC_FILE] && !removed[PC_USED]); checked++; errno = stat_error;
     return errno ? -1 : 0;
 }
 static int fake_rename(int dir, int from, int dest, int to) {
-    assert(checked == 1 && dir == g_vkpc.dir && dir == dest && from == PC_FILE && to == PC_USED);
-    renamed++;
+    assert(checked == 1 && dir == g_vkpc.dir && dir == dest && from == PC_FILE && to == PC_USED); renamed++;
     return 0;
 }
 #define unlinkat fake_unlink
@@ -295,35 +207,26 @@ static int save(size_t n) {
     return -1;
 }
 int main(void) {
-    const int stat_cases[] = {0, EACCES, ENOENT};
-    const char *expected[] = {"previous_crash", "stat", "open"};
+    const int stat_cases[] = {0, EACCES, ENOENT}; const char *expected[] = {"previous_crash", "stat", "open"};
     for (int i = 0; i < 3; ++i) {
-        stat_error = stat_cases[i];
-        errors[PC_FILE] = errors[PC_USED] = 0;
-        checked = renamed = removed[PC_FILE] = removed[PC_USED] = 0;
-        assert(!strcmp(load(), expected[i]));
+        stat_error = stat_cases[i]; errors[PC_FILE] = errors[PC_USED] = 0;
+        checked = renamed = removed[PC_FILE] = removed[PC_USED] = 0; assert(!strcmp(load(), expected[i]));
         assert(checked == 1 && renamed == (stat_error == ENOENT));
         assert(removed[PC_FILE] == !stat_error && removed[PC_USED] == !stat_error);
     }
     /* When PC_USED exists and deleting PC_FILE fails, keep PC_USED intact across boots. */
-    stat_error = 0;
-    const int file_errs[] = {0, ENOENT, EIO};
+    stat_error = 0; const int file_errs[] = {0, ENOENT, EIO};
     for (int i = 0; i < 3; ++i) {
-        errors[PC_FILE] = file_errs[i];
-        errors[PC_USED] = 0;
-        checked = renamed = removed[PC_FILE] = removed[PC_USED] = 0;
-        assert(!strcmp(load(), "previous_crash"));
+        errors[PC_FILE] = file_errs[i]; errors[PC_USED] = 0;
+        checked = renamed = removed[PC_FILE] = removed[PC_USED] = 0; assert(!strcmp(load(), "previous_crash"));
         assert(checked == 1 && !renamed && removed[PC_FILE] == 1);
         assert(removed[PC_USED] == (file_errs[i] != EIO));
     }
-    errors[PC_FILE] = errors[PC_USED] = 0;
-    removed[PC_FILE] = removed[PC_USED] = 0;
+    errors[PC_FILE] = errors[PC_USED] = 0; removed[PC_FILE] = removed[PC_USED] = 0;
     assert(save(g_vkpc.limit) == -1 && !removed[PC_FILE] && !removed[PC_USED]);
     const int outcomes[] = {0, ENOENT, EIO};
     for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) {
-        errors[PC_FILE] = outcomes[i];
-        errors[PC_USED] = outcomes[j];
-        removed[PC_FILE] = removed[PC_USED] = 0;
+        errors[PC_FILE] = outcomes[i]; errors[PC_USED] = outcomes[j]; removed[PC_FILE] = removed[PC_USED] = 0;
         assert(save(g_vkpc.limit + 1) == (i == 2 || j == 2 ? PC_SAVE_RETRYABLE : PC_SAVE_PERMANENT_SKIP));
         assert(removed[PC_FILE] == 1 && removed[PC_USED] == 1);
     }
@@ -332,13 +235,8 @@ int main(void) {
         run_native("vkpc_files", src, "c", FLAGS)
 
     def test_process_guards(self):
-        src = r"""
-#include <assert.h>
-#include <string.h>
-#include <sys/types.h>
-typedef int BOOL;
-enum { NO, YES };
-typedef enum { PC_OFF, PC_WS, PC_TEST } pc_scope;
+        src = headers("assert.h string.h sys/types.h") + r"""
+typedef int BOOL; enum { NO, YES }; typedef enum { PC_OFF, PC_WS, PC_TEST } pc_scope;
 static struct identity { uid_t u, eu; gid_t g, eg; int changed; const char *name; } id;
 #define getuid() id.u
 #define geteuid() id.eu
@@ -350,10 +248,8 @@ static const char *test_force;
 #define getenv(key) (strcmp(key, "XEMTL_FORCE_VK_PCACHE") ? NULL : test_force)
 """ + function(self.library, "nvmtl_disk_cache_disallowed") + "\n" + function(self.header, "pc_get_scope") + r"""
 int main(void) {
-    const char *ws = "WindowServer";
-    id = (struct identity){0, 88, 0, 88, 1, ws};
-    assert(!nvmtl_disk_cache_disallowed() && pc_get_scope() == PC_WS);
-    test_force = "1";
+    const char *ws = "WindowServer"; id = (struct identity){0, 88, 0, 88, 1, ws};
+    assert(!nvmtl_disk_cache_disallowed() && pc_get_scope() == PC_WS); test_force = "1";
     struct identity denied[] = {
         {1,88,0,88,0,ws}, {0,89,0,88,0,ws}, {0,88,1,88,0,ws}, {0,88,0,89,0,ws},
         {0,88,0,88,0,"WindowServerHelper"}, {0,88,0,88,0,NULL},
@@ -361,20 +257,13 @@ int main(void) {
         {501,501,20,20,0,"loginwindow"}
     };
     for (size_t i = 0; i < sizeof denied / sizeof *denied; ++i) {
-        id = denied[i];
-        assert(nvmtl_disk_cache_disallowed() && pc_get_scope() == PC_OFF);
+        id = denied[i]; assert(nvmtl_disk_cache_disallowed() && pc_get_scope() == PC_OFF);
     }
     id = (struct identity){501,501,20,20,0,"app"};
-    assert(!nvmtl_disk_cache_disallowed() && pc_get_scope() == PC_TEST);
-    id = (struct identity){0,0,0,0,0,"app"};
-    assert(pc_get_scope() == PC_OFF);
-    id = (struct identity){501,501,20,20,0,"app"};
-    test_force = "10";
-    assert(pc_get_scope() == PC_OFF);
-    test_force = NULL;
-    assert(pc_get_scope() == PC_OFF);
-    id.name = NULL;
-    assert(!nvmtl_disk_cache_disallowed());
+    assert(!nvmtl_disk_cache_disallowed() && pc_get_scope() == PC_TEST); id = (struct identity){0,0,0,0,0,"app"};
+    assert(pc_get_scope() == PC_OFF); id = (struct identity){501,501,20,20,0,"app"}; test_force = "10";
+    assert(pc_get_scope() == PC_OFF); test_force = NULL; assert(pc_get_scope() == PC_OFF);
+    id.name = NULL; assert(!nvmtl_disk_cache_disallowed());
 }
 """
         run_native("vkpc_scope", src, "c", FLAGS)
@@ -407,9 +296,7 @@ int main(void) {
                  "dispatch_activate(g_vkpc.changes)", "pc_load(&ci)", "create(g_dev, &ci, NULL, &g_vkpc.cache)",
                  "ci.initialDataSize = 0;", "g_vkpc.handoff = ci.initialDataSize != 0;",
                  "if (g_vkpc.handoff) g_vkpc.deadline = g_vkpc.earliest + g_vkpc.max_defer;"]
-        for step in steps:
-            _, found, init = init.partition(step)
-            self.assertTrue(found, f"missing or out of order in pc_init: {step}")
+        ordered(init, *steps)
         checkpoint = function(self.header, "pc_checkpoint")
         self.assertIn("if (!g_vkpc.handoff && generation == g_vkpc.handled) return;", checkpoint)
         self.assertLess(checkpoint.index("pc_save(generation)"), checkpoint.index("g_vkpc.handoff = false;"))
@@ -442,7 +329,6 @@ int main(void) {
         expected = old.replace(rate, 'const int vkpcache = strncmp(fmt, "vkpcache:", 9) == 0; '
                                'uint64_t rep = 0; if (!vkpcache && nvlog_dropped(fmt, &rep)) return;')
         self.assertEqual(new, expected.replace(key, "const int is_key = vkpcache || is_err ||"))
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -11,6 +11,15 @@ import subprocess
 import tempfile
 
 
+WARN = ["-Wall", "-Wextra", "-Werror"]
+SANITIZE = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
+ARC = ["-fobjc-arc", "-framework", "Foundation"]
+
+
+def headers(names):
+    return "".join(f"#include <{name}>\n" for name in names.split())
+
+
 def cache_dir() -> Path:
     default = Path(tempfile.gettempdir()) / f"flmh-native-{os.getuid()}"
     cache = Path(os.getenv("FLMH_TEST_CACHE") or default).absolute()

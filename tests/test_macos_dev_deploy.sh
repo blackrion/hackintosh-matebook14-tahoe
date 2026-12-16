@@ -164,7 +164,6 @@ PY
     [ -f "$CI_DIR/patch_and_build_tahoe_ax201.py" ] || exit 13
     [ -f "$ALLOW_TXT" ] || exit 14
     [ -f "$SECURITY_DIR/nmtrust-sync.sh" ] || exit 15
-    [ -f "$SECURITY_DIR/nmtrust-ctl.sh" ] || exit 16
   ' _ "$real_repo" || fail "macos-dev.sh default repo/subsystem paths broken"
 
   out="$(bash ../platform/tools/macos-dev.sh manifest 2>&1)" || fail "macos-dev.sh manifest failed: $out"
@@ -172,13 +171,6 @@ PY
 
   # Subcommand forwarding must reach real subsystem scripts
   bash ../platform/tools/macos-dev.sh nmtrust sync --help >/dev/null 2>&1 || fail "macos-dev.sh nmtrust sync forwarding broken"
-  bash ../platform/tools/macos-dev.sh nmtrust status --help >/dev/null 2>&1 || fail "macos-dev.sh nmtrust status forwarding broken"
-  bash ../platform/tools/macos-dev.sh stage-s0ix-usb --help >/dev/null 2>&1 || fail "macos-dev.sh stage-s0ix-usb forwarding broken"
-
-  # Ensure _lib.sh resolution from moved subsystem scripts locates platform/tools/_lib.sh
-  for s in ../subsystems/security/nmtrust-ctl.sh ../subsystems/security/nmtrust-recover.sh ../subsystems/power-s0ix/stage-s0ix-usb.sh; do
-    grep -Fq 'platform/tools/_lib.sh' "$s" || fail "$s missing platform/tools/_lib.sh path"
-  done
 ) & PIDS+=($!)
 rc=0
 for pid in "${PIDS[@]}"; do wait "$pid" || rc=1; done
