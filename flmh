@@ -294,18 +294,54 @@ def _configure_usb(cfg_path, slot, identity, patches):
         print(f"+ boot-args: {' '.join(toks)}")
     return plistlib.dumps(cfg)
 
+def _same_or_inside(child, parent):
+    child, parent = (pathlib.Path(p).resolve(strict=False) for p in (child, parent))
+    # POSIX normcase alone leaves case unchanged on macOS.
+    def folded(path):
+        return os.path.normcase(str(path)).casefold()
+    for candidate in (child, *child.parents):
+        left, right = candidate, parent
+        while left.name and right.name and not (left.exists() and right.exists()):
+            if folded(left.name) != folded(right.name):
+                break
+            left, right = left.parent, right.parent
+        if (left.exists() and right.exists() and os.path.samefile(left, right)) or folded(candidate) == folded(parent):
+            return True
+    return False
+
+def _guard_usb_target(target):
+    protected = ("/System", "/Library", "/Volumes/OC_ESP", "/usr", "/bin", "/sbin", "/etc", "/private/etc")
+    if _same_or_inside("/Volumes/OC_ESP", target) or any(_same_or_inside(target, p) for p in protected):
+        raise FlmhError(f"refusing protected USB target (system or OC_ESP): {target}")
+    if len(target.parts) < 3 or target.parts[1].lower() != "volumes":
+        return
+    volume = pathlib.Path(*target.parts[:3])
+    if volume.name.lower() == "oc_esp":
+        raise FlmhError("refusing OC_ESP target")
+    cmd = os.environ.get("FLMH_DISKUTIL_CMD", "/usr/sbin/diskutil")
+    if "FLMH_DISKUTIL_CMD" not in os.environ and not volume.exists():
+        return
+    try:
+        raw = subprocess.check_output([cmd, "info", "-plist", str(volume)], stderr=subprocess.DEVNULL)
+        info = plistlib.loads(raw)
+        size = int(info.get("TotalSize", 0))
+        windows_efi = info.get("DeviceIdentifier", "").rpartition("s") == ("disk0", "s", "1")
+    except Exception as exc:
+        raise FlmhError(f"cannot verify USB volume with diskutil: {volume}") from exc
+    small_internal = info.get("Internal") is True and 0 < size < 450_000_000
+    if str(info.get("VolumeName", "")).lower() == "oc_esp" or windows_efi or small_internal:
+        raise FlmhError(f"refusing protected OC_ESP or internal EFI volume: {volume}")
+
 def cmd_usb(args) -> int:
     slot = load_slot(args.slot)
     patches = _validate_kernel_patches(slot.get("kernel_patch", []))
-    target = pathlib.Path(args.target).resolve()
-    esp = pathlib.Path(args.esp or "/Volumes/OC_ESP").resolve()
-    oc_esp = pathlib.Path("/Volumes/OC_ESP").resolve()
-    if target.is_relative_to(ROOT) or ROOT.is_relative_to(target):
+    target = pathlib.Path(args.target).expanduser().resolve()
+    esp = pathlib.Path(args.esp or "/Volumes/OC_ESP").expanduser().resolve()
+    _guard_usb_target(target)
+    if _same_or_inside(target, ROOT) or _same_or_inside(ROOT, target):
         raise FlmhError("refusing to write a USB slot inside the repository")
-    if target.is_relative_to(oc_esp) or oc_esp.is_relative_to(target):
-        raise FlmhError(f"refusing to write inside the internal OC_ESP ({oc_esp})")
-    if target.is_relative_to(esp) or esp.is_relative_to(target):
-        raise FlmhError(f"--target {target} and --esp {esp} overlap; use a separate USB target")
+    if _same_or_inside(target, esp) or _same_or_inside(esp, target):
+        raise FlmhError("--target and --esp overlap; use a separate USB target")
     base = ROOT / "efi" / "reference" / "OC"
     if not base.is_dir():
         raise FlmhError(f"missing EFI template: {base}")
