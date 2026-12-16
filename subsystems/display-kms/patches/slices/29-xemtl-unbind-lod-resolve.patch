@@ -1,0 +1,648 @@
+diff --git a/plugin/NVMTLObjects.h b/plugin/NVMTLObjects.h
+index e25decd..0ff41f2 100644
+--- a/plugin/NVMTLObjects.h
++++ b/plugin/NVMTLObjects.h
+@@ -227,6 +227,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
+ @interface XeMTLRenderCommandEncoder : NSObject <MTLRenderCommandEncoder> {
+   @public XeMTLCommandBuffer *_cb; XeMTLTexture *_target; float _clear[4]; BOOL _begun;
+   XeMTLTexture *_resolve; uint32_t _passSamples;
++  __unsafe_unretained XeMTLTexture *_pendingResolve[NVMTL_NCOL]; uint32_t _resolveMask;
+   int _cull; uint32_t _passFmt; int _passDepth;
+   uint32_t _load; BOOL _hasVP, _hasSC; float _vp[6]; uint32_t _sc[4];
+   NSMutableDictionary *_vertexSamplers, *_fragmentSamplers;
+@@ -311,7 +312,7 @@ void nvmtl_texture_desc_swizzle(XeMTLTexture *t, MTLTextureDescriptor *d);
+ @interface XeMTLCommandBuffer () { @public NSMutableSet *_stTwins, *_blitMips; } @end
+ @interface XeMTLTexture () { @public nvk_image _stTwin; BOOL _stTwinTried; _Atomic BOOL _mipsWritten; _Atomic unsigned _pendingBlitMips; } @end
+ @interface XeMTLDepthStencilState () { @public NSString *_label; } @end
+-@interface XeMTLSamplerState () { @public NSString *_label; } @end
++@interface XeMTLSamplerState () { @public NSString *_label; NSMutableDictionary<NSNumber *, XeMTLSamplerState *> *_lodVariants; } @end
+ @interface XeMTLComputePipelineState () { @public NSString *_label; } @end
+ @interface XeMTLComputePipelineState () { @public uint64_t _resid; NSUInteger _attrT, _askT; } @end
+ // _sassKernel: machine code that runs before the Vulkan pipeline; _sassOnly: there is no Vulkan pipeline
+@@ -366,7 +367,7 @@ static inline MTLHazardTrackingMode nvmtl_res_hazard(XeMTLHeap *hp, MTLResourceO
+     if (hp) return hp->_hazard == MTLHazardTrackingModeTracked ? MTLHazardTrackingModeTracked : MTLHazardTrackingModeUntracked;
+     return ((o >> MTLResourceHazardTrackingModeShift) & 0x3) == MTLHazardTrackingModeUntracked ? MTLHazardTrackingModeUntracked : MTLHazardTrackingModeTracked;
+ }
+-extern unsigned nvmtl_apps1_resolve_miss, nvmtl_apps1_resolve_extra, nvmtl_apps1_ds_resolve_miss;
++extern unsigned nvmtl_apps1_resolve_miss, nvmtl_apps1_ds_resolve_miss;
+ @interface MTLSharedTextureHandle (NVMTLSPI)
+ - (instancetype)initWithIOSurface:(IOSurfaceRef)surface label:(NSString *)label;
+ - (IOSurfaceRef)ioSurface;
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 6ee26c6..4cfb166 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -3808,7 +3808,7 @@ static void nvmtl_sample_counter(XeMTLCommandBuffer *cb, id sb, NSUInteger i, id
+     }
+ }
+ 
+-unsigned nvmtl_apps1_resolve_miss, nvmtl_apps1_resolve_extra, nvmtl_apps1_ds_resolve_miss;
++unsigned nvmtl_apps1_resolve_miss, nvmtl_apps1_ds_resolve_miss;
+ // Split resources are retained through the submission resource set, not just the encoder.
+ static BOOL xeSplitTransfer(XeMTLCommandBuffer *, nvk_image *, nvk_image *, BOOL);
+ @interface XeMTLRenderCommandEncoder () {
+@@ -3906,6 +3906,8 @@ - (XeMTLRenderPipelineState *)nvmtlSamplerPipeline {
+             if(cached==[NSNull null]) { _svSel=cached; return nil; }   // <wtl>
+             selected=cached;
+             if(!selected) {
++                // Draws pin selected in the command buffer independently of this cache.
++                if (_ps->_samplerVariants.count >= 32) [_ps->_samplerVariants removeAllObjects];
+                 // Reusing the key across pipelines still performs each pipeline's own variant lookup.
+                 if (!vS) vS=nvmtl_pixel_sampler_norm(_vertexSamplers);
+                 if (!fS) fS=nvmtl_pixel_sampler_norm(_fragmentSamplers);
+@@ -4122,12 +4124,15 @@ - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
+         MTLStoreAction sa = ca.storeAction;
+         if ((sa == MTLStoreActionMultisampleResolve || sa == MTLStoreActionStoreAndMultisampleResolve || sa == MTLStoreActionUnknown) && rx) {
+             if (![(id)rx isKindOfClass:[XeMTLTexture class]]) { nvlog("encoder: apps2 resolve %u is a %s, not our texture — pass REFUSED", i, object_getClassName(rx)); return NO; }
+-            XeMTLTexture *r = (XeMTLTexture *)rx; if (i && !nvmtl_retain_resource(cb, r)) return NO; nvmtl_snap_note_write(r); uint32_t rw = 0, rh = 0;
++            XeMTLTexture *r = (XeMTLTexture *)rx; if (i && !nvmtl_retain_resource(cb, r)) return NO; uint32_t rw = 0, rh = 0;
+             int ra8 = 0; uint32_t rvk = nvmtl_tex_attach_vkfmt(r, &ra8);
+             if (nvmtl_vk_cmd_attachment_view_n(&cb->_c, [r nvi], 0, r->_baseLevel + (uint32_t)ca.resolveLevel, r->_baseSlice + (uint32_t)ca.resolveSlice, NL, rvk, ra8, &_pass.resview[i], &rw, &rh)) return NO;
+-            _pass.res[i] = [r nvi]; _pass.resw[i] = rw; _pass.resh[i] = rh;
++            // Vulkan fixes resolve attachments at pass begin. Unknown can change even after the last draw.
++            if (sa == MTLStoreActionUnknown) _pendingResolve[i] = r;
++            else { _pass.res[i] = [r nvi]; nvmtl_snap_note_write(r); }
++            _pass.resw[i] = rw; _pass.resh[i] = rh;
+             _pass.resfmt[i] = rvk;
+-            if (i) { XeMTLTexture *rs = r->_parent ? r->_parent : r; if (rs->_surf) nvmtl_surf_dirty(cb, rs); }
++            if (i && _pass.res[i]) { XeMTLTexture *rs = r->_parent ? r->_parent : r; if (rs->_surf) nvmtl_surf_dirty(cb, rs); }
+         }
+     }
+     MTLRenderPassDepthAttachmentDescriptor *da = d.depthAttachment; MTLRenderPassStencilAttachmentDescriptor *sa = d.stencilAttachment;
+@@ -4319,7 +4324,12 @@ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)ps {
+ }
+ - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i {
+     __unsafe_unretained XeMTLBuffer *nb = (XeMTLBuffer *)b;
+-    if (!nb) { nvlog("setVertexBuffer: nil at index %lu", (unsigned long)i); return; }
++    if (!nb) {
++        if (i < NVMTL_NBUFAT) { _vbufAt[i] = nil; _vbufOff[i] = 0; }
++        if (i < NVMTL_NVIN) _vstrideSet &= ~(1u << i);
++        if (nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, NULL, 0)) nvlog("setVertexBuffer: unbind failed");
++        return;
++    }
+     if (!nvmtl_enc_retain(self, nb)) return;
+     if (i < NVMTL_NBUFAT) { _vbufAt[i] = nb; _vbufOff[i] = off; }
+     nvtrace_floats("VB", (unsigned long)i, (unsigned long)off, nb->_b.map, 24);
+@@ -4333,7 +4343,11 @@ - (void)setFragmentAccelerationStructure:(id<MTLAccelerationStructure>)as atBuff
+     if (a && [(id)a isKindOfClass:[XeMTLAccelerationStructure class]] && a->_uid.buf && _cb) nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_FRAGMENT, 31, &a->_uid, 0); }
+ - (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i {
+     __unsafe_unretained XeMTLBuffer *nb = (XeMTLBuffer *)b;
+-    if (!nb) { nvlog("setFragmentBuffer: nil at index %lu", (unsigned long)i); return; }
++    if (!nb) {
++        if (i < NVMTL_NBUFAT) { _fbufAt[i] = nil; _fbufOff[i] = 0; }
++        if (nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, NULL, 0)) nvlog("setFragmentBuffer: unbind failed");
++        return;
++    }
+     if (!nvmtl_enc_retain(self, nb)) return;
+     if (i < NVMTL_NBUFAT) { _fbufAt[i] = nb; _fbufOff[i] = off; }
+     nvtrace_floats("FB", (unsigned long)i, (unsigned long)off, nb->_b.map, 16);
+@@ -4372,7 +4386,10 @@ - (BOOL)nvmtlPrepareSample:(nvk_image *)im {
+ }
+ - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
+     XeMTLTexture *nt = (XeMTLTexture *)t;
+-    if (!nt) { nvlog("setVertexTexture: nil at index %lu", (unsigned long)i); return; }
++    if (!nt) {
++        if (nvmtl_vk_bind_texture(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, NULL)) nvlog("setVertexTexture: unbind failed");
++        return;
++    }
+     if (!nvmtl_retain_resource(_cb, nt)) return;
+     nvmtl_surface_in_for_cb(_cb, nt);
+     if (nt->_usage & MTLTextureUsageShaderWrite) nvmtl_snap_note_write(nt);
+@@ -4415,7 +4432,10 @@ - (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
+ }
+ - (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
+     __unsafe_unretained XeMTLTexture *nt = (XeMTLTexture *)t;
+-    if (__builtin_expect(!nt, 0)) { nvlog("setFragmentTexture: nil at index %lu", (unsigned long)i); return; }
++    if (!nt) {
++        if (nvmtl_vk_bind_texture(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, NULL)) nvlog("setFragmentTexture: unbind failed");
++        return;
++    }
+     if (!nvmtl_enc_retain(self, nt)) return;
+     __unsafe_unretained XeMTLTexture *rt = nt->_parent ? nt->_parent : nt;
+     if (rt->_surf) {
+@@ -4662,6 +4682,28 @@ - (void)endEncoding {
+         }
+     }
+     _visRecords = nil;
++    if (_resolveMask && !_refused && !_cb->_c.encoding_error) {
++        // Reuse the empty-pass path to LOAD the stored MSAA samples and resolve
++        // only the requested views. A clear-only encoder can resolve in its original pass.
++        nvk_pass late = _pass;
++        late.load = NVMTL_LOAD_ALL;
++        late.ds = late.dres = NULL;
++        late.dsview = late.dresview = NULL;
++        for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
++            if (!(_resolveMask & (1u << i))) {
++                late.col[i] = late.res[i] = NULL;
++                late.colview[i] = late.resview[i] = NULL;
++                continue;
++            }
++            XeMTLTexture *r = _pendingResolve[i], *root = r->_parent ?: r;
++            nvmtl_snap_note_write(r);
++            if (root->_surf) nvmtl_surf_dirty(_cb, root);
++            if (_begun) late.res[i] = [r nvi];
++            else _pass.res[i] = [r nvi];
++        }
++        if (_begun && nvmtl_vk_cmd_empty_pass(&_cb->_c, &late))
++            [self nvmtlSamplePositionError:@"dynamic MSAA resolve failed"];
++    }
+     if (_begun) { if (_splitTarget) [self xeStoreSplit]; return; }
+     if (_refused || _cb->_c.encoding_error) return;
+     if (_splitTarget) {
+@@ -4795,12 +4837,12 @@ - (void)nvmtlVertexStride:(NSUInteger)st atIndex:(NSUInteger)i {
+     nvtrace("VBSTRIDE[%lu] -> %lu", (unsigned long)i, (unsigned long)st);
+ }
+ - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off attributeStride:(NSUInteger)st atIndex:(NSUInteger)i {
+-    [self setVertexBuffer:b offset:off atIndex:i]; [self nvmtlVertexStride:st atIndex:i]; }
++    [self setVertexBuffer:b offset:off atIndex:i]; if (b) [self nvmtlVertexStride:st atIndex:i]; }
+ - (void)setVertexBufferOffset:(NSUInteger)off attributeStride:(NSUInteger)st atIndex:(NSUInteger)i {
+     [self setVertexBufferOffset:off atIndex:i]; [self nvmtlVertexStride:st atIndex:i]; }
+ - (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [])bufs offsets:(const NSUInteger *)offs
+         attributeStrides:(const NSUInteger *)sts withRange:(NSRange)r {
+-    for (NSUInteger k = 0; k < r.length; k++) if (bufs[k])
++    for (NSUInteger k = 0; k < r.length; k++)
+         [self setVertexBuffer:bufs[k] offset:offs ? offs[k] : 0 attributeStride:sts ? sts[k] : MTLAttributeStrideStatic atIndex:r.location + k]; }
+ - (void)setVertexBytes:(const void *)b length:(NSUInteger)l attributeStride:(NSUInteger)st atIndex:(NSUInteger)i {
+     [self setVertexBytes:b length:l atIndex:i]; [self nvmtlVertexStride:st atIndex:i]; }
+@@ -4811,16 +4853,16 @@ - (void)setFragmentBufferOffset:(NSUInteger)off atIndex:(NSUInteger)i {
+         nvlog("setFragmentBufferOffset: nothing bound at fragment index %lu", (unsigned long)i);
+ }
+ - (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [])bufs offsets:(const NSUInteger *)offs withRange:(NSRange)r {
+-    for (NSUInteger k = 0; k < r.length; k++) if (bufs[k]) [self setVertexBuffer:bufs[k] offset:offs ? offs[k] : 0 atIndex:r.location + k];
++    for (NSUInteger k = 0; k < r.length; k++) [self setVertexBuffer:bufs[k] offset:offs ? offs[k] : 0 atIndex:r.location + k];
+ }
+ - (void)setFragmentBuffers:(const id<MTLBuffer> __unsafe_unretained [])bufs offsets:(const NSUInteger *)offs withRange:(NSRange)r {
+-    for (NSUInteger k = 0; k < r.length; k++) if (bufs[k]) [self setFragmentBuffer:bufs[k] offset:offs ? offs[k] : 0 atIndex:r.location + k];
++    for (NSUInteger k = 0; k < r.length; k++) [self setFragmentBuffer:bufs[k] offset:offs ? offs[k] : 0 atIndex:r.location + k];
+ }
+ - (void)setVertexTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {
+-    for (NSUInteger k = 0; k < r.length; k++) if (t[k]) [self setVertexTexture:t[k] atIndex:r.location + k];
++    for (NSUInteger k = 0; k < r.length; k++) [self setVertexTexture:t[k] atIndex:r.location + k];
+ }
+ - (void)setFragmentTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {
+-    for (NSUInteger k = 0; k < r.length; k++) if (t[k]) [self setFragmentTexture:t[k] atIndex:r.location + k];
++    for (NSUInteger k = 0; k < r.length; k++) [self setFragmentTexture:t[k] atIndex:r.location + k];
+ }
+ - (void)setVertexSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])ss withRange:(NSRange)r {
+     for (NSUInteger k = 0; k < r.length; k++) [self setVertexSamplerState:ss[k] atIndex:r.location + k];
+@@ -4828,23 +4870,59 @@ - (void)setVertexSamplerStates:(const id<MTLSamplerState> __unsafe_unretained []
+ - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])ss withRange:(NSRange)r {
+     for (NSUInteger k = 0; k < r.length; k++) [self setFragmentSamplerState:ss[k] atIndex:r.location + k];
+ }
+-- (void)setFragmentSamplerState:(id<MTLSamplerState>)ss lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i {
+-    [self setFragmentSamplerState:ss atIndex:i];
+-    NSString *key=[@(i) stringValue];
+-    if(_fragmentSamplers[key]) {
+-        NSMutableDictionary *state=[_fragmentSamplers[key] mutableCopy];
+-        state[@"lod_min_clamp"]=@(lo);state[@"lod_max_clamp"]=@(hi);
+-        if (nvmtl_pixel_sampler_update(_fragmentSamplers,key,state)) _pixelSamplerKey=nil;
++// Cache by exact float bits per immutable base. Encoders retain the selected
++// object independently, so eviction cannot destroy an in-flight VkSampler.
++static XeMTLSamplerState *nvmtl_lod_sampler(XeMTLCommandBuffer *cb, id<MTLSamplerState> state, float lo, float hi)
++{
++    XeMTLSamplerState *base = (XeMTLSamplerState *)state;
++    if (!base) return nil;
++    // Pixel samplers carry their Metal descriptor in the specialization dictionary.
++    NSDictionary *pixel = base->_pixelState;
++    if (pixel && [pixel[@"mip_filter"] isEqual:@"None"]) return base;
++    float baseLo = base->_s.full_state ? base->_s.desc.lod_min : 0.f;
++    float baseHi = base->_s.full_state ? base->_s.desc.lod_max : FLT_MAX;
++    if (pixel) {
++        baseLo = [pixel[@"lod_min_clamp"] floatValue];
++        baseHi = [pixel[@"lod_max_clamp"] floatValue];
++    }
++    if (lo == baseLo && (hi == baseHi || (hi >= 1000.f && baseHi >= 1000.f))) return base;
++    float pair[2] = {lo, hi};
++    uint64_t bits;
++    memcpy(&bits, pair, sizeof bits);
++    NSNumber *key = @(bits);
++    @synchronized (base) {
++        XeMTLSamplerState *v = base->_lodVariants[key];
++        if (v) return v;
++        v = [XeMTLSamplerState new];
++        nvmtl_sampler_desc d = base->_s.desc;
++        if (!base->_s.full_state) {
++            d.min_filter = d.mag_filter = base->_s.linear;
++            d.mip_filter = base->_s.linear ? 2 : 1;
++            d.address_s = d.address_t = d.address_r = base->_s.repeat ? 2 : 0;
++            d.max_anisotropy = 1;
++        }
++        d.lod_min = lo; d.lod_max = hi;
++        if (nvmtl_vk_sampler_create_desc(&d, &v->_s)) {
++            [cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain
++                code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:@"Cannot create LOD sampler"}]];
++            return nil;
++        }
++        if (base->_pixelState) {
++            NSMutableDictionary *ps = [base->_pixelState mutableCopy];
++            ps[@"lod_min_clamp"] = @(lo); ps[@"lod_max_clamp"] = @(hi);
++            v->_pixelState = [ps copy];
++        }
++        if (!base->_lodVariants) base->_lodVariants = [NSMutableDictionary new];
++        if (base->_lodVariants.count >= 32) [base->_lodVariants removeAllObjects];
++        base->_lodVariants[key] = v;
++        return v;
+     }
+ }
++- (void)setFragmentSamplerState:(id<MTLSamplerState>)ss lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i {
++    [self setFragmentSamplerState:nvmtl_lod_sampler(_cb, ss, lo, hi) atIndex:i];
++}
+ - (void)setVertexSamplerState:(id<MTLSamplerState>)ss lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i {
+-    [self setVertexSamplerState:ss atIndex:i];
+-    NSString *key=[@(i) stringValue];
+-    if(_vertexSamplers[key]) {
+-        NSMutableDictionary *state=[_vertexSamplers[key] mutableCopy];
+-        state[@"lod_min_clamp"]=@(lo);state[@"lod_max_clamp"]=@(hi);
+-        if (nvmtl_pixel_sampler_update(_vertexSamplers,key,state)) _pixelSamplerKey=nil;
+-    }
++    [self setVertexSamplerState:nvmtl_lod_sampler(_cb, ss, lo, hi) atIndex:i];
+ }
+ - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])ss lodMinClamps:(const float *)lo lodMaxClamps:(const float *)hi withRange:(NSRange)r {
+     for(NSUInteger k=0;k<r.length;k++) [self setFragmentSamplerState:ss[k] lodMinClamp:lo[k] lodMaxClamp:hi[k] atIndex:r.location+k];
+@@ -5028,11 +5106,14 @@ - (NSString *)label { return _label; }
+ - (id<MTLDevice>)device { id<MTLDevice> d = _cb ? [_cb device] : nil; return d ? d : (id<MTLDevice>)gNVMTLMainDevice; }
+ - (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i {
+     BOOL resolve = a == MTLStoreActionMultisampleResolve || a == MTLStoreActionStoreAndMultisampleResolve;
+-    BOOL planned = i < NVMTL_NCOL && _pass.res[i] != NULL;
+-    if (resolve && !planned) { nvmtl_apps1_resolve_miss++; static int said; if (said++ < 4)
+-        nvlog("encoder: apps1 setColorStoreAction:%lu atIndex:%lu — the pass began with no resolve texture on that slot: resolve NOT applied (apps3)", (unsigned long)a, (unsigned long)i); }
+-    else if (!resolve && planned) { nvmtl_apps1_resolve_extra++; static int said; if (said++ < 4)
+-        nvlog("encoder: apps1 setColorStoreAction:%lu atIndex:%lu — the resolve planned for MTLStoreActionUnknown stays: the resolve texture IS written", (unsigned long)a, (unsigned long)i); }
++    if (i >= NVMTL_NCOL) return;
++    if (_pendingResolve[i]) {
++        if (resolve) _resolveMask |= 1u << i;
++        else _resolveMask &= ~(1u << i);
++    } else if (resolve && !_pass.res[i]) {
++        nvmtl_apps1_resolve_miss++;
++        [self nvmtlSamplePositionError:@"dynamic resolve requires a resolve texture"];
++    }
+ }
+ - (void)setDepthStoreAction:(MTLStoreAction)a {
+     if (_splitTarget) {
+@@ -5819,6 +5900,8 @@ - (XeMTLComputePipelineState *)nvmtlSamplerPipeline {
+             selected = cached;
+             if (!selected) {
+                 NSString *why = nil;
++                // Includes negative entries. Dispatch pins selected below.
++                if (_ps->_samplerVariants.count >= 32) [_ps->_samplerVariants removeAllObjects];
+                 NSData *spirv = nvmtl_translate_variant(_ps->_function, _samplers, _tgLen, &why);
+                 if (spirv) {
+                     selected = [XeMTLComputePipelineState new];
+@@ -5853,20 +5936,7 @@ - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i
+     XeMTLBuffer *nb = (XeMTLBuffer *)b;
+     if (!nb) {
+         [_bufAt removeObjectForKey:@(i)];   // the binding table must not keep the previous resource
+-        size_t zoff = 0;
+-        XeMTLBuffer *zb = nvmtl_bytes_ring(_cb, 16, &zoff);
+-        const BOOL zring = zb != nil;
+-        if (!zring) {
+-            zb = [XeMTLBuffer new];
+-            if (nvmtl_vk_buffer_create(16, 1, &zb->_b)) { nvlog("compute setBuffer: nil at %lu - zero buffer create FAILED", (unsigned long)i); return; }
+-        }
+-        if (zb->_b.map) memset((uint8_t *)zb->_b.map + zoff, 0, 16);
+-        if (nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, &zb->_b, zoff)) nvlog("compute setBuffer: nil at %lu - bind FAILED", (unsigned long)i);
+-        if (!zring) {
+-            if (!_cb->_scratch) _cb->_scratch = [NSMutableArray new];
+-            [_cb->_scratch addObject:zb];
+-        }
+-        if (nvmtl_zprobe_on()) nvlog("ZENC setBuffer  idx %-3lu len 0        off 0  (nil -> zero-filled)", (unsigned long)i);
++        if (nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, NULL, 0)) nvlog("compute setBuffer: unbind failed");
+         return;
+     }
+     if (!_cb->_resources) _cb->_resources = [XeMTLResSet new];
+@@ -5988,7 +6058,10 @@ - (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
+         if (!_sassTextures) _sassTextures = [NSMutableDictionary new];
+         if (nt) _sassTextures[@(i)] = nt; else [_sassTextures removeObjectForKey:@(i)];
+     }
+-    if (!nt) { nvlog("compute setTexture: nil at %lu", (unsigned long)i); return; }
++    if (!nt) {
++        if (nvmtl_vk_bind_texture(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, NULL)) nvlog("compute setTexture: unbind failed");
++        return;
++    }
+     if (nt->_parent && nt->_baseLevel) nt->_parent->_mipsWritten = YES;
+     nvmtl_zprobe_record(nt, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, (unsigned)i, nt->_stex ? 1u : 0u);
+     nvmtl_surface_in_for_cb(_cb, nt); if (nt->_stex) nvmtl_surf_dirty(_cb, nt);
+@@ -6104,13 +6177,13 @@ - (void)setSamplerState:(id<MTLSamplerState>)ss atIndex:(NSUInteger)i {
+     if (nvmtl_vk_bind_sampler(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, ns ? &ns->_s : NULL)) nvlog("compute setSamplerState: bind FAILED");
+ }
+ - (void)setSamplerState:(id<MTLSamplerState>)ss lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i {
+-    [self setSamplerState:ss atIndex:i];
++    [self setSamplerState:nvmtl_lod_sampler(_cb, ss, lo, hi) atIndex:i];
+ }
+ - (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger *)offs withRange:(NSRange)r {
+-    for (NSUInteger k = 0; k < r.length; k++) if (b[k]) [self setBuffer:b[k] offset:offs ? offs[k] : 0 atIndex:r.location + k];
++    for (NSUInteger k = 0; k < r.length; k++) [self setBuffer:b[k] offset:offs ? offs[k] : 0 atIndex:r.location + k];
+ }
+ - (void)setTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {
+-    for (NSUInteger k = 0; k < r.length; k++) if (t[k]) [self setTexture:t[k] atIndex:r.location + k];
++    for (NSUInteger k = 0; k < r.length; k++) [self setTexture:t[k] atIndex:r.location + k];
+ }
+ - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])ss withRange:(NSRange)r {
+     for (NSUInteger k = 0; k < r.length; k++) [self setSamplerState:ss[k] atIndex:r.location + k];
+@@ -6526,7 +6599,7 @@ - (NSMutableDictionary *)userDictionary {
+     if (sa0 == MTLStoreActionMultisampleResolve || sa0 == MTLStoreActionStoreAndMultisampleResolve || sa0 == MTLStoreActionUnknown) {
+         XeMTLTexture *rt0 = (XeMTLTexture *)ca0.resolveTexture;
+         if (!nvmtl_retain_resource(self, rt0)) { e->_refused = YES; return e; }
+-        e->_resolve = rt0;
++        if (sa0 != MTLStoreActionUnknown) e->_resolve = rt0;
+     }
+     if (!nvmtl_retain_resource(self, visBuf)) { e->_refused = YES; return e; }
+     if (t0) {
+@@ -7063,11 +7136,11 @@ - (BOOL)conformsToProtocol:(Protocol *)p { return [XeMTLRenderCommandEncoder con
+ - (id<MTLDevice>)device { return gNVMTLMainDevice; }
+ - (NSString *)label { return _label; }
+ - (void)setLabel:(NSString *)l { _label = [l copy]; }
+-- (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger *)o withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) if (b[k]) [(id)self setVertexBuffer:b[k] offset:o ? o[k] : 0 atIndex:r.location + k]; }
+-- (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger *)o attributeStrides:(const NSUInteger *)s withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) if (b[k]) [(id)self setVertexBuffer:b[k] offset:o ? o[k] : 0 attributeStride:s ? s[k] : MTLAttributeStrideStatic atIndex:r.location + k]; }
+-- (void)setFragmentBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger *)o withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) if (b[k]) [(id)self setFragmentBuffer:b[k] offset:o ? o[k] : 0 atIndex:r.location + k]; }
+-- (void)setVertexTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) if (t[k]) [(id)self setVertexTexture:t[k] atIndex:r.location + k]; }
+-- (void)setFragmentTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) if (t[k]) [(id)self setFragmentTexture:t[k] atIndex:r.location + k]; }
++- (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger *)o withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) [(id)self setVertexBuffer:b[k] offset:o ? o[k] : 0 atIndex:r.location + k]; }
++- (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger *)o attributeStrides:(const NSUInteger *)s withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) [(id)self setVertexBuffer:b[k] offset:o ? o[k] : 0 attributeStride:s ? s[k] : MTLAttributeStrideStatic atIndex:r.location + k]; }
++- (void)setFragmentBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger *)o withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) [(id)self setFragmentBuffer:b[k] offset:o ? o[k] : 0 atIndex:r.location + k]; }
++- (void)setVertexTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) [(id)self setVertexTexture:t[k] atIndex:r.location + k]; }
++- (void)setFragmentTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) [(id)self setFragmentTexture:t[k] atIndex:r.location + k]; }
+ - (void)setVertexSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) [(id)self setVertexSamplerState:s[k] atIndex:r.location + k]; }
+ - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) [(id)self setFragmentSamplerState:s[k] atIndex:r.location + k]; }
+ - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u { for (NSUInteger i = 0; i < n; i++) [(id)self useResource:r[i] usage:u]; }
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index f8dc20d..cedff34 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -3857,6 +3857,7 @@ static int ensure_descriptors_locked(void)
+     VKCK(pvkCreateDescriptorSetLayout(g_dev, &lci, NULL, &g_setLayout), "vkCreateDescriptorSetLayout");
+     if (nvmtl_desc_pool_open()) return -1;
+     if (nvmtl_vk_buffer_create(256, 1, &g_dummyBuf)) return -1;
++    memset(g_dummyBuf.map, 0, 256);
+     if (nvmtl_vk_image_create_fmt(1, 1, 0, &g_dummyImg)) return -1;
+     if (nvmtl_vk_image_create_ex2(1, 1, VK_FORMAT_R8G8B8A8_UNORM, 4, 0, 1, 1, &g_dummyStex) || !g_dummyStex.storage) {
+         nvlog("vk: NO storage dummy image (RGBA8 storage refused) — a declared-but-unbound storage texture stays unwritten");
+@@ -4080,16 +4081,13 @@ static int nvmtl_bind_slot(nvk_cmdbuf *c, uint32_t set, uint32_t binding, uint8_
+     nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
+     nvmtl_slot *sl = &t->s[set][binding];
+     if (sl->kind != kind || sl->h != h || sl->off != off) {
+-        const int dyn_off_only = (sl->h == h) &&
+-                                 nvmtl_slot_is_dyn_buf(binding, sl->kind, sl->off) &&
+-                                 nvmtl_slot_is_dyn_buf(binding, kind, off);
+-        if (!dyn_off_only) {
+-            t->dirty[set] = 1;
+-            if ((binding >> 6) < 4)
+-                t->chg[set][binding >> 6] |= 1ull << (binding & 63);
+-            else
+-                t->stex_hi_dirty[set] = 1;
+-        }
++        // A dynamic SSBO describes size - offset bytes. Changing its offset
++        // changes the legal range as well, even when the VkBuffer is unchanged.
++        t->dirty[set] = 1;
++        if ((binding >> 6) < 4)
++            t->chg[set][binding >> 6] |= 1ull << (binding & 63);
++        else
++            t->stex_hi_dirty[set] = 1;
+         if (binding < NVMTL_NBUF && kind != NVMTL_SLOT_BUF) {
+             nvmtl_bindtable_ensure_addr(t);
+             t->addr_buf[set][binding] = nvmtl_vk_buffer_address(&g_dummyBuf);
+@@ -4104,6 +4102,7 @@ static int nvmtl_bind_slot(nvk_cmdbuf *c, uint32_t set, uint32_t binding, uint8_
+         if (kind != NVMTL_SLOT_BUF || sl->kind != NVMTL_SLOT_BUF) t->texgen[set]++;
+     }
+     sl->kind = kind; sl->h = h; sl->off = off;
++    if (kind == NVMTL_SLOT_NONE) sl->size = sl->address = 0;
+     return 0;
+ }
+ 
+@@ -4124,15 +4123,11 @@ int nvmtl_vk_bind_buffer_offset(nvk_cmdbuf *c, uint32_t set, uint32_t index, siz
+ {
+     if (set > 1 || index >= NVMTL_NBUF || !c->table) return -1;
+     nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
+-    if (t->s[set][index].kind != NVMTL_SLOT_BUF) return -1;
++    if (t->s[set][index].kind != NVMTL_SLOT_BUF || t->s[set][index].h == g_dummyBuf.buf) return -1;
+     if (offset >= t->s[set][index].size) { nvlog("buffer offset %zu exceeds buffer length %zu", offset, t->s[set][index].size); return -1; }
+     if (t->s[set][index].off != offset) {
+-        const int dyn_off_only = nvmtl_slot_is_dyn_buf(index, NVMTL_SLOT_BUF, t->s[set][index].off) &&
+-                                 nvmtl_slot_is_dyn_buf(index, NVMTL_SLOT_BUF, offset);
+-        if (!dyn_off_only) {
+-            t->dirty[set] = 1;
+-            t->chg[set][index >> 6] |= 1ull << (index & 63);
+-        }
++        t->dirty[set] = 1;
++        t->chg[set][index >> 6] |= 1ull << (index & 63);
+         t->addr_dirty[set] = 1;
+     }
+     t->s[set][index].off = offset;
+@@ -4646,7 +4641,10 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
+                 continue;
+             } else if (sl && sl->kind == NVMTL_SLOT_BUF && (sl->off % NVMTL_SSBO_ALIGN) == 0 &&
+                        (ty != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC || sl->off <= 0x7fffffffu)) {
+-                bi[i] = (VkDescriptorBufferInfo){ (VkBuffer)sl->h, ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ? 0 : sl->off, VK_WHOLE_SIZE }; pb = &bi[i];
++                const int dynamic = ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
++                bi[i] = (VkDescriptorBufferInfo){ (VkBuffer)sl->h, dynamic ? 0 : sl->off,
++                                                 dynamic ? sl->size - sl->off : VK_WHOLE_SIZE };
++                pb = &bi[i];
+             } else {
+                 if (sl && sl->kind == NVMTL_SLOT_BUF) { static int said; if (!said++) nvlog("vk: buffer slot %u is bound at offset %zu, not a multiple of %d — reachable only through the address table", i, sl->off, NVMTL_SSBO_ALIGN); }
+                 pb = &dummyB;
+@@ -4719,25 +4717,18 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
+     if (_prof) nvmtl_prof_add(8, _prof_u);
+     return set;
+ }
+-static inline int nvmtl_slot_matches_cache_ex(const nvmtl_slot *sl, const nvmtl_set_cache_entry *e, uint32_t i, int dyn_on)
++static inline int nvmtl_slot_matches_cache(const nvmtl_slot *sl, const nvmtl_set_cache_entry *e, uint32_t i)
+ {
+     if (sl->kind != e->kind[i] || sl->h != e->h[i]) return 0;
+     if (i < NVMTL_NBUF) {
+         if (sl->size != e->size[i] || sl->address != e->addr[i]) return 0;
+-        const int cur_dyn = dyn_on && i < NVMTL_DYN_NBUF && sl->kind == NVMTL_SLOT_BUF && (sl->off % NVMTL_SSBO_ALIGN) == 0 && sl->off <= 0x7fffffffu;
+-        const int ent_dyn = dyn_on && i < NVMTL_DYN_NBUF && e->kind[i] == NVMTL_SLOT_BUF && (e->off[i] % NVMTL_SSBO_ALIGN) == 0 && e->off[i] <= 0x7fffffffu;
+-        if (cur_dyn != ent_dyn) return 0;
+-        if (!cur_dyn && sl->off != e->off[i]) return 0;
++        if (sl->off != e->off[i]) return 0;
+     } else if (i < NVMTL_NBUF + NVMTL_NTEX) {
+         if ((uint32_t)sl->size != e->tex_bls[i - NVMTL_NBUF]) return 0;
+     }
+     return 1;
+ }
+-static inline int nvmtl_slot_matches_cache(const nvmtl_slot *sl, const nvmtl_set_cache_entry *e, uint32_t i)
+-{
+-    return nvmtl_slot_matches_cache_ex(sl, e, i, nvmtl_dyn_ssbo_on());
+-}
+-static inline uint64_t nvmtl_slots_hash(const nvmtl_bindtable *t, uint32_t which, const uint64_t *m, int dyn_on)
++static inline uint64_t nvmtl_slots_hash(const nvmtl_bindtable *t, uint32_t which, const uint64_t *m)
+ {
+     uint64_t h = 0xcbf29ce484222325ull;
+     for (uint32_t widx = 0; widx < 3; widx++) {
+@@ -4748,7 +4739,7 @@ static inline uint64_t nvmtl_slots_hash(const nvmtl_bindtable *t, uint32_t which
+             const nvmtl_slot *sl = &t->s[which][i];
+             h ^= (uint64_t)(uintptr_t)sl->h ^ ((uint64_t)sl->kind << 56) ^ (uint64_t)i;
+             h *= 0x100000001b3ull;
+-            if (i < NVMTL_NBUF && !(dyn_on && i < NVMTL_DYN_NBUF && sl->kind == NVMTL_SLOT_BUF && (sl->off % NVMTL_SSBO_ALIGN) == 0 && sl->off <= 0x7fffffffu)) {
++            if (i < NVMTL_NBUF) {
+                 h ^= (uint64_t)sl->off;
+                 h *= 0x100000001b3ull;
+             }
+@@ -4761,8 +4752,7 @@ static VkDescriptorSet nvmtl_cache_lookup(nvk_cmdbuf *c, nvmtl_bindtable *t, uin
+ {
+     const uint32_t n = t->cache_count[which];
+     if (!n) return VK_NULL_HANDLE;
+-    const int dyn_on = nvmtl_dyn_ssbo_on();
+-    const uint64_t want_hash = nvmtl_slots_hash(t, which, pm, dyn_on);
++    const uint64_t want_hash = nvmtl_slots_hash(t, which, pm);
+     /* Pick the first non-buffer (texture/sampler) slot as a 1-cycle reject filter */
+     uint32_t key_i = UINT32_MAX;
+     if (pm[0] >> 32) key_i = 32u + (uint32_t)__builtin_ctzll(pm[0] >> 32);
+@@ -4785,7 +4775,7 @@ static VkDescriptorSet nvmtl_cache_lookup(nvk_cmdbuf *c, nvmtl_bindtable *t, uin
+             while (bits) {
+                 const uint32_t i = (widx << 6) + (uint32_t)__builtin_ctzll(bits);
+                 bits &= bits - 1ull;
+-                if (!nvmtl_slot_matches_cache_ex(&t->s[which][i], e, i, dyn_on)) { match = 0; break; }
++                if (!nvmtl_slot_matches_cache(&t->s[which][i], e, i)) { match = 0; break; }
+             }
+         }
+         if (!match) continue;
+@@ -4882,7 +4872,7 @@ static void nvmtl_cache_store(nvmtl_bindtable *t, uint32_t which, VkDescriptorSe
+         e->addr_buf = NULL;
+         e->addr_off = 0;
+     }
+-    e->exact_hash = nvmtl_slots_hash(t, which, m, nvmtl_dyn_ssbo_on());
++    e->exact_hash = nvmtl_slots_hash(t, which, m);
+     memcpy(e->wmask, m, sizeof e->wmask);
+     memcpy(e->tb, tb, sizeof e->tb);
+     for (uint32_t widx = 0; widx < 3; widx++) {
+@@ -4935,7 +4925,7 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
+             nvmtl_enc78_count(E78C_SETREUSE, 1); return t->last[which];
+         }
+     }
+-    // Only buffer slots (or dynamic SSBO offsets) changed. On the same table page that is a new dynamic offset, not a new set.
++    // Only buffers accessed through the address table changed. On the same table page that is a new dynamic offset, not a new set.
+     const int was = sametb && t->last[which] && (t->dirty[which] || t->addr_dirty[which]) && t->last_idx[which] < c->nsets
+                     && (VkDescriptorSet)c->sets[t->last_idx[which]].set == t->last[which];
+     if (was && nvmtl_table_ubo() && hi <= t->last_hi[which]
+@@ -5018,7 +5008,13 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
+ int nvmtl_vk_bind_buffer(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_buffer *b, size_t offset)
+ {
+     if (index >= NVMTL_NBUF) { nvlog("bind buffer: index %u is outside [0,%d)", index, NVMTL_NBUF); return -1; }
+-    if (!b || !b->buf || offset >= b->size) { nvlog("bind buffer: offset %zu outside length %zu", offset, b ? b->size : 0); return -1; }
++    if (!b) {
++        // Fixed-function vertex fetch also needs a real, zero-filled buffer.
++        if (ensure_descriptors()) return -1;
++        b = &g_dummyBuf;
++        offset = 0;
++    }
++    if (!b->buf || offset >= b->size) { nvlog("bind buffer: offset %zu outside length %zu", offset, b->size); return -1; }
+     int r = nvmtl_bind_slot(c, set, index, NVMTL_SLOT_BUF, b->buf, offset);
+     if (!r) { nvmtl_bindtable *t = (nvmtl_bindtable *)c->table; nvmtl_slot *sl = &t->s[set][index]; uint64_t a = nvmtl_vk_buffer_address(b);
+               if (sl->size != b->size || sl->address != a) {
+@@ -5054,8 +5050,12 @@ int nvmtl_vk_trace_buffers(nvk_cmdbuf *c, char *out, size_t cap)
+ int nvmtl_vk_bind_texture(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_image *img)
+ {
+     if (index >= NVMTL_NTEX) { nvlog("bind texture: index %u is outside [0,%d)", index, NVMTL_NTEX); return -1; }
+-    if (img && nvmtl_vk_cmd_prepare_sampled_image(c, img)) return -1;
+-    return nvmtl_vk_bind_sampled_view(c, set, index, img ? img->view : NULL, img);
++    if (!img) {
++        if (index < NVMTL_NSTEX && nvmtl_vk_bind_storage_view(c, set, index, NULL)) return -1;
++        return nvmtl_bind_slot(c, set, NVMTL_NBUF + index, NVMTL_SLOT_NONE, NULL, 0);
++    }
++    if (nvmtl_vk_cmd_prepare_sampled_image(c, img)) return -1;
++    return nvmtl_vk_bind_sampled_view(c, set, index, img->view, img);
+ }
+ int nvmtl_vk_bind_sampler(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_sampler *s)
+ {
+@@ -6998,12 +6998,14 @@ static void nvmtl_clear_colour(VkClearColorValue *cv, uint32_t fmt, const float
+ // its references quarantined, just like the other resources of the command buffer.
+ typedef struct nvmtl_fb_ref {
+     VkFramebuffer handle;
++    VkRenderPass owned_pass; // Only for uncached empty passes, retired with c->fbs.
+     _Atomic unsigned refs;
+ } nvmtl_fb_ref;
+ static void nvmtl_fb_release(nvmtl_fb_ref *ref)
+ {
+     if (ref && atomic_fetch_sub_explicit(&ref->refs, 1, memory_order_acq_rel) == 1) {
+         pvkDestroyFramebuffer(g_dev, ref->handle, NULL);
++        if (ref->owned_pass) pvkDestroyRenderPass(g_dev, ref->owned_pass, NULL);
+         free(ref);
+     }
+ }
+@@ -7125,10 +7127,11 @@ static void nvmtl_attachment_layout(nvk_cmdbuf *c, nvk_image *img, int depth, in
+            depth ? VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
+                  : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+ }
+-int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
++static VkResult nvmtl_make_render_pass_shape(const nvk_pipeline *, uint32_t, uint32_t, uint32_t, uint32_t, VkRenderPass *);
++static int nvmtl_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p, int transient)
+ {
+     if (c->in_rp) return -1;
+-    if (!p->rp || !ps->w || !ps->h) { nvlog("begin_render: apps2 no render pass or a %ux%u pass — pass REFUSED", ps->w, ps->h); return -1; }
++    if ((!transient && !p->rp) || !ps->w || !ps->h) { nvlog("begin_render: apps2 no render pass or a %ux%u pass — pass REFUSED", ps->w, ps->h); return -1; }
+     nvmtl_sample_pattern pattern = ps->sample_pattern;
+     if (!pattern.count && nvmtl_sample_default(p->samples > 1 ? p->samples : 1, &pattern)) return -1;
+     if (!nvmtl_sample_pattern_valid(&pattern) || pattern.count != (p->samples > 1 ? p->samples : 1)) {
+@@ -7265,7 +7268,16 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
+     for (uint32_t i = 0; p->samples > 1 && i < ncol; i++) if (cf[i] && (rmask & (1u << i)) && ps->res[i] && ps->resview[i]) prm |= 1u << i;
+     const int dres = p->samples > 1 && p->has_depth && ps->dres && ps->dresview && (ps->dresmode || ps->sresmode);
+     void *rpShape = NULL;
+-    if (p->samples > 1 && (prm != (rmask & ((1u << ncol) - 1u)) || dres)) {
++    const int shaped = p->samples > 1 && (prm != (rmask & ((1u << ncol) - 1u)) || dres);
++    VkRenderPass owned = VK_NULL_HANDLE;
++    if (transient) {
++        // Build only the final LOAD/resolve variant. Never cache a stack pipeline.
++        VkResult rc = shaped ? nvmtl_make_render_pass_shape(p, ps->load, prm,
++            dres ? ps->dresmode : 0, dres ? ps->sresmode : 0, &owned)
++            : nvmtl_make_render_pass(p, ps->load, &owned);
++        if (rc != VK_SUCCESS) { nvlog("vk: transient empty pass creation failed: %d", rc); return -1; }
++        rpShape = (void *)owned;
++    } else if (shaped) {
+         rpShape = nvmtl_rp_shape_variant(p, ps->load, prm, dres ? ps->dresmode : 0, dres ? ps->sresmode : 0);
+         if (!rpShape) { nvlog("begin_render: par1 no resolve-shape render pass — pass REFUSED"); return -1; }
+         static int said; if (said++ < 8) nvlog("begin_render: par1 %u-sample pass resolves colour 0x%x of 0x%x%s", p->samples, prm, rmask, dres ? " + depth/stencil" : "");
+@@ -7290,7 +7302,12 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
+     const int can_fb_cache = fb_cache_on && !rpShape && ncol == 1 && !p->has_depth && p->samples <= 1 && ps->layers <= 1 && cf[0] && ps->col[0] && nviews == 1 && views[0] == (VkImageView)ps->col[0]->view;
+     VkFramebufferCreateInfo fci = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, NULL, 0, (VkRenderPass)rpUse,
+         nviews, views, fb_w, fb_h, ps->layers > 1 ? ps->layers : 1 };
+-    if (nvmtl_fb_acquire(c, can_fb_cache ? ps->col[0] : NULL, cf[0], &fci)) return -1;
++    if (nvmtl_fb_acquire(c, can_fb_cache ? ps->col[0] : NULL, cf[0], &fci)) {
++        if (owned) pvkDestroyRenderPass(g_dev, owned, NULL);
++        return -1;
++    }
++    // rpShape excludes image caching, so the new framebuffer is private to c.
++    if (owned) c->fbs[c->nfb - 1]->owned_pass = owned;
+     VkClearValue cv[2 * NVMTL_NCOL + 1]; uint32_t ncv = 0; memset(cv, 0, sizeof cv);
+     for (uint32_t i = 0; i < ncol; i++) if (cf[i]) { nvmtl_clear_colour(&cv[ncv].color, cf[i], ps->clear[i]); ncv++; }
+     if (p->has_depth) { cv[ncv].depthStencil.depth = ps->clear_depth; cv[ncv].depthStencil.stencil = ps->clear_stencil; ncv++; }
+@@ -7336,6 +7353,9 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
+     if (!ps->skip_default_sc) nvmtl_vk_cmd_set_scissor(c, 0, 0, ps->w, ps->h);
+     return 0;
+ }
++int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
++{ return nvmtl_begin_pass(c, ps, p, 0); }
++
+ int nvmtl_vk_cmd_begin_render_ms(nvk_cmdbuf *c, nvk_image *img, nvk_pipeline *p, const float clear[4], uint32_t load, nvk_image *resolve)
+ {
+     nvk_pass ps; memset(&ps, 0, sizeof ps);
+@@ -7643,17 +7663,22 @@ int nvmtl_vk_cmd_empty_pass(nvk_cmdbuf *c, const nvk_pass *ps)
+     pthread_mutex_lock(&g_rpv_lock);
+     nvk_pipeline *p = NULL;
+     for (uint32_t i = 0; i < g_nshapes; i++) if (!memcmp(&g_shapes[i].k, &k, sizeof k) && g_shapes[i].rmask == rmask) { p = &g_shapes[i].p; break; }
+-    if (!p && g_nshapes < NVMTL_NSHAPE) {
+-        nvk_pipeline *q = &g_shapes[g_nshapes].p; memset(q, 0, sizeof *q);
++    nvk_pipeline local;
++    if (!p) {
++        nvk_pipeline *q = g_nshapes < NVMTL_NSHAPE ? &g_shapes[g_nshapes].p : &local;
++        memset(q, 0, sizeof *q);
+         q->ncol = k.ncol; memcpy(q->cfmts, k.cfmts, sizeof q->cfmts); q->cfmt = k.cfmts[0];
+         q->has_depth = (int)k.has_depth; q->dfmt = k.dfmt; q->has_stencil = (uint32_t)nvmtl_fmt_stencil(k.dfmt); q->samples = k.samples; q->rmask = rmask;
+-        VkRenderPass made = VK_NULL_HANDLE; VkResult r = nvmtl_make_render_pass(q, 0, &made);
+-        if (r == VK_SUCCESS) { q->rp = (void *)made; g_shapes[g_nshapes].k = k; g_shapes[g_nshapes].rmask = rmask; g_nshapes++; p = q; }
+-        else nvlog("encoder: apps2 empty-pass vkCreateRenderPass -> %d", r);
++        if (q == &local) p = q;
++        else {
++            VkRenderPass made = VK_NULL_HANDLE;
++            VkResult r = nvmtl_make_render_pass(q, 0, &made);
++            if (r == VK_SUCCESS) { q->rp = (void *)made; g_shapes[g_nshapes].k = k; g_shapes[g_nshapes].rmask = rmask; g_nshapes++; p = q; }
++            else nvlog("encoder: apps2 empty-pass vkCreateRenderPass -> %d", r);
++        }
+     }
+     pthread_mutex_unlock(&g_rpv_lock);
+-    if (!p) { static int said; if (!said++) nvlog("encoder: apps2 no empty pass for this shape (%u kept) — its clears and resolves are NOT applied", g_nshapes); return -1; }
+-    if (nvmtl_vk_cmd_begin_pass(c, ps, p)) return -1;
++    if (!p || nvmtl_begin_pass(c, ps, p, p == &local)) return -1;
+     nvmtl_vk_cmd_end_render(c);
+     return 0;
+ }

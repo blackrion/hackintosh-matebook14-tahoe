@@ -20,7 +20,7 @@ SLICES = Path("subsystems/display-kms/patches/slices")
 ROUTES = {
     "kms_core": (stack.CORE_INCLUDES, [1, 2, 3, 4, 5, 14, 15, 16, 25, 28]),
     "kms_drm": (stack.DRM_INCLUDES, [3]),
-    "kms_plugin": (stack.PLUGIN_INCLUDES, [1, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27]),
+    "kms_plugin": (stack.PLUGIN_INCLUDES, [1, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 29]),
 }
 
 def additions(name, directory=SLICES, markers="+"):
@@ -977,10 +977,77 @@ int main() {{
 """
         run_native("slice28_kernel_irq_boost_restore", src, "cpp", CPP_FLAGS + ["-fsanitize=address,undefined"])
 
+    def test_slice29_unbind_lod_resolve(self):
+        code = patched("29-xemtl-unbind-lod-resolve.patch")
+        added = additions("29-xemtl-unbind-lod-resolve.patch")
+        lod_fn = section(code, "static XeMTLSamplerState *nvmtl_lod_sampler(", "- (void)setFragmentSamplerState:")
+        self.assertIn("memset(g_dummyBuf.map, 0, 256);", added)
+        self.assertIn("if (ref->owned_pass) pvkDestroyRenderPass(g_dev, ref->owned_pass, NULL);", added)
+        self.assertIn("if (sa == MTLStoreActionUnknown) _pendingResolve[i] = r;", added)
+        self.assertIn("dynamic ? sl->size - sl->off : VK_WHOLE_SIZE", added)
+        self.assertIn("if (_ps->_samplerVariants.count >= 32) [_ps->_samplerVariants removeAllObjects];", added)
+        src = f"""
+#import <Foundation/Foundation.h>
+#include <assert.h>
+#include <float.h>
+#include <string.h>
+typedef struct {{ int min_filter, mag_filter, mip_filter, address_s, address_t, address_r, max_anisotropy; float lod_min, lod_max; }} nvmtl_sampler_desc;
+typedef struct {{ int full_state, linear, repeat; nvmtl_sampler_desc desc; }} nvk_sampler;
+static NSString *const MTLCommandBufferErrorDomain = @"MTL";
+enum {{ MTLCommandBufferErrorInternal = 1 }};
+@protocol MTLSamplerState <NSObject> @end
+@interface XeMTLCommandBuffer : NSObject {{ @public int errors; }}
+- (void)nvmtlRecordEncodingError:(NSError *)e;
+@end
+@implementation XeMTLCommandBuffer
+- (void)nvmtlRecordEncodingError:(NSError *)e {{ (void)e; errors++; }}
+@end
+@interface XeMTLSamplerState : NSObject {{
+    @public nvk_sampler _s; NSDictionary *_pixelState; NSMutableDictionary<NSNumber *, XeMTLSamplerState *> *_lodVariants;
+}}
+@end
+@implementation XeMTLSamplerState @end
+static int created_count = 0;
+static int nvmtl_vk_sampler_create_desc(const nvmtl_sampler_desc *d, nvk_sampler *out) {{
+    created_count++; out->full_state = 1; out->desc = *d; return 0;
+}}
+{lod_fn}
+int main(void) {{
+    @autoreleasepool {{
+        XeMTLCommandBuffer *cb = [XeMTLCommandBuffer new];
+        // 1. Default base sampler [0, FLT_MAX]: [0, FLT_MAX] reuses base; [1, 1] creates cached variant
+        XeMTLSamplerState *samA = [XeMTLSamplerState new];
+        assert(nvmtl_lod_sampler(cb, (id)samA, 0.f, FLT_MAX) == samA && created_count == 0);
+        XeMTLSamplerState *v1 = nvmtl_lod_sampler(cb, (id)samA, 1.f, 1.f);
+        assert(v1 && v1 != samA && v1->_s.desc.lod_min == 1.f && v1->_s.desc.lod_max == 1.f && created_count == 1);
+        assert(nvmtl_lod_sampler(cb, (id)samA, 1.f, 1.f) == v1 && created_count == 1);
+        // 2. Non-default base sampler [1, 1]: [0, FLT_MAX] MUST override (not return samB)
+        XeMTLSamplerState *samB = [XeMTLSamplerState new];
+        samB->_s.full_state = 1; samB->_s.desc.lod_min = 1.f; samB->_s.desc.lod_max = 1.f;
+        XeMTLSamplerState *v0 = nvmtl_lod_sampler(cb, (id)samB, 0.f, FLT_MAX);
+        assert(v0 && v0 != samB && v0->_s.desc.lod_min == 0.f && v0->_s.desc.lod_max == FLT_MAX);
+        assert(nvmtl_lod_sampler(cb, (id)samB, 1.f, 1.f) == samB);
+        // 3. Non-mip pixel sampler ignores dynamic LOD without creating variants
+        XeMTLSamplerState *pix = [XeMTLSamplerState new];
+        pix->_pixelState = @{{@"mip_filter": @"None", @"lod_min_clamp": @(0.f), @"lod_max_clamp": @(FLT_MAX)}};
+        int before = created_count;
+        assert(nvmtl_lod_sampler(cb, (id)pix, 2.f, 4.f) == pix && created_count == before);
+        // 4. Cache caps at 32 entries
+        for (int k = 0; k < 40; k++) {{
+            XeMTLSamplerState *vk = nvmtl_lod_sampler(cb, (id)samA, (float)k * 0.25f, (float)k * 0.25f + 0.5f);
+            assert(vk != nil);
+        }}
+        assert(samA->_lodVariants.count <= 32 && cb->errors == 0);
+    }}
+    return 0;
+}}
+"""
+        run_native("slice29_unbind_lod_resolve", src, "m", ARC + ["-Wall", "-Werror", "-framework", "Foundation"])
+
     def test_order_and_routing(self):
         manifest = stack.load_manifest()
         files = sorted(p.relative_to(REPO) for p in (REPO / SLICES).glob("*.patch"))
-        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 29)))
+        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 30)))
         docs = (REPO / SLICES.parent / "README.md").read_text()
         targets = {t["groups"][0]: t for t in canary.TARGETS}
         for group, (includes, numbers) in ROUTES.items():
