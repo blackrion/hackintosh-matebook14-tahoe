@@ -179,7 +179,10 @@
       "subsystems/display-kms/patches/slices/13-xemtl-surface-lifetime.patch",
       "subsystems/display-kms/patches/slices/17-xemtl-snow-empty-asm.patch",
       "subsystems/display-kms/patches/slices/18-xemtl-selfsnap-opt.patch",
-      "subsystems/display-kms/patches/slices/19-xemtl-stencil-emu-detect.patch"
+      "subsystems/display-kms/patches/slices/19-xemtl-stencil-emu-detect.patch",
+      "subsystems/display-kms/patches/slices/20-xemtl-split-depth-stencil.patch",
+      "subsystems/display-kms/patches/slices/21-xemtl-blit-subresources.patch",
+      "subsystems/display-kms/patches/slices/22-xemtl-fc-coalescing.patch"
     ],
     "mesa_anv": [
       "subsystems/graphics-metal/patches/aw-0033-mesa-anv-xemtl-residency-pointer-push.patch",

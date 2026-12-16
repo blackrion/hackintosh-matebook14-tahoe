@@ -1,0 +1,489 @@
+diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
+index 2d61180..198dd28 100644
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -10,6 +10,7 @@ @interface XeMTLSubmissionPart : NSObject {
+ @public
+     nvk_cmdbuf commands;
+     NSSet *resources, *surfaces;
++    NSMutableSet *blitMips;
+     NSArray *scratch;
+     id waitEvent, signalEvent;
+     uint64_t value;
+@@ -520,6 +521,7 @@ - (void)dealloc {
+         }
+     }
+     if (commands.cb) nvmtl_vk_cmd_abandon(&commands);
++    nvmtl_finish_blit_mips(&blitMips, NO);
+ }
+ @end
+
+@@ -566,6 +568,7 @@ - (void)nvmtlSealPartWithSignal:(id)event value:(uint64_t)value restart:(BOOL)re
+         part->commands.mip_uploads = (__bridge void *)uploads;
+     }
+     memset(&_c, 0, sizeof(_c));
++    part->blitMips = _blitMips; _blitMips = nil;
+     part->resources = [(XeMTLResSet *)_resources nvmtlTakeAll]; part->surfaces = [_surfDirty copy];
+     // Another process may read an IOSurface once its writer is scheduled, and nothing orders its queue after ours.
+     static int after = -1; if (after < 0) { const char *e = getenv("XEMTL_SCHEDULE_AFTER_SURFACE_WRITES"); after = e && e[0] == '1'; }
+@@ -689,8 +692,9 @@ - (BOOL)nvmtlFinishExecution:(NSError *)error {
+         if (![p isKindOfClass:[XeMTLSubmissionPart class]]) continue;
+         // A later begin may have failed while the worker was retiring an
+         // earlier error. Quarantine its uncertain resources here too.
+-        if (!p->inflight && !p->aheadFailed) continue;
++        if (!p->inflight && !p->aheadFailed) { nvmtl_finish_blit_mips(&p->blitMips, NO); continue; }
+         int result = p->inflight ? nvmtl_gsub_finish(p) : p->aheadFailed;
++        nvmtl_finish_blit_mips(&p->blitMips, result == 0);
+         if (!result) [self nvmtlCollectDeviceTiming:&p->commands];
+         else {
+             _gpuTimingInvalid = YES;
+@@ -1092,6 +1096,7 @@ - (BOOL)nvmtlAdvancePart {
+         }
+         if (result == 0) [self nvmtlCollectDeviceTiming:&part->commands];
+         BOOL published = result == 0;
++        nvmtl_finish_blit_mips(&part->blitMips, published);
+         if (published) {
+             // the GPU has finished this part: its surfaces' kernel marks are released (nvmtl_ws_part_landed) before the
+             // surface work below, which takes the surface's own lock
+@@ -1137,12 +1142,12 @@ - (void)nvmtlSubmitWithEvents {
+     // the commit's kernel marks can wait for the accelerator lock, so they go in outside the class lock (see
+     // nvmtl_ws_mark_pending). This command buffer is committed and holds its queue reservation, but nothing submits it
+     // (_commitMarking stops the submit-ahead pass) or completes it (it is not pending yet) before its marks are in.
+-    nvmtl_ws_mark_pending(self);
++    if (!self.error) nvmtl_ws_mark_pending(self);
+     BOOL flushAppSurf = NO;
+     BOOL syncAppSurf = NO;
+     @synchronized ([XeMTLCommandBuffer class]) {
+         _commitMarking = NO;
+-        nvmtl_surface_register_writes(self);
++        if (!self.error) nvmtl_surface_register_writes(self);
+         static int is_ws = -1;
+         if (is_ws < 0) { const char *me = getprogname(); is_ws = (me && strcmp(me, "WindowServer") == 0); }
+         if (is_ws) {
+diff --git a/plugin/NVMTLObjects.h b/plugin/NVMTLObjects.h
+index e6ad3ae..5d3dabd 100644
+--- a/plugin/NVMTLObjects.h
++++ b/plugin/NVMTLObjects.h
+@@ -308,8 +308,8 @@ void nvmtl_texture_desc_swizzle(XeMTLTexture *t, MTLTextureDescriptor *d);
+ @interface XeMTLLibrary () { @public NSString *_label; } @end
+ @interface XeMTLCommandQueue () { @public NSString *_label; } @end
+ @interface XeMTLCommandBuffer () { @public NSString *_label; uint64_t _rep; } @end
+-@interface XeMTLCommandBuffer () { @public NSMutableSet *_stTwins; } @end
+-@interface XeMTLTexture () { @public nvk_image _stTwin; BOOL _stTwinTried; BOOL _mipsWritten; } @end
++@interface XeMTLCommandBuffer () { @public NSMutableSet *_stTwins, *_blitMips; } @end
++@interface XeMTLTexture () { @public nvk_image _stTwin; BOOL _stTwinTried; _Atomic BOOL _mipsWritten; _Atomic unsigned _pendingBlitMips; } @end
+ @interface XeMTLDepthStencilState () { @public NSString *_label; } @end
+ @interface XeMTLSamplerState () { @public NSString *_label; } @end
+ @interface XeMTLComputePipelineState () { @public NSString *_label; } @end
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index d6654f3..9f6dfe3 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -2468,10 +2468,33 @@ - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInt
+ }
+ // CoreAnimation uploads only level 0 of the mipmapped texture it draws a Dock badge digit into and samples it trilinear,
+ // so the levels nobody wrote need filling; a write to a higher level or generateMipmaps sets _mipsWritten and ends that.
++// A pending manual blit must suppress implicit mip fill, but a discarded
++// recording must not permanently suppress a later retry. Count per sealed
++// part so failure never clears another writer's successful manual levels.
++static BOOL nvmtl_has_manual_mips(XeMTLTexture *r) {
++    return r->_pendingBlitMips || r->_mipsWritten;
++}
++static BOOL nvmtl_blit_mip(XeMTLCommandBuffer *cb, XeMTLTexture *root) {
++    if (root->_mipsWritten || [cb->_blitMips containsObject:root]) return YES;
++    if (!cb->_blitMips) cb->_blitMips = [NSMutableSet new];
++    if (!cb->_blitMips) return nvmtl_resset_oom(cb);
++    [cb->_blitMips addObject:root];
++    atomic_fetch_add(&root->_pendingBlitMips, 1);
++    return YES;
++}
++static void nvmtl_finish_blit_mips(NSMutableSet *__strong *set, BOOL success) {
++    if (!*set) return;
++    for (XeMTLTexture *root in *set) {
++        if (success) root->_mipsWritten = YES;
++        atomic_fetch_sub(&root->_pendingBlitMips, 1);
++    }
++    *set = nil;
++}
++
+ static void nvmtl_mip_autofill(XeMTLTexture *t, const void *bytes, size_t row, MTLRegion region, NSUInteger level) {
+     XeMTLTexture *r = t->_parent ?: t;
+     if (level + t->_baseLevel > 0) { r->_mipsWritten = YES; return; }
+-    NSUInteger mips = t.mipmapLevelCount; if (mips <= 1 || r->_mipsWritten || t->_parent || !bytes || !row) return;
++    NSUInteger mips = t.mipmapLevelCount; if (mips <= 1 || nvmtl_has_manual_mips(r) || t->_parent || !bytes || !row) return;
+     nvk_image *im = [t nvi]; if (!im) return; uint32_t w = im->w, h = im->h;
+     if (im->mtl_type != 2 || im->bw > 1 || (im->layers ? im->layers : 1) > 1 || w > 2048 || h > 2048) return;
+     if (region.origin.x || region.origin.y || region.size.width != w || region.size.height != h) return;
+@@ -6134,6 +6157,16 @@ static NSUInteger nvmtl_texture_slice_count(XeMTLTexture *t) {
+     MTLTextureType type = t.textureType;
+     return type == MTLTextureTypeCube ? 6 : type == MTLTextureTypeCubeArray ? t.arrayLength * 6 : t.arrayLength;
+ }
++// This is a recording failure. Even -2 here means a quarantined upload,
++// not a verdict about a submitted GPU request. Preserve the CB's first error.
++static BOOL nvmtl_blit_recorded(XeMTLCommandBuffer *cb, int rc, NSString *reason) {
++    if (!rc && !cb->_c.barrier_error && !__atomic_load_n(&cb->_c.encoding_error, __ATOMIC_ACQUIRE)) return YES;
++    nvlog("blit: %s (rc=%d barrier=%u)", reason.UTF8String, rc, cb->_c.barrier_error);
++    [cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain
++        code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:reason}]];
++    return NO;
++}
++
+ @implementation XeMTLBlitCommandEncoder
+ - (unsigned long long)globalTraceObjectID { return nvmtl_global_trace_id(self); }
+ - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so toBuffer:(id<MTLBuffer>)dst
+@@ -6154,7 +6187,7 @@ - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLev
+            sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst
+        destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dof {
+     XeMTLTexture *s = (XeMTLTexture *)src, *d = (XeMTLTexture *)dst;
+-    if (d && dl + d->_baseLevel > 0) (d->_parent ?: d)->_mipsWritten = YES;
++    if (!size.width || !size.height) return;
+     if (!s || !d) { nvlog("blit copyFromTexture: nil"); return; }
+     if (!nvmtl_retain_resource(_cb, s) || !nvmtl_retain_resource(_cb, d)) return;
+     if (sl >= s.mipmapLevelCount || dl >= d.mipmapLevelCount || ss >= nvmtl_texture_slice_count(s) || ds >= nvmtl_texture_slice_count(d)) {
+@@ -6169,20 +6202,15 @@ - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLev
+     const BOOL overwrite = [s nvi] != [d nvi] && (!s->_surf || !d->_surf || IOSurfaceGetID(s->_surf) != IOSurfaceGetID(d->_surf))
+         && nvmtl_surface_full_overwrite(d, (MTLRegion){dof, size}, dl, ds);
+     if (!overwrite) nvmtl_surface_in_for_cb(_cb, d);
+-    nvmtl_surf_dirty(_cb, d);
+-    nvmtl_snap_note_write(d);   // FLMH (#38): a blit write invalidates the target's snapshot
+-    if (nvmtl_vk_cmd_copy_image_sub3(&_cb->_c, [s nvi], (uint32_t)sl + s->_baseLevel, (uint32_t)ss + s->_baseSlice, (uint32_t)so.x, (uint32_t)so.y, (uint32_t)so.z,
++    const int rc = nvmtl_vk_cmd_copy_image_sub3(&_cb->_c, [s nvi], (uint32_t)sl + s->_baseLevel, (uint32_t)ss + s->_baseSlice, (uint32_t)so.x, (uint32_t)so.y, (uint32_t)so.z,
+                                 [d nvi], (uint32_t)dl + d->_baseLevel, (uint32_t)ds + d->_baseSlice, (uint32_t)dof.x, (uint32_t)dof.y, (uint32_t)dof.z,
+-                                (uint32_t)size.width, (uint32_t)size.height, (uint32_t)(size.depth ? size.depth : 1)))
+-    {
+-        nvlog("blit copyFromTexture: FAILED");
+-        if (_cb->_relayout) [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain
+-            code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:@"relayout copy recording failed"}]];
+-    }
+-    else {
+-        if (_cb->_relayout) ++_cb->_relayoutCopies;
+-        if (overwrite) nvmtl_surface_overwrite_recorded(_cb, d);
+-    }
++                                (uint32_t)size.width, (uint32_t)size.height, (uint32_t)(size.depth ? size.depth : 1));
++    if (!nvmtl_blit_recorded(_cb, rc, _cb->_relayout ? @"relayout copy recording failed" : @"Texture copy recording failed")) return;
++    if ((dl || d->_baseLevel) && !nvmtl_blit_mip(_cb, d->_parent ?: d)) return;
++    nvmtl_surf_dirty(_cb, d);
++    nvmtl_snap_note_write(d);
++    if (_cb->_relayout) ++_cb->_relayoutCopies;
++    if (overwrite) nvmtl_surface_overwrite_recorded(_cb, d);
+ }
+ - (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { nvmtl_sample_counter(_cb, sb, i, self, b); }
+ - (void)resolveCounters:(id)sb inRange:(NSRange)r destinationBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)off {
+@@ -6205,10 +6233,19 @@ - (void)generateMipmapsForTexture:(id<MTLTexture>)tex {
+     if (!_cb->_resources) _cb->_resources = [XeMTLResSet new];
+     if (!nvmtl_retain_resource(_cb, t)) return;
+     { int was = nvtrace_scope([t nvi]->w, [t nvi]->h); nvtrace("MIPS tex %ux%u surf %u", [t nvi]->w, [t nvi]->h, nvmtl_surf_id(t)); g_trace_mute = was; }
+-    (t->_parent ?: t)->_mipsWritten = YES;
+-    nvmtl_surface_in_for_cb(_cb, t); nvmtl_surf_dirty(_cb, t);
+-    nvmtl_snap_note_write(t);   // FLMH (#38): mip generation writes the target
+-    if (nvmtl_vk_cmd_image_gen_mipmaps(&_cb->_c, [t nvi])) nvlog("generateMipmapsForTexture: FAILED");
++    if (t.mipmapLevelCount <= 1) return;
++    nvmtl_surface_in_for_cb(_cb, t);
++    // Views already store absolute offsets, including nested views. A raw
++    // image blit filters the storage format, not a reinterpreted view.
++    XeMTLTexture *root = t->_parent ?: t;
++    const BOOL volume = root.textureType == MTLTextureType3D;
++    int rc = (t->_fmt != root->_fmt || volume != (t.textureType == MTLTextureType3D)) ? -1 :
++        nvmtl_vk_cmd_generate_range(&_cb->_c, [t nvi], t->_baseLevel, (uint32_t)t.mipmapLevelCount,
++                                    t->_baseSlice, t->_parent ? t->_viewSlices : (uint32_t)nvmtl_texture_slice_count(t), 0);
++    if (!nvmtl_blit_recorded(_cb, rc, @"Mip generation recording failed") ||
++        !nvmtl_blit_mip(_cb, t->_parent ?: t)) return;
++    nvmtl_surf_dirty(_cb, t);
++    nvmtl_snap_note_write(t);
+ }
+ - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl toTexture:(id<MTLTexture>)dst
+        destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl sliceCount:(NSUInteger)nslices levelCount:(NSUInteger)nlevels {
+@@ -6255,6 +6292,7 @@ - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceByte
+       destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dof {
+     XeMTLBuffer *b = (XeMTLBuffer *)src; XeMTLTexture *t = (XeMTLTexture *)dst;
+     if (!b || !t) { nvlog("blit copyFromBuffer:toTexture: nil"); return; }
++    if (!size.width || !size.height) return;
+     if (!_cb->_resources) _cb->_resources = [XeMTLResSet new];
+     if (!nvmtl_retain_resource(_cb, b) || !nvmtl_retain_resource(_cb, t)) return;
+     { nvk_image *ti = [t nvi]; uint32_t tl = (uint32_t)nvmtl_texture_slice_count(t), tm = (uint32_t)t.mipmapLevelCount; BOOL vol = ti->mtl_type == 7;
+@@ -6269,18 +6307,25 @@ - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceByte
+       g_trace_mute = was; }
+     const BOOL overwrite = nvmtl_surface_full_overwrite(t, (MTLRegion){dof, size}, dl, ds);
+     if (!overwrite) nvmtl_surface_in_for_cb(_cb, t);
+-    nvmtl_surf_dirty(_cb, t);
+-    nvmtl_snap_note_write(t);   // FLMH (#38): a buffer-to-texture blit writes the target
+     { BOOL vol = [t nvi]->mtl_type == 7; NSUInteger nz = vol ? (size.depth ? size.depth : 1) : 1; NSUInteger per = img ? img : row * size.height; int rc = 0;
+       for (NSUInteger zi = 0; zi < nz && !rc; zi++)
+           rc = nvmtl_vk_cmd_copy_buffer_to_image_level_layer(&_cb->_c, &b->_b, so + zi * per, (uint32_t)row, [t nvi],
+                                       (uint32_t)dof.x, (uint32_t)dof.y, (uint32_t)size.width, (uint32_t)size.height, (uint32_t)dl + t->_baseLevel, (uint32_t)(vol ? dof.z + zi : ds + t->_baseSlice));
+-      if (rc) nvlog("blit copyFromBuffer:toTexture: FAILED (level %lu slice %lu)", (unsigned long)dl, (unsigned long)ds);
+-      else if (overwrite) nvmtl_surface_overwrite_recorded(_cb, t);
+-      { XeMTLTexture *r = t->_parent ?: t;
+-        if (dl + t->_baseLevel > 0) r->_mipsWritten = YES;
+-        else if (!rc && !vol && !t->_parent && !r->_mipsWritten && t.mipmapLevelCount > 1 && !dof.x && !dof.y && size.width == [t nvi]->w && size.height == [t nvi]->h && [t nvi]->bw <= 1
+-                 && nvmtl_vk_cmd_image_gen_mipmaps(&_cb->_c, [t nvi])) nvlog("blit copyFromBuffer:toTexture: mip generation FAILED"); } }
++      if (!nvmtl_blit_recorded(_cb, rc, @"Buffer to texture recording failed")) return;
++      XeMTLTexture *r = t->_parent ?: t;
++      if (dl || t->_baseLevel) {
++          if (!nvmtl_blit_mip(_cb, r)) return;
++      } else if (!vol && !t->_parent && t.mipmapLevelCount > 1 && !nvmtl_has_manual_mips(r) &&
++                 !dof.x && !dof.y && size.width == [t nvi]->w && size.height == [t nvi]->h && [t nvi]->bw <= 1) {
++          // Compatibility fill belongs only to this uploaded slice.
++          rc = nvmtl_vk_cmd_generate_range(&_cb->_c, [t nvi], 0, (uint32_t)t.mipmapLevelCount,
++                                           (uint32_t)ds, 1, 1);
++          if (!nvmtl_blit_recorded(_cb, rc, @"Implicit mip recording failed")) return;
++      }
++      nvmtl_surf_dirty(_cb, t);
++      nvmtl_snap_note_write(t);
++      if (overwrite) nvmtl_surface_overwrite_recorded(_cb, t);
++    }
+ }
+ - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)row
+    sourceBytesPerImage:(NSUInteger)img sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst
+@@ -6300,6 +6345,7 @@ - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLev
+ destinationBytesPerImage:(NSUInteger)img {
+     XeMTLTexture *t = (XeMTLTexture *)src; XeMTLBuffer *b = (XeMTLBuffer *)dst;
+     if (!t || !b) { nvlog("blit copyFromTexture:toBuffer: nil"); return; }
++    if (!size.width || !size.height) return;
+     if (!_cb->_resources) _cb->_resources = [XeMTLResSet new];
+     if (!nvmtl_retain_resource(_cb, t) || !nvmtl_retain_resource(_cb, b)) return;
+     { nvk_image *ti = [t nvi]; uint32_t tl = (uint32_t)nvmtl_texture_slice_count(t), tm = (uint32_t)t.mipmapLevelCount; BOOL vol = ti->mtl_type == 7;
+@@ -6315,7 +6361,7 @@ - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLev
+       for (NSUInteger zi = 0; zi < nz && !rc; zi++)
+           rc = nvmtl_vk_cmd_copy_image_to_buffer_level_layer(&_cb->_c, [t nvi], (uint32_t)so.x, (uint32_t)so.y,
+                                       (uint32_t)size.width, (uint32_t)size.height, &b->_b, dof + zi * per, (uint32_t)row, (uint32_t)sl + t->_baseLevel, (uint32_t)(vol ? so.z + zi : ss + t->_baseSlice));
+-      if (rc) nvlog("blit copyFromTexture:toBuffer: FAILED (level %lu slice %lu)", (unsigned long)sl, (unsigned long)ss); }
++      (void)nvmtl_blit_recorded(_cb, rc, @"Texture to buffer recording failed"); }
+ }
+ - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
+            sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)size toBuffer:(id<MTLBuffer>)dst
+@@ -6627,6 +6673,7 @@ - (void)enqueue {
+ - (void)dealloc {
+     nvmtl_res2_cb_done(self);
+     if (!_committed && _c.cb) nvmtl_vk_cmd_abandon(&_c);
++    nvmtl_finish_blit_mips(&_blitMips, NO);
+     if (!_committed) [_parts removeAllObjects];
+     nvmtl_recording_done(self);
+     [self nvmtlReleaseCapacity];
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 58d0be6..1dc5dd0 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -10734,13 +10734,23 @@ static inline uint32_t nvmtl_lvl(uint32_t d, uint32_t l) { d >>= l; return d ? d
+ int nvmtl_vk_cmd_copy_buffer_to_image_layer(nvk_cmdbuf *c, nvk_buffer *b, size_t off, uint32_t row_bytes,
+                                   nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t layer)
+ { return nvmtl_vk_cmd_copy_buffer_to_image_level_layer(c, b, off, row_bytes, img, x, y, w, h, 0, layer); }
++// Depth image accounting uses a conservative four bytes. Vulkan's
++// bufferRowLength is in texels of the selected aspect, not allocation units.
++static uint32_t nvmtl_blit_texel_bytes(const nvk_image *img)
++{
++    if (g_copy_bpp_override) return g_copy_bpp_override;
++    if (img->fmt == VK_FORMAT_S8_UINT) return 1;
++    if (img->fmt == VK_FORMAT_D16_UNORM) return 2;
++    return img->bpp ? img->bpp : 4;
++}
++
+ int nvmtl_vk_cmd_copy_buffer_to_image_level_layer(nvk_cmdbuf *c, nvk_buffer *b, size_t off, uint32_t row_bytes,
+                                   nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t level, uint32_t layer)
+ {
+     if (img && nvmtl_vk_image_upload_failed(img)) return -2;
+     if (level >= (img->mips ? img->mips : 1)) { nvlog("copy_buffer_to_image: level %u — this image has %u", level, img->mips ? img->mips : 1); return -1; }
+     const uint32_t lw = nvmtl_lvl(img->w, level), lh = nvmtl_lvl(img->h, level);
+-    const uint32_t bpp = g_copy_bpp_override ? g_copy_bpp_override : (img->bpp ? img->bpp : 4);
++    const uint32_t bpp = nvmtl_blit_texel_bytes(img);
+     const uint32_t bw = img->bw ? img->bw : 1, bh = img->bh ? img->bh : 1;
+     const uint32_t cols = nvmtl_blocks(w, bw), rows = nvmtl_blocks(h, bh);
+     const uint64_t tight = (uint64_t)cols * bpp;
+@@ -10752,6 +10762,7 @@ int nvmtl_vk_cmd_copy_buffer_to_image_level_layer(nvk_cmdbuf *c, nvk_buffer *b,
+     nvmtl_vk_cmd_barrier(c);
+     img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
++    if (c->barrier_error) return -1;
+     VkBufferImageCopy bic = { off, row_bytes / bpp * bw, 0, { nvmtl_copy_aspect(img), level, img->mtl_type == 7 ? 0u : layer, 1 },
+                               { (int32_t)x, (int32_t)y, img->mtl_type == 7 ? (int32_t)layer : 0 }, { w, h, 1 } };
+     pvkCmdCopyBufferToImage(c->cb, (VkBuffer)b->buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+@@ -10770,7 +10781,7 @@ int nvmtl_vk_cmd_copy_image_to_buffer_level_layer(nvk_cmdbuf *c, nvk_image *img,
+     if (img && nvmtl_vk_image_upload_failed(img)) return -2;
+     if (level >= (img->mips ? img->mips : 1)) { nvlog("copy_image_to_buffer: level %u — this image has %u", level, img->mips ? img->mips : 1); return -1; }
+     const uint32_t lw = nvmtl_lvl(img->w, level), lh = nvmtl_lvl(img->h, level);
+-    const uint32_t bpp = g_copy_bpp_override ? g_copy_bpp_override : (img->bpp ? img->bpp : 4);
++    const uint32_t bpp = nvmtl_blit_texel_bytes(img);
+     const uint32_t bw = img->bw ? img->bw : 1, bh = img->bh ? img->bh : 1;
+     const uint32_t cols = nvmtl_blocks(w, bw), rows = nvmtl_blocks(h, bh);
+     const uint64_t tight = (uint64_t)cols * bpp;
+@@ -10782,6 +10793,7 @@ int nvmtl_vk_cmd_copy_image_to_buffer_level_layer(nvk_cmdbuf *c, nvk_image *img,
+     nvmtl_vk_cmd_barrier(c);
+     img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
++    if (c->barrier_error) return -1;
+     VkBufferImageCopy bic = { off, row_bytes / bpp * bw, 0, { nvmtl_copy_aspect(img), level, img->mtl_type == 7 ? 0u : layer, 1 },
+                               { (int32_t)x, (int32_t)y, img->mtl_type == 7 ? (int32_t)layer : 0 }, { w, h, 1 } };
+     pvkCmdCopyImageToBuffer(c->cb, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, (VkBuffer)b->buf, 1, &bic);
+@@ -10789,42 +10801,73 @@ int nvmtl_vk_cmd_copy_image_to_buffer_level_layer(nvk_cmdbuf *c, nvk_image *img,
+     return 0;
+ }
+
+-int nvmtl_vk_cmd_image_gen_mipmaps(nvk_cmdbuf *c, nvk_image *img)
+-{
+-    if (img && nvmtl_vk_image_upload_failed(img)) return -2;
+-    if (!img->mips || img->mips < 2) { nvlog("generateMipmaps: texture has %u level(s); nothing to generate", img->mips); return 0; }
++// Only single-sample, optimal color images with a linear blit path.
++// Optional level-zero autofill must never invalidate an otherwise valid upload.
++static int nvmtl_can_generate_mips(const nvk_image *img)
++{
++    const VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++                                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++    if (img->samples > 1 || img->bw > 1 || img->bh > 1 || (img->usage & usage) != usage ||
++        nvmtl_barrier_aspect(img) != VK_IMAGE_ASPECT_COLOR_BIT) return 0;
++    PFN_vkGetPhysicalDeviceFormatProperties get = (PFN_vkGetPhysicalDeviceFormatProperties)
++        pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceFormatProperties");
++    if (!get) return -1;
++    VkFormatProperties props = {0};
++    get(g_pdev, (VkFormat)img->fmt, &props);
++    const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
++                                      VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
++    return (props.optimalTilingFeatures & need) == need;
++}
++
++int nvmtl_vk_cmd_generate_range(nvk_cmdbuf *c, nvk_image *img, uint32_t base, uint32_t levels,
++                                uint32_t slice, uint32_t count, int implicit)
++{
++    if (!c || !img || !img->img || c->in_rp || c->barrier_error) return -1;
++    if (nvmtl_vk_image_upload_failed(img)) return -2;
++    const int volume = img->mtl_type == 7;
++    const uint32_t layers = volume ? 1 : img->layers;
++    if (!levels || base >= img->mips || levels > img->mips - base || img->mips > 32 ||
++        !count || slice >= layers || count > layers - slice || !img->w || !img->h ||
++        img->mtl_type > 7 || img->mtl_type == 4 || (volume && !img->layers)) return -1;
++    if (levels == 1) return 0;
++    const int supported = nvmtl_can_generate_mips(img);
++    if (supported <= 0) return implicit && !supported ? 0 : -1;
++
++    // The layout tracker and submit preamble own one layout per image.
++    // Keep ALL subresources in GENERAL during the chain, including those
++    // outside the view. Only the selected destinations are written.
++    const VkAccessFlags rw = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
++    const VkAccessFlags transfer = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+     nvmtl_vk_cmd_barrier(c);
+-    img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
++    img_to(c, img, VK_IMAGE_LAYOUT_GENERAL, rw, transfer,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+-    int32_t mw = (int32_t)img->w, mh = (int32_t)img->h;
+-    for (uint32_t i = 1; i < img->mips; i++) {
+-        VkImageSubresourceRange src = { VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 1, 0, 1 };
+-        VkImageMemoryBarrier toSrc = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+-            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+-            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, src };
+-        pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &toSrc);
+-        int32_t nw = mw > 1 ? mw / 2 : 1, nh = mh > 1 ? mh / 2 : 1;
+-        VkImageBlit b = { { VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 0, 1 }, { { 0, 0, 0 }, { mw, mh, 1 } },
+-                          { VK_IMAGE_ASPECT_COLOR_BIT, i,     0, 1 }, { { 0, 0, 0 }, { nw, nh, 1 } } };
+-        pvkCmdBlitImage(c->cb, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+-                        (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_LINEAR);
+-        mw = nw; mh = nh;
+-    }
+-    VkImageMemoryBarrier fin[2] = {
+-        { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+-          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+-          VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img,
+-          { VK_IMAGE_ASPECT_COLOR_BIT, 0, img->mips - 1, 0, 1 } },
+-        { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+-          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+-          VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img,
+-          { VK_IMAGE_ASPECT_COLOR_BIT, img->mips - 1, 1, 0, 1 } },
+-    };
+-    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 2, fin);
+-    nvmtl_record_layout(c, img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++    if (c->barrier_error) return -1;
++    int32_t w = nvmtl_lvl(img->w, base), h = nvmtl_lvl(img->h, base);
++    int32_t depth = volume ? nvmtl_lvl(img->layers, base) : 1;
++    for (uint32_t i = base + 1; i < base + levels; ++i) {
++        const int32_t nw = w > 1 ? w / 2 : 1, nh = h > 1 ? h / 2 : 1, nd = depth > 1 ? depth / 2 : 1;
++        VkImageBlit b = { { VK_IMAGE_ASPECT_COLOR_BIT, i - 1, slice, count }, { {0,0,0}, {w,h,depth} },
++                          { VK_IMAGE_ASPECT_COLOR_BIT, i, slice, count }, { {0,0,0}, {nw,nh,nd} } };
++        pvkCmdBlitImage(c->cb, img->img, VK_IMAGE_LAYOUT_GENERAL,
++                        img->img, VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_LINEAR);
++        if (i + 1 < base + levels) {
++            VkMemoryBarrier next = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
++                                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT };
++            pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                                  0, 1, &next, 0, NULL, 0, NULL);
++        }
++        w = nw; h = nh; depth = nd;
++    }
++    img_to(c, img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, transfer, VK_ACCESS_SHADER_READ_BIT,
++           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+     nvmtl_vk_cmd_barrier(c);
+-    return 0;
++    return c->barrier_error ? -1 : 0;
++}
++
++int nvmtl_vk_cmd_image_gen_mipmaps(nvk_cmdbuf *c, nvk_image *img)
++{
++    if (!img) return -1;
++    return nvmtl_vk_cmd_generate_range(c, img, 0, img->mips, 0, img->mtl_type == 7 ? 1 : img->layers, 0);
+ }
+
+ #define NVMTL_BUFFER_USAGE (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | \
+@@ -11424,6 +11467,18 @@ int nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t m
+ /* Texture-to-texture copy with a depth range. A 3D image keeps its depth in ->layers; a Metal copy into or out of a 3D texture names
+    the plane with origin.z and the plane count with size.depth (slice must be 0). WAS: z and depth were dropped, so every plane of a
+    3D destination landed on plane 0 (Factorio builds its night colour-grading LUT, a 16x16x16 3D texture, from sixteen 16x16 copies). */
++// A Metal view can expose the same pixel format over the other transfer
++// function. These two Vulkan color pairs copy raw bytes, with no conversion.
++static int nvmtl_blit_formats(uint32_t a, uint32_t b)
++{
++    if (a == b) return 1;
++    if (a == VK_FORMAT_B8G8R8A8_UNORM || a == VK_FORMAT_B8G8R8A8_SRGB)
++        return b == VK_FORMAT_B8G8R8A8_UNORM || b == VK_FORMAT_B8G8R8A8_SRGB;
++    if (a == VK_FORMAT_R8G8B8A8_UNORM || a == VK_FORMAT_R8G8B8A8_SRGB)
++        return b == VK_FORMAT_R8G8B8A8_UNORM || b == VK_FORMAT_R8G8B8A8_SRGB;
++    return 0;
++}
++
+ int nvmtl_vk_cmd_copy_image_sub3(nvk_cmdbuf *c, nvk_image *src, uint32_t sl, uint32_t ss, uint32_t sx, uint32_t sy, uint32_t sz,
+                                  nvk_image *dst, uint32_t dl, uint32_t ds, uint32_t dx, uint32_t dy, uint32_t dz,
+                                  uint32_t w, uint32_t h, uint32_t depth)
+@@ -11431,7 +11486,7 @@ int nvmtl_vk_cmd_copy_image_sub3(nvk_cmdbuf *c, nvk_image *src, uint32_t sl, uin
+     if ((dst && nvmtl_vk_image_upload_failed(dst)) || (src && nvmtl_vk_image_upload_failed(src))) return -2;
+     if (!depth) depth = 1;
+     const int s3 = src && src->mtl_type == 7, d3 = dst && dst->mtl_type == 7;
+-    if (!c || !src || !dst || !w || !h || src->fmt != dst->fmt
++    if (!c || !src || !dst || !w || !h || !nvmtl_blit_formats(src->fmt, dst->fmt)
+         || (src->samples ? src->samples : 1) != (dst->samples ? dst->samples : 1)
+         || ss >= (src->layers ? src->layers : 1) || ds >= (dst->layers ? dst->layers : 1)
+         || sl >= (src->mips ? src->mips : 1) || dl >= (dst->mips ? dst->mips : 1)) {
+@@ -11465,12 +11520,19 @@ int nvmtl_vk_cmd_copy_image_sub3(nvk_cmdbuf *c, nvk_image *src, uint32_t sl, uin
+                                          { w, h, depth } };
+     }
+     nvmtl_vk_cmd_barrier(c);
+-    img_to(c, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
++    // Views of one texture return the same nvk_image. Our layout tracker
++    // transitions the entire image, so both sides of a disjoint copy must
++    // agree on GENERAL. This does not make overlapping regions valid.
++    const VkImageLayout readLayout = src == dst ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++    const VkImageLayout writeLayout = src == dst ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++    img_to(c, src, readLayout, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
++           VK_ACCESS_TRANSFER_READ_BIT | (src == dst ? VK_ACCESS_TRANSFER_WRITE_BIT : 0),
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+-    img_to(c, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+-           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+-    pvkCmdCopyImage(c->cb, (VkImage)src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+-                   (VkImage)dst->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, regions);
++    if (src != dst)
++        img_to(c, dst, writeLayout, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
++               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
++    if (c->barrier_error) return -1;
++    pvkCmdCopyImage(c->cb, (VkImage)src->img, readLayout, (VkImage)dst->img, writeLayout, count, regions);
+     img_to(c, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+     nvmtl_vk_cmd_barrier(c);
+diff --git a/plugin/nvmtl_vk.h b/plugin/nvmtl_vk.h
+index d61e914..2853f86 100644
+--- a/plugin/nvmtl_vk.h
++++ b/plugin/nvmtl_vk.h
+@@ -435,6 +435,8 @@ int nvmtl_vk_cmd_copy_buffer_to_image_layer(nvk_cmdbuf *c, nvk_buffer *b, size_t
+ int nvmtl_vk_cmd_copy_image_to_buffer_layer(nvk_cmdbuf *c, nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                                   nvk_buffer *b, size_t off, uint32_t row_bytes, uint32_t layer);
+
++int nvmtl_vk_cmd_generate_range(nvk_cmdbuf *c, nvk_image *img, uint32_t base, uint32_t levels,
++                                uint32_t slice, uint32_t count, int implicit);
+ int nvmtl_vk_cmd_image_gen_mipmaps(nvk_cmdbuf *c, nvk_image *img);
+
+ int nvmtl_vk_surface_share_on(void);

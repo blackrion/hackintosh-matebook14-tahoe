@@ -96,7 +96,8 @@ for k, values in cols.items():
 for key, col, limit in (("over_budget_pct", "gap", budget * 1.5), ("composite_over_budget_pct", "composite", budget)):
     values = cols[col]
     print("%s=%.1f" % (key, 100 * sum(v > limit for v in values) / len(values) if values else -1))
-for key in ("latch_interval_p95_us", "latch_pairs", "turn_pairs", "turn_p50_us", "latch_over_50ms"):
+for key in ("latch_interval_p95_us", "latch_pairs", "turn_pairs", "turn_p50_us", "latch_over_50ms",
+            "failed_rows", "failed_unpaired", "failure_gaps", "failure_gap_max_us"):
     val = ft[key.replace("interval_", "")]
     print("%s=%s" % (key, "n/a" if val is None else val))
 ' "$PANEL_HZ" "$SCRIPT_DIR"
@@ -212,6 +213,14 @@ cmd_report() {
     printf '  %-30s n/a (pairs=%s, >50ms=%s; driver latch est., not panel frame)\n' \
       "latch interval (est.)" "${latch_pairs:-0}" "${latch_over_50ms:-0}"
   fi
+  local failed failure_max
+  failed="$(kv failed_rows)"
+  if is_nonneg_int "$failed" && [ $(( 10#$failed )) -gt 0 ]; then
+    failure_max="$(kv failure_gap_max_us)"
+    if is_nonneg_int "$failure_max"; then failure_max="$failure_max us"; fi
+    printf '  %-30s %s failed, %s unpaired, %s gaps, max %s\n' \
+      "driver latch across failures" "$failed" "$(kv failed_unpaired)" "$(kv failure_gaps)" "$failure_max"
+  fi
   if is_nonneg_int "$turn_pairs" && [ $(( 10#$turn_pairs )) -gt 0 ] && is_signed_int "$turn_p50"; then
     case "$turn_p50" in
       -*[1-9]*)
@@ -282,7 +291,7 @@ cmd_bench() {
   local tl; tl="$(sysctl_n debug.nvaccel_iop_xe_tl)"
   if [ -n "$tl" ]; then
     local summary; summary="$(printf '%s\n' "$tl" | tl_summary)"
-    printf '%s\n' "$summary" | grep -E '^(frames|gap_(valid|p50_us|p90_us|p95_us)|over_budget_pct|composite_(valid|p50_us|p90_us|p95_us|over_budget_pct)|latch_interval_p95_us|latch_pairs|turn_pairs|turn_p50_us|latch_over_50ms)='
+    printf '%s\n' "$summary" | grep -E '^(frames|gap_(valid|p50_us|p90_us|p95_us)|over_budget_pct|composite_(valid|p50_us|p90_us|p95_us|over_budget_pct)|latch_interval_p95_us|latch_pairs|turn_pairs|turn_p50_us|latch_over_50ms|failed_rows|failed_unpaired|failure_gaps|failure_gap_max_us)='
     echo "# note: gap is enqueue interval, latch_interval_p95_us is driver latch est. (not panel frame/drops), turn_p50_us < 0 means overlap; composite pop->mark is host/queue span, not GPU time"
   else
     echo "# note: accel flip timeline unavailable (debug.nvaccel_iop_xe_tl)"

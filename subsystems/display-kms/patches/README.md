@@ -1,6 +1,6 @@
 # FLMH-XX-PCB graphics patch slices (Phase 3B)
 
-The active i915 KMS + XeMTL graphics stack is applied from **nineteen orthogonal topic slices** under
+The active i915 KMS + XeMTL graphics stack is applied from **twenty-two topic slices** under
 [`slices/`](slices/). `platform/manifest.json` is the machine-checked source of truth: `patches.kms_core`,
 `patches.kms_drm` and `patches.kms_plugin` give the per-tree application order. A shared slice appears once in each affected group.
 
@@ -25,6 +25,9 @@ The active i915 KMS + XeMTL graphics stack is applied from **nineteen orthogonal
 | `17-xemtl-snow-empty-asm` | ANGLE empty assembly markers, fragment errors and descriptor allocation failures | plugin |
 | `18-xemtl-selfsnap-opt` | Skip redundant self-sampling copies, track backing images and preserve pass and error state | plugin |
 | `19-xemtl-stencil-emu-detect` | Detect stencil export from the SPIR-V push constant layout | plugin |
+| `20-xemtl-split-depth-stencil` | Preserve independent depth and stencil attachments for single-sample and 4x MSAA passes | plugin |
+| `21-xemtl-blit-subresources` | Preserve blit data, mip levels and array slice boundaries, and report encoding errors | plugin |
+| `22-xemtl-fc-coalescing` | Share in-flight function constant translations with bounded waits and per-owner priority donation | plugin |
 
 Slice 17 removes only the empty `tail call void asm sideeffect "", ""()` marker with the observed ANGLE fragment metadata and attributes. Only affected modules get the `-call1` cache suffix. Ordinary tail calls keep their original AIR and cache keys, including WindowServer's `fixed_frag_lph_cph`. Fetch layouts are published together. Heap exhaustion cannot trigger a texture-only fallback, and pipelines requiring an absent sampler binding are rejected.
 
@@ -37,6 +40,98 @@ Some slices carry hunks for more than one tree (board identity: core + plugin; b
 bootguard). `./flmh build` routes them with `git apply --include`, so one file stays one topic without being
 split again. `python3 subsystems/display-kms/builders/stack_build.py check` and
 `python3 platform/tools/upstream_canary.py` validate the same routing.
+
+Slice 20 handles separate `Depth32Float` and `Stencil8` attachments using a command-buffer-owned
+combined target. Each aspect is loaded and stored only when requested. The single-sample path
+uses a GPU buffer. The 4x path uses per-sample draws to preserve coverage and reconstruct each
+stencil bit. Four immutable transfer programs can be reused by the same GPU device, keyed
+by aspect and direction. Each encoding owns its own views, framebuffer and descriptor pool.
+The first build may still compile and concurrent first use can duplicate work. Preserving
+multisample stencil costs eight draws per transfer. Desktop performance is unverified.
+
+The supported scope is standalone 2D textures with identical full extents, one mip and one layer,
+standard sample positions and a matching pipeline. Unsupported split combinations such as depth
+or stencil resolve, aliased texture views and custom sample positions report an encoding error.
+Color resolve remains available. The original packed depth/stencil and stencil-only paths remain
+separate. See the [device readback check](../../../tests/metal_split_readback.m).
+
+### Device check for slice 20
+
+On the target Mac, pass the absolute path of a trusted local XeMTLDriver build. The
+matching AIR runtime needs to be available next to it. Run in a separate process
+with a fresh output path. This check never registers the driver with macOS.
+
+```sh
+xcrun clang -arch x86_64 -O2 -fobjc-arc -Wall -Wextra -Werror \
+    tests/metal_split_readback.m -framework IOKit -framework Metal -framework Foundation \
+    -o "$OUT/metal_split_readback"
+"$OUT/metal_split_readback" "$OUT/XeMTLDriver"
+```
+
+The eight comparisons check stencil clipping, depth rejection and persistence
+across command buffers at 1x and 4x. Each uses a geometric reference away from
+the diagonal plus an exact comparison of the complete resolved color image
+against the packed path. Exit 1 indicates a pixel mismatch. Larger exit codes
+indicate setup or GPU errors. Keep the failed results when comparing candidates.
+
+### Device check for slice 21
+
+Slice 21 measures buffer rows in texels of the selected aspect. It copies
+compatible linear and sRGB views as raw bytes, uses a common layout for
+disjoint regions of the same image, and reports recording failures through
+the command buffer. Manual mip writes are tracked per submission part.
+Explicit mip generation uses the visible level and slice range of the view.
+It requires a single-sample, filterable color format with matching image
+storage. Format reinterpretation for mip filtering remains unsupported.
+
+The [device check](../../../tests/metal_blit_readback.m) covers 24 subregion
+transfers and five mip ranges. It compares active bytes, neighboring slices
+and untouched padding, including prefilled mip levels before generation.
+Pass a trusted local candidate as for slice 20, or omit the argument to use
+the system Metal device. Run the two builds in separate processes.
+
+```sh
+xcrun clang -O2 -fobjc-arc -Wall -Wextra -Werror \
+    tests/metal_blit_readback.m -framework IOKit -framework Metal -framework Foundation \
+    -o "$OUT/metal_blit_readback"
+"$OUT/metal_blit_readback" "$OUT/XeMTLDriver"
+```
+
+A passing run reports `total=29 failed=0`. Check the individual cases when
+comparing builds. The device check measures correctness only. It does not
+exercise a running compositor or measure scrolling latency.
+
+### Function constant translation in slice 22
+
+When the same specialized shader is requested concurrently, the in-process
+flight holds the translator result until the last participant finishes copying
+it. No cache key, persistent format or public Metal entry point changes. The
+first wait is capped at 15 ms. Continued waiting requires observed user CPU
+progress on the owner thread, with an eight-second total budget from the
+owner's start. Reentry, a full table, a failed CPU sample or stalled work can
+still cause a separate translation. An active foreground waiter can request a
+temporary user-initiated QoS override. Its lifetime is bounded by overlapping
+waiters and the owner. No affinity or global scheduler setting changes.
+
+[Offline comparison](../../../tests/xemtl_fc_compare.m) uses a trusted local
+XeMTL build and a real fragment AIR file with one byte-valued function
+constant. Supply a known-good SPIR-V reference from the same translator
+revision. The input files are local fixtures and are not distributed.
+Run each binary in a new process with a fresh private cache. The first pass
+can be called cold only if the cache was empty. The second checks reuse.
+Optional test builds expose translation and join counters. Production prints
+`-1` for unavailable counters. Compare CPU and elapsed time separately.
+
+```sh
+xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror \
+    tests/xemtl_fc_compare.m -framework Foundation -o "$OUT/xemtl_fc_compare"
+"$OUT/xemtl_fc_compare" "$OUT/XeMTLDriver" "$AIR" "$SPIRV" "$FUNCTION" "$INDEX" "$VALUE"
+```
+
+This checks the actual two-caller output. The issue 21 harness in
+`test_kms_xemtl.py` still targets the original prewarm slice. Its results
+alone do not exercise the new flight lifecycle. No window server or GPU is
+required for the offline comparison.
 
 ## Board parameters
 

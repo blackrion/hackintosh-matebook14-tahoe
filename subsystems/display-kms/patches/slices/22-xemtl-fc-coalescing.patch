@@ -1,0 +1,344 @@
+diff --git a/plugin/NVMTLLibraryLoad.m b/plugin/NVMTLLibraryLoad.m
+index 1718648..d0bcaf7 100644
+--- a/plugin/NVMTLLibraryLoad.m
++++ b/plugin/NVMTLLibraryLoad.m
+@@ -1504,6 +1504,30 @@ int nvmtl_stat_same(const struct stat *a, const struct stat *b) {
+ static __thread int g_fc_expect_link;
+ void nvmtl_fc_expect_link(int on) { g_fc_expect_link = on; }
+ BOOL nvmtl_needs_visible_link(NSString *air, NSString *why);
++static NSData *nvmtl_fc_refusal(NSString *ll, NSString *stage, const uint32_t *idx, const uint32_t *sizes,
++                                const uint8_t *const *payloads, size_t n, NSString **err, const char *e) {
++    if (g_fc_expect_link && nvmtl_needs_visible_link(ll, @(e)))
++        nvlog("function constants: this function calls linked visible functions; it is specialized when its pipeline is created");
++    else nvlog("function constants: re-translate FAILED: %s", e);
++    // NVMTL_FC_FAIL_DUMP=<dir>: keep the refused module (AIR text, stage, constant values, error) so the refusal can be
++    // replayed offline against the translator; nothing is written unless the variable is set.
++    const char *dd = getenv("XEMTL_FC_FAIL_DUMP");
++    if (dd && *dd) {
++        NSString *dir = @(dd); static _Atomic unsigned seq;
++        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
++        NSString *base = [dir stringByAppendingFormat:@"/fc-%d-%u", getpid(), atomic_fetch_add(&seq, 1)];
++        [ll writeToFile:[base stringByAppendingString:@".ll"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
++        NSMutableString *meta = [NSMutableString stringWithFormat:@"stage %@\nerror %s\n", stage, e];
++        for (size_t i = 0; i < n; i++) {
++            [meta appendFormat:@"fc %u size %u bytes", idx[i], sizes[i]];
++            for (uint32_t b = 0; b < sizes[i] && payloads[i]; b++) [meta appendFormat:@" %02x", payloads[i][b]];
++            [meta appendString:@"\n"];
++        }
++        [meta writeToFile:[base stringByAppendingString:@".txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
++    }
++    if (err) *err = [NSString stringWithUTF8String:e[0] ? e : "specialization failed"];
++    return nil;
++}
+ NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage, const uint32_t *idx, const uint32_t *sizes,
+                                 const uint8_t *const *payloads, size_t n, NSString **err)
+ {
+@@ -1511,29 +1535,8 @@ int nvmtl_stat_same(const struct stat *a, const struct stat *b) {
+     if (!xlate_fc) { if (err) *err = @"this translator has no nvmtl_translate_fc — rebuild nvmtl_translate"; return nil; }
+     if (!ll || !stage.length) { if (err) *err = @"no AIR kept for this function"; return nil; }
+     uint8_t *out = NULL; size_t out_len = 0; char e[512] = {0};
+-    if (xlate_fc(ll.UTF8String, stage.UTF8String, idx, sizes, payloads, n, &out, &out_len, e, sizeof e) != 0) {
+-        if (g_fc_expect_link && nvmtl_needs_visible_link(ll, @(e)))
+-            nvlog("function constants: this function calls linked visible functions; it is specialized when its pipeline is created");
+-        else nvlog("function constants: re-translate FAILED: %s", e);
+-        // NVMTL_FC_FAIL_DUMP=<dir>: keep the refused module (AIR text, stage, constant values, error) so the refusal can be
+-        // replayed offline against the translator; nothing is written unless the variable is set.
+-        const char *dd = getenv("XEMTL_FC_FAIL_DUMP");
+-        if (dd && *dd) {
+-            NSString *dir = @(dd); static _Atomic unsigned seq;
+-            [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+-            NSString *base = [dir stringByAppendingFormat:@"/fc-%d-%u", getpid(), atomic_fetch_add(&seq, 1)];
+-            [ll writeToFile:[base stringByAppendingString:@".ll"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+-            NSMutableString *meta = [NSMutableString stringWithFormat:@"stage %@\nerror %s\n", stage, e];
+-            for (size_t i = 0; i < n; i++) {
+-                [meta appendFormat:@"fc %u size %u bytes", idx[i], sizes[i]];
+-                for (uint32_t b = 0; b < sizes[i] && payloads[i]; b++) [meta appendFormat:@" %02x", payloads[i][b]];
+-                [meta appendString:@"\n"];
+-            }
+-            [meta writeToFile:[base stringByAppendingString:@".txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+-        }
+-        if (err) *err = [NSString stringWithUTF8String:e[0] ? e : "specialization failed"];
+-        return nil;
+-    }
++    if (xlate_fc(ll.UTF8String, stage.UTF8String, idx, sizes, payloads, n, &out, &out_len, e, sizeof e) != 0)
++        return nvmtl_fc_refusal(ll, stage, idx, sizes, payloads, n, err, e);
+     NSData *d = [NSData dataWithBytes:out length:out_len];
+     if (xlate_free) xlate_free(out, out_len);
+     return d;
+@@ -1564,59 +1567,238 @@ static void nvmtl_cache_touch(NSString *path) {
+ // Queued warm jobs can be claimed. Only actual translations occupy these slots.
+ #include <pthread.h>
+ #define NVMTL_FC_MAX_TRANSLATIONS 16u
+-#define NVMTL_FCWARM_JOIN_MS 15
++#include <pthread/qos.h>
++// One deadline per translation, not a fresh budget for every joiner.
++// The normal path is a CPU-only C call. Limit stalls even if a translator
++// stops making progress or its thread disappears without unwinding.
++#define NVMTL_FC_BUDGET_NS (8ull * NSEC_PER_SEC)
++static __thread BOOL nvmtl_in_fc;
+ @interface XeMTLFcFlight : NSObject {
+ @public
+     pthread_t owner;
+     dispatch_group_t group;
++    uint64_t began;
++    os_unfair_lock state;
++    pthread_override_t donation;
++    NSUInteger donors;  // only waiters backed by a successful override
++    BOOL finished, returned;
++    int rc;
++    char reason[512];
++    uint8_t *bytes;
++    size_t length;
+ }
+ @end
+ @implementation XeMTLFcFlight
++- (void)dealloc {
++    if (returned && !rc && bytes && xlate_free) xlate_free(bytes, length);
++}
+ @end
+-static NSData *nvmtl_fc_translate_once(NSString *memoKey, NSString *ll, NSString *stage,
+-                                       const uint32_t *idx, const uint32_t *sizes,
+-                                       const uint8_t *const *payloads, size_t n, NSString **err, BOOL *reused) {
++
++// No NSString conversion, cache lock, user callback or disk write on the
++// critical path to leave(). Serialize only owner lifetime and QoS donation.
++static void nvmtl_fc_complete(void *ctx) {
++    __unsafe_unretained XeMTLFcFlight *f = (__bridge XeMTLFcFlight *)ctx;
++    os_unfair_lock_lock(&f->state);
++    f->finished = YES;
++    if (f->donation) {
++        pthread_override_qos_class_end_np(f->donation);
++        f->donation = NULL;
++    }
++    // Late observers must see a drained group once they see finished.
++    // Already registered observers still release their own counts.
++    dispatch_group_leave(f->group);
++    os_unfair_lock_unlock(&f->state);
++}
++static NSMutableDictionary<NSString *, XeMTLFcFlight *> *nvmtl_fc_flights(void) {
+     static NSMutableDictionary<NSString *, XeMTLFcFlight *> *flights;
+     static dispatch_once_t once;
+     dispatch_once(&once, ^{ flights = [NSMutableDictionary dictionary]; });
+-    const dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, NVMTL_FCWARM_JOIN_MS * NSEC_PER_MSEC);
+-    dispatch_group_t owner = nil;
+-    for (;;) {
+-        XeMTLFcFlight *active;
+-        @synchronized (flights) {
+-            NSData *hit = [nvmtl_memo() objectForKey:memoKey];
+-            if (hit) { *reused = YES; return hit; }
+-            active = flights[memoKey];
+-            if (!active) {
+-                if (flights.count < NVMTL_FC_MAX_TRANSLATIONS) {
+-                    owner = dispatch_group_create();
+-                    dispatch_group_enter(owner);
+-                    XeMTLFcFlight *slot = [XeMTLFcFlight new];
+-                    slot->owner = pthread_self();
+-                    slot->group = owner;
+-                    flights[memoKey] = slot;
+-                }
+-                break;
+-            }
+-        }
+-        if (pthread_equal(active->owner, pthread_self())) break;
+-        if (dispatch_group_wait(active->group, deadline)) {
+-            NSData *hit = [nvmtl_memo() objectForKey:memoKey];
+-            if (hit) { *reused = YES; return hit; }
+-            break;
++    return flights;
++}
++// One explicit lease per participant. pthread_exit bypasses ARC stack
++// teardown; neither join nor observe may own a second reference.
++typedef struct {
++    CFTypeRef slot, key, air, stage;
++    BOOL owner, published;
++} XeMTLFcLease;
++
++static void nvmtl_fc_release(void *ctx) {
++    XeMTLFcLease *lease = ctx;
++    if (lease->owner) {
++        nvmtl_in_fc = NO;
++        if (!lease->published) nvmtl_fc_complete((void *)lease->slot);
++        NSMutableDictionary *table = nvmtl_fc_flights();
++        @synchronized (table) {
++            CFMutableDictionaryRef map = (__bridge CFMutableDictionaryRef)table;
++            if (CFDictionaryGetValue(map, lease->key) == lease->slot)
++                CFDictionaryRemoveValue(map, lease->key);
+         }
+     }
+-    // On timeout or saturation, fall back without disturbing another owner's slot.
+-    @try {
+-        NSData *spv = nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
+-        if (spv && nvmtl_is_spirv(spv)) [nvmtl_memo() setObject:spv forKey:memoKey cost:spv.length];
+-        return spv;
+-    } @finally {
+-        if (owner) {
+-            @synchronized (flights) { [flights removeObjectForKey:memoKey]; }
+-            dispatch_group_leave(owner);
++    CFRelease(lease->slot);
++    CFRelease(lease->stage);
++    CFRelease(lease->air);
++    CFRelease(lease->key);
++}
++// Sample only the current owner, while its lifetime is pinned by state.
++// A failed or short query is not evidence of forward progress.
++static BOOL nvmtl_fc_cpu_locked(__unsafe_unretained XeMTLFcFlight *f, uint64_t *cpu) {
++    thread_basic_info_data_t info;
++    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
++    if (f->finished || thread_info(pthread_mach_thread_np(f->owner), THREAD_BASIC_INFO,
++                                  (thread_info_t)&info, &count) != KERN_SUCCESS ||
++        count != THREAD_BASIC_INFO_COUNT || info.user_time.seconds < 0 ||
++        info.user_time.microseconds < 0 || info.user_time.microseconds >= 1000000) return NO;
++    *cpu = (uint64_t)info.user_time.seconds * 1000000 + info.user_time.microseconds;
++    return YES;
++}
++
++typedef struct {
++    __unsafe_unretained XeMTLFcFlight *flight;
++    BOOL registered;
++} XeMTLFcWait;
++static void nvmtl_fc_detach(void *ctx) {
++    XeMTLFcWait *wait = ctx;
++    if (!wait->registered) return;
++    __unsafe_unretained XeMTLFcFlight *f = wait->flight;
++    os_unfair_lock_lock(&f->state);
++    wait->registered = NO;
++    if (--f->donors == 0 && f->donation) {
++        pthread_override_qos_class_end_np(f->donation);
++        f->donation = NULL;
++    }
++    os_unfair_lock_unlock(&f->state);
++}
++static BOOL nvmtl_fc_observe(__unsafe_unretained XeMTLFcFlight *f, XeMTLFcWait *wait) {
++    uint64_t previous;
++    qos_class_t qos = qos_class_self();
++    os_unfair_lock_lock(&f->state);
++    BOOL live = nvmtl_fc_cpu_locked(f, &previous);
++    if (live && qos >= QOS_CLASS_USER_INITIATED) {
++        if (!f->donation) {
++            qos_class_t current;
++            if (!pthread_get_qos_class_np(f->owner, &current, NULL) && current < QOS_CLASS_USER_INITIATED)
++                f->donation = pthread_override_qos_class_start_np(f->owner, QOS_CLASS_USER_INITIATED, 0);
++        }
++        if (f->donation) {
++            ++f->donors;
++            wait->registered = YES;
+         }
+     }
++    os_unfair_lock_unlock(&f->state);
++    // Only extend the original short join on CPU time gained during this
++    // wait. All observers use the owner's original total budget.
++    uint64_t quantum = 15 * NSEC_PER_MSEC;
++    while (live) {
++        uint64_t age = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - f->began;
++        if (age >= NVMTL_FC_BUDGET_NS) break;
++        dispatch_time_t until = dispatch_time(DISPATCH_TIME_NOW, MIN(quantum, NVMTL_FC_BUDGET_NS - age));
++        if (!dispatch_group_wait(f->group, until)) return f->returned;
++        uint64_t cpu;
++        os_unfair_lock_lock(&f->state);
++        live = nvmtl_fc_cpu_locked(f, &cpu);
++        os_unfair_lock_unlock(&f->state);
++        if (!live || cpu <= previous) break;
++        previous = cpu;
++        quantum = 100 * NSEC_PER_MSEC;
++    }
++    return !dispatch_group_wait(f->group, DISPATCH_TIME_NOW) && f->returned;
++}
++static BOOL nvmtl_fc_join(__unsafe_unretained XeMTLFcFlight *f) {
++    if (f->owner == pthread_self()) return NO;
++    XeMTLFcWait wait = { f, NO };
++    BOOL joined = NO;
++    // Keep the original exception through cleanup without a strong local across @throw.
++    __autoreleasing id raised = nil;
++    pthread_cleanup_push(nvmtl_fc_detach, &wait);
++    @try { joined = nvmtl_fc_observe(f, &wait); }
++    @catch (id e) { raised = e; }
++    pthread_cleanup_pop(1);
++    if (raised) @throw raised;
++    return joined;
++}
++// Preserve normal memo insertion on saturation, timeout and reentry.
++static NSData *nvmtl_fc_independent(NSString *key, NSString *ll, NSString *stage,
++                                    const uint32_t *idx, const uint32_t *sizes,
++                                    const uint8_t *const *payloads, size_t n, NSString **err) {
++    NSData *spv = nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
++    if (spv && nvmtl_is_spirv(spv)) [nvmtl_memo() setObject:spv forKey:key cost:spv.length];
++    return spv;
++}
++static NSData *nvmtl_fc_participate(XeMTLFcLease *lease, const char *input, const char *kind,
++                                    const uint32_t *idx, const uint32_t *sizes,
++                                    const uint8_t *const *payloads, size_t n, NSString **err, BOOL *reused) {
++    __unsafe_unretained XeMTLFcFlight *f = (__bridge XeMTLFcFlight *)lease->slot;
++    __unsafe_unretained NSString *memoKey = (__bridge NSString *)lease->key;
++    __unsafe_unretained NSString *ll = (__bridge NSString *)lease->air;
++    __unsafe_unretained NSString *stage = (__bridge NSString *)lease->stage;
++    BOOL owner = lease->owner;
++    if (owner) {
++        nvmtl_in_fc = YES;
++        // Only a normal successful return transfers the translator's
++        // allocation. Never publish out parameters from an interrupted call.
++        uint8_t *bytes = NULL;
++        size_t length = 0;
++        int rc = xlate_fc(input, kind, idx, sizes, payloads, n, &bytes, &length,
++                          f->reason, sizeof f->reason);
++        nvmtl_in_fc = NO;
++        f->rc = rc;
++        if (!rc) { f->bytes = bytes; f->length = length; }
++        f->returned = YES;
++        nvmtl_fc_complete((void *)lease->slot);
++        lease->published = YES;
++    } else if (!nvmtl_fc_join(f)) {
++        NSData *hit = [nvmtl_memo() objectForKey:memoKey];
++        if (hit) { *reused = YES; return hit; }
++        return nvmtl_fc_independent(memoKey, ll, stage, idx, sizes, payloads, n, err);
++    }
++    if (f->rc) return nvmtl_fc_refusal(ll, stage, idx, sizes, payloads, n, err, f->reason);
++    NSData *spv = [NSData dataWithBytes:f->bytes length:f->length];
++    if (spv && nvmtl_is_spirv(spv)) {
++        if (owner) [nvmtl_memo() setObject:spv forKey:memoKey cost:spv.length];
++        else *reused = YES;
++    }
++    return spv;
++}
++static NSData *nvmtl_fc_translate_once(__unsafe_unretained NSString *memoKey,
++                                       __unsafe_unretained NSString *ll, __unsafe_unretained NSString *stage,
++                                       const uint32_t *idx, const uint32_t *sizes,
++                                       const uint8_t *const *payloads, size_t n, NSString **err, BOOL *reused) {
++    if (nvmtl_in_fc || !nvmtl_xlate_ready() || !xlate_fc || !ll || !stage.length || getenv("NVMTL_DUMP_RETRY_LL"))
++        return nvmtl_fc_independent(memoKey, ll, stage, idx, sizes, payloads, n, err);
++    const char *input = ll.UTF8String, *kind = stage.UTF8String;
++    XeMTLFcLease lease = {0};
++    @synchronized (nvmtl_fc_flights()) {
++        NSMutableDictionary *flights = nvmtl_fc_flights();
++        NSData *hit = [nvmtl_memo() objectForKey:memoKey];
++        if (hit) { *reused = YES; return hit; }
++        XeMTLFcFlight *slot = flights[memoKey];
++        if (!slot && flights.count < NVMTL_FC_MAX_TRANSLATIONS) {
++            slot = [XeMTLFcFlight new];
++            if (slot) {
++                slot->owner = pthread_self();
++                slot->group = dispatch_group_create();
++                dispatch_group_enter(slot->group);
++                slot->began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++                flights[memoKey] = slot;
++                lease.owner = YES;
++            }
++        }
++        if (slot) lease.slot = CFBridgingRetain(slot);
++    }
++    if (!lease.slot) return nvmtl_fc_independent(memoKey, ll, stage, idx, sizes, payloads, n, err);
++    lease.key = CFBridgingRetain(memoKey);
++    lease.air = CFBridgingRetain(ll);
++    lease.stage = CFBridgingRetain(stage);
++    NSData *result = nil;
++    // Keep the original exception through cleanup without a strong local across @throw.
++    __autoreleasing id raised = nil;
++    pthread_cleanup_push(nvmtl_fc_release, &lease);
++    @try {
++        result = nvmtl_fc_participate(&lease, input, kind, idx, sizes, payloads, n, err, reused);
++    } @catch (id e) { raised = e; }
++    pthread_cleanup_pop(1);
++    if (raised) @throw raised;
++    return result;
+ }
+ typedef enum {
+     NVMTL_FCWARM_QUEUED = 0,

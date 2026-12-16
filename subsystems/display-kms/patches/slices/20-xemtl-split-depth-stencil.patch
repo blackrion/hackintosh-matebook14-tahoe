@@ -1,0 +1,523 @@
+diff --git a/plugin/NVMTLObjects.h b/plugin/NVMTLObjects.h
+index 7785bb4..e6ad3ae 100644
+--- a/plugin/NVMTLObjects.h
++++ b/plugin/NVMTLObjects.h
+@@ -127,7 +127,7 @@ static inline uint32_t nvmtl_vk_layers_for_desc(uint32_t t, uint32_t n, uint32_t
+ extern id gNVMTLMainDevice;
+ @interface XeMTLLibrary : NSObject <MTLLibrary> { @public NSDictionary<NSString *, NSData *> *_fns; NSMutableDictionary<NSString *, NSData *> *_compiledFns; NSDictionary<NSString *, NSString *> *_stages, *_airs; NSArray<NSString *> *_externs;
+   NSData *_raw; id _appleTwin; BOOL _twinTried; NSString *_rawPath; } @end
+-@interface XeMTLRenderPipelineState : NSObject <MTLRenderPipelineState> { @public nvk_pipeline _p;
++@interface XeMTLRenderPipelineState : NSObject <MTLRenderPipelineState> { @public nvk_pipeline _p; BOOL _splitDS;
+   NSString *_vname, *_fname, *_blend, *_vdesc; MTLRenderPipelineDescriptor *_descriptor; NSMutableDictionary *_samplerVariants;
+   XeMTLFunction *_linkedVert, *_linkedFrag, *_descVert, *_descFrag; uint32_t _a8mask; } @end
+ @interface XeMTLCommandQueue : NSObject <MTLCommandQueue> {
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 22adb26..d6654f3 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -3779,7 +3779,12 @@ static void nvmtl_sample_counter(XeMTLCommandBuffer *cb, id sb, NSUInteger i, id
+ }
+
+ unsigned nvmtl_apps1_resolve_miss, nvmtl_apps1_resolve_extra, nvmtl_apps1_ds_resolve_miss;
+-@interface XeMTLRenderCommandEncoder () { unsigned _groupDepth, _dumpDepth; NSString *_dumpName; BOOL _dumpPso; }
++// Split resources are retained through the submission resource set, not just the encoder.
++static BOOL xeSplitTransfer(XeMTLCommandBuffer *, nvk_image *, nvk_image *, BOOL);
++@interface XeMTLRenderCommandEncoder () {
++    XeMTLTexture *_splitDepth, *_splitStencil, *_splitTarget;
++    MTLStoreAction _splitDepthStore, _splitStencilStore;
++    unsigned _groupDepth, _dumpDepth; NSString *_dumpName; BOOL _dumpPso; }
+ - (void)nvmtlDumpBoundFragmentBuffers;
+ @end
+ @implementation XeMTLRenderCommandEncoder
+@@ -3916,6 +3921,8 @@ - (BOOL)nvmtlBindSamplerPipeline {
+         nvmtl_xd_add(XD_SAMP_HIT, 1);
+     } else {
+         selected=[self nvmtlSamplerPipeline];
++        if (_splitTarget && (!selected || !selected->_splitDS || !nvmtl_vk_pipeline_compatible(&_passSig, &selected->_p)))
++            return [self nvmtlSamplePositionError:@"split DS sampler pipeline mismatch"];
+         if (!selected) return NO;
+         if (selected != _ps && !nvmtl_enc_retain(self, selected)) return NO;
+     }
+@@ -3950,6 +3957,73 @@ - (BOOL)nvmtlSamplePositionError:(NSString *)message {
+         code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:message}]];
+     return NO;
+ }
++static BOOL xeSplitStoreValid(MTLStoreAction a) {
++    return a == MTLStoreActionStore || a == MTLStoreActionDontCare;
++}
++
++- (BOOL)xeBuildSplit:(MTLRenderPassDescriptor *)d {
++    MTLRenderPassDepthAttachmentDescriptor *da = d.depthAttachment;
++    MTLRenderPassStencilAttachmentDescriptor *sa = d.stencilAttachment;
++    XeMTLTexture *dt = (XeMTLTexture *)da.texture, *st = (XeMTLTexture *)sa.texture;
++    if (![dt isKindOfClass:XeMTLTexture.class] || ![st isKindOfClass:XeMTLTexture.class] ||
++        dt->_fmt != MTLPixelFormatDepth32Float || st->_fmt != MTLPixelFormatStencil8)
++        return [self nvmtlSamplePositionError:@"split DS requires Depth32Float and Stencil8"];
++    nvk_image *di = [dt nvi], *si = [st nvi];
++    if (!di || !si || !di->img || !si->img || di->img == si->img || di->fmt != VK_FORMAT_D32_SFLOAT ||
++        si->fmt != VK_FORMAT_S8_UINT || di->w != si->w || di->h != si->h || di->samples != si->samples ||
++        (di->samples != 1 && di->samples != 4) || !di->w || !di->h ||
++        (d.renderTargetWidth && d.renderTargetWidth != di->w) || (d.renderTargetHeight && d.renderTargetHeight != di->h))
++        return [self nvmtlSamplePositionError:@"split DS extent, sample count or backing mismatch"];
++    if (da.resolveTexture || sa.resolveTexture || da.level || sa.level || da.slice || sa.slice ||
++        da.depthPlane || sa.depthPlane || d.renderTargetArrayLength > 1 || _pass.sample_pattern.count ||
++        da.storeActionOptions || sa.storeActionOptions || da.loadAction > MTLLoadActionClear ||
++        sa.loadAction > MTLLoadActionClear ||
++        (!xeSplitStoreValid(da.storeAction) && da.storeAction != MTLStoreActionUnknown) ||
++        (!xeSplitStoreValid(sa.storeAction) && sa.storeAction != MTLStoreActionUnknown))
++        return [self nvmtlSamplePositionError:@"split DS resolve, subresource or action unsupported"];
++    for (unsigned plane=0; plane<2; ++plane) {
++        XeMTLTexture *t = plane ? st : dt;
++        nvk_image *im = plane ? si : di;
++        if (t->_parent || t->_viewParent || t->_heap || t->_subHeap || t->_aliased || t->_surf ||
++            t->_baseLevel || t->_baseSlice || im->layers != 1 || im->mips != 1 ||
++            im->mtl_type != (di->samples == 1 ? 2u : 4u) || nvmtl_vk_image_upload_failed(im) ||
++            !nvmtl_retain_resource(_cb,t))
++            return [self nvmtlSamplePositionError:@"split DS requires unaliased standalone 2D attachments"];
++    }
++    for (unsigned i=0; i<NVMTL_NCOL; ++i) {
++        nvk_image *col = _pass.col[i];
++        if (col && (_pass.colw[i] != di->w || _pass.colh[i] != di->h ||
++            (col->samples > 1 ? col->samples : 1) != di->samples))
++            return [self nvmtlSamplePositionError:@"split DS color attachment mismatch"];
++    }
++    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
++        width:di->w height:di->h mipmapped:NO];
++    desc.textureType = di->samples == 1 ? MTLTextureType2D : MTLTextureType2DMultisample;
++    desc.sampleCount = di->samples;
++    desc.storageMode = MTLStorageModePrivate;
++    desc.usage = MTLTextureUsageRenderTarget;
++    _splitTarget = (XeMTLTexture *)[[self device] newTextureWithDescriptor:desc];
++    if (!_splitTarget || !nvmtl_retain_resource(_cb,_splitTarget))
++        return [self nvmtlSamplePositionError:@"split DS temporary allocation failed"];
++    _splitDepth = dt; _splitStencil = st;
++    _splitDepthStore = da.storeAction; _splitStencilStore = sa.storeAction;
++    nvk_image *target = [_splitTarget nvi];
++    if (!target || !target->img || target->fmt != VK_FORMAT_D32_SFLOAT_S8_UINT ||
++        (da.loadAction == MTLLoadActionLoad && !xeSplitTransfer(_cb,di,target,NO)) ||
++        (sa.loadAction == MTLLoadActionLoad && !xeSplitTransfer(_cb,si,target,YES)))
++        return [self nvmtlSamplePositionError:@"split DS load failed"];
++    return YES;
++}
++
++- (void)xeStoreSplit {
++    if (!_splitTarget || _refused || _cb->_c.encoding_error) return;
++    nvk_image *target = [_splitTarget nvi];
++    if (!xeSplitStoreValid(_splitDepthStore) || !xeSplitStoreValid(_splitStencilStore) ||
++        (_splitDepthStore == MTLStoreActionStore && !xeSplitTransfer(_cb,target,[_splitDepth nvi],NO)) ||
++        (_splitStencilStore == MTLStoreActionStore && !xeSplitTransfer(_cb,target,[_splitStencil nvi],YES)))
++        [self nvmtlSamplePositionError:@"split DS store unresolved or failed"];
++}
++
+ - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
+     __unsafe_unretained XeMTLCommandBuffer *cb = _cb;
+     memset(&_pass, 0, sizeof _pass); cb->_c.depth_view = NULL;
+@@ -4026,7 +4100,10 @@ - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
+     id<MTLTexture> dtx = da.texture ? da.texture : sa.texture;
+     if (dtx) {
+         if (![(id)dtx isKindOfClass:[XeMTLTexture class]]) { nvlog("encoder: apps2 depth/stencil is a %s, not our texture — pass REFUSED", object_getClassName(dtx)); return NO; }
+-        if (da.texture && sa.texture && da.texture != sa.texture) { static int said; if (!said++) nvlog("encoder: apps2 separate depth and stencil textures — the stencil texture is NOT attached (one depth/stencil attachment)"); }
++        if (da.texture && sa.texture && da.texture != sa.texture) {
++            if (![self xeBuildSplit:d]) return NO;
++            dtx = _splitTarget;
++        }
+         MTLRenderPassAttachmentDescriptor *which = da.texture ? (MTLRenderPassAttachmentDescriptor *)da : (MTLRenderPassAttachmentDescriptor *)sa;
+         XeMTLTexture *dt = (XeMTLTexture *)dtx; uint32_t dw = 0, dh = 0;
+         if (!nvmtl_retain_resource(cb, dt)) return NO;
+@@ -4053,8 +4130,8 @@ - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
+         if (dw < w) w = dw;
+         if (dh < h) h = dh;
+         any = YES;
+-        if (da.texture && nvmtl_load_keeps(da.loadAction)) load |= NVMTL_LOAD_DEPTH;
+-        if (sa.texture && nvmtl_load_keeps(sa.loadAction)) load |= NVMTL_LOAD_STENCIL;
++        if (da.texture && (_splitTarget ? da.loadAction == MTLLoadActionLoad : nvmtl_load_keeps(da.loadAction))) load |= NVMTL_LOAD_DEPTH;
++        if (sa.texture && (_splitTarget ? sa.loadAction == MTLLoadActionLoad : nvmtl_load_keeps(sa.loadAction))) load |= NVMTL_LOAD_STENCIL;
+     }
+     _pass.clear_depth = (float)da.clearDepth; _pass.clear_stencil = sa.clearStencil;
+     if (!any) {
+@@ -4104,6 +4181,14 @@ - (void)nvmtlApplyDepthStencil {
+     if (!_hasRef) { nvmtl_vk_cmd_set_stencil_ref(&_cb->_c, 0, 0); _hasRef = YES; }
+ }
+ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)ps {
++    if (_refused) return;
++    XeMTLRenderPipelineState *candidate = (XeMTLRenderPipelineState *)ps;
++    if ((_splitTarget || (candidate && candidate->_splitDS)) &&
++        (!candidate || !candidate->_splitDS || !_splitTarget || !_pass.ds || candidate->_p.dfmt != VK_FORMAT_D32_SFLOAT_S8_UINT ||
++         !candidate->_p.has_stencil || candidate->_p.samples != _pass.ds->samples ||
++         (_begun && !nvmtl_vk_pipeline_compatible(&_passSig, &candidate->_p)))) {
++        [self nvmtlSamplePositionError:@"split DS pipeline/pass mismatch"]; return;
++    }
+     // NVMTL_DUMP_PSO=<text>: the first encoder that sets a pipeline whose label contains it has the fragment buffers bound
+     // at its end dumped, as NVMTL_DUMP_GROUP does, for apps that label pipelines but push no debug groups (diagnostic)
+     // <wtl>
+@@ -4543,8 +4628,13 @@ - (void)endEncoding {
+         }
+     }
+     _visRecords = nil;
+-    if (_begun) return;
++    if (_begun) { if (_splitTarget) [self xeStoreSplit]; return; }
+     if (_refused || _cb->_c.encoding_error) return;
++    if (_splitTarget) {
++        if (nvmtl_vk_cmd_empty_pass(&_cb->_c, &_pass)) [self nvmtlSamplePositionError:@"split DS empty pass failed"];
++        else [self xeStoreSplit];
++        return;
++    }
+     switch (nvmtl_vk_pass_kind(&_pass)) {
+         case 1: { static int said; if (!said++) nvlog("encoder: apps2 a pass with no draws loads everything and resolves nothing — left untouched"); return; }
+         case 2:
+@@ -4911,11 +5001,21 @@ - (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i {
+         nvlog("encoder: apps1 setColorStoreAction:%lu atIndex:%lu — the resolve planned for MTLStoreActionUnknown stays: the resolve texture IS written", (unsigned long)a, (unsigned long)i); }
+ }
+ - (void)setDepthStoreAction:(MTLStoreAction)a {
++    if (_splitTarget) {
++        if (!xeSplitStoreValid(a)) [self nvmtlSamplePositionError:@"split DS dynamic resolve or invalid store"];
++        else _splitDepthStore = a;
++        return;
++    }
+     if (a == MTLStoreActionCustomSampleDepthStore) _pass.depth_store_options |= MTLStoreActionOptionCustomSamplePositions;
+     if (a == MTLStoreActionMultisampleResolve || a == MTLStoreActionStoreAndMultisampleResolve) { nvmtl_apps1_ds_resolve_miss++; static int said;
+         if (said++ < 4) nvlog("encoder: apps1 setDepthStoreAction:%lu — depth resolve is not built: depth is stored, NOT resolved (apps3)", (unsigned long)a); }
+ }
+ - (void)setStencilStoreAction:(MTLStoreAction)a {
++    if (_splitTarget) {
++        if (!xeSplitStoreValid(a)) [self nvmtlSamplePositionError:@"split DS dynamic resolve or invalid store"];
++        else _splitStencilStore = a;
++        return;
++    }
+     if (a == MTLStoreActionMultisampleResolve || a == MTLStoreActionStoreAndMultisampleResolve) { nvmtl_apps1_ds_resolve_miss++; static int said;
+         if (said++ < 4) nvlog("encoder: apps1 setStencilStoreAction:%lu — stencil resolve is not built: stencil is stored, NOT resolved (apps3)", (unsigned long)a); }
+ }
+@@ -4924,6 +5024,7 @@ - (void)setColorStoreActionOptions:(MTLStoreActionOptions)x atIndex:(NSUInteger)
+     (void)i;
+ }
+ - (void)setDepthStoreActionOptions:(MTLStoreActionOptions)x {
++    if (_splitTarget && x) { [self nvmtlSamplePositionError:@"split DS custom store unsupported"]; return; }
+     _pass.depth_store_options = (uint32_t)x;
+     if (x & ~MTLStoreActionOptionCustomSamplePositions) [self nvmtlSamplePositionError:@"unknown depth store options"];
+ }
+@@ -6377,7 +6478,11 @@ - (NSMutableDictionary *)userDictionary {
+     }
+     BOOL ca8 = t0 && t0->_fmt == MTLPixelFormatA8Unorm;   // alpha lives in the red lane
+     e->_clear[0] = ca8 ? (float)cc.alpha : (float)cc.red; e->_clear[1] = (float)cc.green; e->_clear[2] = (float)cc.blue; e->_clear[3] = (float)cc.alpha;
+-    if (![e nvmtlBuildPass:d]) e->_refused = YES;
++    if (![e nvmtlBuildPass:d]) {
++        e->_refused = YES;
++        if (d.depthAttachment.texture && d.stencilAttachment.texture && d.depthAttachment.texture != d.stencilAttachment.texture)
++            [e nvmtlSamplePositionError:@"split DS pass setup failed"];
++    }
+     return e;
+ }
+ - (void)nvmtlRecordDrawable:(id<MTLDrawable>)drawable presentation:(dispatch_block_t)action {
+diff --git a/plugin/XeMTLDevice.m b/plugin/XeMTLDevice.m
+index ba3232d..815d0e1 100644
+--- a/plugin/XeMTLDevice.m
++++ b/plugin/XeMTLDevice.m
+@@ -2074,6 +2074,10 @@ static int nvmtl_blend_from(MTLRenderPipelineColorAttachmentDescriptor *ca, int
+     uint32_t dvk = 0, dasp = 0;
+     MTLPixelFormat dpf = d.depthAttachmentPixelFormat != MTLPixelFormatInvalid ? d.depthAttachmentPixelFormat : d.stencilAttachmentPixelFormat;
+     if (dpf != MTLPixelFormatInvalid && nvmtl_depthfmt(dpf, &dvk, &dasp)) return nvmtl_fail(err, @"pipeline: depth/stencil attachment pixel format not carried by this driver");
++    // Metal declares both logical formats. A Vulkan subpass has one DS attachment.
++    ps->_splitDS = d.depthAttachmentPixelFormat == MTLPixelFormatDepth32Float &&
++                   d.stencilAttachmentPixelFormat == MTLPixelFormatStencil8;
++    if (ps->_splitDS) dvk = VK_FORMAT_D32_SFLOAT_S8_UINT;
+     rt.dfmt = dvk; rt.discard = d.rasterizationEnabled ? 0u : 1u;
+     rt.a2c = d.alphaToCoverageEnabled ? 1u : 0u; rt.a2one = d.alphaToOneEnabled ? 1u : 0u;
+     nvk_blend_state blend = rt.blend[0]; uint32_t cvk = rt.cfmt[0];
+@@ -2719,6 +2723,7 @@ - (NSUInteger)gpuCoreCount { uint32_t sm = 0; nvmtl_vk_limits(NULL, NULL, NULL,
+ #import "NVMTLEmbedded.m"
+ #import "NVMTLVendorCompiler.m"
+ #include "nvmtl_vk.c"
++#import "XeSplitTransfer.m"
+ #import "NVMTLSass.m"
+ #import "NVMTLQoS.m"
+
+diff --git a/plugin/XeSplitTransfer.m b/plugin/XeSplitTransfer.m
+new file mode 100644
+index 0000000..977edcb
+--- /dev/null
++++ b/plugin/XeSplitTransfer.m
+@@ -0,0 +1,284 @@
++// Included after nvmtl_vk.c. All helpers record into the original submission.
++static BOOL xeSplitMS(XeMTLCommandBuffer *, nvk_image *, nvk_image *, BOOL);
++
++static BOOL xeSplitTransfer(XeMTLCommandBuffer *cb, nvk_image *from, nvk_image *to, BOOL stencil)
++{
++    nvk_cmdbuf *c = &cb->_c;
++    if (c->in_rp || c->barrier_error || c->encoding_error || !from || !to ||
++        !from->img || !to->img || from->img == to->img || from->samples != to->samples ||
++        from->w != to->w || from->h != to->h) return NO;
++    if (from->samples == 4) return xeSplitMS(cb,from,to,stencil);
++    // D32/S8 and D32S8 are different formats. Transfer only the requested
++    // aspect through a tightly packed GPU buffer. Never map it on the CPU.
++    size_t stride = (size_t)from->w * (stencil ? 1u : 4u);
++    if (from->samples != 1 || !stride || from->h > SIZE_MAX / stride) return NO;
++    XeMTLBuffer *tmp = [XeMTLBuffer new];
++    if (!tmp || nvmtl_vk_buffer_create(stride*from->h,0,&tmp->_b) || !nvmtl_retain_resource(cb,tmp)) return NO;
++    VkBufferImageCopy region = { .imageSubresource = {stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT,0,0,1},
++                                 .imageExtent = {from->w,from->h,1} };
++    nvmtl_vk_cmd_barrier(c);
++    img_to(c,from,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
++           VK_ACCESS_TRANSFER_READ_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
++    img_to(c,to,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
++           VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
++    if (c->barrier_error) return NO;
++    pvkCmdCopyImageToBuffer(c->cb,from->img,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,tmp->_b.buf,1,&region);
++    nvmtl_vk_cmd_barrier(c);
++    pvkCmdCopyBufferToImage(c->cb,tmp->_b.buf,to->img,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&region);
++    nvmtl_vk_cmd_barrier(c);
++    return !c->barrier_error;
++}
++
++// A multisampled image cannot be copied through a single-sample buffer.
++// Render a fullscreen triangle at sample frequency. The depth shader writes
++// texelFetch(depth, ivec2(gl_FragCoord.xy), gl_SampleID).r to gl_FragDepth.
++// The stencil shader discards if (texelFetch(...).r & bit) == 0. Clear to
++// zero once, then replace exactly that bit using the dynamic write mask.
++// Small inline SPIR-V 1.0 modules avoid a runtime compiler or shader files.
++#define XE_OP(code,...) ((uint32_t)((1 + sizeof((uint32_t[]){__VA_ARGS__}) / 4) << 16) | (code)), __VA_ARGS__
++#define XE_HEAD 0x07230203,0x00010000,0,64,0,XE_OP(17,1)
++#define XE_MAIN 0x6e69616d,0
++#define XE_TYPES XE_OP(19,1),XE_OP(33,2,1),XE_OP(20,3),XE_OP(21,4,32,1),XE_OP(21,5,32,0), \
++                 XE_OP(22,6,32),XE_OP(23,7,6,4),XE_OP(23,8,4,2),XE_OP(23,9,6,2)
++#define XE_BEGIN XE_OP(54,1,10,0,2),XE_OP(248,11)
++#define XE_END (1u<<16)|253u,(1u<<16)|56u
++static const uint32_t xeSplitVertex[] = {
++    XE_HEAD, XE_OP(14,0,1), XE_OP(15,0,10,XE_MAIN,14,15),
++    XE_OP(71,14,11,42), XE_OP(71,15,11,0), // VertexIndex, Position
++    XE_TYPES, XE_OP(32,12,1,4), XE_OP(32,13,3,7),
++    XE_OP(59,12,14,1), XE_OP(59,13,15,3),
++    XE_OP(43,4,16,1), XE_OP(43,4,17,2), XE_OP(43,6,18,0xbf800000),
++    XE_OP(43,6,19,0x40400000), XE_OP(43,6,20,0), XE_OP(43,6,21,0x3f800000),
++    XE_BEGIN, XE_OP(61,4,22,14), XE_OP(170,3,23,22,16), XE_OP(170,3,24,22,17),
++    XE_OP(169,6,25,23,19,18), XE_OP(169,6,26,24,19,18),
++    XE_OP(80,7,27,25,26,20,21), XE_OP(62,15,27), XE_END
++};
++#define XE_FRAG XE_HEAD, XE_OP(17,35), XE_OP(14,0,1)
++#define XE_INPUT XE_OP(16,10,7), XE_OP(71,14,11,15), XE_OP(71,15,11,18), XE_OP(71,15,14), \
++                 XE_OP(71,18,34,0), XE_OP(71,18,33,0)
++#define XE_IMAGE(type) XE_TYPES, XE_OP(32,12,1,7), XE_OP(32,13,1,4), XE_OP(59,12,14,1), \
++                 XE_OP(59,13,15,1), XE_OP(25,16,type,1,0,0,1,1,0), XE_OP(32,17,0,16), XE_OP(59,17,18,0)
++#define XE_FETCH(type) XE_BEGIN, XE_OP(61,7,20,14), XE_OP(79,9,21,20,20,0,1), XE_OP(110,8,22,21), \
++                 XE_OP(61,4,23,15), XE_OP(61,16,24,18), XE_OP(95,type,25,24,22,64,23)
++static const uint32_t xeSplitDepth[] = {
++    XE_FRAG, XE_OP(15,4,10,XE_MAIN,14,15,30), XE_OP(16,10,12), XE_INPUT,
++    XE_OP(71,30,11,22), XE_IMAGE(6), XE_OP(32,29,3,6), XE_OP(59,29,30,3),
++    XE_FETCH(7), XE_OP(81,6,26,25,0), XE_OP(62,30,26), XE_END
++};
++static const uint32_t xeSplitStencil[] = {
++    XE_FRAG, XE_OP(15,4,10,XE_MAIN,14,15), XE_INPUT,
++    XE_OP(71,30,2), XE_OP(72,30,0,35,0), XE_IMAGE(5), XE_OP(23,19,5,4),
++    XE_OP(30,30,5), XE_OP(32,31,9,30), XE_OP(32,32,9,5), XE_OP(59,31,33,9), XE_OP(43,5,34,0),
++    XE_FETCH(19), XE_OP(81,5,26,25,0), XE_OP(65,32,35,33,34), XE_OP(61,5,36,35),
++    XE_OP(199,5,37,26,36), XE_OP(170,3,38,37,34), XE_OP(247,40,0), XE_OP(250,38,39,40),
++    XE_OP(248,39), (1u<<16)|252u, XE_OP(248,40), XE_END
++};
++#undef XE_FETCH
++#undef XE_IMAGE
++#undef XE_INPUT
++#undef XE_FRAG
++#undef XE_BEGIN
++#undef XE_END
++#undef XE_TYPES
++#undef XE_MAIN
++#undef XE_HEAD
++#undef XE_OP
++
++// One immutable program per (4x aspect, direction). The pass, shader,
++// descriptor interface and load/store actions are fixed by that key.
++// Extent is dynamic; no image, framebuffer or descriptor enters this cache.
++@interface XeSplitProgram : NSObject {
++@public
++    VkDevice device;
++    VkDescriptorSetLayout setLayout;
++    VkPipelineLayout layout;
++    VkPipeline pipe;
++    VkShaderModule modules[2];
++    VkRenderPass pass;
++}
++@end
++@implementation XeSplitProgram
++- (void)dealloc {
++    if (pipe) pvkDestroyPipeline(device,pipe,NULL);
++    if (pass) pvkDestroyRenderPass(device,pass,NULL);
++    for (unsigned i=0;i<2;i++) if (modules[i]) pvkDestroyShaderModule(device,modules[i],NULL);
++    if (layout) pvkDestroyPipelineLayout(device,layout,NULL);
++    if (setLayout) pvkDestroyDescriptorSetLayout(device,setLayout,NULL);
++}
++@end
++
++@interface XeSplitDraw : NSObject {
++@public
++    XeSplitProgram *program;
++    VkImageView view;
++    VkDescriptorPool pool;
++    VkFramebuffer fb;
++}
++@end
++@implementation XeSplitDraw
++- (void)dealloc {
++    VkDevice dev=program ? program->device : VK_NULL_HANDLE;
++    if (fb) pvkDestroyFramebuffer(dev,fb,NULL);
++    if (pool) pvkDestroyDescriptorPool(dev,pool,NULL);
++    if (view) pvkDestroyImageView(dev,view,NULL);
++}
++@end
++
++// A failed Vulkan creation need not leave a valid output handle.
++#define XE_MAKE(field,call) do { \
++    __typeof__(field) made = VK_NULL_HANDLE; \
++    VkResult result = (call); \
++    if (result != VK_SUCCESS || !made) { nvlog("split DS line %d failed %d",__LINE__,result); return NO; } \
++    (field) = made; \
++} while (0)
++static BOOL xeBuildSplitProgram(XeSplitProgram *o, VkFormat format, BOOL stencil)
++{
++    VkPhysicalDeviceFeatures features;
++    pvkGetPhysicalDeviceFeatures(g_pdev,&features);
++    if (!features.sampleRateShading) return NO;
++    VkDescriptorSetLayoutBinding binding = {0,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,1,VK_SHADER_STAGE_FRAGMENT_BIT,NULL};
++    VkDescriptorSetLayoutCreateInfo si = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,NULL,0,1,&binding};
++    XE_MAKE(o->setLayout,pvkCreateDescriptorSetLayout(o->device,&si,NULL,&made));
++    VkPushConstantRange range = {VK_SHADER_STAGE_FRAGMENT_BIT,0,4};
++    VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,NULL,0,1,&o->setLayout,1,&range};
++    XE_MAKE(o->layout,pvkCreatePipelineLayout(o->device,&li,NULL,&made));
++    // When gathering both planes depth is always first. Preserve it while
++    // filling stencil. A later Metal Clear supersedes any unneeded plane.
++    VkImageLayout ds = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
++    VkAttachmentDescription ad = {0,format,VK_SAMPLE_COUNT_4_BIT,
++        stencil && format==VK_FORMAT_D32_SFLOAT_S8_UINT ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
++        VK_ATTACHMENT_STORE_OP_STORE,stencil ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
++        stencil ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,ds,ds};
++    VkAttachmentReference ref = {0,ds};
++    VkSubpassDescription sub = {.pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS,.pDepthStencilAttachment=&ref};
++    VkRenderPassCreateInfo ri = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,NULL,0,1,&ad,1,&sub};
++    XE_MAKE(o->pass,pvkCreateRenderPass(o->device,&ri,NULL,&made));
++    VkPipelineShaderStageCreateInfo stages[2]={0};
++    for (unsigned i=0;i<2;i++) {
++        VkShaderModuleCreateInfo sm={VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,NULL,0,
++            !i ? sizeof xeSplitVertex : stencil ? sizeof xeSplitStencil : sizeof xeSplitDepth,
++            !i ? xeSplitVertex : stencil ? xeSplitStencil : xeSplitDepth};
++        XE_MAKE(o->modules[i],pvkCreateShaderModule(o->device,&sm,NULL,&made));
++        stages[i]=(VkPipelineShaderStageCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,NULL,0,
++            i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT,o->modules[i],"main"};
++    }
++    VkPipelineVertexInputStateCreateInfo vertex={VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
++    VkPipelineInputAssemblyStateCreateInfo assembly={VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
++        NULL,0,VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
++    VkPipelineViewportStateCreateInfo viewport={VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,NULL,0,1,NULL,1,NULL};
++    VkPipelineRasterizationStateCreateInfo raster={.sType=VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,.lineWidth=1};
++    VkPipelineMultisampleStateCreateInfo ms={VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,NULL,0,
++        VK_SAMPLE_COUNT_4_BIT,VK_TRUE,1};
++    VkStencilOpState op={VK_STENCIL_OP_KEEP,VK_STENCIL_OP_REPLACE,VK_STENCIL_OP_KEEP,VK_COMPARE_OP_ALWAYS,255,255,255};
++    VkPipelineDepthStencilStateCreateInfo depth={VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,NULL,0,
++        !stencil,!stencil,VK_COMPARE_OP_ALWAYS,VK_FALSE,stencil,op,op};
++    VkDynamicState states[]={VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR,VK_DYNAMIC_STATE_STENCIL_WRITE_MASK};
++    VkPipelineDynamicStateCreateInfo dyn={VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,NULL,0,stencil ? 3u : 2u,states};
++    VkGraphicsPipelineCreateInfo gp={VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,NULL,0,2,stages,&vertex,&assembly,
++        NULL,&viewport,&raster,&ms,&depth,NULL,&dyn,o->layout,o->pass};
++    XE_MAKE(o->pipe,pvkCreateGraphicsPipelines(o->device,VK_NULL_HANDLE,1,&gp,NULL,&made));
++    for (unsigned i=0;i<2;i++) {
++        pvkDestroyShaderModule(o->device,o->modules[i],NULL);
++        o->modules[i]=VK_NULL_HANDLE;
++    }
++    return YES;
++}
++
++// This backend has one process-lifetime VkDevice (pthread_once). Never
++// substitute a handle from another device or use the cache after loss.
++// Cold competitors build independently. Only lookup/publication takes the
++// slot lock; a stalled driver cannot strand another caller behind a builder.
++static XeSplitProgram *xeSplitProgram(VkDevice device, VkFormat src, VkFormat dst, BOOL stencil)
++{
++    const VkFormat single=stencil ? VK_FORMAT_S8_UINT : VK_FORMAT_D32_SFLOAT;
++    const VkFormat joint=VK_FORMAT_D32_SFLOAT_S8_UINT;
++    const BOOL gather=dst==joint;
++    if (!device || g_state!=1 || src!=(gather ? single : joint) || dst!=(gather ? joint : single))
++        return nil;
++    const unsigned key=(gather ? 2u : 0u)+(stencil ? 1u : 0u);
++    static pthread_mutex_t locks[4]={PTHREAD_MUTEX_INITIALIZER,PTHREAD_MUTEX_INITIALIZER,
++                                    PTHREAD_MUTEX_INITIALIZER,PTHREAD_MUTEX_INITIALIZER};
++    static XeSplitProgram *programs[4];
++    static _Thread_local unsigned building;
++    pthread_mutex_t *lock=&locks[key];
++    pthread_mutex_lock(lock);
++    XeSplitProgram *p=programs[key];
++    pthread_mutex_unlock(lock);
++    if (p) return p->device==device && g_state==1 ? p : nil;
++    if (building & (1u<<key)) return nil;
++    XeSplitProgram *fresh __attribute__((objc_precise_lifetime))=nil;
++    building |= 1u<<key;
++    @try {
++        fresh=[XeSplitProgram new];
++        if (fresh) {
++            fresh->device=device;
++            if (!xeBuildSplitProgram(fresh,dst,stencil)) fresh=nil;
++        }
++    } @finally {
++        building &= ~(1u<<key);
++    }
++    // A losing build is released outside the mutex. Publish only complete
++    // programs. On failure a concurrent successful build can still serve us.
++    pthread_mutex_lock(lock);
++    if (!programs[key] && fresh && device==g_dev && g_state==1) programs[key]=fresh;
++    p=programs[key];
++    pthread_mutex_unlock(lock);
++    return p && p->device==device && g_state==1 ? p : nil;
++}
++
++static BOOL xeSplitMS(XeMTLCommandBuffer *cb, nvk_image *src, nvk_image *dst, BOOL stencil)
++{
++    const VkDevice device=g_dev;
++    XeSplitProgram *program=xeSplitProgram(device,src->fmt,dst->fmt,stencil);
++    if (!program) return NO;
++    XeSplitDraw *o=[XeSplitDraw new];
++    if (!o) return NO;
++    o->program=program;
++    const VkImageLayout ds=VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
++    VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,NULL,0,src->img,VK_IMAGE_VIEW_TYPE_2D,
++        src->fmt,{0},{stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT,0,1,0,1} };
++    XE_MAKE(o->view,pvkCreateImageView(device,&vi,NULL,&made));
++    VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,1};
++    VkDescriptorPoolCreateInfo pool = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,NULL,0,1,1,&size};
++    XE_MAKE(o->pool,pvkCreateDescriptorPool(device,&pool,NULL,&made));
++    VkDescriptorSetAllocateInfo alloc = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,NULL,o->pool,1,&program->setLayout};
++    VkDescriptorSet set;
++    XE_MAKE(set,pvkAllocateDescriptorSets(device,&alloc,&made));
++    VkDescriptorImageInfo image = {0,o->view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
++    VkWriteDescriptorSet update = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,NULL,set,0,0,1,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,&image};
++    pvkUpdateDescriptorSets(device,1,&update,0,NULL);
++    VkImageView target=dst->view;
++    VkFramebufferCreateInfo fi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,NULL,0,program->pass,1,&target,dst->w,dst->h,1};
++    XE_MAKE(o->fb,pvkCreateFramebuffer(device,&fi,NULL,&made));
++    VkViewport vp={0,0,(float)dst->w,(float)dst->h,0,1};
++    VkRect2D area={{0,0},{dst->w,dst->h}};
++#undef XE_MAKE
++    if (!nvmtl_retain_resource(cb,o)) return NO;
++    nvk_cmdbuf *c=&cb->_c;
++    nvmtl_vk_cmd_barrier(c);
++    img_to(c,src,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_ACCESS_MEMORY_WRITE_BIT|VK_ACCESS_MEMORY_READ_BIT,
++           VK_ACCESS_SHADER_READ_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
++    img_to(c,dst,ds,VK_ACCESS_MEMORY_WRITE_BIT|VK_ACCESS_MEMORY_READ_BIT,
++           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
++           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT);
++    if (c->barrier_error) return NO;
++    VkClearValue zero={0};
++    VkRenderPassBeginInfo begin={VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,NULL,program->pass,o->fb,area,1,&zero};
++    pvkCmdBeginRenderPass(c->cb,&begin,VK_SUBPASS_CONTENTS_INLINE);
++    pvkCmdBindPipeline(c->cb,VK_PIPELINE_BIND_POINT_GRAPHICS,program->pipe);
++    pvkCmdSetViewport(c->cb,0,1,&vp);
++    pvkCmdSetScissor(c->cb,0,1,&area);
++    pvkCmdBindDescriptorSets(c->cb,VK_PIPELINE_BIND_POINT_GRAPHICS,program->layout,0,1,&set,0,NULL);
++    if (stencil) {
++        for (uint32_t bit=1;bit<256;bit<<=1) {
++            pvkCmdSetStencilWriteMask(c->cb,VK_STENCIL_FACE_FRONT_AND_BACK,bit);
++            pvkCmdPushConstants(c->cb,program->layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,4,&bit);
++            pvkCmdDraw(c->cb,3,1,0,0);
++        }
++    } else pvkCmdDraw(c->cb,3,1,0,0);
++    pvkCmdEndRenderPass(c->cb);
++    c->graphics_pipeline=NULL; c->graphics_layout=NULL; c->graphics_set_count=0;
++    c->fetch_bound_layout=NULL; c->fetch_bound_set=NULL; c->st_valid=0;
++    nvmtl_vk_cmd_barrier(c);
++    return !c->barrier_error;
++}

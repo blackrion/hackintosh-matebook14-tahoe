@@ -54,6 +54,53 @@ def parse_tl(path: str) -> tuple[int | None, list[tuple[int, ...] | None]]:
         return None, []
 
 
+def _failure_gaps(rows: Sequence[Sequence[int] | None]) -> dict[str, int | None]:
+    """Bracket pre-arm failures with successful driver latches in the same run.
+
+    Keep these intervals separate from adjacent successful pairs. Each gap is
+    measured from *the previous enqueue*, even when that attempt failed. A
+    failed attempt has no latch timestamp of its own. Its signal-to-next
+    interval is still available, so reject inconsistent or incomplete joins.
+    """
+    failed = covered = spans = 0
+    maximum = None
+    anchor = None
+    elapsed = 0
+    for i, row in enumerate(rows):
+        if not _is_valid_row(row):
+            anchor = None
+            continue
+        if row[9] == 0:
+            failed += 1
+        success = row[9] == 1 and min(row[1:6]) >= 0
+        pre_arm = row[9] == 0 and min(row[1:3]) >= 0 and tuple(row[3:6]) == (-1, -1, -1)
+        if not (success or pre_arm) or row[8] != 0 or row[7] <= 0:
+            anchor = None
+            continue
+
+        if anchor is not None:
+            prev = rows[i - 1]
+            # Six independently truncated intervals can be up to 5 us
+            # shorter than their sum measured once. For a failed attempt
+            # there is no mark-to-signal timestamp, only a lower bound.
+            known = sum(prev[1:6] if prev[9] else prev[1:3]) + prev[6]
+            if row[0] <= 0 or prev[6] < 0 or row[0] < known or (prev[9] and row[0] - known > 5):
+                anchor = None
+            else:
+                elapsed += row[0]
+
+        if success:
+            if anchor is not None and i > anchor + 1:
+                latch = elapsed + sum(row[1:5]) - sum(rows[anchor][1:5])
+                if latch > 0:
+                    maximum = latch if maximum is None else max(maximum, latch)
+                    covered += i - anchor - 1
+                    spans += 1
+            anchor, elapsed = i, 0
+    return {"failed_rows": failed, "failed_unpaired": failed - covered,
+            "failure_gaps": spans, "failure_gap_max_us": maximum}
+
+
 def summarize_rows(rows: Sequence[Sequence[int] | None]) -> dict[str, int | None]:
     gaps, marks, latches, turns = [], [], [], []
     previous = None
@@ -81,6 +128,7 @@ def summarize_rows(rows: Sequence[Sequence[int] | None]) -> dict[str, int | None
             stats[f"{key}_p{pct}_us"] = _nearest_rank(values, pct)
         if key in ("gap", "latch"):
             stats[f"{key}_max_us"] = values[-1] if values else None
+    stats.update(_failure_gaps(rows))
     return stats
 
 
@@ -107,10 +155,15 @@ def summarize_tl(p0: str, p1: str) -> str:
     used = rows1[-delta:] if delta < len(rows1) else rows1
     stats = summarize_rows(used)
 
+    failures = ""
+    if stats["failed_rows"]:
+        failures = (f" failed_rows={stats['failed_rows']} unpaired={stats['failed_unpaired']}"
+                    f" failure_gaps={stats['failure_gaps']}"
+                    f" failure_gap_max={_fmt_us(stats['failure_gap_max_us'])}")
     gap_n, latch_n = stats["gap_samples"], stats["latch_pairs"]
     if not gap_n and not latch_n:
         note = f"truncated kept {len(used)}/{delta}, " if truncated else ""
-        return f"n/a ({note}no valid timestamps)"
+        return f"n/a ({note}no valid timestamps){failures}"
 
     def interval(key, count):
         return f"p95={stats[key + '_p95_us']} us max={stats[key + '_max_us']} us" if count else "n/a"
@@ -119,7 +172,7 @@ def summarize_tl(p0: str, p1: str) -> str:
     return (f"enqueue_gap {interval('gap', gap_n)}; latch_proxy {interval('latch', latch_n)} "
             f">50ms={stats['latch_over_50ms']}/{latch_n}; mark_p50={_fmt_us(stats['mark_p50_us'])}; "
             f"signed_turn_p50={_fmt_us(stats['turn_p50_us'])} "
-            f"({scope}, latch_pairs={latch_n}; driver latch proxy, not scanout)")
+            f"({scope}, latch_pairs={latch_n}; driver latch proxy, not scanout){failures}")
 
 
 def main(argv: Sequence[str]) -> int:
