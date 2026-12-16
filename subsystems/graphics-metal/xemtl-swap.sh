@@ -8,7 +8,8 @@
 #   sudo bash subsystems/graphics-metal/xemtl-swap.sh rollback                       put the newest backup back, sync NMTrust
 #   bash subsystems/graphics-metal/xemtl-swap.sh status                              live binary SHA-256 and the backups kept
 #
-# Env (tests): XEMTL_GPUBUNDLES (default /Library/GPUBundles), XEMTL_SWAP_NO_SYNC=1 skips nmtrust-sync.
+# Env (tests): XEMTL_GPUBUNDLES (default /Library/GPUBundles), XEMTL_SWAP_NO_SYNC=1 skips nmtrust-sync,
+#              XEMTL_SWAP_NO_SNAPSHOT=1 skips the pre-write APFS local snapshot guard (tests only).
 set -euo pipefail
 export LC_ALL=C
 
@@ -31,6 +32,26 @@ check_binary() {
   # no 'grep -q' on a pipe: under pipefail its early exit SIGPIPEs the producer and the check fails on a large binary
   case "$(file -b "$f")" in *'Mach-O 64-bit bundle x86_64'*) ;; *) die "not an x86_64 Mach-O bundle: $f" ;; esac
   [ "$(strings -a "$f" | grep -c 'XeMTLDevice')" -gt 0 ] || die "no XeMTLDevice class in $f (wrong plugin?)"
+}
+
+list_snapshots() {
+  local out
+  out="$(tmutil listlocalsnapshots /)" || die "tmutil listlocalsnapshots failed; aborted before any write"
+  printf '%s\n' "$out" | grep -E '^com\.apple\.TimeMachine\.[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{6}\.local$' | sort -u || true
+}
+
+ensure_snapshot() {
+  if [ "${XEMTL_SWAP_NO_SNAPSHOT:-0}" = 1 ]; then
+    echo "  (APFS local snapshot skipped: XEMTL_SWAP_NO_SNAPSHOT=1)"
+    return 0
+  fi
+  local before after created
+  before="$(list_snapshots)"
+  tmutil localsnapshot >/dev/null || die "tmutil localsnapshot failed; aborted before any write"
+  after="$(list_snapshots)"
+  created="$(comm -13 <(printf '%s\n' "$before" | sed '/^$/d') <(printf '%s\n' "$after" | sed '/^$/d') | tail -n 1)"
+  [ -n "$created" ] || die "snapshot verification failed (no new APFS snapshot observed); aborted before any write"
+  echo "verified new APFS snapshot: $created"
 }
 
 sync_trust() {
@@ -82,6 +103,7 @@ backup_live() {
 cmd_install() {
   need_root; check_binary "$1"; [ -f "$LIVE" ] || die "no live plugin at $LIVE"
   local new old; new="$(sha "$1")"; old="$(sha "$LIVE")"
+  ensure_snapshot
   mkdir -p "$BK"
   backup_live "${old:0:12}"
   install_atomic "$1"
@@ -94,7 +116,9 @@ cmd_rollback() {
   need_root
   load_backups
   [ -n "$last" ] || die "no backup in $BK"
-  check_binary "$last"; install_atomic "$last"
+  check_binary "$last"
+  ensure_snapshot
+  install_atomic "$last"
   echo "restored $(basename "$last")"
   sync_trust
   echo "DONE. Restart now."

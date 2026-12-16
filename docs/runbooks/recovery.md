@@ -20,7 +20,7 @@
 
 | 保护项 | 当前已实现 | 目标状态（尚未全自动） |
 | --- | --- | --- |
-| APFS 本地快照 | `./flmh deploy` 拒绝 EFI 槽位混装内核与用户态、要求显式 `--yes`，写前调用快照命令并核验前后快照列表新增条目。`xemtl-swap.sh` 自身不建快照 | 所有写盘路径统一内建写前快照增量核验 |
+| APFS 本地快照 | `./flmh deploy` 拒绝 EFI 槽位混装内核与用户态、要求显式 `--yes`，写前调用快照命令并核验前后快照列表新增条目；`xemtl-swap.sh` 亦在 `install` / `rollback` 写盘前自动创建并增量核验 APFS 本地快照 | 所有写盘路径统一内建写前快照增量核验 |
 | 内置 `OC_ESP` 独立 EFI 备份 | 手工备份到独立介质，`./flmh usb` 拒绝写入 `/Volumes/OC_ESP` | 修改内置 `OC_ESP` 前自动核验 APFS 新快照与独立 FAT32 EFI 备份，缺一则阻断 |
 | `OC-GOLDEN` 救援入口 | 在外部介质核对救援副本与已知可启动版本的哈希 | 内置 `OC_ESP` 实际落盘并经实机冷启验证可用后，才将其作为可选救援项 |
 | 用户态 GPU 插件回退 | `subsystems/graphics-metal/xemtl-swap.sh` 在 `/Library/GPUBundles/.xemtl-backup` 留存最近 3 份旧二进制并同步 `NMTrust`，支持 `rollback` | 配合写前核验的 APFS 快照形成双层回退 |
