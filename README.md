@@ -2,7 +2,7 @@
 
 华为 MateBook 14 2024（`FLMH-XX-PCB`，Core Ultra 5 125H / Arc Xe-LPG `8086:7D55` / `2880×1920@120Hz` OLED / AX201 `8086:7E40`）× macOS 26.7.3 Tahoe（`25G342`）与 Windows 11 双系统的配置与源码仓库。
 
-- 最高原则、协作分工与安全红线见 [AGENTS.md](AGENTS.md)，质量与验证矩阵见 [docs/quality.md](docs/quality.md)
+- 最高原则、核心安全红线与按需导航见 [AGENTS.md](AGENTS.md)，工程协作与门禁规范见 [docs/engineering.md](docs/engineering.md)，质量与验证矩阵见 [docs/quality.md](docs/quality.md)
 - 系统运行路径、清单约束与硬件边界见 [platform/architecture.md](platform/architecture.md)，版本与补丁真源见 [platform/manifest.json](platform/manifest.json)
 - 写前快照核验、EFI 备份、带写权限的部署回滚与故障恢复统一见 [docs/runbooks/recovery.md](docs/runbooks/recovery.md)
 - 显卡栈 19 份切片的应用顺序与运行时开关见 [subsystems/display-kms/patches/README.md](subsystems/display-kms/patches/README.md)
@@ -94,7 +94,7 @@ python3 platform/tools/upstream_watch.py                # 对比各上游与锁�
 
 新增的三项只读入口各有明确边界。`./flmh docs` 仅检查仓库文档结构与链接。`./flmh evidence`（可选 `--artifact` 指定单个本地文件）仅输出仓库参考配置与可选本地文件的哈希，不证明当前实机正在加载的版本。`./flmh preflight`（须通过 `--target` 指定实验目录，上述 `/tmp/flmh-example-usb` 仅为示例实验目录而非真实目标，可选 `--backup` 指定独立备份目录）仅只读检查实验目录的 EFI 文件布局以及可选 `seal-golden.sh` 独立备份的 EFI 哈希，不核验 APFS 快照，也不代表目标目录能够实际启动。
 
-`deploy` 拒绝在同一次调用里混装内核层与用户态层，写前虽会调用快照命令但仍需机主手工二次核验。改任何 `/Library`、`/usr/local/xegfx`、`AuxKC` 或内置 `OC_ESP` 前，须手工执行 `tmutil localsnapshot` 并对比前后 `tmutil listlocalsnapshots /` 的增量确认新快照落地，改内置 `OC_ESP` 前还须另做并核验独立 EFI 备份，完整流程见 [docs/runbooks/recovery.md](docs/runbooks/recovery.md)。`usb` 仅写入目标目录，真实 SMBIOS 从已挂载的 `OC_ESP` 只读继承，绝不回写仓库。
+`deploy` 面向 EFI 槽位（Tier 1 高危层），拒绝在同一次调用里混装内核层与用户态层，写前虽会调用快照命令但仍须确保新快照已落地。改任何 `/Library`、`/usr/local/xegfx`、`AuxKC` 或内置 `OC_ESP` 前均须核验 APFS 新快照，改内置 `OC_ESP` 前还须另做并核验独立 EFI 备份；不动 `OC_ESP` 的图形栈迭代（Tier 2）允许在单次重启内合装，完整风险分级与恢复流程见 [docs/runbooks/recovery.md](docs/runbooks/recovery.md)。`usb` 仅写入目标目录，真实 SMBIOS 从已挂载的 `OC_ESP` 只读继承，绝不回写仓库。
 
 ## GitHub 上的自动化
 
@@ -102,7 +102,7 @@ python3 platform/tools/upstream_watch.py                # 对比各上游与锁�
 - 校验通过后，[构建选择脚本](platform/tools/ci_builds.py) 根据变更文件、补丁顺序和上游版本决定编译组件。修改共享构建工具、CI 定义或打标签会构建全部五项，只改文档或状态说明则省去驱动编译。
 - 手动构建在 **Actions → FLMH CI → Run workflow** 选择 `tests`、`all` 或单个组件（`wifi`、`touchpad`、`libdrm`、`mesa`、`videotoolbox`）。PR 产物保留 7 天，主分支、标签与手动构建保留 90 天。Wi-Fi 继续用 `bash platform/tools/macos-dev.sh fetch-ci <run_id> --commit <sha>` 核对来源。
 - [上游巡检](.github/workflows/upstream-watch.yml) 每周一对照锁定版本并把补丁兼容性写入摘要，变化时更新 [#36](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/36)。[Dependabot](.github/dependabot.yml) 每周将 Actions 更新归入同一份 PR。
-- PR 通过 CI 后还需机主按 [AGENTS.md](AGENTS.md) 实机验收，确认后再 squash 合并。
+- 主题分支 PR 通过 CI 后自动 squash 合并回 `main`；实机部署与硬件验收按 [docs/runbooks/recovery.md](docs/runbooks/recovery.md) 的风险分级作为独立关口把关。
 
 ## 许可证
 
