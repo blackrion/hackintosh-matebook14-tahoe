@@ -2,32 +2,23 @@
 """Offline tests for the ./flmh CLI (dry-run, mixed-layer refusal, snapshot order, USB SMBIOS isolation)."""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import pathlib
 import plistlib
-import stat
 import subprocess
 import sys
 import tempfile
-
-HERE = pathlib.Path(__file__).resolve().parent
-REPO = HERE.parent
+from _paths import REPO, run_cases
 FLMH = REPO / "flmh"
-
 
 def run(args: list[str], env: dict | None = None) -> subprocess.CompletedProcess:
     e = {**os.environ, **(env or {})}
     return subprocess.run([sys.executable, str(FLMH), *args], capture_output=True, text=True, env=e, cwd=str(REPO))
 
-
-def write_slot(dirpath: pathlib.Path, name: str, data: dict) -> pathlib.Path:
+def write_slot(dirpath, name, data):
     dirpath.mkdir(parents=True, exist_ok=True)
-    p = dirpath / f"{name}.json"
-    p.write_text(json.dumps(data), encoding="utf-8")
-    return p
-
+    (dirpath / f"{name}.json").write_text(json.dumps(data))
 
 def make_esp(root: pathlib.Path, cfg: dict, under_efi: bool) -> pathlib.Path:
     esp = root / "OC_ESP"
@@ -36,18 +27,23 @@ def make_esp(root: pathlib.Path, cfg: dict, under_efi: bool) -> pathlib.Path:
     (d / "config.plist").write_bytes(plistlib.dumps(cfg))
     return esp
 
-
 SMBIOS = {"PlatformInfo": {"Generic": {"SystemProductName": "MacBookPro16,1",
                                         "SystemSerialNumber": "C02TEST0001",
                                         "MLB": "MLBTEST0001",
                                         "SystemUUID": "11111111-2222-3333-4444-555555555555",
                                         "ROM": b"\x01\x02\x03\x04\x05\x06"}}}
 
-
 def test_help() -> None:
     r = run(["--help"])
-    assert r.returncode == 0 and "deploy" in r.stdout and "usb" in r.stdout and "foz" in r.stdout and "golden" in r.stdout and "longevity" in r.stdout
+    assert r.returncode == 0
+    for cmd in ("check", "docs", "build", "deploy", "usb"):
+        assert cmd in r.stdout and run([cmd, "--help"]).returncode == 0, cmd
 
+def test_build_requires_source():
+    with tempfile.TemporaryDirectory() as td:
+        r = run(["build", "--out", td])
+        assert r.returncode == 2 and "--src" in r.stderr and "--xemtl-src" in r.stderr
+        assert not any(pathlib.Path(td).iterdir())
 
 def _load_flmh():
     import importlib.machinery
@@ -57,7 +53,6 @@ def _load_flmh():
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
     return mod
-
 
 def test_lab_s0ix_slot_boot_args() -> None:
     slot = json.loads((REPO / "efi/slots/lab-s0ix.json").read_text(encoding="utf-8"))
@@ -91,7 +86,6 @@ def test_lab_s0ix_slot_boot_args() -> None:
     assert slot["ops"][0]["source"] == source
     assert mask in r.stdout and source in r.stdout
 
-
 def test_lab_s0ix_rejects_old_kext_before_copy() -> None:
     slot = json.loads((REPO / "efi/slots/lab-s0ix.json").read_text())
     with tempfile.TemporaryDirectory() as td:
@@ -106,7 +100,7 @@ def test_lab_s0ix_rejects_old_kext_before_copy() -> None:
         binary.parent.mkdir(parents=True)
         binary.write_bytes(b"0.10.0\0s0ixl12noclkpm\0s0ixtpmidle")
         r = run(cmd, env)
-        assert r.returncode != 0 and "SN740 D0 pre-notify" in r.stderr
+        assert r.returncode == 2 and "SN740 D0 pre-notify" in r.stderr
         assert not target.exists()
         binary.write_bytes(binary.read_bytes() + b"\0SN740 D0 pre-notify")
         r = run(cmd, env)
@@ -116,7 +110,6 @@ def test_lab_s0ix_rejects_old_kext_before_copy() -> None:
         args = cfg["NVRAM"]["Add"][_load_flmh().BOOT_GUID]["boot-args"].split()
         assert [t for t in args if t.startswith("s0ixltrignore=")] == ["s0ixltrignore=0x02000000"]
 
-
 def test_lab_hybridcores_slot_dry_run() -> None:
     slot = json.loads((REPO / "efi/slots/lab-hybridcores.json").read_text(encoding="utf-8"))
     assert slot["layer"] == "kernel" and slot["inherit_smbios"] is True
@@ -124,12 +117,6 @@ def test_lab_hybridcores_slot_dry_run() -> None:
     assert slot["ops"][0]["dest"] == "EFI/OC/Kexts/IntelHybridCores.kext"
     r = run(["usb", "--slot", "lab-hybridcores", "--target", "/tmp/flmh-lab-ihc-test", "--no-inherit", "--dry-run"])
     assert r.returncode == 0 and "IntelHybridCores.kext" in r.stdout
-
-
-def test_foz_subcommands_are_reachable() -> None:
-    r = run(["foz", "--help"])
-    assert r.returncode == 0 and "bake" in r.stdout and "verify" in r.stdout and "plan" in r.stdout
-
 
 def test_deploy_dry_run_plans_snapshot_first() -> None:
     r = run(["deploy", "--slot", "daily-lts", "--dry-run"], env={"FLMH_SNAPSHOT_CMD": "echo SNAPSHOT"})
@@ -140,131 +127,63 @@ def test_deploy_dry_run_plans_snapshot_first() -> None:
     assert snap < op, r.stdout
     assert lines[snap].startswith("DRY-RUN: snapshot")
 
+    for args, error in [(["lab-mixed-refused"], "mixed"), (["daily-lts", "--layer", "userland"], "refusing")]:
+        r = run(["deploy", "--slot", *args, "--dry-run"], {"FLMH_SNAPSHOT_CMD": "true"})
+        assert r.returncode == 2 and error in r.stderr.lower(), r
 
-def test_deploy_refuses_mixed_layer_slot() -> None:
-    r = run(["deploy", "--slot", "lab-mixed-refused", "--dry-run"], env={"FLMH_SNAPSHOT_CMD": "true"})
-    assert r.returncode == 2 and "mixed" in r.stderr.lower(), r.stdout + r.stderr
+def test_deploy_snapshot_gate():
+    unchanged = "no new APFS snapshot observed"
+    for yes, action, error in [
+        (False, "exit 0", "--yes"),
+        (True, "exit 3", "snapshot failed"),
+        (True, "exit 0", unchanged),
+        (True, "echo com.apple.TimeMachine.2026-12-14-100000.local >> list", unchanged),
+        (True, "echo NOTE: something happened >> list", unchanged),
+        (True, "echo com.apple.TimeMachine.2026-12-14-160000.local >> list", None),
+    ]:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            src = root / "Kext"
+            src.mkdir()
+            (src / "Info.plist").write_text("x")
+            kind = "file" if error else "kext-dir"
+            op = dict(kind=kind, layer="kernel", source=str(src / "Info.plist" if error else src), dest="OUT/copied")
+            write_slot(root, "lab-test", dict(name="lab-test", layer="kernel", ops=[op]))
+            (root / "list").write_text("Snapshots for disk /:\ncom.apple.TimeMachine.2026-12-14-100000.local\n")
+            script = root / "snapshot"
+            script.write_text('set -e\ncd "$(dirname "$0")"\ntouch ran\n' + action + "\n")
+            env = dict(FLMH_SLOTS_DIR=td, FLMH_DEPLOY_ROOT=td, FLMH_SNAPSHOT_CMD=f"sh {script}",
+                       FLMH_SNAPSHOT_LIST_CMD=f"cat {root / 'list'}")
+            r = run(["deploy", "--slot", "lab-test"] + (["--yes"] if yes else []), env)
+            assert (root / "ran").exists() == yes, r.stderr
+            dst = root / "OUT/copied"
+            if error:
+                assert r.returncode == 2 and error in r.stderr and not dst.exists(), (action, r)
+            else:
+                assert r.returncode == 0 and (dst / "Info.plist").read_text() == "x", r.stderr
+                assert "verified new snapshot:" in r.stdout and "PASS: deploy completed" in r.stdout
 
-
-def test_deploy_refuses_layer_mismatch() -> None:
-    r = run(["deploy", "--slot", "daily-lts", "--layer", "userland", "--dry-run"],
-            env={"FLMH_SNAPSHOT_CMD": "true"})
-    assert r.returncode == 2 and "refusing" in r.stderr.lower()
-
-
-def test_deploy_without_yes_does_not_run_snapshot() -> None:
-    with tempfile.TemporaryDirectory() as td:
-        root = pathlib.Path(td)
-        marker = root / "snapshot-ran"
-        snap = root / "snap.sh"
-        snap.write_text(f"#!/bin/sh\ntouch {marker}\n", encoding="utf-8")
-        snap.chmod(snap.stat().st_mode | stat.S_IEXEC)
-        r = run(["deploy", "--slot", "daily-lts"], env={"FLMH_SNAPSHOT_CMD": str(snap)})
-        assert r.returncode == 2 and "--yes" in r.stderr
-        assert not marker.exists(), "snapshot must not run when --yes is missing"
-
-
-def test_deploy_snapshot_failure_aborts_before_ops() -> None:
-    with tempfile.TemporaryDirectory() as td:
-        root = pathlib.Path(td)
-        slots = root / "slots"
-        src = root / "srcfile"
-        src.write_text("x", encoding="utf-8")
-        write_slot(slots, "lab-test", {"name": "lab-test", "layer": "kernel", "ops": [
-            {"kind": "file", "layer": "kernel", "source": str(src), "dest": "OUT/copied"}]})
-        fail = root / "fail.sh"
-        fail.write_text("#!/bin/sh\nexit 3\n", encoding="utf-8")
-        fail.chmod(fail.stat().st_mode | stat.S_IEXEC)
-        snap_list = root / "list.sh"
-        snap_list.write_text("#!/bin/sh\necho com.apple.TimeMachine.2026-12-14-100000.local\n", encoding="utf-8")
-        snap_list.chmod(snap_list.stat().st_mode | stat.S_IEXEC)
-        r = run(["deploy", "--slot", "lab-test", "--yes"],
-                env={"FLMH_SLOTS_DIR": str(slots), "FLMH_DEPLOY_ROOT": str(root),
-                     "FLMH_SNAPSHOT_CMD": str(fail), "FLMH_SNAPSHOT_LIST_CMD": str(snap_list)})
-        assert r.returncode == 2 and "snapshot failed" in r.stderr
-        assert not (root / "OUT" / "copied").exists(), "no op may run after a failed snapshot"
-
-
-def test_deploy_aborts_when_snapshot_not_created() -> None:
-    with tempfile.TemporaryDirectory() as td:
-        root = pathlib.Path(td)
-        slots = root / "slots"
-        src = root / "srcfile"
-        src.write_text("x", encoding="utf-8")
-        write_slot(slots, "lab-test", {"name": "lab-test", "layer": "kernel", "ops": [
-            {"kind": "file", "layer": "kernel", "source": str(src), "dest": "OUT/copied"}]})
-        noop_snap = root / "noop.sh"
-        noop_snap.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        noop_snap.chmod(noop_snap.stat().st_mode | stat.S_IEXEC)
-        snap_list = root / "list.sh"
-        snap_list.write_text("#!/bin/sh\necho com.apple.TimeMachine.2026-12-14-100000.local\n", encoding="utf-8")
-        snap_list.chmod(snap_list.stat().st_mode | stat.S_IEXEC)
-        r = run(["deploy", "--slot", "lab-test", "--yes"],
-                env={"FLMH_SLOTS_DIR": str(slots), "FLMH_DEPLOY_ROOT": str(root),
-                     "FLMH_SNAPSHOT_CMD": str(noop_snap), "FLMH_SNAPSHOT_LIST_CMD": str(snap_list)})
-        assert r.returncode == 2 and "no new APFS snapshot observed" in r.stderr
-        assert not (root / "OUT" / "copied").exists(), "no op may run when snapshot list did not grow"
-
-        # Output changes with non-snapshot noise must still be rejected.
-        snaps_file = root / "noisy.txt"
-        snaps_file.write_text("Snapshots for disk /:\ncom.apple.TimeMachine.2026-12-14-100000.local\n", encoding="utf-8")
-        noisy_snap = root / "noisy_snap.sh"
-        noisy_snap.write_text(f"#!/bin/sh\necho 'NOTE: something happened' >> '{snaps_file}'\n", encoding="utf-8")
-        noisy_snap.chmod(noisy_snap.stat().st_mode | stat.S_IEXEC)
-        noisy_list = root / "noisy_list.sh"
-        noisy_list.write_text(f"#!/bin/sh\ncat '{snaps_file}'\n", encoding="utf-8")
-        noisy_list.chmod(noisy_list.stat().st_mode | stat.S_IEXEC)
-        r = run(["deploy", "--slot", "lab-test", "--yes"],
-                env={"FLMH_SLOTS_DIR": str(slots), "FLMH_DEPLOY_ROOT": str(root),
-                     "FLMH_SNAPSHOT_CMD": str(noisy_snap), "FLMH_SNAPSHOT_LIST_CMD": str(noisy_list)})
-        assert r.returncode == 2 and "no new APFS snapshot observed" in r.stderr
-        assert not (root / "OUT" / "copied").exists(), "non-snapshot output noise must never pass verification"
-
-
-def test_deploy_executes_ops_with_yes() -> None:
-    with tempfile.TemporaryDirectory() as td:
-        root = pathlib.Path(td)
-        slots = root / "slots"
-        srcdir = root / "src" / "Kext"
-        srcdir.mkdir(parents=True)
-        (srcdir / "Info.plist").write_text("x", encoding="utf-8")
-        write_slot(slots, "lab-test", {"name": "lab-test", "layer": "kernel", "ops": [
-            {"kind": "kext-dir", "layer": "kernel", "source": str(root / "src" / "Kext"), "dest": "OUT/Kext"}]})
-        snaps_file = root / "snaps.txt"
-        snaps_file.write_text("com.apple.TimeMachine.2026-12-14-100000.local\n", encoding="utf-8")
-        snap = root / "snap.sh"
-        snap.write_text(f"#!/bin/sh\necho com.apple.TimeMachine.2026-12-14-160000.local >> '{snaps_file}'\n", encoding="utf-8")
-        snap.chmod(snap.stat().st_mode | stat.S_IEXEC)
-        snap_list = root / "list.sh"
-        snap_list.write_text(f"#!/bin/sh\ncat '{snaps_file}'\n", encoding="utf-8")
-        snap_list.chmod(snap_list.stat().st_mode | stat.S_IEXEC)
-        r = run(["deploy", "--slot", "lab-test", "--yes"],
-                env={"FLMH_SLOTS_DIR": str(slots), "FLMH_DEPLOY_ROOT": str(root),
-                     "FLMH_SNAPSHOT_CMD": str(snap), "FLMH_SNAPSHOT_LIST_CMD": str(snap_list)})
-        assert r.returncode == 0, r.stderr
-        assert (root / "OUT" / "Kext" / "Info.plist").is_file()
-        assert "verified new snapshot:" in r.stdout
-        assert "PASS: deploy completed" in r.stdout
-
-
-def test_usb_inherits_smbios_from_efi_oc_layout() -> None:
-    repo_cfg = REPO / "efi" / "reference" / "OC" / "config.plist"
-    before = hashlib.sha256(repo_cfg.read_bytes()).hexdigest()
-    with tempfile.TemporaryDirectory() as td:
-        root = pathlib.Path(td)
-        slots = root / "slots"
-        write_slot(slots, "lab-inherit", {"name": "lab-inherit", "layer": "kernel",
-                                          "inherit_smbios": True, "ops": []})
-        esp = make_esp(root, SMBIOS, under_efi=True)
-        target = root / "LABUSB"
-        r = run(["usb", "--slot", "lab-inherit", "--target", str(target), "--esp", str(esp)],
-                env={"FLMH_SLOTS_DIR": str(slots)})
-        assert r.returncode == 0, r.stderr
-        out = plistlib.loads((target / "EFI" / "OC" / "config.plist").read_bytes())
-        assert out["PlatformInfo"]["Generic"]["SystemSerialNumber"] == "C02TEST0001"
-        assert out["PlatformInfo"]["Generic"]["MLB"] == "MLBTEST0001"
-    assert hashlib.sha256(repo_cfg.read_bytes()).hexdigest() == before, "repository config must stay untouched"
-
+def test_usb_inherits_smbios():
+    repo_cfg = REPO / "efi/reference/OC/config.plist"
+    before = repo_cfg.read_bytes()
+    for under_efi in (True, False):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            slots = root / "slots"
+            write_slot(slots, "lab-inherit", {"name": "lab-inherit", "layer": "kernel",
+                                              "inherit_smbios": True, "ops": []})
+            esp = make_esp(root, SMBIOS, under_efi)
+            identity = esp / ("EFI/OC/config.plist" if under_efi else "OC/config.plist")
+            original = identity.read_bytes()
+            target = root / "LABUSB"
+            r = run(["usb", "--slot", "lab-inherit", "--target", str(target), "--esp", str(esp)],
+                    env={"FLMH_SLOTS_DIR": str(slots)})
+            assert r.returncode == 0, r.stderr
+            out = plistlib.loads((target / "EFI" / "OC" / "config.plist").read_bytes())
+            for field, value in SMBIOS["PlatformInfo"]["Generic"].items():
+                assert out["PlatformInfo"]["Generic"][field] == value, field
+            assert identity.read_bytes() == original
+    assert repo_cfg.read_bytes() == before, "repository config must stay untouched"
 
 def test_usb_missing_identity_preserves_existing_target() -> None:
     with tempfile.TemporaryDirectory() as td:
@@ -272,60 +191,30 @@ def test_usb_missing_identity_preserves_existing_target() -> None:
         cfg = root / "LAB/EFI/OC/config.plist"
         cfg.parent.mkdir(parents=True)
         cfg.write_bytes(b"existing config")
-        r = run(["usb", "--slot", "lab-sec-advise", "--target", str(root / "LAB"),
+        r = run(["usb", "--slot", "lab-security-tighten", "--target", str(root / "LAB"),
                  "--esp", str(root / "missing")])
         assert r.returncode == 2 and "config.plist not found" in r.stderr
         assert cfg.read_bytes() == b"existing config"
 
-
-def test_usb_inherits_smbios_from_oc_layout() -> None:
-    with tempfile.TemporaryDirectory() as td:
-        root = pathlib.Path(td)
-        slots = root / "slots"
-        write_slot(slots, "lab-inherit", {"name": "lab-inherit", "layer": "kernel",
-                                          "inherit_smbios": True, "ops": []})
-        esp = make_esp(root, SMBIOS, under_efi=False)  # --esp points at volume root with OC/ directly
-        target = root / "LABUSB"
-        r = run(["usb", "--slot", "lab-inherit", "--target", str(target), "--esp", str(esp)],
-                env={"FLMH_SLOTS_DIR": str(slots)})
-        assert r.returncode == 0, r.stderr
-        out = plistlib.loads((target / "EFI" / "OC" / "config.plist").read_bytes())
-        assert out["PlatformInfo"]["Generic"]["SystemSerialNumber"] == "C02TEST0001"
-
-
-def test_usb_applies_slot_ops_and_marker() -> None:
-    with tempfile.TemporaryDirectory() as td:
-        root = pathlib.Path(td)
-        slots = root / "slots"
-        src = root / "payload" / "Fake.kext"
-        src.mkdir(parents=True)
-        (src / "Contents").mkdir()
-        (src / "Contents" / "Info.plist").write_text("payload", encoding="utf-8")
-        write_slot(slots, "lab-ops", {"name": "lab-ops", "layer": "kernel", "marker": True,
-                                      "ops": [{"kind": "kext-dir", "layer": "kernel",
-                                               "source": str(src), "dest": "EFI/OC/Kexts/Fake.kext"}]})
-        target = root / "LABUSB"
-        r = run(["usb", "--slot", "lab-ops", "--target", str(target), "--no-inherit"],
-                env={"FLMH_SLOTS_DIR": str(slots)})
-        assert r.returncode == 0, r.stderr
-        assert (target / "EFI" / "OC" / "Kexts" / "Fake.kext" / "Contents" / "Info.plist").read_text() == "payload"
-        assert (target / "FLMH-SLOT").read_text().strip() == "lab-ops"
-        assert "PASS: usb slot staged" in r.stdout
-
-
-def test_usb_missing_op_source_fails_without_pass() -> None:
-    with tempfile.TemporaryDirectory() as td:
-        root = pathlib.Path(td)
-        slots = root / "slots"
-        write_slot(slots, "lab-bad", {"name": "lab-bad", "layer": "kernel", "ops": [
-            {"kind": "kext-dir", "layer": "kernel", "source": str(root / "nope"), "dest": "EFI/OC/Kexts/Nope.kext"}]})
-        target = root / "LABUSB"
-        r = run(["usb", "--slot", "lab-bad", "--target", str(target), "--no-inherit"],
-                env={"FLMH_SLOTS_DIR": str(slots)})
-        assert r.returncode == 2 and "source missing" in r.stderr
-        assert "PASS: usb slot staged" not in r.stdout
-        assert not target.exists(), "a missing payload must fail before copying the EFI template"
-
+def test_usb_payload():
+    for missing in (True, False):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            target, src = root / "LABUSB", root / "Fake.kext"
+            dest = "EFI/OC/Kexts/Fake.kext"
+            if not missing:
+                (src / "Contents").mkdir(parents=True)
+                (src / "Contents/Info.plist").write_text("payload")
+            op = dict(kind="kext-dir", layer="kernel", source=str(src), dest=dest)
+            write_slot(root, "lab-ops", dict(name="lab-ops", layer="kernel", marker=True, ops=[op]))
+            r = run(["usb", "--slot", "lab-ops", "--target", str(target), "--no-inherit"], {"FLMH_SLOTS_DIR": td})
+            if missing:
+                assert r.returncode == 2 and "source missing" in r.stderr
+                assert "PASS: usb slot staged" not in r.stdout and not target.exists()
+            else:
+                assert r.returncode == 0 and "PASS: usb slot staged" in r.stdout, r.stderr
+                assert (target / dest / "Contents/Info.plist").read_text() == "payload"
+                assert (target / "FLMH-SLOT").read_text().strip() == "lab-ops"
 
 def test_usb_dry_run_writes_nothing() -> None:
     with tempfile.TemporaryDirectory() as td:
@@ -334,16 +223,9 @@ def test_usb_dry_run_writes_nothing() -> None:
         assert r.returncode == 0, r.stderr
         assert not target.exists()
 
-
-def test_usb_refuses_target_inside_repo() -> None:
-    r = run(["usb", "--slot", "lab-graphics", "--target", str(REPO / "efi" / "lab-tmp"), "--dry-run"])
-    assert r.returncode == 2 and "inside the repository" in r.stderr
-
-
-def test_usb_refuses_target_inside_internal_oc_esp() -> None:
-    r = run(["usb", "--slot", "lab-graphics", "--target", "/Volumes/OC_ESP/EFI/OC/LAB", "--dry-run"])
-    assert r.returncode == 2 and "OC_ESP" in r.stderr
-
+    for target, error in [(REPO / "efi/lab-tmp", "inside the repository"), ("/Volumes/OC_ESP/EFI/OC/LAB", "OC_ESP")]:
+        r = run(["usb", "--slot", "lab-graphics", "--target", str(target), "--dry-run"])
+        assert r.returncode == 2 and error in r.stderr
 
 def test_usb_refuses_esp_target_overlap() -> None:
     with tempfile.TemporaryDirectory() as td:
@@ -352,7 +234,6 @@ def test_usb_refuses_esp_target_overlap() -> None:
         target = esp / "EFI" / "OC" / "LAB"
         r = run(["usb", "--slot", "lab-graphics", "--target", str(target), "--esp", str(esp), "--dry-run"])
         assert r.returncode == 2 and ("overlap" in r.stderr or "OC_ESP" in r.stderr)
-
 
 def test_slot_file_is_valid_and_single_layer() -> None:
     for p in sorted((REPO / "efi" / "slots").glob("*.json")):
@@ -363,7 +244,6 @@ def test_slot_file_is_valid_and_single_layer() -> None:
         else:
             assert len(layers) <= 1, p
 
-
 def test_daily_lts_slot_sources_exist_and_avoid_auxkc_to_esp() -> None:
     slot = json.loads((REPO / "efi/slots/daily-lts.json").read_text(encoding="utf-8"))
     assert slot["ops"], "daily-lts must define at least one op"
@@ -372,33 +252,21 @@ def test_daily_lts_slot_sources_exist_and_avoid_auxkc_to_esp() -> None:
         assert src.exists(), f"daily-lts op source missing in repo: {op['source']}"
         assert "Library/Extensions" not in op["source"], "must never copy AuxKC /Library/Extensions into OC_ESP"
 
-
-def test_single_variable_security_slots_preserve_reference_plist() -> None:
+def test_security_slot_preserves_reference_plist():
     ref = REPO / "efi/reference/OC/config.plist"
     before = ref.read_bytes()
-    cases = {
-        "lab-sec-csr": ("NVRAM/Add/7C436110-AB2A-4BBB-A880-FE41995C9F82/csr-active-config", bytes.fromhex("43020000")),
-        "lab-sec-exitbs": ("Booter/Quirks/ForceExitBootServices", False),
-        "lab-sec-advise": ("PlatformInfo/Generic/AdviseFeatures", True),
-    }
+    name = "lab-security-tighten"
+    overrides = json.loads((REPO / f"efi/slots/{name}.json").read_text())["plist_overrides"]
+    assert len(overrides) == 3
     with tempfile.TemporaryDirectory() as td:
-        for name, (path, want) in cases.items():
-            d = json.loads((REPO / "efi/slots" / f"{name}.json").read_text(encoding="utf-8"))
-            assert len(d["plist_overrides"]) == 1, f"{name} must change exactly one switch"
-            target = pathlib.Path(td) / name
-            r = run(["usb", "--slot", name, "--target", str(target), "--no-inherit"])
-            assert r.returncode == 0, r.stderr
-            cfg = plistlib.loads((target / "EFI/OC/config.plist").read_bytes())
-            node = cfg
-            for key in path.split("/"):
-                node = node[key]
-            assert node == want
-    assert ref.read_bytes() == before, "reference plist must stay byte-identical"
-
+        target = pathlib.Path(td) / name
+        r = run(["usb", "--slot", name, "--target", str(target), "--no-inherit"])
+        assert r.returncode == 0, r.stderr
+        cfg = plistlib.loads((target / "EFI/OC/config.plist").read_bytes())
+        assert cfg["NVRAM"]["Add"][_load_flmh().BOOT_GUID]["csr-active-config"] == bytes.fromhex("43020000")
+        assert cfg["Booter"]["Quirks"]["ForceExitBootServices"] is False
+        assert cfg["PlatformInfo"]["Generic"]["AdviseFeatures"] is True
+    assert ref.read_bytes() == before
 
 if __name__ == "__main__":
-    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
-    for t in tests:
-        t()
-        print(f"PASS: {t.__name__}")
-    print(f"PASS: flmh ({len(tests)} tests)")
+    run_cases(globals())

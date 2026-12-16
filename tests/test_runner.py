@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from unittest.mock import patch
+from unittest import TestCase, mock
 
 from _native import cache_dir
 
@@ -16,22 +16,18 @@ def main():
     with tempfile.TemporaryDirectory(prefix="runner test ") as tmp:
         root = Path(tmp).resolve()
         cache = root / "native"
-        with patch.dict(os.environ, FLMH_TEST_CACHE=str(cache)):
+        with mock.patch.dict(os.environ, FLMH_TEST_CACHE=str(cache)):
             assert cache_dir() == cache and cache.stat().st_mode & 0o077 == 0
             cache.chmod(0o755)
-            try:
+            with TestCase().assertRaises(PermissionError):
                 cache_dir()
-            except PermissionError:
-                pass
-            else:
-                raise AssertionError("a shared native test cache should be rejected")
         tests, tools = root / "tests", root / "platform/tools"
         tests.mkdir()
         tools.mkdir(parents=True)
         runner = tools / "run-tests.py"
         shutil.copyfile(repo / "platform/tools/run-tests.py", runner)
-        (tools / "check-workspace.sh").write_text('echo "gate $1" >> calls\n')
         (tests / "test_shell.sh").write_text("echo shell >> calls\n")
+        (tests / "helper.sh").write_text("exit 99\n")
         (tests / "helper.py").write_text("raise RuntimeError('not a suite')\n")
         ssdt = str(root / "efi/reference/OC/ACPI/SSDT-TPDX.aml")
         (tests / "test_voodoogpio_mtl.py").write_text(
@@ -39,10 +35,10 @@ def main():
             "with open('calls', 'a') as f: print('gpio', file=f)\n"
         )
         calls = root / "calls"
-        for mode, extra in [("--ci", []), ("--full", ["gate --full"])]:
+        for flags in ([], ["--ci"]):
             calls.write_text("")
-            subprocess.run([sys.executable, str(runner), mode], cwd=tests, check=True, timeout=30)
-            assert sorted(calls.read_text().splitlines()) == sorted(["shell", "gpio", *extra])
+            subprocess.run([sys.executable, str(runner), *flags], cwd=tests, check=True, timeout=30)
+            assert sorted(calls.read_text().splitlines()) == ["gpio", "shell"]
 
         (tests / "test_loud.py").write_text(
             "import sys\nprint('a' * 131072)\nprint('b' * 262144, file=sys.stderr)\nsys.exit(7)\n"
@@ -52,7 +48,7 @@ def main():
         assert failed.returncode == 1 and "rc=7" in failed.stderr
         assert "a" * 131072 in failed.stderr and "b" * 262144 in failed.stderr
         assert "[PASS] test_shell.sh" in failed.stdout
-    print("PASS: local and CI suites, SSDT argument, workspace gate and failure output")
+    print("PASS: local and CI suites, SSDT argument, failure output")
 
 
 if __name__ == "__main__":
