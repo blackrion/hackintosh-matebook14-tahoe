@@ -1487,7 +1487,7 @@ index efb3b17..ba3232d 100644
      t->_surf = surf; if (surf) { CFRetain(surf); t->_surfOwned = YES; }
      if(surf)nvmtl_vk_diag_surface(&t->_i,IOSurfaceGetID(surf));
 diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
-index 735c17c..7f0558e 100644
+index 735c17c..46a9506 100644
 --- a/plugin/nvmtl_vk.c
 +++ b/plugin/nvmtl_vk.c
 @@ -2872,6 +2872,33 @@ int nvmtl_vk_surface_gpu_mark3(uint32_t surfaceID, int op, int tile4, uint32_t s
@@ -1524,7 +1524,23 @@ index 735c17c..7f0558e 100644
  uint32_t nvmtl_vk_surface_gpu_mark2(uint32_t surfaceID, int pending, int tile4)
  {
      if (pnvk_surface_dirty && g_dev) return nvmtl_vk_surface_gpu_mark(surfaceID, pending == 1);
-@@ -3112,14 +3139,14 @@ int nvmtl_vk_image_create_ccs(uint32_t sid, uint32_t w, uint32_t h, uint32_t vkf
+@@ -3099,8 +3126,13 @@ int nvmtl_vk_image_create_ccs(uint32_t sid, uint32_t w, uint32_t h, uint32_t vkf
+     if ((vr = gmp(g_dev, (VkImage)out->img, &mp)) != VK_SUCCESS || mp.drmFormatModifier != NVMTL_MOD_MTL_RC_CCS) { why = "modifier"; goto fail; }
+     VkImageSubresource s0 = { VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT, 0, 0 }, s1 = { VK_IMAGE_ASPECT_MEMORY_PLANE_1_BIT_EXT, 0, 0 };
+     VkSubresourceLayout l0, l1; gsl(g_dev, (VkImage)out->img, &s0, &l0); gsl(g_dev, (VkImage)out->img, &s1, &l1);
+-    // i915 (intel_fb.c) takes it only so: the pixels at 0, the CCS 4 KiB aligned after them, 64 B per 512 B of pitch
+-    if (l0.offset != 0 || l0.rowPitch < (uint64_t)w * out->bpp || (l1.offset & 4095) || l1.offset < l0.rowPitch * h ||
++    // i915 (intel_fb.c) takes it only so: the pixels at 0, the CCS 4 KiB aligned after them, 64 B per 512 B of pitch.
++    // On widths like 2880 (pitch 11776 = 92 tiles, active 90 tiles), ISL omits the trailing 2 unused tiles on the last
++    // 32-row band, so l1.offset == l0.size == (ceil(h/32)-1)*rowPitch*32 + ceil(w*bpp/128)*4096 < rowPitch*h.
++    const uint64_t tile4_min = ((uint64_t)((h + 31u) / 32u) - 1ull) * l0.rowPitch * 32ull +
++                               ((uint64_t)w * out->bpp + 127ull) / 128ull * 4096ull;
++    if (l0.offset != 0 || l0.rowPitch < (uint64_t)w * out->bpp || (l1.offset & 4095) ||
++        l1.offset < l0.size || l1.offset < tile4_min ||
+         l1.rowPitch != (l0.rowPitch + 511) / 512 * 64 || l1.offset + l1.size > mr.size) { why = "plane layout"; vr = VK_ERROR_UNKNOWN; goto fail; }
+     VkMemoryGetFdInfoKHR gi = { VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, NULL, mem, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT };
+     if ((vr = gfd(g_dev, &gi, &efd)) != VK_SUCCESS || efd < 0) { why = "vkGetMemoryFdKHR"; goto fail; }
+@@ -3112,14 +3144,14 @@ int nvmtl_vk_image_create_ccs(uint32_t sid, uint32_t w, uint32_t h, uint32_t vkf
      // <wtl> §37.19: the handle must name this image's memory (a stale export once named a surface import instead)
      if (bs.size < mr.size) { nvlog("ccs: surface %u: handle %u names a %llu-byte object, not this %llu-byte image", sid, handle,
                                     (unsigned long long)bs.size, (unsigned long long)mr.size); why = "GEM handle"; vr = VK_ERROR_UNKNOWN; goto fail; }
@@ -1544,7 +1560,7 @@ index 735c17c..7f0558e 100644
          why = "vkCreateImageView"; goto fail; }
      out->ccs_sid = sid; out->ccs_token = bs.token; out->ccs_handle = handle; out->ccs_drmfd = drmfd;
      nvmtl_commit_image(out);
-@@ -3142,20 +3169,40 @@ fail: ;
+@@ -3142,20 +3174,40 @@ fail: ;
      memset(out, 0, sizeof *out);
      return static_fail ? -2 : -1;
  }
@@ -1590,7 +1606,7 @@ index 735c17c..7f0558e 100644
          struct nvmtl_xg_bo_scanout u = { copy->ccs_handle, copy->ccs_token, 0 };
          if (p_drmIoctl) (void)p_drmIoctl(copy->ccs_drmfd, NVMTL_XG_BO_UNSCANOUT, &u);
          nvlog("ccs: surface %u token %u released (0x%x after %u tries)", copy->ccs_sid, copy->ccs_token, kr, tries);
-@@ -4099,6 +4146,14 @@ static int nvmtl_keep_page_push(nvmtl_address_page *p)
+@@ -4099,6 +4151,14 @@ static int nvmtl_keep_page_push(nvmtl_address_page *p)
  #define NVMTL_WSEQ_LOST 0xFFFFFFFEu
  static nvk_buffer g_wit; static int g_wit_state;
  static uint32_t g_wit_seq;
@@ -1605,7 +1621,7 @@ index 735c17c..7f0558e 100644
  static uint64_t g_wit_ok, g_wit_waited, g_wit_leak, g_wit_blind, g_wit_ctl_run, g_wit_ctl_fired, g_wit_lost;
  static int nvmtl_wit_ready(void)
  {
-@@ -7089,6 +7144,7 @@ static int nvmtl_fmt_stencil(uint32_t f) { return f >= VK_FORMAT_S8_UINT && f <=
+@@ -7089,6 +7149,7 @@ static int nvmtl_fmt_stencil(uint32_t f) { return f >= VK_FORMAT_S8_UINT && f <=
  int nvmtl_vk_cmd_attachment_view_n(nvk_cmdbuf *c, nvk_image *img, int depth, uint32_t level, uint32_t slice, uint32_t nlayers,
                                     uint32_t vkfmt, int a8, void **out, uint32_t *w, uint32_t *h)
  {
@@ -1613,7 +1629,7 @@ index 735c17c..7f0558e 100644
      if (nlayers <= 1 && !(depth && (level || slice || img->layers > 1 || img->mips > 1)))
          return nvmtl_vk_cmd_attachment_view_fmt(c, img, depth, level, slice, vkfmt, a8, out, w, h);
      if (!nlayers) nlayers = 1;
-@@ -7237,6 +7293,8 @@ static void *nvmtl_rp_shape_variant(nvk_pipeline *p, uint32_t load, uint32_t prm
+@@ -7237,6 +7298,8 @@ static void *nvmtl_rp_shape_variant(nvk_pipeline *p, uint32_t load, uint32_t prm
  int nvmtl_vk_image_view_create_range_swz(nvk_image *img, uint32_t vkfmt, int a8, uint32_t baseLevel, uint32_t levelCount, uint32_t baseLayer,
                                           uint32_t layerCount, uint32_t mtl_view_type, const uint8_t mtl_swz[4], void **out_view)
  {
@@ -1622,7 +1638,7 @@ index 735c17c..7f0558e 100644
      void *v = NULL;
      if (nvmtl_vk_image_view_create_range(img, vkfmt, a8, baseLevel, levelCount, baseLayer, layerCount, mtl_view_type, &v)) return -1;
      pvkDestroyImageView(g_dev, (VkImageView)v, NULL);
-@@ -7400,6 +7458,7 @@ static void nvmtl_vk_zero_dummies(void)
+@@ -7400,6 +7463,7 @@ static void nvmtl_vk_zero_dummies(void)
  
  int nvmtl_vk_cmd_clear_image(nvk_cmdbuf *c, nvk_image *img, const float clear[4])
  {
@@ -1630,7 +1646,7 @@ index 735c17c..7f0558e 100644
      VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
      VkImageMemoryBarrier toDst = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
          0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-@@ -7964,7 +8023,11 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
+@@ -7964,7 +8028,11 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
      const int pro = nvmtl_prologue_on();
      if (!pro && nvmtl_pre_submit_hook) { const int k0 = g_perf_kind; g_perf_kind |= 1; nvmtl_pre_submit_hook(); g_perf_kind = k0; }
      const uint64_t sA = nvmtl_perf_now();
@@ -1643,7 +1659,7 @@ index 735c17c..7f0558e 100644
      /* a finished Metal command buffer's writes are visible to the CPU; Vulkan needs a dependency to HOST for that.
       * NVK gets away without one, ANV does not (N-235: stale 64-byte lines in shared buffers on the 7D67) */
      if (nvmtl_vk_vendor() == 0x8086 && !c->in_rp) {
-@@ -8076,18 +8139,21 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
+@@ -8076,18 +8144,21 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
          const uint32_t wseq = c->wseq;
          const int verdict = nvmtl_keep_verdict(wseq);
          if (verdict < 0) {
@@ -1670,7 +1686,7 @@ index 735c17c..7f0558e 100644
          } else if (verdict == 0) {
              c->wseq = NVMTL_WSEQ_BLIND;
          } else {
-@@ -8218,10 +8284,10 @@ static void nvmtl_v19_fb_destroy(nvk_image *i) {
+@@ -8218,10 +8289,10 @@ static void nvmtl_v19_fb_destroy(nvk_image *i) {
  }
  void nvmtl_vk_image_destroy(nvk_image *i)
  {
@@ -1682,7 +1698,7 @@ index 735c17c..7f0558e 100644
      g_img_gone++;
      if (i->view) pvkDestroyImageView(g_dev, (VkImageView)i->view, NULL);
      pvkDestroyImage(g_dev, (VkImage)i->img, NULL);
-@@ -8237,7 +8303,7 @@ int nvmtl_vk_image_reback(nvk_image *i, int to_sysmem, int a8)
+@@ -8237,7 +8308,7 @@ int nvmtl_vk_image_reback(nvk_image *i, int to_sysmem, int a8)
  {
      if (g_state != 1 || !i || !i->img || i->placed || i->arena || !i->usage || i->vpair || i->samples > 1 || i->mtl_type == 4 || i->mtl_type > 7
          || (i->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) return -1;
@@ -1691,7 +1707,7 @@ index 735c17c..7f0558e 100644
      if (!to_sysmem == !i->sysmem) return 1;
      const uint32_t t = i->mtl_type;
      VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, (VkImageCreateFlags)i->vkflags,
-@@ -8315,6 +8381,7 @@ int nvmtl_vk_mig_batch_end(void)
+@@ -8315,6 +8386,7 @@ int nvmtl_vk_mig_batch_end(void)
  }
  int nvmtl_vk_image_migrate(nvk_image *i, int to_sysmem, int a8, nvk_image *old_out)
  {
@@ -1699,7 +1715,7 @@ index 735c17c..7f0558e 100644
      if (g_state != 1 || !i || !i->img || i->placed || i->arena || !i->usage || i->vpair || i->samples > 1 || i->mtl_type == 4 || i->mtl_type > 7
          || (i->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) return -1;
      if (!to_sysmem == !i->sysmem) return 1;
-@@ -8532,8 +8599,10 @@ static int nvmtl_async_surface_upload(void)
+@@ -8532,8 +8604,10 @@ static int nvmtl_async_surface_upload(void)
      return on;
  }
  // </wtl>
@@ -1710,7 +1726,7 @@ index 735c17c..7f0558e 100644
      // <wtl>
      if (nvmtl_async_surface_upload() && img->bw <= 1 && img->bh <= 1 && (img->layers ? img->layers : 1) == 1) {
          g_up_force_async = 1;
-@@ -8568,6 +8637,7 @@ int nvmtl_vk_image_write(nvk_queue *q, nvk_image *img, const void *src, size_t r
+@@ -8568,6 +8642,7 @@ int nvmtl_vk_image_write(nvk_queue *q, nvk_image *img, const void *src, size_t r
      pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &toRead);
      img->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
      const int rc = nvmtl_vk_submit_wait_at(c, "surface upload");
@@ -1718,7 +1734,7 @@ index 735c17c..7f0558e 100644
      if (sl->buf.size > NVMTL_UPSTAGE_KEEP) { nvmtl_vk_buffer_destroy(&sl->buf); memset(&sl->buf, 0, sizeof sl->buf); }
      return rc;
  }
-@@ -8586,7 +8656,7 @@ int nvmtl_vk_copy_buffer(nvk_queue *q, nvk_buffer *src, size_t srcOff, nvk_buffe
+@@ -8586,7 +8661,7 @@ int nvmtl_vk_copy_buffer(nvk_queue *q, nvk_buffer *src, size_t srcOff, nvk_buffe
  
  int nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes)
  {
@@ -1727,7 +1743,7 @@ index 735c17c..7f0558e 100644
      const size_t bpp = img->bpp ? img->bpp : 4;
      const uint32_t cols = nvmtl_blocks(img->w, img->bw), rows = nvmtl_blocks(img->h, img->bh);
      if (row_bytes < (size_t)cols * bpp) { nvlog("image_read: bytesPerRow %zu < %u blocks * %zu B", row_bytes, cols, bpp); return -1; }
-@@ -9075,7 +9145,7 @@ int nvmtl_vk_surface_img_put(const nvk_buffer *hb, const nvmtl_hc_img_key *key,
+@@ -9075,7 +9150,7 @@ int nvmtl_vk_surface_img_put(const nvk_buffer *hb, const nvmtl_hc_img_key *key,
      if (!hb || !hb->mem || !key || !img || !img->img || !img->view) return 0;
      if (!nvmtl_hc_on() || !nvmtl_hc_imgcache_on() || g_state != 1) return 0;
      if (!img->placed || img->arena || img->ccs_token || img->mem != hb->mem) return 0;
@@ -1736,7 +1752,7 @@ index 735c17c..7f0558e 100644
      nvmtl_v19_fb_destroy(img);
      nvk_image ev;
      memset(&ev, 0, sizeof ev);
-@@ -9312,7 +9382,7 @@ int nvmtl_vk_image_xfer_host(nvk_queue *q, nvk_image *img, nvk_buffer *hb, size_
+@@ -9312,7 +9387,7 @@ int nvmtl_vk_image_xfer_host(nvk_queue *q, nvk_image *img, nvk_buffer *hb, size_
                          img->w, img->h, bpp, row_bytes, off, need, hb->size, img->bw, img->bh, img->layers, to_image);
          return -1;
      }
@@ -1745,7 +1761,7 @@ index 735c17c..7f0558e 100644
      nvk_cmdbuf c; if (nvmtl_vk_cmd_begin(q, &c)) return -1;
      VkImageSubresourceRange range = { nvmtl_barrier_aspect(img), 0, 1, 0, 1 };
      VkBufferImageCopy bic = { off, (uint32_t)(row_bytes / bpp), 0, { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
-@@ -9359,6 +9429,7 @@ int nvmtl_vk_image_xfer_host(nvk_queue *q, nvk_image *img, nvk_buffer *hb, size_
+@@ -9359,6 +9434,7 @@ int nvmtl_vk_image_xfer_host(nvk_queue *q, nvk_image *img, nvk_buffer *hb, size_
  // cleared to zero instead of uploaded -- with CCS a clear writes almost nothing.  Ends as the upload above does.
  int nvmtl_vk_image_zero(nvk_queue *q, nvk_image *img)
  {
@@ -1753,7 +1769,7 @@ index 735c17c..7f0558e 100644
      if (!img->img || img->bw > 1 || img->bh > 1) return -1;
      nvk_cmdbuf c; if (nvmtl_vk_cmd_begin(q, &c)) return -1;
      VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-@@ -9421,6 +9492,7 @@ static void nvmtl_private_depth_layout(nvk_cmdbuf *c, nvk_image *img, VkImageLay
+@@ -9421,6 +9497,7 @@ static void nvmtl_private_depth_layout(nvk_cmdbuf *c, nvk_image *img, VkImageLay
  }
  int nvmtl_vk_cmd_prepare_sampled_image(nvk_cmdbuf *c, nvk_image *img, int storage)
  {
@@ -1761,7 +1777,7 @@ index 735c17c..7f0558e 100644
      if (!c || !img || c->in_rp) return -1;
      const VkImageLayout to = storage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
      if (g_sample_locations && img->samples > 1 && (nvmtl_barrier_aspect(img) & VK_IMAGE_ASPECT_DEPTH_BIT))
-@@ -9456,48 +9528,113 @@ static int nvmtl_async_tex_upload(void)
+@@ -9456,48 +9533,113 @@ static int nvmtl_async_tex_upload(void)
      }
      return on;
  }
@@ -1895,7 +1911,7 @@ index 735c17c..7f0558e 100644
  
  int nvmtl_vk_image_write_region_level(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes,
                                        uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t level)
-@@ -9505,6 +9642,8 @@ int nvmtl_vk_image_write_region_level(nvk_queue *q, nvk_image *img, const void *
+@@ -9505,6 +9647,8 @@ int nvmtl_vk_image_write_region_level(nvk_queue *q, nvk_image *img, const void *
  int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes,
                                        uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t level, uint32_t layer)
  {
@@ -1904,7 +1920,7 @@ index 735c17c..7f0558e 100644
      if (layer >= (img->layers ? img->layers : 1)) { nvlog("image_write_region: layer %u — this image has %u", layer, img->layers ? img->layers : 1); return -1; }
      { const uint32_t lw = img->w >> level ? img->w >> level : 1, lh = img->h >> level ? img->h >> level : 1;
        if (!w || !h || x > lw || w > lw - x || y > lh || h > lh - y) { nvlog("image_write_region: %ux%u at (%u,%u) is outside %ux%u (level %u)", w, h, x, y, lw, lh, level); return -1; } }
-@@ -9515,15 +9654,13 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const
+@@ -9515,15 +9659,13 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const
      const size_t bytes = (size_t)cols * rows * bpp;
      // Decide sync vs async. Async gives the upload its own staging buffer + command buffer so the submission
      // can be left in flight; sync keeps the shared per-thread staging buffer and waits (the default path).
@@ -1922,7 +1938,7 @@ index 735c17c..7f0558e 100644
          au = (nvmtl_asyncup *)calloc(1, sizeof *au);
          if (!au || nvmtl_vk_buffer_create(bytes, 1, &au->stage)) { free(au); au = NULL; }   // fall back to sync
      }
-@@ -9556,11 +9693,15 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const
+@@ -9556,11 +9698,15 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const
      if (au) {
          // submit without waiting; queue order + the SHADER_READ barrier above order the copy before any later
          // draw that samples this image, and the handle is finished before a readback, destroy or re-upload.
@@ -1942,7 +1958,7 @@ index 735c17c..7f0558e 100644
  }
  
  int nvmtl_vk_image_read_region_level(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes,
-@@ -9569,7 +9710,7 @@ int nvmtl_vk_image_read_region_level(nvk_queue *q, nvk_image *img, void *dst, si
+@@ -9569,7 +9715,7 @@ int nvmtl_vk_image_read_region_level(nvk_queue *q, nvk_image *img, void *dst, si
  int nvmtl_vk_image_read_region_level_layer(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes,
                                       uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t level, uint32_t layer)
  {
@@ -1951,7 +1967,7 @@ index 735c17c..7f0558e 100644
      if (layer >= (img->layers ? img->layers : 1)) { nvlog("image_read_region: layer %u — this image has %u", layer, img->layers ? img->layers : 1); return -1; }
      { const uint32_t lw = img->w >> level ? img->w >> level : 1, lh = img->h >> level ? img->h >> level : 1;
        if (!w || !h || x > lw || w > lw - x || y > lh || h > lh - y) { nvlog("image_read_region: %ux%u at (%u,%u) is outside %ux%u (level %u)", w, h, x, y, lw, lh, level); return -1; } }
-@@ -10339,6 +10480,7 @@ int nvmtl_vk_cmd_copy_buffer_to_image_layer(nvk_cmdbuf *c, nvk_buffer *b, size_t
+@@ -10339,6 +10485,7 @@ int nvmtl_vk_cmd_copy_buffer_to_image_layer(nvk_cmdbuf *c, nvk_buffer *b, size_t
  int nvmtl_vk_cmd_copy_buffer_to_image_level_layer(nvk_cmdbuf *c, nvk_buffer *b, size_t off, uint32_t row_bytes,
                                    nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t level, uint32_t layer)
  {
@@ -1959,7 +1975,7 @@ index 735c17c..7f0558e 100644
      if (level >= (img->mips ? img->mips : 1)) { nvlog("copy_buffer_to_image: level %u — this image has %u", level, img->mips ? img->mips : 1); return -1; }
      const uint32_t lw = nvmtl_lvl(img->w, level), lh = nvmtl_lvl(img->h, level);
      const uint32_t bpp = g_copy_bpp_override ? g_copy_bpp_override : (img->bpp ? img->bpp : 4);
-@@ -10368,6 +10510,7 @@ int nvmtl_vk_cmd_copy_image_to_buffer_layer(nvk_cmdbuf *c, nvk_image *img, uint3
+@@ -10368,6 +10515,7 @@ int nvmtl_vk_cmd_copy_image_to_buffer_layer(nvk_cmdbuf *c, nvk_image *img, uint3
  int nvmtl_vk_cmd_copy_image_to_buffer_level_layer(nvk_cmdbuf *c, nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                                    nvk_buffer *b, size_t off, uint32_t row_bytes, uint32_t level, uint32_t layer)
  {
@@ -1967,7 +1983,7 @@ index 735c17c..7f0558e 100644
      if (level >= (img->mips ? img->mips : 1)) { nvlog("copy_image_to_buffer: level %u — this image has %u", level, img->mips ? img->mips : 1); return -1; }
      const uint32_t lw = nvmtl_lvl(img->w, level), lh = nvmtl_lvl(img->h, level);
      const uint32_t bpp = g_copy_bpp_override ? g_copy_bpp_override : (img->bpp ? img->bpp : 4);
-@@ -10391,6 +10534,7 @@ int nvmtl_vk_cmd_copy_image_to_buffer_level_layer(nvk_cmdbuf *c, nvk_image *img,
+@@ -10391,6 +10539,7 @@ int nvmtl_vk_cmd_copy_image_to_buffer_level_layer(nvk_cmdbuf *c, nvk_image *img,
  
  int nvmtl_vk_cmd_image_gen_mipmaps(nvk_cmdbuf *c, nvk_image *img)
  {
@@ -1975,7 +1991,7 @@ index 735c17c..7f0558e 100644
      if (!img->mips || img->mips < 2) { nvlog("generateMipmaps: texture has %u level(s); nothing to generate", img->mips); return 0; }
      nvmtl_vk_cmd_barrier(c);
      img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-@@ -10707,6 +10851,30 @@ static uint64_t g_vpool_blocks;
+@@ -10707,6 +10856,30 @@ static uint64_t g_vpool_blocks;
  static pthread_mutex_t g_pool_lock = PTHREAD_MUTEX_INITIALIZER;
  static size_t g_pool_align;
  
@@ -2006,7 +2022,7 @@ index 735c17c..7f0558e 100644
  static size_t pool_align(void)
  {
      if (g_pool_align) return g_pool_align;
-@@ -11003,6 +11171,7 @@ int nvmtl_vk_cmd_copy_image_sub3(nvk_cmdbuf *c, nvk_image *src, uint32_t sl, uin
+@@ -11003,6 +11176,7 @@ int nvmtl_vk_cmd_copy_image_sub3(nvk_cmdbuf *c, nvk_image *src, uint32_t sl, uin
                                   nvk_image *dst, uint32_t dl, uint32_t ds, uint32_t dx, uint32_t dy, uint32_t dz,
                                   uint32_t w, uint32_t h, uint32_t depth)
  {
@@ -2014,7 +2030,7 @@ index 735c17c..7f0558e 100644
      if (!depth) depth = 1;
      const int s3 = src && src->mtl_type == 7, d3 = dst && dst->mtl_type == 7;
      if (!c || !src || !dst || !w || !h || src->fmt != dst->fmt
-@@ -11064,7 +11233,9 @@ int nvmtl_vk_image_view_create_range(nvk_image *img, uint32_t vkfmt, int a8, uin
+@@ -11064,7 +11238,9 @@ int nvmtl_vk_image_view_create_range(nvk_image *img, uint32_t vkfmt, int a8, uin
  int nvmtl_vk_image_view_create_range_aspect(nvk_image *img, uint32_t vkfmt, int a8, uint32_t aspect, uint32_t baseLevel, uint32_t levelCount,
                                       uint32_t baseLayer, uint32_t layerCount, uint32_t mtl_view_type, void **out_view)
  {

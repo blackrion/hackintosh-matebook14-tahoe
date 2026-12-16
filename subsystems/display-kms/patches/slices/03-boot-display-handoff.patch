@@ -463,7 +463,7 @@ index e2fbb80..eac2015 100644
  {
  	int err;
 diff --git a/gpu/xkpi/src/i915/xg_display_hook.c b/gpu/xkpi/src/i915/xg_display_hook.c
-index ea43c55..cd9c117 100644
+index ea43c55..a75fab1 100644
 --- a/gpu/xkpi/src/i915/xg_display_hook.c
 +++ b/gpu/xkpi/src/i915/xg_display_hook.c
 @@ -1382,6 +1382,17 @@ static DEFINE_MUTEX(gXgKmsModeLock);
@@ -670,7 +670,7 @@ index ea43c55..cd9c117 100644
  
  static int
  xg_kms_layout_of(const struct drm_framebuffer *fb)
-@@ -2128,6 +2231,188 @@ xg_display_kms_plane_layout(int want, int *cur)
+@@ -2128,6 +2231,194 @@ xg_display_kms_plane_layout(int want, int *cur)
  	return (xg_display_kms_plane_layout2(want < 0 ? -1 : want != 0, cur, 0, 0));
  }
  
@@ -782,10 +782,16 @@ index ea43c55..cd9c117 100644
 +	cmd.modifier[0] = mod;
 +	obj = gXgKmsObj;
 +	if (want == 2) {
-+		const u64 need = PAGE_ALIGN((u64)req->ccs_off + (u64)req->ccs_pitch * DIV_ROUND_UP(cmd.height, 32U));
++		const u64 main_bytes = (u64)cmd.pitches[0] * cmd.height;
++		const u64 tile4_min = ((u64)DIV_ROUND_UP(cmd.height, 32U) - 1ULL) * cmd.pitches[0] * 32ULL +
++		    (u64)DIV_ROUND_UP(cmd.width * 4U, 128U) * 4096ULL;
++		const u64 ccs_tiles = (u64)DIV_ROUND_UP(req->ccs_pitch, 64U) *
++		    (u64)DIV_ROUND_UP(DIV_ROUND_UP(cmd.height, 32U), 64U);
++		const u64 need = max(PAGE_ALIGN(main_bytes),
++		    PAGE_ALIGN((u64)req->ccs_off + ccs_tiles * 4096ULL));
 +
 +		if (req->ccs_pitch != DIV_ROUND_UP(cmd.pitches[0], 4U * 128U) * 64U || (req->ccs_off % 4096U) != 0 ||
-+		    req->ccs_off < (u64)cmd.pitches[0] * cmd.height) {
++		    req->ccs_off < tile4_min) {
 +			mutex_unlock(&gXgKmsModeLock);
 +			snprintf(line, sizeof(line), "kms: atomic RC CCS refused: ccs at %u pitch %u for %ux%u pitch %u",
 +			    req->ccs_off, req->ccs_pitch, cmd.width, cmd.height, cmd.pitches[0]);
@@ -859,7 +865,7 @@ index ea43c55..cd9c117 100644
  /*
   * C1 hardware cursor (native-display docs/32-FRAME-RATE.md §32.18).  Without one WindowServer draws the pointer into
   * every 3840x2400 composite, so it moves only as often as a whole frame completes.  The cursor plane is i915's, but
-@@ -2575,6 +2860,310 @@ xg_kms_diag(struct intel_display *display, struct intel_connector *conn)
+@@ -2575,6 +2866,310 @@ xg_kms_diag(struct intel_display *display, struct intel_connector *conn)
  	xg_disp_line(display, line);
  }
  
@@ -1170,7 +1176,7 @@ index ea43c55..cd9c117 100644
  void
  xg_display_kms_check(struct intel_display *display)
  {
-@@ -2629,17 +3218,52 @@ xg_display_kms_check(struct intel_display *display)
+@@ -2629,17 +3224,52 @@ xg_display_kms_check(struct intel_display *display)
  	}
  	/* sized for the largest scaled desktop (A1), so every placeholder size is a framebuffer over the same pages */
  	obj = i915_gem_object_create_shmem(i915, PAGE_ALIGN(XG_KMS_PLANE_MAX_W * 4U * XG_KMS_PLANE_MAX_H));
@@ -1231,7 +1237,7 @@ index ea43c55..cd9c117 100644
  		}
  	}
  
-@@ -2697,6 +3321,46 @@ xg_display_kms_check(struct intel_display *display)
+@@ -2697,6 +3327,46 @@ xg_display_kms_check(struct intel_display *display)
  			 * 60 Hz commit, a refresh modeset and a joiner modeset after it.  The same rules as K3/J1 (8 bpc, DSC
  			 * above 60 Hz, PSR off).  A refused commit leaves the pipe as it was; the 60 Hz commit follows.
  			 */
@@ -1278,7 +1284,7 @@ index ea43c55..cd9c117 100644
  			if (want != NULL && (want != m || bw != fb->width || bh != fb->height)) {
  				struct drm_mode_fb_cmd2 bcmd = {};
  				struct drm_framebuffer *bfb = fb;
-@@ -2736,9 +3400,27 @@ xg_display_kms_check(struct intel_display *display)
+@@ -2736,9 +3406,27 @@ xg_display_kms_check(struct intel_display *display)
  				}
  			}
  			if (booted == NULL) {
@@ -1309,7 +1315,7 @@ index ea43c55..cd9c117 100644
  			}
  		}
  	}
-@@ -2753,6 +3435,8 @@ xg_display_kms_check(struct intel_display *display)
+@@ -2753,6 +3441,8 @@ xg_display_kms_check(struct intel_display *display)
  		xg_kms_update_joiner();
  		wmb();
  		WRITE_ONCE(gXgKmsModesReady, 1);

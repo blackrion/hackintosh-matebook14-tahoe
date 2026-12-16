@@ -868,9 +868,11 @@ int main(void) {
 
         xg_helper = section(c03, "static inline int\nxg_ccs_pitch_ok", "extern int")
         xg_check = section(c03, "\tbase_pitch = gXgKmsBasePitch", "\tif (!geom_changed")
+        xg_ccs_sz = section(c03, "\t\tconst u64 main_bytes =", "\t\tif (gXgKmsCcsObj == NULL")
         nv_helper = section(c14, "static inline bool nvXeCcsPitchOk", "static IOReturn nvXePlaneConfigCommit")
         nv_match = section(c14, "        const bool pitchMatchesCur =", "        if (!geomMatchesCur")
         pm_gate = section(c13, "    const uint32_t surfRow =", "        if (ccs_rc == -2)")
+        vk_layout = section(c13, "    const uint64_t tile4_min =", "    VkMemoryGetFdInfoKHR")
         t4_cond = section(c13, "                if (!r->_ccsTried", "                    if ((r->_ccsDefer")
         self.assertIn("(rrow & 127u) == 0", t4_cond)
         self.assertIn("(to->_i.ccs_pitch & 511u) != 0", pm_gate)
@@ -879,16 +881,49 @@ int main(void) {
 #include <assert.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdio.h>
+#include <algorithm>
+using u64 = uint64_t;
 #define EINVAL 22
+#define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
+#define PAGE_ALIGN(x) (((x) + 4095ULL) & ~4095ULL)
+#define max(a, b) std::max((u64)(a), (u64)(b))
 static unsigned int gXgPendingW, gXgPendingH, gXgPendingPitch, gXgKmsBasePitch;
 struct fb {{ unsigned int width, height, pitches[1]; int layout; }};
-struct req_s {{ int cur_layout; unsigned int cur_w, cur_h, cur_pitch, pend_w, pend_h, pend_pitch; }};
+struct req_s {{ int cur_layout; unsigned int cur_w, cur_h, cur_pitch, pend_w, pend_h, pend_pitch, ccs_off, ccs_pitch; }};
+struct cmd_s {{ unsigned int width, height, pitches[1]; }};
 static int xg_kms_layout_of(struct fb *f) {{ return f->layout; }}
 static int mutex_unlock(void *m) {{ (void)m; return 0; }}
+static void xg_disp_line(void *d, const char *s) {{ (void)d; (void)s; }}
+static void *gXgKmsDisplay;
 static int gXgKmsModeLock;
 
 {xg_helper}
 {nv_helper}
+
+static int test_xg_ccs_size(unsigned int w, unsigned int h, unsigned int pitch,
+                            unsigned int ccs_off, unsigned int ccs_pitch, u64 *need_out) {{
+    struct cmd_s cmd = {{ w, h, {{pitch}} }};
+    struct req_s rq = {{0}}, *req = &rq;
+    req->ccs_off = ccs_off; req->ccs_pitch = ccs_pitch;
+    char line[220];
+{xg_ccs_sz}
+    *need_out = need;
+    return 0;
+}}
+
+static int test_vk_layout(uint32_t w, uint32_t h, uint32_t bpp,
+                          uint64_t l0_off, uint64_t l0_pitch, uint64_t l0_size,
+                          uint64_t l1_off, uint64_t l1_pitch, uint64_t l1_size, uint64_t mr_size) {{
+    struct {{ uint32_t bpp; }} out_s = {{ bpp }}, *out = &out_s;
+    struct {{ uint64_t offset, rowPitch, size; }} l0 = {{ l0_off, l0_pitch, l0_size }}, l1 = {{ l1_off, l1_pitch, l1_size }};
+    struct {{ uint64_t size; }} mr = {{ mr_size }};
+    const char *why = nullptr; int vr = 0; const int VK_ERROR_UNKNOWN = -13;
+{vk_layout}
+    return 0;
+fail:
+    (void)why; return vr;
+}}
 
 static int test_xg_config(struct fb *old, unsigned int w, unsigned int h, unsigned int pitch, int want) {{
     struct req_s rq = {{0}}, *req = &rq;
@@ -952,6 +987,19 @@ int main() {{
     assert(test_nv_match(2880, 1920, 11520, 11776, true,  2880, 1920, 11776, 2, 0, 0, 0));
     assert(test_nv_match(2880, 1920, 11520, 11520, false, 2880, 1920, 11776, 2, 0, 0, 0));
     assert(!test_nv_match(2880, 1920, 11520, 11648, false, 2880, 1920, 11520, 1, 0, 0, 0));
+
+    // 5. Real ANV MTL_RC_CCS subresource layouts (2880x1920 omits 2 trailing pad tiles on last row!)
+    u64 need = 0;
+    assert(test_vk_layout(2880, 1920, 4, 0, 11776, 22601728, 22601728, 1472, 88288, 22690016) == 0);
+    assert(test_xg_ccs_size(2880, 1920, 11776, 22601728, 1472, &need) == 0);
+    assert(need == 22695936ULL); // matches intel_fill_fb_info max(5520, 5518+23) * 4096
+    // 3072x2048 layout continues to pass
+    assert(test_vk_layout(3072, 2048, 4, 0, 12288, 25165824, 25165824, 1536, 98304, 25264128) == 0);
+    assert(test_xg_ccs_size(3072, 2048, 12288, 25165824, 1536, &need) == 0);
+    assert(need == 25264128ULL);
+    // Reject overlapping plane 1 below tile4_min
+    assert(test_vk_layout(2880, 1920, 4, 0, 11776, 22601728, 22597632, 1472, 88288, 22690016) != 0);
+    assert(test_xg_ccs_size(2880, 1920, 11776, 22597632, 1472, &need) == -EINVAL);
     return 0;
 }}
 """
