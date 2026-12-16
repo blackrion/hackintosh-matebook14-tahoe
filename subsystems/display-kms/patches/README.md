@@ -1,6 +1,6 @@
 # FLMH-XX-PCB graphics patch slices (Phase 3B)
 
-The active i915 KMS + XeMTL graphics stack is applied from **twenty-six topic slices** under
+The active i915 KMS + XeMTL graphics stack is applied from **twenty-seven topic slices** under
 [`slices/`](slices/). `platform/manifest.json` is the machine-checked source of truth: `patches.kms_core`,
 `patches.kms_drm` and `patches.kms_plugin` give the per-tree application order. A shared slice appears once in each affected group.
 
@@ -32,6 +32,7 @@ The active i915 KMS + XeMTL graphics stack is applied from **twenty-six topic sl
 | `24-xemtl-mixed-hold-release` | Track deferred unnumbered IOSurface marks so a trailing numbered release clears the legacy kernel bit cleanly | plugin |
 | `25-kernel-boost-cadence` | Anchor late-frame boost cadence to mark-wait completion so sustained slow frames do not suppress GPU frequency boost | core |
 | `26-xemtl-vk-conformance` | Reset default raster dynamic states after `nvmtlBuildPass:` split gather, enable supported Vulkan 1.0 shader/raster features (`shaderInt16`, etc.), and use `UNDEFINED` initialLayout for DRM-modifier/external buffer images | plugin |
+| `27-xemtl-drawable-blit-refl` | Implement native `-[XeMTLTexture isDrawable]`, full multi-slice/multi-mip `copyFromTexture:toTexture:` with cross-type guard and 3D barrier fix, and preserve shader reflection across pixel-coord sampler specialization | plugin |
 
 Slice 17 removes only the empty `tail call void asm sideeffect "", ""()` marker with the observed ANGLE fragment metadata and attributes. Only affected modules get the `-call1` cache suffix. Ordinary tail calls keep their original AIR and cache keys, including WindowServer's `fixed_frag_lph_cph`. Fetch layouts are published together. Heap exhaustion cannot trigger a texture-only fallback, and pipelines requiring an absent sampler binding are rejected.
 
@@ -146,6 +147,8 @@ Slice 24 records when an unnumbered legacy `IOSurface` mark finishes while numbe
 Slice 25 updates `nvAccelXeFlipArm` so `gXeBoostLastFrameAbs` is recorded after the mark wait finishes (keeping the pre-wait timestamp on failed waits) rather than before waiting. Because the flip worker is serialized, counting a >25 ms mark wait as an idle frame gap previously suppressed `nvXeBoostLate` during sustained slow frames.
 
 Slice 26 closes seven Vulkan Validation Layer errors observed on Intel Arc ANV: it emits per-encoder default raster dynamic states after `[e nvmtlBuildPass:d]` (so 4x MSAA split depth/stencil gather passes do not invalidate `DEPTH_BIAS_ENABLE`, `POLYGON_MODE_EXT`, `DEPTH_CLIP_ENABLE_EXT`, and `PROVOKING_VERTEX_MODE_EXT`), enables supported Vulkan 1.0 features required by CoreImage and Metal shaders (`shaderInt16`, `fragmentStoresAndAtomics`, `depthClamp`, `depthBiasClamp`, `fillModeNonSolid`, `textureCompressionBC`, `multiDrawIndirect`, `drawIndirectFirstInstance`, and storage/gather image features), and sets `initialLayout = VK_IMAGE_LAYOUT_UNDEFINED` when creating `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT` or external host-pointer buffer textures.
+
+Slice 27 aligns three native Metal behaviors observed against macOS 25G342 frameworks: `-[XeMTLTexture isDrawable]` tracks the descriptor flag per wrapper (isolated across IOSurface cache aliases and inherited across texture views so CoreImage `CIRenderDestination` receives accurate `flipped` state); `-[XeMTLBlitCommandEncoder copyFromTexture:toTexture:]` copies all overlapping slices and mip levels with dimension-matched starting levels while refusing incompatible texture dimensionalities or buffer-backed nil images (and fixes 3D `layerCount = VK_REMAINING_ARRAY_LAYERS` in `nvmtl_image_transition`); and `nvmtlSamplerPipeline` preserves verified reflection metadata on specialized `XeMTLFunction` variants while keeping `_air = nil`.
 
 ## Board parameters
 

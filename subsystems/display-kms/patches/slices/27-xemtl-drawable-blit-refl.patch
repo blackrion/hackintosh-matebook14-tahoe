@@ -1,0 +1,199 @@
+diff --git a/plugin/NVMTLObjects.h b/plugin/NVMTLObjects.h
+index 5d3dabd..e25decd 100644
+--- a/plugin/NVMTLObjects.h
++++ b/plugin/NVMTLObjects.h
+@@ -275,7 +275,7 @@ id<MTLCounterSet> nvmtl_timestamp_counter_set(void);
+   uint64_t _useEp;
+   BOOL _texSeen;
+ } @end
+-@interface XeMTLTexture () { @public NSString *_label; MTLResourceOptions _ropt; BOOL _shareable; BOOL _fbo;
++@interface XeMTLTexture () { @public NSString *_label; MTLResourceOptions _ropt; BOOL _shareable; BOOL _fbo; BOOL _isDrawable;
+   MTLTextureSwizzleChannels _swz; BOOL _hasSwz; void *_swzView;
+   void *_tbView, *_tbAlias; BOOL _tbStorage;
+   int _resRefs;
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 95eae2d..6ee26c6 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -1162,6 +1162,7 @@ static void nvmtl_bpark_put(XeMTLBuffer *b, nvk_image *img, const uint32_t *key)
+     if (nvmtl_vk_texel_view_create(&b->_b, offset, range, vkf, (d.usage & MTLTextureUsageShaderWrite) != 0, &t->_tbAlias, &t->_tbView, &st)) {
+         nvlog("texture buffer: %lu x fmt %lu at offset %lu of a %zu-byte buffer -> nil (reason above)", (unsigned long)d.width,
+               (unsigned long)d.pixelFormat, (unsigned long)offset, b->_b.size); return nil; }
++    t->_isDrawable = nvmtl_desc_drawable(d);
+     t->_tbStorage = st != 0;
+     t->_i.w = (uint32_t)d.width; t->_i.h = 1; t->_i.fmt = vkf; t->_i.bpp = bpp; t->_i.mtl_type = 9; t->_i.mips = 1; t->_i.layers = 1; t->_i.samples = 1;
+     t->_q = nvmtl_device_queue(); t->_fmt = d.pixelFormat; t->_mips = 1; t->_usage = d.usage; t->_stex = NO;
+@@ -1249,6 +1250,7 @@ - (IOSurfaceRef)iosurface { return NULL; }
+         }
+     }
+     XeMTLTexture *t = [XeMTLTexture new];
++    t->_isDrawable = nvmtl_desc_drawable(d);
+     static int noRecycle = -1; if (noRecycle < 0) { noRecycle = getenv("XEMTL_NO_BUFTEX_RECYCLE") != NULL;
+         nvlog("buffer texture: dres R3 recycle %s", noRecycle ? "OFF (NVMTL_NO_BUFTEX_RECYCLE)" : "ON"); }
+     const uint32_t bkey[12] = { 2, (uint32_t)w, (uint32_t)h, vkf, bpp, (uint32_t)a8, (d.usage & MTLTextureUsageShaderWrite) != 0,
+@@ -2372,6 +2374,7 @@ - (IOSurfaceRef)iosurface { return _shareable ? NULL : _surf; }
+ - (NSUInteger)iosurfacePlane { return _plane; }
+ - (MTLStorageMode)storageMode { XeMTLTexture *r = _parent ? _parent : self; if (r->_shareable) return MTLStorageModePrivate;
+     XeMTLHeap *hp = r->_heap ? r->_heap : r->_subHeap; return hp ? hp->_storage : (MTLStorageMode)((r->_ropt >> MTLResourceStorageModeShift) & 0xF); }
++- (BOOL)isDrawable { return _isDrawable; }
+ - (BOOL)isFramebufferOnly { XeMTLTexture *r = _parent ? _parent : self; return r->_fbo; }
+ - (id<MTLDevice>)device { return (id<MTLDevice>)gNVMTLMainDevice; }
+ - (MTLCPUCacheMode)cpuCacheMode { XeMTLTexture *r = _parent ? _parent : self; return nvmtl_res_cache(r->_heap ? r->_heap : r->_subHeap, r->_ropt); }
+@@ -2572,12 +2575,15 @@ - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSU
+         nvlog("newTextureView: texture-buffer view as format %lu is not carried -> nil", (unsigned long)f); return nil; }
+     MTLTextureDescriptor *d = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:f width:t->_backBPR / bpp
+                                                                             resourceOptions:[t->_backBuf resourceOptions] usage:t->_usage];
+-    return nvmtl_texbuf_make(t->_backBuf, d, t->_backOff);
++    XeMTLTexture *v = nvmtl_texbuf_make(t->_backBuf, d, t->_backOff);
++    if (v) v->_isDrawable = t->_isDrawable;
++    return v;
+ }
+ - (id<MTLTexture>)nvmtlViewWithFormat:(MTLPixelFormat)f levels:(NSRange)levels {
+     if (!levels.length || levels.location >= self.mipmapLevelCount || levels.length > self.mipmapLevelCount - levels.location) return nil;
+     if ([self nvi]->mtl_type == 9) return nvmtl_texbuf_view(self, f);
+     XeMTLTexture *v = [XeMTLTexture new];
++    v->_isDrawable = _isDrawable;
+     { XeMTLTexture *vp_ = _parent ? _parent : self; __atomic_fetch_add(&vp_->_nviews, 1, __ATOMIC_ACQ_REL); }  v->_parent = _parent ? _parent : self; v->_usage = [self usage];
+     v->_q = _q; v->_fmt = f; v->_surf = _surf; v->_plane = _plane;
+     v->_mips = (uint32_t)levels.length;
+@@ -2627,6 +2633,7 @@ static uint32_t nvmtl_tex_attach_vkfmt(XeMTLTexture *t, int *a8) {
+     if (tt == MTLTextureType3D && [self nvi]->mtl_type == 7 && !slices.location) slices = NSMakeRange(0, 1);
+     if (((tt == MTLTextureType1D || tt == MTLTextureType1DArray) && [self nvi]->mtl_type != (uint32_t)tt) || (tt == MTLTextureType2DMultisample && ([self nvi]->mtl_type != 4 && [self nvi]->mtl_type != 8)) || (tt == MTLTextureType2DMultisampleArray && [self nvi]->mtl_type != 8) || (([self nvi]->mtl_type == 4 || [self nvi]->mtl_type == 8) && tt != MTLTextureType2DMultisample && tt != MTLTextureType2DMultisampleArray) || (tt == MTLTextureType3D && [self nvi]->mtl_type != 7)) { nvlog("newTextureView: textureType %lu of a %u-typed texture — not carried", (unsigned long)tt, [self nvi]->mtl_type); return nil; }
+     XeMTLTexture *v = [XeMTLTexture new];
++    v->_isDrawable = _isDrawable;
+     { XeMTLTexture *vp_ = _parent ? _parent : self; __atomic_fetch_add(&vp_->_nviews, 1, __ATOMIC_ACQ_REL); }  v->_parent = _parent ? _parent : self; v->_usage = [self usage];  v->_q = _q; v->_fmt = f; v->_surf = _surf; v->_plane = _plane; v->_mips = (uint32_t)levels.length;
+     v->_viewParent = self; v->_relativeLevel = (uint32_t)levels.location; v->_relativeSlice = (uint32_t)slices.location;
+     v->_viewType = (uint32_t)tt; v->_viewSlices = (uint32_t)slices.length;
+@@ -3907,7 +3914,11 @@ - (XeMTLRenderPipelineState *)nvmtlSamplerPipeline {
+                 NSString *gk=nvmtl_sampvar_key(_ps->_descriptor,vf,ff,key); selected=nvmtl_sampvar_get(gk);
+                 NSData *v=selected?nil:nvmtl_translate_samplers(vf,vS,0,&why),*f=(selected||!v)?nil:(ff?nvmtl_translate_samplers(ff,fS,_ps->_a8mask,&why):[NSData data]);
+                 if(v && f) {
++                    // Keep the original reflection, but leave AIR nil to mark these variants as specialized.
++                    NSDictionary *vr = nvmtl_function_reflection(vf), *fr = nvmtl_function_reflection(ff);
+                     XeMTLFunction *vs=[XeMTLFunction new],*fs=ff?[XeMTLFunction new]:nil;
++                    if (vr) vs->_refl = vr;
++                    if (fr) fs->_refl = fr;
+                     vs->_spirv=v;vs->_fname=vf->_fname;vs->_stage=vf->_stage;
+                     if(fs){fs->_spirv=f;fs->_fname=ff->_fname;fs->_stage=ff->_stage;}
+                     MTLRenderPipelineDescriptor *desc=[_ps->_descriptor copy];desc.vertexFunction=vs;desc.fragmentFunction=fs;
+@@ -5250,6 +5261,7 @@ - (void)dealloc { for (uint32_t k = 0; k < _npk; k++) nvmtl_vk_image_destroy(&_p
+     if (_type != MTLHeapTypePlacement) { nvlog("heap newTextureWithDescriptor:offset: on a non-placement heap"); return nil; }
+     if (!d) return nil;
+     XeMTLTexture *t = [XeMTLTexture new];
++    t->_isDrawable = nvmtl_desc_drawable(d);
+     t->_fmt = d.pixelFormat; t->_mips = (uint32_t)(d.mipmapLevelCount ? d.mipmapLevelCount : 1);
+     t->_usage = d.usage;
+     uint32_t dvk = 0, dasp = 0;
+@@ -5351,6 +5363,7 @@ - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)a {
+     const int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
+     const uint32_t key[12] = { 1, w, hh, vkf, bpp, (uint32_t)a8, mips, (uint32_t)wantStex, type, layers, 0, 0 };
+     XeMTLTexture *t = [XeMTLTexture new];
++    t->_isDrawable = nvmtl_desc_drawable(d);
+     NSUInteger off = 0, len = charge; BOOL rec = NO;
+     if (!noRecycle && _npk && nvmtl_heap_unpark(self, key, &t->_i, &off, &len) == 0) {
+         rec = YES; t->_i.layout = 0;
+@@ -6280,12 +6293,39 @@ - (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)src sourceRange:
+     for (NSUInteger k = 0; k < r.length; k++) [d->_cmds[di + k] nvmtlCopyFrom:s->_cmds[r.location + k]];
+ }
+ - (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)r {}
++static NSUInteger nvmtl_matching_mip(XeMTLTexture *t, XeMTLTexture *base) {
++    NSUInteger w = t.width, h = t.height, depth = t.depth;
++    for (NSUInteger level = 0; level < t.mipmapLevelCount; level++) {
++        if (w == base.width && h == base.height && depth == base.depth) return level;
++        if (w < base.width || h < base.height || depth < base.depth) break;
++        w = MAX(1ul, w >> 1);
++        h = MAX(1ul, h >> 1);
++        depth = MAX(1ul, depth >> 1);
++    }
++    return NSNotFound;
++}
++static int nvmtl_copy_image_dim(uint32_t mtl_type) {
++    if (mtl_type == 0 || mtl_type == 1) return 1;
++    if (mtl_type == 7) return 3;
++    if (mtl_type == 9) return 0;
++    return 2;
++}
+ - (void)copyFromTexture:(id<MTLTexture>)src toTexture:(id<MTLTexture>)dst {
+-    XeMTLTexture *s = (XeMTLTexture *)src;
+-    if (!s) { nvlog("blit copyFromTexture:toTexture: nil"); return; }
+-    [self copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+-               sourceSize:MTLSizeMake(s.width, s.height, s.textureType == MTLTextureType3D ? s.depth : 1) toTexture:dst
+-         destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
++    XeMTLTexture *s = (XeMTLTexture *)src, *d = (XeMTLTexture *)dst;
++    if (!s || !d) { nvlog("blit copyFromTexture:toTexture: nil"); return; }
++    nvk_image *si = [s nvi], *di = [d nvi];
++    const int sdim = si ? nvmtl_copy_image_dim(si->mtl_type) : 0;
++    const int ddim = di ? nvmtl_copy_image_dim(di->mtl_type) : 0;
++    if (!si || !di || !si->img || !di->img || !sdim || sdim != ddim ||
++        s.pixelFormat != d.pixelFormat || s.sampleCount != d.sampleCount) {
++        nvlog("blit copyFromTexture:toTexture: incompatible image type, format, or sample count"); return;
++    }
++    NSUInteger sl = nvmtl_matching_mip(s, d), dl = 0;
++    if (sl == NSNotFound) { sl = 0; dl = nvmtl_matching_mip(d, s); }
++    NSUInteger slices = MIN(nvmtl_texture_slice_count(s), nvmtl_texture_slice_count(d));
++    if (dl == NSNotFound || !slices) { nvlog("blit copyFromTexture:toTexture: no matching mip or slice"); return; }
++    [self copyFromTexture:s sourceSlice:0 sourceLevel:sl toTexture:d destinationSlice:0 destinationLevel:dl
++               sliceCount:slices levelCount:MIN(s.mipmapLevelCount - sl, d.mipmapLevelCount - dl)];
+ }
+ - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)row
+    sourceBytesPerImage:(NSUInteger)img sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst
+diff --git a/plugin/XeMTLDevice.m b/plugin/XeMTLDevice.m
+index f2e6b14..ae8f1d0 100644
+--- a/plugin/XeMTLDevice.m
++++ b/plugin/XeMTLDevice.m
+@@ -1161,6 +1161,10 @@ static BOOL nvmtl_desc_fbo(MTLTextureDescriptor *d) {
+     SEL s = sel_registerName("framebufferOnly");
+     return d && [d respondsToSelector:s] && ((BOOL (*)(id, SEL))objc_msgSend)(d, s);
+ }
++static BOOL nvmtl_desc_drawable(MTLTextureDescriptor *d) {
++    SEL s = sel_registerName("isDrawable");
++    return d && [d respondsToSelector:s] && ((BOOL (*)(id, SEL))objc_msgSend)(d, s);
++}
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
+     if (nvmtl_vk_init()) return nil;
+     if (d.textureType == MTLTextureTypeTextureBuffer) {
+@@ -1176,6 +1180,7 @@ static BOOL nvmtl_desc_fbo(MTLTextureDescriptor *d) {
+     t->_ropt = (MTLResourceOptions)d.cpuCacheMode | ((MTLResourceOptions)d.hazardTrackingMode << MTLResourceHazardTrackingModeShift)
+              | ((MTLResourceOptions)d.storageMode << MTLResourceStorageModeShift);
+     t->_fbo = nvmtl_desc_fbo(d);
++    t->_isDrawable = nvmtl_desc_drawable(d);
+     t->_fmt = d.pixelFormat;
+     uint32_t dvk = 0, dasp = 0;
+     if (nvmtl_depthfmt(d.pixelFormat, &dvk, &dasp) == 0) {
+@@ -1467,6 +1472,7 @@ static void nvmtl_roots_log(IOSurfaceRef surf, size_t w, size_t h, MTLTextureDes
+     t->_ropt = (MTLResourceOptions)d.cpuCacheMode | ((MTLResourceOptions)d.hazardTrackingMode << MTLResourceHazardTrackingModeShift)
+              | ((MTLResourceOptions)d.storageMode << MTLResourceStorageModeShift);
+     t->_fbo = nvmtl_desc_fbo(d);
++    t->_isDrawable = nvmtl_desc_drawable(d);
+     uint32_t vkf = 0, bpp = 0; int a8 = 0;
+     if (nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
+     int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
+@@ -1518,6 +1524,7 @@ static void nvmtl_roots_log(IOSurfaceRef surf, size_t w, size_t h, MTLTextureDes
+                 && to->_tile4 == (want != 0)) {
+                 to->_q = nvmtl_device_queue(); to->_surf = surf; CFRetain(surf); to->_surfOwned = YES; to->_plane = plane;
+                 to->_fmt = d.pixelFormat; to->_stex = to->_i.storage != 0; to->_usage = d.usage; to->_ropt = t->_ropt; to->_fbo = t->_fbo;
++                to->_isDrawable = t->_isDrawable;
+                 nvmtl_texture_desc_swizzle(to, d);
+                 if (nvmtl_tile4_relayout(self, from, to)) {
+                     nvmtl_vk_tile4_content_set_dim(sid, (uint32_t)w, (uint32_t)h, (uint32_t)srow, want);
+@@ -1543,6 +1550,7 @@ static void nvmtl_roots_log(IOSurfaceRef surf, size_t w, size_t h, MTLTextureDes
+         XeMTLTexture *alias = (XeMTLTexture *)[backing newTextureViewWithPixelFormat:d.pixelFormat];
+         if (alias) {
+             alias->_viewParent = nil; alias->_usage = d.usage; alias->_ropt = t->_ropt; alias->_fbo = t->_fbo;
++            alias->_isDrawable = t->_isDrawable;
+             alias->_tile4 = backing->_tile4;   // <wtl> §32.16
+             nvmtl_texture_desc_swizzle(alias, d);
+             if(surf)nvmtl_vk_diag_surface([alias nvi],IOSurfaceGetID(surf));
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 9333953..f8dc20d 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -9792,7 +9792,7 @@ static void nvmtl_image_transition(nvk_cmdbuf *c, nvk_image *img, VkImageLayout
+         srcS |= VK_PIPELINE_STAGE_HOST_BIT;
+     }
+     VkImageSubresourceRange r = { nvmtl_barrier_aspect(img), 0, img->mips ? img->mips : 1, 0,
+-                                  img->mtl_type == 7 ? 1 : (img->layers ? img->layers : 1) };
++                                  img->mtl_type == 7 ? VK_REMAINING_ARRAY_LAYERS : (img->layers ? img->layers : 1) };
+     VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, srcA, dstA,
+         from, to, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, r };
+     nvmtl_sample_pattern pattern = c->sample_pattern;

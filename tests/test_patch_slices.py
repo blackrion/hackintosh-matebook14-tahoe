@@ -20,7 +20,7 @@ SLICES = Path("subsystems/display-kms/patches/slices")
 ROUTES = {
     "kms_core": (stack.CORE_INCLUDES, [1, 2, 3, 4, 5, 14, 15, 16, 25]),
     "kms_drm": (stack.DRM_INCLUDES, [3]),
-    "kms_plugin": (stack.PLUGIN_INCLUDES, [1, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24, 26]),
+    "kms_plugin": (stack.PLUGIN_INCLUDES, [1, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27]),
 }
 
 def additions(name, directory=SLICES, markers="+"):
@@ -847,10 +847,50 @@ int main(void) {{
 """
         run_native("slice26_vk_conformance", src, "c", ["-std=c11", "-Wall", "-Werror"])
 
+    def test_slice27_drawable_blit_refl(self):
+        code = patched("27-xemtl-drawable-blit-refl.patch")
+        added = additions("27-xemtl-drawable-blit-refl.patch")
+        # Extract and compile real nvmtl_matching_mip + nvmtl_copy_image_dim from slice 27
+        dim_fn = section(code, "static int nvmtl_copy_image_dim(", "- (void)copyFromTexture:")
+        mip_fn = section(code, "static NSUInteger nvmtl_matching_mip(", "static int nvmtl_copy_image_dim(")
+        self.assertIn("- (BOOL)isDrawable { return _isDrawable; }", added)
+        self.assertIn("alias->_isDrawable = t->_isDrawable;", added)
+        self.assertIn("if (vr) vs->_refl = vr;", added)
+        self.assertIn("VK_REMAINING_ARRAY_LAYERS", added)
+        src = f"""
+#import <Foundation/Foundation.h>
+#include <assert.h>
+@interface XeMTLTexture : NSObject
+@property NSUInteger width, height, depth, mipmapLevelCount;
+@end
+@implementation XeMTLTexture @end
+{mip_fn}
+{dim_fn}
+static XeMTLTexture *mk(NSUInteger w, NSUInteger h, NSUInteger d, NSUInteger m) {{
+    XeMTLTexture *t = [XeMTLTexture new];
+    t.width = w; t.height = h; t.depth = d; t.mipmapLevelCount = m;
+    return t;
+}}
+int main(void) {{
+    @autoreleasepool {{
+        assert(nvmtl_copy_image_dim(0) == 1 && nvmtl_copy_image_dim(1) == 1);
+        assert(nvmtl_copy_image_dim(2) == 2 && nvmtl_copy_image_dim(3) == 2 && nvmtl_copy_image_dim(5) == 2 && nvmtl_copy_image_dim(6) == 2);
+        assert(nvmtl_copy_image_dim(7) == 3 && nvmtl_copy_image_dim(9) == 0);
+        assert(nvmtl_matching_mip(mk(64, 64, 1, 4), mk(32, 32, 1, 3)) == 1);
+        assert(nvmtl_matching_mip(mk(32, 32, 1, 3), mk(64, 64, 1, 4)) == NSNotFound);
+        assert(nvmtl_matching_mip(mk(48, 32, 1, 3), mk(24, 16, 1, 2)) == 1);
+        assert(nvmtl_matching_mip(mk(16, 16, 4, 3), mk(4, 4, 1, 1)) == 2);
+        assert(nvmtl_matching_mip(mk(48, 32, 1, 3), mk(32, 32, 1, 3)) == NSNotFound);
+    }}
+    return 0;
+}}
+"""
+        run_native("slice27_drawable_blit_refl", src, "m", ARC + ["-Wall", "-Werror", "-framework", "Foundation"])
+
     def test_order_and_routing(self):
         manifest = stack.load_manifest()
         files = sorted(p.relative_to(REPO) for p in (REPO / SLICES).glob("*.patch"))
-        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 27)))
+        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 28)))
         docs = (REPO / SLICES.parent / "README.md").read_text()
         targets = {t["groups"][0]: t for t in canary.TARGETS}
         for group, (includes, numbers) in ROUTES.items():
