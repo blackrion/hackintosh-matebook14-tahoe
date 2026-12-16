@@ -47,12 +47,12 @@ class PatchSlices(unittest.TestCase):
     def test_late_frame_floor_expires(self):
         code = patched("14-kernel-flip-timeout.patch")
         streak = section(code, "static int gIopXeBoostStreak", "struct NVXeFlipMapping")
-        wait = section(code, "NVSurfResult status = kSurfTimeout;", "const SInt64 spent =")
+        wait = section(code, "const uint64_t tm = mach_absolute_time();", "const SInt64 spent =")
         wait = wait[:wait.rindex("if (status == kSurfTimeout)")]
         # Fill only the unchanged gaps between slice 14 hunks from nvrm-accel.cpp.
         # Both timer registration and callbacks run through the driver functions.
         state = section(code, "static int gXeBoostFloor;", "static volatile unsigned int gSurfLateId")
-        expire = section(code, "        int now = 0;", "    uint64_t hold = 0;")
+        expire = section(code, "        int now = 0;", "    if (!gXeBoostCall)")
         late = section(code, "    uint64_t hold = 0;", "static bool nvAccelXeFlipArm(")
         log_end = late.index("\n", late.index('ALOG("iop: late frame')) + 1
         src = r"""
@@ -65,7 +65,7 @@ static IOLock locked;
 static uint64_t tick, armed;
 static int mhz = 350, raises, restores;
 static SInt64 gCntXeBoosts;
-enum { kIOReturnSuccess = 0, gIopXeBoostUs = 8500 };
+enum { kIOReturnSuccess = 0, gIopXeBoostUs = 5800 };
 #define ALOG(...) ((void)0)
 #define OSAddAtomic64(n,p) (*(p) += (n))
 static IOLock *IOLockAlloc() { return &locked; }
@@ -82,8 +82,9 @@ static void thread_call_enter_delayed(thread_call_t fn, uint64_t deadline) {
     assert(locked && fn && !armed && deadline > tick);
     armed = deadline;
 }
-static uint64_t mach_absolute_time() { assert(locked); return tick; }
+static uint64_t mach_absolute_time() { return tick; }
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) { *out = ns / 1000000; }
+static SInt64 nvIopUsBetween(uint64_t a, uint64_t b) { return (SInt64)((b - a) * 1000ull); }
 static int nvAccelResidentCall(const char *, void *want, int *actual, int *max, void *) {
     assert(locked);
     if (want) {
@@ -122,18 +123,20 @@ static void nvXeBoostLate(void)
                 thread_call_enter_delayed(gXeBoostCall, gXeBoostUntil);
             }
         }
-    }
 """ + late[log_end:] + streak + r"""
 enum NVSurfResult { kSurfReady, kSurfTimeout, kSurfFailed };
 static SInt64 gCntXeLate;
 static NVSurfResult result;
 static NVSurfResult nvSurfWaitReadyEx(unsigned, unsigned us, bool, uint64_t) {
-    assert(us == 8500);
+    assert(us == 5800);
     return result;
 }
+struct FakeSurf { unsigned getSurfaceID() const { return 1; } };
+static FakeSurf fakeSurf;
 static void frame(NVSurfResult next) {
     result = next;
-    unsigned msid = 1, gXeArmSeq = 1;
+    FakeSurf *s = &fakeSurf;
+    unsigned gXeArmSeq = 1;
 """ + wait + r"""
 }
 static void fire(uint64_t when) {
@@ -151,7 +154,7 @@ static void advance(uint64_t ms) {
 }
 static void capped_run(uint64_t start, uint64_t delay, int hold) {
     const int before = raises;
-    const uint64_t cap = start + 2000, restored = cap + delay;
+    const uint64_t cap = start + 15000, restored = cap + delay;
     const uint64_t previousCooldown = gXeBoostCooldownTil;
     gIopXeBoostHoldMs = hold;
     for (uint64_t t = start; t < cap; t += 10) {
@@ -164,8 +167,6 @@ static void capped_run(uint64_t start, uint64_t delay, int hold) {
     }
     advance(cap-1);
     assert(armed == cap && gXeBoostCapped && mhz == 2200);
-    // Hold the due callback in the queue, including a late frame immediately
-    // before dispatch. Even a delay longer than the cooldown cannot renew it.
     for (tick = cap; tick < restored; ++tick) {
         nvXeBoostLate();
         assert(!locked && armed == cap && gXeBoostUntil == cap && gXeBoostCapped);
@@ -174,44 +175,101 @@ static void capped_run(uint64_t start, uint64_t delay, int hold) {
     }
     fire(restored);
     assert(mhz == 350 && !gXeBoostFloor && !gXeBoostCapped && restores == before+1);
-    assert(gXeBoostCooldownTil == restored+500);
-    for (uint64_t t = restored; t < restored+500; ++t) {
+    assert(gXeBoostCooldownTil == restored+250);
+    for (uint64_t t = restored; t < restored+250; ++t) {
         advance(t); nvXeBoostLate();
         assert(!locked && !armed && mhz == 350 && raises == before+1);
     }
-    gIopXeBoostHoldMs = 150;
-    advance(restored+500); nvXeBoostLate();
-    assert(mhz == 2200 && raises == before+2 && armed == restored+650);
-    advance(restored+650);
-    assert(mhz == 350 && restores == raises && gXeBoostCooldownTil == restored+500);
+    gIopXeBoostHoldMs = 250;
+    advance(restored+250); nvXeBoostLate();
+    assert(mhz == 2200 && raises == before+2 && armed == restored+500);
+    advance(restored+500);
+    assert(mhz == 350 && restores == raises && gXeBoostCooldownTil == restored+250);
 }
 int main() {
-    frame(kSurfTimeout); frame(kSurfTimeout);
-    assert(!raises && gCntXeLate == 2);
-    frame(kSurfReady);
-    frame(kSurfTimeout); frame(kSurfTimeout);
-    assert(!raises && gCntXeLate == 4);
-    frame(kSurfTimeout);
-    assert(raises == 1 && gCntXeLate == 5 && mhz == 2200);
-    advance(150);
-    assert(restores == 1 && mhz == 350);
-    frame(kSurfFailed);
-    frame(kSurfTimeout); frame(kSurfTimeout); frame(kSurfFailed);
-    frame(kSurfTimeout); frame(kSurfTimeout);
-    assert(raises == 1 && gCntXeLate == 9 && !armed);
-    capped_run(10000, 0, 150);
-    capped_run(14000, 50, 150);
-    capped_run(18000, 650, 150);
-    capped_run(22000, 650, 60000);
-    for (uint64_t start = 26000; start < 36000; start += 1000) {
-        advance(start); nvXeBoostLate();
-        assert(mhz == 2200 && gXeBoostSince == start && !gXeBoostCapped);
-        advance(start + 149); assert(mhz == 2200);
-        advance(start + 150); assert(mhz == 350 && !gXeBoostFloor);
+    // 1. Solitary 10 Hz idle ticks (100 ms gap >= 25 ms) never trigger boost.
+    for (uint64_t t = 1000; t <= 1500; t += 100) {
+        advance(t); frame(kSurfTimeout);
+        assert(!raises && mhz == 350);
     }
+    // 2. Active animation cadence (< 25 ms gap) boosts immediately on 1 slow frame.
+    advance(1516); frame(kSurfTimeout);
+    assert(raises == 1 && mhz == 2200);
+    // 3. Fast 120 Hz frames (< 5.8 ms) keep boost alive for 5 s with zero sawtooth drop.
+    for (uint64_t t = 1524; t <= 6500; t += 8) {
+        advance(t); frame(kSurfReady);
+        assert(mhz == 2200 && raises == 1 && restores == 0);
+    }
+    // 4. Going idle expires and restores base clock after hold_ms (250 ms).
+    advance(6749); assert(mhz == 2200);
+    advance(6750); assert(mhz == 350 && restores == 1 && !gXeBoostFloor);
+    // 5. Runaway continuous boost hits 15 s cap + 250 ms cooldown.
+    capped_run(10000, 0, 250);
+    capped_run(30000, 50, 250);
+    capped_run(50000, 350, 250);
+    capped_run(70000, 350, 60000);
 }
 """
         run_native("late_floor", src, "cpp", ["-std=c++17", "-Wall", "-Werror"])
+
+    def test_ccs_demote_window_recovery(self):
+        code = patched("13-xemtl-surface-lifetime.patch")
+        demote = section(code, "    if (wasCcs && nvmtl_vk_ccs_on()) {", "    nvmtl_vk_po_detach(sid);")
+        src = r"""
+#include <assert.h>
+#include <stdint.h>
+#define BOOL bool
+#define YES true
+#define NO false
+#define CLOCK_UPTIME_RAW 0
+static uint64_t now_ns = 1000000000ull;
+static uint64_t clock_gettime_nsec_np(int) { return now_ns; }
+static int nvmtl_vk_ccs_on(void) { return 1; }
+static int diag22 = 0;
+extern "C" void nvmtl_po_diag_inc(unsigned idx) { if (idx == 22) ++diag22; }
+struct Tex {
+    uint8_t _ccsDemotes = 0;
+    uint16_t _ccsDefer = 0;
+    BOOL _ccsTried = YES;
+    uint64_t _ccsRetryAfter = 0;
+    uint64_t _ccsLastDemoteNs = 0;
+};
+static void on_demote(Tex *r, BOOL wasCcs) {
+""" + demote + r"""
+}
+static bool can_promote(Tex *r) {
+    return !r->_ccsTried && (!r->_ccsRetryAfter || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= r->_ccsRetryAfter);
+}
+int main() {
+    Tex t;
+    // 1. Occasional screenshots spaced 35 s apart never permanently kill CCS.
+    for (int i = 0; i < 10; ++i) {
+        t._ccsTried = YES;
+        on_demote(&t, YES);
+        assert(can_promote(&t));
+        assert(t._ccsRetryAfter == 0);
+        now_ns += 35000000000ull;
+    }
+    // 2. Rapid thrash (>= 5 demotes within 30 s) enters 30 s cooldown, then recovers.
+    t = Tex{};
+    for (int i = 0; i < 4; ++i) {
+        now_ns += 1000000000ull;
+        on_demote(&t, YES);
+        assert(can_promote(&t));
+    }
+    now_ns += 1000000000ull;
+    on_demote(&t, YES);
+    assert(!can_promote(&t));
+    assert(t._ccsRetryAfter == now_ns + 30000000000ull);
+    now_ns += 29000000000ull;
+    assert(!can_promote(&t));
+    now_ns += 1000000000ull;
+    assert(can_promote(&t));
+    assert(diag22 == 15);
+    return 0;
+}
+"""
+        run_native("ccs_demote_window", src, "cpp", ["-std=c++17", "-Wall", "-Werror"])
 
     def test_sleep_gate_and_flip_cache(self):
         code = patched("14-kernel-flip-timeout.patch")

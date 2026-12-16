@@ -10,7 +10,7 @@
 #define FLMH_BOARD_PANEL_WIDTH      2880
 #define FLMH_BOARD_PANEL_HEIGHT     1920
 #define FLMH_BOARD_PANEL_REFRESH_HZ 120
-#define FLMH_BOARD_BOOST_US         8500
+#define FLMH_BOARD_BOOST_US         5800
 #define FLMH_BOARD_BACKLIGHT_MIN_PCT 5
 #define FLMH_BOARD_OLED_BLANK_PCT   0
 #define FLMH_BOARD_SYSTEM_FOZ       "/Library/GPUBundles/xemtl/mesa-ro/shared.foz"
