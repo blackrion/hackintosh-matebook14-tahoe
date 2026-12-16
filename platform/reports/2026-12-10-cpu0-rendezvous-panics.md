@@ -8,6 +8,12 @@
 - spindump、fs_usage、IntelSpeedShiftEPP **继续禁用**。macOS 自己也会调 spindump（比如关机卡住时生成的 `shutdown_stall` 报告，今天出现过 3 次，都没出事），所以日常也有小概率撞上。
 - 下一步要回答的是"CPU 0 当时在干什么"。CPU 0 是 BSP（APIC 32），GPU 的 MSI 中断也在它上面处理。候选原因：只发给 BSP 的 SMI（要看 `MSR_SMI_COUNT` 0x34 是否只在 CPU 0 上涨），一次永远不返回的 MMIO 读，或者 IPI/NMI 的 APIC 目标路由有问题。打算用 FLMHHybridPM 的 XCPM 钩子（每个核每秒都会跑上千次）记录每个核的 SMI 计数和"两次钩子之间最长消失了多久"，不靠 rendezvous 也能看出 CPU 0 有没有周期性失联。
 
+## 2026-12-17 25G342 KDK 核验与驱动侧修复补充
+
+1. **暂停 `lab-x2apic-nmi`（MADT Type 9）实验**：反汇编 `25G342` KDK 证实，内核 `_acpi_count_enabled_logical_processors` 与 `AppleACPIPlatform.kext` `AppleACPICPU::startSerialized` **均只识别 Type 0 处理器记录并跳过所有非 Type 0 记录**；跨核调试 NMI 由 `_lapic_send_nmi` 通过 x2APIC ICR MSR `0x830` 投递，不依赖 MADT Type 4/10 LINT1。因此应继续保留现行 Type 0 + Type 4 的 `APIC-FLMH-BSP0.aml`，不要在无内核枚举补丁的情况下推广 Type 9 表。
+2. **日志口径解释与 SMI 核查**：`25G342` `mp_kdp_enter` 先逐核打印 `+0x151c` pending 位再重读全局 `_mp_kdp_ncpus`，可解释 `NMI pending on cpus: 0 1` 与 `expected 16 acks but received 15` 同时出现；实机 `debug.flmhpm.percpu` 显示 16 核 `MSR_SMI_COUNT` 一致，排除单核（仅 BSP）SMI 风暴。
+3. **驱动侧硬中断缺陷已修（Slice 28）**：审计发现 `xg_pci_filter → xg_irqoff_mark → curthread` 在硬中断过滤器上下文可能触发 `IOMallocZero` / `lck_spin_alloc_init`，且 `xg_curthread` / `xg_dpcpu_block` 竞争分支在关中断持自旋锁期间调用 `IOFree`。该缺陷已由 [28 切片](../../subsystems/display-kms/patches/slices/28-kernel-irq-boost-restore.patch) 修复。由于普通关中断本身不屏蔽硬件 NMI，在重建内核并完成受控实机复测前，仍维持 `spindump` / `fs_usage` 禁令。
+
 ## 结论
 
 本机 15 次内核 panic 里，12 次是同一种：系统要所有 CPU 汇合（rendezvous），或者调试器发 NMI 要所有 CPU 应答时，**只有 CPU 0 不应答**，连 NMI 都叫不醒（`15 of 16 responses`、`expected 16 acks but received 15`、`NMI pending on cpus: 0 …`）。CPU 0 是 BSP（APIC 32，P 核）。

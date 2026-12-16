@@ -34,3 +34,18 @@
 2020 年收录的 `MacBookPro14,1` [公开历史样本](https://github.com/khronokernel/DarwinDumped/blob/259dd5d1e48a2370c37d95d1ca27219badd32b36/MacBookPro/MacBookPro14,1/IORegistry/IOregViewer/Resources/dataFiles/IOService/data188.txt)（IOService `data188.txt`）同样见 `Gen95`、`0x1080020` 与 `AppleIntelKBLGraphicsVADriver`。旧样本不能验证 `25G342`，当前仍缺同构建真机运行对照。未证实这四个键造成崩溃，也不将旧平台值移植到 Meteor Lake。
 
 本机默认 Metal 设备的 `registryID` 精确命中唯一 `IOAccelerator` 条目 `NMXAccel`，主屏当前 GPU 也匹配（`main_display_match=true`，结果为 `false` 或 `null` 时不能认为测到主屏）。排查服务匹配时需区分 [Metal registryID 文档](https://developer.apple.com/documentation/metal/mtldevice/registryid) 对应的 `registryID`（可配合 [IORegistryEntryIDMatching 文档](https://developer.apple.com/documentation/iokit/1514880-ioregistryentryidmatching) 查找条目）和 Mach port。
+
+### 25G342 原生二进制反汇编根因（2026-12-17）
+
+对照本机 `25G342` `dyld_shared_cache_x86_64h` 反汇编已定位完整崩坏链：
+
+1. **崩溃点（`AppleGVACore`）**：`AVFPixelProcessCore_PrepareToTransferImages → kAVF_PP0_IOServiceInfo → loadGPUAccelerator` 调用 `IORegistryEntryCreateCFProperty(svc, CFSTR("IODVDBundleName"))`。`NMXAccel` 无该键而返回 `NULL`，随后无条件跳转执行 `CFRelease(NULL)`（触发 `*** CFRelease() called with NULL ***` + `ud2`）。`AppleGVACore` 还会从原装 VA bundle 动态解析 `AVD_CreateAVDAccelerator` / `AVD_DestroyAVDAccelerator`，因此**绝不可**把旧代 Gen95/Gen11 的 `IODVDBundleName` 等键伪造到 Meteor Lake。
+2. **分流门控（`SkyLight`）**：`CompositorMetal::new_compositor` 仅通过 `[device.name rangeOfString:@"Intel"].location != NSNotFound` 判定是否启用独立 Intel GVA 视频合成分支，未发现对 `IOGVAScaler`、`DisplayPipeSupported` 或 `TransactionsSupported` 的额外门控。
+3. **当前状态**：`XeMTLDriver` 的 WindowServer 中性设备名策略（`xemtl_ws_neutral_name()` 返回 `Xe Graphics (XeMTL)`）正命中上述 `SkyLight` 门控，同时完整保留 `registryID`、`acceleratorPort` 与显示管线事务能力。QuickTime 全屏实机受控验收仍待执行，未实测前不宣称已关闭。
+
+## USB-C 外接显示（DP，`#29`）VBT 与阻断位置
+
+本机 `XeGfxDisplayNub` 公布的 7680 B VBT 含 3 条子设备记录：`0x08`（`0x1806`，DVO 10，内屏 eDP A）、`0x20`（`0x68C6`，DVO 15，DP-G / TC2）、`0x10`（`0x60D2`，DVO 18，HDMI-H / TC3）。
+
+- **第一处代码阻断**：内核树 `gpu/xkpi/src/i915/intel_bios.c` 在 `xg_display_kms_level() >= 1` 时会从 `display->vbt.display_devices` 主动删除所有非 `DEVICE_TYPE_INTERNAL_CONNECTOR` 条目，导致上游 `intel_ddi` / `intel_tc` 外接端口初始化路径从未运行。
+- **第二阶段约束**：`xg_display_hook.c` 当前仅选取 eDP 连接器，且 `XeGfxDisplay.h` 固定单连接上限。后续实验应先在 U 盘单变量放行 TC2 记录 PHY/HPD/AUX/EDID，再推进多连接 framebuffer。
