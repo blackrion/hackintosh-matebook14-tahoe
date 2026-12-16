@@ -158,7 +158,8 @@
       "subsystems/display-kms/patches/slices/05-kms-memory-alloc.patch",
       "subsystems/display-kms/patches/slices/14-kernel-flip-timeout.patch",
       "subsystems/display-kms/patches/slices/15-kernel-rw-fence.patch",
-      "subsystems/display-kms/patches/slices/16-kernel-rq-stats.patch"
+      "subsystems/display-kms/patches/slices/16-kernel-rq-stats.patch",
+      "subsystems/display-kms/patches/slices/25-kernel-boost-cadence.patch"
     ],
     "kms_drm": [
       "subsystems/display-kms/patches/kernel/xegfx-drm-shmem-multipage.patch",

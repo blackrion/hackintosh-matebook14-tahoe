@@ -24,7 +24,7 @@
 | `L1_sealed_os_base` | 声明原生系统基底与回退槽边界 | `/System` 100% SSV 封存、原生 AMFI 配 `NMTrust`、无侵入音频、禁用态 `AMFIPass.kext` 与 `VoodooHDA_BL.kext` |
 | `L2_thin_kernel_userspace` | 声明精简内核与用户态图形媒体栈约束 | `shmem_contig_default_pages` 默认值对齐、禁止 DIY 缩放器与排除实验回流 |
 | `L3_protocol_alignment` | 声明显示、输入、无线、S0ix 与异构电源协议对齐状态 | `APIC-FLMH-BSP0.aml`、`SSDT-TPDX.aml`、AX201 Gen3 TX 环防回归、`S0ixStandby` 标记 |
-| `L4_source_of_truth_gates` | 声明事实源清单、门禁脚本与补丁切片的索引绑定 | `manifest.json`、24 份主题切片（`patches.kms_*`）、上游 SHA 绑定、[check_tahoe_abi.py](tools/check_tahoe_abi.py) |
+| `L4_source_of_truth_gates` | 声明事实源清单、门禁脚本与补丁切片的索引绑定 | `manifest.json`、25 份主题切片（`patches.kms_*`）、上游 SHA 绑定、[check_tahoe_abi.py](tools/check_tahoe_abi.py) |
 
 AX201 构建器先按 `patch_sha256.wifi_ax201` 核验四份补丁，再按 `patches.wifi_ax201` 顺序应用。共存补丁仅对 `0x7e40` 且固件名为 `iwlwifi-ma-b0-hr-b0-83.ucode` 的设备启用 `NW` 仲裁。固件支持 cap67 时模块为 `0x15`，否则为 `0x14`。其他设备保持 `WIFI + 0`。仅目标设备的 legacy 和 long 组 `0xce` 通知静默处理，不确认待完成命令。
 

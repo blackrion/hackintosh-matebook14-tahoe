@@ -18,7 +18,7 @@ import upstream_canary as canary
 CPP_FLAGS = ["-std=c++17", "-Wall", "-Werror"]
 SLICES = Path("subsystems/display-kms/patches/slices")
 ROUTES = {
-    "kms_core": (stack.CORE_INCLUDES, [1, 2, 3, 4, 5, 14, 15, 16]),
+    "kms_core": (stack.CORE_INCLUDES, [1, 2, 3, 4, 5, 14, 15, 16, 25]),
     "kms_drm": (stack.DRM_INCLUDES, [3]),
     "kms_plugin": (stack.PLUGIN_INCLUDES, [1, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24]),
 }
@@ -784,7 +784,7 @@ int main() {{
     def test_order_and_routing(self):
         manifest = stack.load_manifest()
         files = sorted(p.relative_to(REPO) for p in (REPO / SLICES).glob("*.patch"))
-        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 25)))
+        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 26)))
         docs = (REPO / SLICES.parent / "README.md").read_text()
         targets = {t["groups"][0]: t for t in canary.TARGETS}
         for group, (includes, numbers) in ROUTES.items():

@@ -1,0 +1,25 @@
+diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
+index 2cfab93..0ef10c3 100644
+--- a/kexts/NVRM/accel/nvrm-accel.cpp
++++ b/kexts/NVRM/accel/nvrm-accel.cpp
+@@ -2782,7 +2782,6 @@ static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitc
+         // transaction when a snapshot was taken (already done for the composite itself), the whole-GPU idle poll otherwise.
+         const uint64_t tm = mach_absolute_time();
+         const SInt64 frameGapUs = gXeBoostLastFrameAbs ? nvIopUsBetween(gXeBoostLastFrameAbs, tm) : 1000000;
+-        gXeBoostLastFrameAbs = tm;
+         const bool activeCadence = frameGapUs > 0 && frameGapUs < 25000;
+         const unsigned int msid = s->getSurfaceID();
+         NVSurfResult status = kSurfTimeout;
+@@ -2807,7 +2806,11 @@ static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitc
+         }
+         const bool marked = status == kSurfReady;
+         nvXeTlNote(&NVXeTl::mark);	// §37.9
+-        const SInt64 markUs = nvIopUsBetween(tm, mach_absolute_time());
++        // A serialized flip worker cannot pick up another frame during the
++        // mark wait. Do not count that backpressure as an idle frame gap.
++        const uint64_t markEnd = mach_absolute_time();
++        gXeBoostLastFrameAbs = status == kSurfFailed ? tm : markEnd;
++        const SInt64 markUs = nvIopUsBetween(tm, markEnd);
+         gXeMarkWaitLastUs = markUs; if (markUs > gXeMarkWaitMaxUs) gXeMarkWaitMaxUs = markUs;
+         if (retired()) return false;
+         if (status == kSurfFailed) {

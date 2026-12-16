@@ -1,6 +1,6 @@
 # FLMH-XX-PCB graphics patch slices (Phase 3B)
 
-The active i915 KMS + XeMTL graphics stack is applied from **twenty-four topic slices** under
+The active i915 KMS + XeMTL graphics stack is applied from **twenty-five topic slices** under
 [`slices/`](slices/). `platform/manifest.json` is the machine-checked source of truth: `patches.kms_core`,
 `patches.kms_drm` and `patches.kms_plugin` give the per-tree application order. A shared slice appears once in each affected group.
 
@@ -30,6 +30,7 @@ The active i915 KMS + XeMTL graphics stack is applied from **twenty-four topic s
 | `22-xemtl-fc-coalescing` | Share in-flight function constant translations with bounded waits and per-owner priority donation | plugin |
 | `23-xemtl-binary-archive` | Mixed Metal binary archive capture and backend cache reuse for compute, BGRA8 and RGBA8 pipelines with safe fallback | plugin |
 | `24-xemtl-mixed-hold-release` | Track deferred unnumbered IOSurface marks so a trailing numbered release clears the legacy kernel bit cleanly | plugin |
+| `25-kernel-boost-cadence` | Anchor late-frame boost cadence to mark-wait completion so sustained slow frames do not suppress GPU frequency boost | core |
 
 Slice 17 removes only the empty `tail call void asm sideeffect "", ""()` marker with the observed ANGLE fragment metadata and attributes. Only affected modules get the `-call1` cache suffix. Ordinary tail calls keep their original AIR and cache keys, including WindowServer's `fixed_frag_lph_cph`. Fetch layouts are published together. Heap exhaustion cannot trigger a texture-only fallback, and pipelines requiring an absent sampler binding are rejected.
 
@@ -140,6 +141,8 @@ required for the offline comparison.
 Slice 23 enables mixed `MTLBinaryArchive` capture and lookup by default (`-DFLMH_MIXED_ARCHIVE=0` disables it). Supported compute pipelines and simple `BGRA8Unorm` / `RGBA8Unorm` render descriptors reuse real Vulkan pipeline cache blobs across processes; unsupported pixel formats (such as `RGBA16Float`) and format mismatches fall back safely to standard pipeline creation.
 
 Slice 24 records when an unnumbered legacy `IOSurface` mark finishes while numbered writers are still pending on the same surface. When the final numbered writer releases (on either success or failure), it retires the deferred legacy kernel bit under `nvmtl_ws_lock` before releasing its own sequence token so the legacy bit cannot leak and stall subsequent `nvSurfWaitReadyEx` waits.
+
+Slice 25 updates `nvAccelXeFlipArm` so `gXeBoostLastFrameAbs` is recorded after the mark wait finishes (keeping the pre-wait timestamp on failed waits) rather than before waiting. Because the flip worker is serialized, counting a >25 ms mark wait as an idle frame gap previously suppressed `nvXeBoostLate` during sustained slow frames.
 
 ## Board parameters
 
