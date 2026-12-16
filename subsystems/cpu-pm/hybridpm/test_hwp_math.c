@@ -61,8 +61,17 @@ int main(void) {
     eq("rapl clamp low 5->15W", flmh_rapl_pl1_watts(unit8, flmh_rapl_set_pl1(unit8, rapl45, 5, 15, 65)), 15);
     const uint64_t rapl_locked = rapl45 | FLMH_RAPL_LOCK_BIT;
     eq("rapl lock refused", flmh_rapl_set_pl1(unit8, rapl_locked, 55, 15, 65), rapl_locked);
+    // restore PL1 RMW: keeps runtime PL2 (80W), PL1 clamp, and time windows while restoring BIOS PL1 (45W) + enable bit
+    const uint64_t rapl_rt = (640ULL << 32) | (1ULL << 47) | (0x62ULL << 17) | (0ULL << 16) | FLMH_RAPL_PL1_ENABLE | (55ULL << 3);
+    const uint64_t rapl_restored = flmh_rapl_restore_pl1(rapl_rt, rapl45);
+    eq("rapl restore pl1 45W", flmh_rapl_pl1_watts(unit8, rapl_restored), 45);
+    eq("rapl restore keeps rt pl2 80W", flmh_rapl_pl2_watts(unit8, rapl_restored), 80);
+    eq("rapl restore keeps upper+clamp+tau", rapl_restored & ~FLMH_RAPL_PL1_FIELD_MASK, rapl_rt & ~FLMH_RAPL_PL1_FIELD_MASK);
+    eq("rapl restore bios disabled", flmh_rapl_restore_pl1(rapl_rt, rapl45 & ~FLMH_RAPL_PL1_ENABLE) & FLMH_RAPL_PL1_ENABLE, 0);
+    eq("rapl restore lock refused", flmh_rapl_restore_pl1(rapl_rt | FLMH_RAPL_LOCK_BIT, rapl45), rapl_rt | FLMH_RAPL_LOCK_BIT);
+    eq("rapl restore zero bios noop", flmh_rapl_restore_pl1(rapl_rt, 0), rapl_rt);
 
     if (fails) return 1;
-    printf("PASS: hwp_math (27 cases)\n");
+    printf("PASS: hwp_math (33 cases)\n");
     return 0;
 }

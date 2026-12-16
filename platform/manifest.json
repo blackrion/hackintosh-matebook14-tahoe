@@ -112,6 +112,11 @@
       "url": "https://github.com/acidanthera/MacKernelSDK.git",
       "rev": "3f750085caa17ec3a7880f11c11bf4f48cd6a164"
     },
+    "mackernelsdk_hybridpm": {
+      "repo": "acidanthera/MacKernelSDK",
+      "url": "https://github.com/acidanthera/MacKernelSDK.git",
+      "rev": "3f750085caa17ec3a7880f11c11bf4f48cd6a164"
+    },
     "voodooi2c": {
       "repo": "VoodooI2C/VoodooI2C",
       "url": "https://github.com/VoodooI2C/VoodooI2C.git",
@@ -289,6 +294,13 @@
       "cpufriend_madt": {
         "layer": "L3",
         "script": "subsystems/cpu-pm/build_cpufriend_flmh.py"
+      },
+      "flmh_hybrid_pm": {
+        "layer": "L3",
+        "script": "subsystems/cpu-pm/hybridpm/build.sh",
+        "upstreams": [
+          "mackernelsdk_hybridpm"
+        ]
       },
       "xegfx_stack": {
         "layer": "L2",

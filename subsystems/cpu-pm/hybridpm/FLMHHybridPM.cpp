@@ -189,7 +189,8 @@ static int msrPl1Apply(int watts)
     const uint64_t cur = rdmsr64(MSR_PKG_POWER_LIMIT);
     if (cur & FLMH_RAPL_LOCK_BIT) return EPERM;
     if (watts == 0) {
-        if (gBiosPl1Msr && gBiosPl1Msr != cur) wrmsr64(MSR_PKG_POWER_LIMIT, gBiosPl1Msr);
+        const uint64_t nv = flmh_rapl_restore_pl1(cur, gBiosPl1Msr);
+        if (nv != cur) wrmsr64(MSR_PKG_POWER_LIMIT, nv);
         return 0;
     }
     if (watts < (int)kPl1MinW || watts > (int)kPl1MaxW) return EINVAL;

@@ -68,9 +68,10 @@ static inline int flmh_pkg_temp_c(uint64_t temp_target_msr, uint64_t pkg_therm_s
     return tj - delta;
 }
 
-#define FLMH_RAPL_LOCK_BIT   (1ULL << 63)
-#define FLMH_RAPL_PL1_ENABLE (1ULL << 15)
-#define FLMH_RAPL_PL1_MASK   0x7FFFULL
+#define FLMH_RAPL_LOCK_BIT        (1ULL << 63)
+#define FLMH_RAPL_PL1_ENABLE      (1ULL << 15)
+#define FLMH_RAPL_PL1_MASK        0x7FFFULL
+#define FLMH_RAPL_PL1_FIELD_MASK  (FLMH_RAPL_PL1_MASK | FLMH_RAPL_PL1_ENABLE)
 
 static inline uint32_t flmh_rapl_unit_shift(uint64_t power_unit_msr)
 {
@@ -102,5 +103,13 @@ static inline uint64_t flmh_rapl_set_pl1(uint64_t power_unit_msr, uint64_t cur_m
     const uint64_t raw = (uint64_t)watts << s;
     if (raw == 0 || raw > FLMH_RAPL_PL1_MASK) return cur_msr;
     return (cur_msr & ~FLMH_RAPL_PL1_MASK) | raw | FLMH_RAPL_PL1_ENABLE;
+}
+
+// Restore BIOS PL1 limit + enable bits only (bits 15:0), preserving runtime PL2, clamping, and time windows.
+static inline uint64_t flmh_rapl_restore_pl1(uint64_t cur_msr, uint64_t bios_msr)
+{
+    if (cur_msr & FLMH_RAPL_LOCK_BIT) return cur_msr;
+    if (!bios_msr) return cur_msr;
+    return (cur_msr & ~FLMH_RAPL_PL1_FIELD_MASK) | (bios_msr & FLMH_RAPL_PL1_FIELD_MASK);
 }
 #endif

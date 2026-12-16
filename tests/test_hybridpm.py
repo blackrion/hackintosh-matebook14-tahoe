@@ -126,8 +126,23 @@ def perf_script_test() -> None:
     subprocess.run(["bash", "-n", str(script)], check=True)
     print("PASS: flmh-perf.sh syntax check")
 
+def builder_and_pl1_rmw_test() -> None:
+    import json
+    build_sh = (BASE / "build.sh").read_text(encoding="utf-8")
+    subprocess.run(["bash", "-n", str(BASE / "build.sh")], check=True)
+    assert "codesign -f -s -" in build_sh and "|| true" not in build_sh.split("codesign", 1)[1].splitlines()[0], "build.sh must fail closed on codesign error"
+    cpp = (BASE / "FLMHHybridPM.cpp").read_text(encoding="utf-8")
+    pl1_body = cpp.split("static int msrPl1Apply(", 1)[1].split("\n}", 1)[0]
+    assert "flmh_rapl_restore_pl1(" in pl1_body and "wrmsr64(MSR_PKG_POWER_LIMIT, gBiosPl1Msr)" not in pl1_body
+    manifest = json.loads((REPO / "platform/manifest.json").read_text(encoding="utf-8"))
+    entry = manifest["components"]["active_builders"]["flmh_hybrid_pm"]
+    assert entry["script"] == "subsystems/cpu-pm/hybridpm/build.sh"
+    assert "mackernelsdk_hybridpm" in entry.get("upstreams", [])
+    print("PASS: FLMHHybridPM manifest registration, codesign fail-closed and PL1 RMW restore")
+
 if __name__ == "__main__":
     math_test()
     hot_path_test()
     perf_script_test()
+    builder_and_pl1_rmw_test()
     kernel_site_test()
