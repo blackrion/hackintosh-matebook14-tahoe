@@ -182,7 +182,9 @@
       "subsystems/display-kms/patches/slices/19-xemtl-stencil-emu-detect.patch",
       "subsystems/display-kms/patches/slices/20-xemtl-split-depth-stencil.patch",
       "subsystems/display-kms/patches/slices/21-xemtl-blit-subresources.patch",
-      "subsystems/display-kms/patches/slices/22-xemtl-fc-coalescing.patch"
+      "subsystems/display-kms/patches/slices/22-xemtl-fc-coalescing.patch",
+      "subsystems/display-kms/patches/slices/23-xemtl-binary-archive.patch",
+      "subsystems/display-kms/patches/slices/24-xemtl-mixed-hold-release.patch"
     ],
     "mesa_anv": [
       "subsystems/graphics-metal/patches/aw-0033-mesa-anv-xemtl-residency-pointer-push.patch",

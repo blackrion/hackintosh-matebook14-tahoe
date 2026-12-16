@@ -1,0 +1,974 @@
+diff --git a/plugin/XeMTLDevice.m b/plugin/XeMTLDevice.m
+index 815d0e1..f2e6b14 100644
+--- a/plugin/XeMTLDevice.m
++++ b/plugin/XeMTLDevice.m
+@@ -10,6 +10,11 @@
+ #import <objc/runtime.h>
+ #import <objc/message.h>
+ #import <mach/mach.h>
++// LAB5 archive capture/lookup is part of the default build.
++// Compile with -DFLMH_MIXED_ARCHIVE=0 to remove it entirely.
++#ifndef FLMH_MIXED_ARCHIVE
++#define FLMH_MIXED_ARCHIVE 1
++#endif
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -816,6 +821,26 @@ static inline void nvmtl_surfkey_fill(XeMTLSurfKey *k, uint32_t sid, uint32_t pl
+     k->hval = (NSUInteger)x;
+ }
+ static bool xemtl_ws_neutral_name(void);
++#if FLMH_MIXED_ARCHIVE
++typedef NSDictionary<NSData *,NSData *> QAIndex;
++typedef struct {
++    bool capture, optional;
++    NSArray<QAIndex *> *__strong sources;
++    NSData *__strong key, *__strong file;
++    NSString *__strong failure;
++} RQCall;
++static id qa_open(XeMTLDevice *, MTLBinaryArchiveDescriptor *, NSError **);
++static NSArray<QAIndex *> *qa_candidates(XeMTLDevice *, NSArray *);
++static NSString *qa_reason(MTLComputePipelineDescriptor *);
++static NSString *rq_reason(MTLRenderPipelineDescriptor *);
++static bool rq_supported_target(const nvk_rt *);
++static int qa_pipeline(RQCall *,const void *,size_t,nvk_pipeline *);
++static id qa_lookup(XeMTLDevice *,MTLComputePipelineDescriptor *,MTLPipelineOption,
++                    MTLAutoreleasedComputePipelineReflection *,NSError **);
++static id rq_lookup(XeMTLDevice *,MTLRenderPipelineDescriptor *,MTLPipelineOption,
++                    MTLAutoreleasedRenderPipelineReflection *,NSError **);
++static int rq_pipeline(RQCall *,const void *,size_t,const void *,size_t,const nvk_rt *,nvk_pipeline *);
++#endif
+ @implementation XeMTLDevice
+ + (void)load {
+     char me[1200], ts[40] = "?"; time_t now = time(NULL); struct tm tm;
+@@ -2011,12 +2036,26 @@ static int nvmtl_blend_from(MTLRenderPipelineColorAttachmentDescriptor *ca, int
+ NSData *nvmtl_translate_samplers(XeMTLFunction *fn, NSDictionary *states, uint32_t a8, NSString **err);
+ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)err {
++#if FLMH_MIXED_ARCHIVE
++    return [self newRQPipeline:d call:NULL error:err];
++}
++- (id<MTLRenderPipelineState>)newRQPipeline:(MTLRenderPipelineDescriptor *)d call:(RQCall *)rq error:(NSError **)err {
++#endif
+     if (err) *err = nil;
+     // Work on a copy: some descriptor getters (vertexLinkedFunctions, ...) create their object on first read, and the
+     // caller's descriptor then no longer equals a fresh one. Apple's GL keys its built-in (blit) pipelines by the
+     // descriptor it passed here, so every blit missed and built a new pipeline.
+     d = [d copy];
+     d = nvmtl_gl_rewrite_descriptor(d, err); if (!d) return nil;
++#if FLMH_MIXED_ARCHIVE
++    // Optional lookups join the normal preparation path. Missing entries
++    // can use its existing modules, pipeline layout and render pass.
++    RQCall preferred = { .optional = true };
++    if (!rq && d.binaryArchives.count && !rq_reason(d)) {
++        preferred.sources = qa_candidates(self, d.binaryArchives);
++        if (preferred.sources) rq = &preferred;
++    }
++#endif
+     if (nvmtl_vk_init()) return nvmtl_fail(err, @"pipeline: Vulkan is not up in this process");
+     id<MTLFunction> vfn = d.vertexFunction, ffn = d.fragmentFunction;
+     if (!vfn) return nvmtl_fail(err, @"pipeline: descriptor is missing a vertex function");
+@@ -2126,8 +2165,19 @@ static int nvmtl_blend_from(MTLRenderPipelineColorAttachmentDescriptor *ca, int
+         }
+     }
+     uint32_t rsc = (uint32_t)([d respondsToSelector:@selector(rasterSampleCount)] ? d.rasterSampleCount : d.sampleCount); if (!rsc) rsc = 1;
++#if FLMH_MIXED_ARCHIVE
++    __attribute__((objc_precise_lifetime))
++#endif
+     NSData *flk = nvmtl_varying_link(vf, ffx); const void *fsb = flk ? flk.bytes : ffx->_spirv.bytes; size_t fsl = flk ? flk.length : ffx->_spirv.length;
+     uint32_t tpt = 0, tcps = 0; int prc;
++#if FLMH_MIXED_ARCHIVE
++    if (rq && (vf != vfn || ff != ffn || vin.nattr || rsc != 1 || ffx != ff ||
++               !rq_supported_target(&rt) ||
++               nvmtl_spirv_tess_info(vf->_spirv.bytes, vf->_spirv.length, &tpt, &tcps))) {
++        if (!rq->optional) return nvmtl_fail(err, @"RQ unsupported render variant");
++        rq = NULL;
++    }
++#endif
+     if (nvmtl_spirv_tess_info(vf->_spirv.bytes, vf->_spirv.length, &tpt, &tcps)) {
+         if (d.tessellationFactorFormat != MTLTessellationFactorFormatHalf)
+             return nvmtl_fail(err, @"tess pipeline: REFUSED - tessellationFactorFormat is not Half");
+@@ -2149,6 +2199,13 @@ static int nvmtl_blend_from(MTLRenderPipelineColorAttachmentDescriptor *ca, int
+             mf, rl ? rl.intValue : -1 };
+         prc = nvmtl_vk_pipeline_create_rt(vf->_spirv.bytes, vf->_spirv.length, fsb, fsl, &rt, vin.nattr ? &vin : NULL, rsc, &td, &ps->_p);
+     } else
++#if FLMH_MIXED_ARCHIVE
++    if (rq) {
++        if (!ps || rq_pipeline(rq, vf->_spirv.bytes, vf->_spirv.length, fsb, fsl, &rt, &ps->_p))
++            return nvmtl_fail(err, rq->failure ?: @"RQ unsupported render path");
++        prc = 0;
++    } else
++#endif
+         prc = nvmtl_vk_pipeline_create_rt(vf->_spirv.bytes, vf->_spirv.length, fsb, fsl, &rt, vin.nattr ? &vin : NULL, rsc, NULL, &ps->_p);
+     if (prc) {
+         nvlog("pipeline FAILED: %s / %s — see the vk: line above for the VkResult", vf->_fname.UTF8String ?: "?", ff->_fname.UTF8String ?: "?");
+@@ -2158,6 +2215,9 @@ static int nvmtl_blend_from(MTLRenderPipelineColorAttachmentDescriptor *ca, int
+
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)o
+                                                           reflection:(MTLAutoreleasedRenderPipelineReflection *)r error:(NSError **)err {
++#if FLMH_MIXED_ARCHIVE
++    if (o & MTLPipelineOptionFailOnBinaryArchiveMiss) return rq_lookup(self, d, o, r, err);
++#endif
+     d = nvmtl_gl_rewrite_descriptor(d, err); if (!d) { if (r) *r = nil; return nil; }
+     if (o & MTLPipelineOptionFailOnBinaryArchiveMiss) {
+         NSString *why = nvmtl_archive_refusal(d.binaryArchives, nvmtl_archive_key_render(d));
+@@ -2262,6 +2322,10 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
+ }
+ - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)o
+                                                           reflection:(MTLAutoreleasedComputePipelineReflection *)r error:(NSError **)err {
++#if FLMH_MIXED_ARCHIVE
++    if (d.binaryArchives.count || (o & MTLPipelineOptionFailOnBinaryArchiveMiss)) d = [d copy];
++    if (o & MTLPipelineOptionFailOnBinaryArchiveMiss) return qa_lookup(self,d,o,r,err);
++#endif
+     nvmtl_log_compute_descriptor(d);
+     if (o & MTLPipelineOptionFailOnBinaryArchiveMiss) {
+         NSString *why = nvmtl_archive_refusal(d.binaryArchives, nvmtl_archive_key_compute(d.computeFunction));
+@@ -2271,7 +2335,14 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
+     if (!kfn) { if (err) *err = le; if (r) *r = nil; return nil; }
+     NSString *tgWhy = nvmtl_tg_mismatch(kfn, d.maxTotalThreadsPerThreadgroup, "compute pipeline");
+     if (tgWhy) { if (r) *r = nil; return nvmtl_fail(err, tgWhy); }
++#if FLMH_MIXED_ARCHIVE
++    RQCall preferred = { .optional = true };
++    if (d.binaryArchives.count && kfn == d.computeFunction && !qa_reason(d))
++        preferred.sources = qa_candidates(self, d.binaryArchives);
++    id<MTLComputePipelineState> ps = [self newQACompute:kfn call:preferred.sources ? &preferred : NULL error:err];
++#else
+     id<MTLComputePipelineState> ps = [self newComputePipelineStateWithFunction:kfn error:err];
++#endif
+     if ([(id)ps isKindOfClass:[XeMTLComputePipelineState class]]) { ((XeMTLComputePipelineState *)ps)->_icb = d.supportIndirectCommandBuffers;
+         ((XeMTLComputePipelineState *)ps)->_askT = d.maxTotalThreadsPerThreadgroup;
+         ((XeMTLComputePipelineState *)ps)->_label = [d.label copy]; }
+@@ -2305,7 +2376,13 @@ - (BOOL)supportsDynamicLibraries { return YES; }
+ - (BOOL)supportsRenderDynamicLibraries { return YES; }
+ - (id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)lib error:(NSError **)err { return nvmtl_new_dylib(lib, err); }
+ - (id<MTLDynamicLibrary>)newDynamicLibraryWithURL:(NSURL *)url error:(NSError **)err { return nvmtl_new_dylib_url(url, err); }
+-- (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)d error:(NSError **)err { return nvmtl_new_binary_archive(d, err); }
++- (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)d error:(NSError **)err {
++#if FLMH_MIXED_ARCHIVE
++    return qa_open(self,d,err);
++#else
++    return nvmtl_new_binary_archive(d, err);
++#endif
++}
+ - (BOOL)supportsShaderBarycentricCoordinates { return YES; }
+ - (BOOL)areBarycentricCoordsSupported { return YES; }
+ - (BOOL)supportsPrimitiveMotionBlur { return NO; }
+@@ -2402,6 +2479,11 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+     return s; }
+
+ - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn error:(NSError **)err {
++#if FLMH_MIXED_ARCHIVE
++    return [self newQACompute:fn call:NULL error:err];
++}
++- (id<MTLComputePipelineState>)newQACompute:(id<MTLFunction>)fn call:(RQCall *)rq error:(NSError **)err {
++#endif
+     if (err) *err = nil;
+     if (nvmtl_vk_init()) return nvmtl_fail(err, @"newComputePipelineState: Vulkan is not up in this process");
+     if (fn && ![(id)fn isKindOfClass:[XeMTLFunction class]])
+@@ -2430,7 +2512,12 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+     XeMTLComputePipelineState *ps = [XeMTLComputePipelineState new];
+     ps->_function = f;
+     ps->_attrT = nvmtl_air_max_tg(f);
++#if FLMH_MIXED_ARCHIVE
++    if (rq ? qa_pipeline(rq, f->_spirv.bytes, f->_spirv.length, &ps->_p)
++           : nvmtl_vk_compute_pipeline_create(f->_spirv.bytes, f->_spirv.length, &ps->_p)) {
++#else
+     if (nvmtl_vk_compute_pipeline_create(f->_spirv.bytes, f->_spirv.length, &ps->_p)) {
++#endif
+         return nvmtl_fail(err, @"newComputePipelineState: vkCreateComputePipelines FAILED"); }
+     nvlog("newComputePipelineStateWithFunction: %s -> %p (%lu B of SPIR-V)",
+           f->_fname.UTF8String, (__bridge void *)ps, (unsigned long)f->_spirv.length);
+diff --git a/plugin/archive_defaults.inc b/plugin/archive_defaults.inc
+new file mode 100644
+index 0000000..8e7b435
+--- /dev/null
++++ b/plugin/archive_defaults.inc
+@@ -0,0 +1,55 @@
++// Public Metal fields only. Compare to a fresh descriptor on this OS, including
++// lazily created empty subobjects. Do not materialize entries on the caller.
++static NSString *qa_descriptor_reason(MTLComputePipelineDescriptor *input)
++{
++    MTLComputePipelineDescriptor *d = [input copy];
++    MTLComputePipelineDescriptor *base = [MTLComputePipelineDescriptor new];
++    if (!d || !base) return @"QA cannot snapshot descriptor";
++    MTLStageInputOutputDescriptor *s = d.stageInputDescriptor;
++    if (s) {
++        MTLStageInputOutputDescriptor *z = base.stageInputDescriptor ?:
++            [MTLStageInputOutputDescriptor stageInputOutputDescriptor];
++        if (!z) return @"QA no stage default";
++        if (s.indexType != z.indexType) return @"QA stage.indexType";
++        if (s.indexBufferIndex != z.indexBufferIndex) return @"QA stage.indexBufferIndex";
++        for (NSUInteger i = 0; i < 31; ++i) {
++            MTLBufferLayoutDescriptor *a = s.layouts[i], *b = z.layouts[i];
++            MTLAttributeDescriptor *x = s.attributes[i], *y = z.attributes[i];
++            if (!a || !b || !x || !y) return @"QA missing stage slot";
++#define QA_SLOT(lhs,rhs,kind,member) if (lhs.member != rhs.member) \
++    return [NSString stringWithFormat:@"QA stage." #kind "[%lu]." #member, (unsigned long)i]
++            QA_SLOT(a,b,layouts,stride);
++            QA_SLOT(a,b,layouts,stepFunction);
++            QA_SLOT(a,b,layouts,stepRate);
++            QA_SLOT(x,y,attributes,format);
++            QA_SLOT(x,y,attributes,offset);
++            QA_SLOT(x,y,attributes,bufferIndex);
++#undef QA_SLOT
++        }
++    }
++    for (NSUInteger i = 0; i < 31; ++i) {
++        MTLPipelineBufferDescriptor *a = d.buffers[i], *b = base.buffers[i];
++        if (!a || !b || a.mutability != b.mutability)
++            return [NSString stringWithFormat:@"QA buffers[%lu].mutability",(unsigned long)i];
++    }
++    MTLLinkedFunctions *l = d.linkedFunctions;
++    if (l.functions.count) return @"QA linkedFunctions.functions";
++    if (l.binaryFunctions.count) return @"QA linkedFunctions.binaryFunctions";
++    if (l.privateFunctions.count) return @"QA linkedFunctions.privateFunctions";
++    if (l.groups.count) return @"QA linkedFunctions.groups";
++    if (d.preloadedLibraries.count) return @"QA preloadedLibraries";
++#define QA_DEFAULT(field) if (d.field != base.field) return @"QA " #field
++    QA_DEFAULT(supportAddingBinaryFunctions);
++    QA_DEFAULT(supportIndirectCommandBuffers);
++    QA_DEFAULT(maxTotalThreadsPerThreadgroup);
++    QA_DEFAULT(threadGroupSizeIsMultipleOfThreadExecutionWidth);
++    QA_DEFAULT(maxCallStackDepth);
++    QA_DEFAULT(shaderValidation);
++    if (@available(macOS 26.0, *)) {
++        MTLSize a = d.requiredThreadsPerThreadgroup, b = base.requiredThreadsPerThreadgroup;
++        if (a.width != b.width || a.height != b.height || a.depth != b.depth)
++            return @"QA requiredThreadsPerThreadgroup";
++    }
++#undef QA_DEFAULT
++    return nil;
++}
+diff --git a/plugin/flmh_archive.inc b/plugin/flmh_archive.inc
+new file mode 100644
+index 0000000..2bd2217
+--- /dev/null
++++ b/plugin/flmh_archive.inc
+@@ -0,0 +1,579 @@
++// Independent compute and render records. Only read trusted locally produced files.
++// Absence of compilation alone does not prove which cache supplied a pipeline.
++// LAB5: candidate QA lines are off unless the test process opts in.
++// Format and wording are unchanged so existing log parsing still works.
++static bool qa_verbose(void)
++{
++    const char *v = getenv("XEMTL_LAB5_VERBOSE");
++    return v && *v && strcmp(v, "0") != 0;
++}
++typedef struct {
++    uint32_t magic, version, vendor, device, driver, api;
++    uint8_t physical[16], driverUUID[16], pipeline[16], image[16], backend[16], debug[32];
++    uint32_t domain, heapSets, pushBytes, length;
++    uint8_t spirv[32];
++} qa_header;
++_Static_assert(sizeof(qa_header) == 184, "QA file layout");
++enum { QA_MAX = 16 * 1024 * 1024 };
++static bool qa_identity(qa_header *h)
++{
++    if (nvmtl_vk_init() || !qa_control) return false;
++    VkPhysicalDeviceIDProperties ids = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
++    VkPhysicalDeviceProperties2 p = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &ids };
++    pvkGetPhysicalDeviceProperties2(g_pdev, &p);
++    if (p.properties.vendorID != 0x8086 || p.properties.deviceID != FLMH_BOARD_DEVICE_ID_MTL) return false;
++    *h = (qa_header){ .magic = 0x4d4c4658, .version = 5, .vendor = p.properties.vendorID,
++        .device = p.properties.deviceID, .driver = p.properties.driverVersion, .api = p.properties.apiVersion };
++    memcpy(h->physical, ids.deviceUUID, 16);
++    memcpy(h->driverUUID, ids.driverUUID, 16);
++    memcpy(h->pipeline, p.properties.pipelineCacheUUID, 16);
++    const char *debug = getenv("INTEL_DEBUG") ?: "";
++    return strlen(debug) <= 65536 && CC_SHA256(debug, (CC_LONG)strlen(debug), h->debug)
++        && pc_uuid(qa_identity, h->image) && pc_uuid(pvkGetInstanceProcAddr, h->backend);
++}
++
++static bool qa_validate(NSData *data, const qa_header *expected)
++{
++    qa_header h;
++    VkPipelineCacheHeaderVersionOne v;
++    size_t size = data.length;
++    if (size <= sizeof h + sizeof v + 32 || size > QA_MAX + sizeof h + 32) return false;
++    const uint8_t *b = data.bytes;
++    memcpy(&h, b, sizeof h);
++    memcpy(&v, b + sizeof h, sizeof v);
++    uint8_t sha[32];
++    return !memcmp(&h, expected, offsetof(qa_header,domain)) &&
++        (h.domain == 1 || h.domain == 2) && h.length == size - sizeof h - 32 && v.headerSize == sizeof v &&
++        v.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
++        v.vendorID == h.vendor && v.deviceID == h.device &&
++        !memcmp(v.pipelineCacheUUID, h.pipeline, 16) &&
++        CC_SHA256(b, (CC_LONG)(size - 32), sha) && !memcmp(sha, b + size - 32, 32);
++}
++
++// The device/image prefix belongs to both the container and each entry.
++// Entries contain immutable data only. No Vulkan handle crosses requests.
++enum { QA_PREFIX = offsetof(qa_header, domain), QA_LIMIT = 64 * 1024 * 1024,
++       QA_ENTRIES = 64, QA_START = QA_PREFIX + 4 };
++_Static_assert(QA_PREFIX == 136, "QA identity prefix");
++
++
++static NSData *qa_key(const qa_header *h)
++{
++    uint8_t key[44];
++    memcpy(key, &h->domain, 12);
++    memcpy(key + 12, h->spirv, 32);
++    return [NSData dataWithBytes:key length:sizeof key];
++}
++
++static size_t qa_size(QAIndex *index)
++{
++    size_t size = QA_START + 32;
++    for (NSData *key in index) size += index[key].length;
++    return size;
++}
++
++static NSData *qa_pack(QAIndex *index, const qa_header *h)
++{
++    if (!index || index.count > QA_ENTRIES || qa_size(index) > QA_LIMIT) return nil;
++    uint32_t count = (uint32_t)index.count;
++    NSMutableData *b = [NSMutableData dataWithBytes:h length:QA_PREFIX];
++    [b appendBytes:&count length:sizeof count];
++    NSArray *keys = [index.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSData *a, NSData *b) {
++        int cmp = memcmp(a.bytes,b.bytes,44);
++        return cmp < 0 ? NSOrderedAscending : cmp > 0 ? NSOrderedDescending : NSOrderedSame;
++    }];
++    for (NSData *key in keys) [b appendData:index[key]];
++    uint8_t digest[32];
++    if (!CC_SHA256(b.bytes,(CC_LONG)b.length,digest)) return nil;
++    [b appendBytes:digest length:32];
++    return b;
++}
++
++static QAIndex *qa_unpack(NSData *file, const qa_header *expected)
++{
++    if (file.length < QA_START + 32 || file.length > QA_LIMIT) return nil;
++    size_t end = file.length - 32;
++    const uint8_t *b = file.bytes;
++    uint8_t digest[32];
++    if (memcmp(b,expected,QA_PREFIX) || !CC_SHA256(b,(CC_LONG)end,digest) ||
++        memcmp(digest,b+end,32)) return nil;
++    uint32_t count;
++    memcpy(&count,b+QA_PREFIX,4);
++    if (count > QA_ENTRIES) return nil;
++    NSMutableDictionary *entries = [NSMutableDictionary dictionaryWithCapacity:count];
++    size_t pos = QA_START;
++    for (uint32_t i=0; i<count; ++i) {
++        qa_header h;
++        if (end - pos < sizeof h + 32) return nil;
++        memcpy(&h,b+pos,sizeof h);
++        if (h.length > QA_MAX || h.length > end - pos - sizeof h - 32) return nil;
++        size_t size = sizeof h + h.length + 32;
++        NSData *entry = [file subdataWithRange:NSMakeRange(pos,size)];
++        NSData *key = qa_key(&h);
++        if (!qa_validate(entry,expected) || entries[key]) return nil;
++        entries[key] = entry;
++        pos += size;
++    }
++    return pos == end ? [entries copy] : nil;
++}
++
++// Return 0 for a proven hit/capture, 1 for a candidate miss, -1 for a fatal error.
++static int qa_attempt(RQCall *q, const VkComputePipelineCreateInfo *info,
++                      const VkGraphicsPipelineCreateInfo *render,
++                      qa_header h, NSData *entry, void **out)
++{
++    PFN_vkCreatePipelineCache create = (PFN_vkCreatePipelineCache)pvkGetDeviceProcAddr(g_dev,"vkCreatePipelineCache");
++    PFN_vkDestroyPipelineCache destroy = (PFN_vkDestroyPipelineCache)pvkGetDeviceProcAddr(g_dev,"vkDestroyPipelineCache");
++    PFN_vkGetPipelineCacheData get = (PFN_vkGetPipelineCacheData)pvkGetDeviceProcAddr(g_dev,"vkGetPipelineCacheData");
++    if (!create || !destroy || !get) return -1;
++    VkPipelineCacheCreateInfo ci = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
++    if (!!info == !!render || (info && (info->pNext || info->flags || info->stage.pSpecializationInfo)) ||
++        (render && (render->pNext || render->flags))) return -1;
++    bool writing = q->capture && !entry;
++    VkPipelineCreationFeedback feedback = {0};
++    VkPipelineCreationFeedbackCreateInfo fi = { VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
++        NULL, &feedback, 0, NULL };
++
++    if (entry) {
++        ci.initialDataSize = entry.length - sizeof h - 32;
++        ci.pInitialData = (const uint8_t *)entry.bytes + sizeof h;
++    }
++    VkPipelineCache cache = VK_NULL_HANDLE;
++    VkResult r = create(g_dev,&ci,NULL,&cache);
++    if (r != VK_SUCCESS || !cache) {
++        q->failure = [NSString stringWithFormat:@"QA cache creation failed (%d)",r];
++        return -1;
++    }
++    void *made = NULL;
++    if (info) {
++        VkComputePipelineCreateInfo c=*info;
++        c.pNext=&fi;
++        if (!writing) c.flags|=VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
++        r=nvmtl_opaque_CreateComputePipelines(g_dev,cache,1,&c,NULL,&made);
++    } else {
++        VkGraphicsPipelineCreateInfo g=*render;
++        g.pNext=&fi;
++        if (!writing) g.flags|=VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
++        r=nvmtl_opaque_CreateGraphicsPipelines(g_dev,cache,1,&g,NULL,&made);
++    }
++    const bool valid = feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
++    const bool hit = feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
++    if (qa_verbose()) fprintf(stderr,"QA %s %s bytes=%zu fail_on=%d result=%d valid=%d app_hit=%d\n",
++        info ? "compute" : "render", writing ? "capture" : entry ? "import" : "empty", ci.initialDataSize,
++        !writing, r,valid,hit);
++    @try {
++    if (writing) {
++        size_t len = 0;
++        if (r == VK_SUCCESS && made && get(g_dev,cache,&len,NULL) == VK_SUCCESS &&
++            len > sizeof(VkPipelineCacheHeaderVersionOne) && len <= QA_MAX) {
++            NSMutableData *buf = [NSMutableData dataWithLength:sizeof h + len + 32];
++            uint8_t *b = buf.mutableBytes;
++            size_t got = len;
++            if (b && get(g_dev,cache,&got,b + sizeof h) == VK_SUCCESS && got == len) {
++                h.length = (uint32_t)len;
++                memcpy(b,&h,sizeof h);
++                if (CC_SHA256(b,(CC_LONG)(sizeof h + len),b + sizeof h + len) && qa_validate(buf,&h))
++                    q->file = [buf copy];
++            }
++        }
++        if (qa_verbose()) fprintf(stderr,"QA exported=%zu file=%lu\n",len,(unsigned long)q->file.length);
++    }
++    } @catch (id err) {
++        q->file = nil;
++        q->failure = @"Archive export did not complete";
++    } @finally {
++        destroy(g_dev,cache,NULL);
++    }
++    if (((writing && q->file) || (entry && valid && hit)) && r == VK_SUCCESS && made) {
++        *out = made;
++        return 0;
++    }
++    if (made) pvkDestroyPipeline(g_dev,(VkPipeline)made,NULL);
++    if (writing) {
++        if (!q->file) q->failure = @"QA capture failed or no usable cache data";
++        return -1;
++    }
++    if (!entry) {
++        if (r == VK_PIPELINE_COMPILE_REQUIRED && !(valid && hit)) return 1;
++        q->failure = @"QA empty control did not require compilation";
++        return -1;
++    }
++    if (r == VK_PIPELINE_COMPILE_REQUIRED || r == VK_SUCCESS) {
++        q->failure = r == VK_SUCCESS ? @"QA inconclusive application cache feedback" :
++                                       @"QA imported cache still requires compilation";
++        return 1;
++    }
++    q->failure = [NSString stringWithFormat:@"QA pipeline creation failed (%d)",r];
++    return -1;
++}
++
++static int qa_resolve(RQCall *q,qa_header h,const VkComputePipelineCreateInfo *ci,
++                      const VkGraphicsPipelineCreateInfo *gi,void **out) {
++    q->key=qa_key(&h);
++    if (!q->key) return -1;
++    if (q->capture) {
++        NSData *prior=q->sources.firstObject[q->key];
++        // A duplicate key alone cannot make an entry valid. Confirm a real
++        // hit, or rebuild the entry only when explicitly asked to add it.
++        if (prior) {
++            int rc=qa_attempt(q,ci,gi,h,prior,out);
++            if (rc<=0) return rc;
++            q->failure=nil;
++        }
++        return qa_attempt(q,ci,gi,h,nil,out);
++    }
++    // Optional cold control. No fallback is allowed on a strict lookup.
++    const char *control=getenv("FLMH_QA_EMPTY_CONTROL");
++    if (control && !strcmp(control,"1")) {
++        if (qa_attempt(q,ci,gi,h,nil,out)!=1) return -1;
++        q->failure=nil;
++    }
++    NSUInteger slot=0;
++    for (QAIndex *index in q->sources) {
++        NSData *entry=index[q->key];
++        if (qa_verbose()) fprintf(stderr,"QA slot=%lu candidate=%d\n",(unsigned long)slot++,entry!=nil);
++        if (!entry) continue;
++        int rc=qa_attempt(q,ci,gi,h,entry,out);
++        if (rc<=0) {
++            if (!rc) q->failure=nil;
++            return rc;
++        }
++    }
++    // No valid hit in any archive. An ordinary request can now use the
++    // regular backend once. Strict requests never enter that backend.
++    if (q->optional) { q->failure = nil; return 1; }
++    if (!q->failure) q->failure=@"No matching compiled archive entry";
++    return -1;
++}
++static int qa_pipeline(RQCall *q,const void *bytes,size_t n,nvk_pipeline *out) {
++    nvk_pipeline pending = {0};
++    int rc = nvmtl_vk_compute_pipeline_create_g_lifetime_body(bytes, n, 0, &pending, q);
++    if (rc) nvmtl_failed_pipeline(&pending);
++    else *out = pending;
++    return rc;
++}
++static int qa_compute(RQCall *q,const VkComputePipelineCreateInfo *info,
++                      const void *cs,size_t n,uint32_t sets,void **out) {
++    qa_header h;
++    if (!qa_identity(&h) || !cs || n>QA_MAX || !CC_SHA256(cs,(CC_LONG)n,h.spirv)) return q->optional ? 1 : -1;
++    h.domain=1;
++    h.heapSets=sets;
++    h.pushBytes=NVMTL_DISPATCH_PC_BYTES;
++    return qa_resolve(q,h,info,NULL,out);
++}
++// Reject descriptors and push data in the modules. This experiment does
++// not cover resources, feedback loops, specialization or draw-time variants.
++static bool rq_plain(const VkShaderModuleCreateInfo *m, uint8_t digest[32]) {
++    if (m->flags || m->pNext || m->codeSize < 20 || m->codeSize > QA_MAX ||
++        (m->codeSize & 3) || m->pCode[0] != 0x07230203) return false;
++    for (size_t i=5, end=m->codeSize/4; i<end;) {
++        const uint32_t *w=m->pCode+i;
++        uint32_t n=w[0]>>16, op=w[0]&65535;
++        if (!n || n>end-i || (op>=48 && op<=52)) return false;
++        // In, Out, Private, Function only; no heap, sampler, buffer or push data.
++        if (op==59 && (n<4 || (w[3]!=1 && w[3]!=3 && w[3]!=6 && w[3]!=7))) return false;
++        i+=n;
++    }
++    return CC_SHA256(m->pCode,(CC_LONG)m->codeSize,digest)!=NULL;
++}
++
++// 0 = completed here, 1 = ordinary creation using the already prepared
++// state, -1 = error. Only an optional request can return 1.
++static int rq_create(RQCall *q, const VkGraphicsPipelineCreateInfo *gp,
++                      const VkShaderModuleCreateInfo *vs, const VkShaderModuleCreateInfo *fs,
++                      const VkPipelineLayoutCreateInfo *pl, nvk_pipeline *p) {
++    qa_header h;
++    uint8_t vertex[32], fragment[32];
++    if (!qa_identity(&h)) return q->optional ? 1 : -1;
++    if (!rq_plain(vs,vertex) || !rq_plain(fs,fragment)) {
++        q->failure=@"RQ resources or specialization in final shader"; return q->optional ? 1 : -1;
++    }
++    if (g_pstat || gp->pNext || gp->flags || gp->stageCount!=2 ||
++        gp->pStages[0].stage!=VK_SHADER_STAGE_VERTEX_BIT || gp->pStages[1].stage!=VK_SHADER_STAGE_FRAGMENT_BIT ||
++        gp->pDepthStencilState || gp->pTessellationState || gp->subpass || gp->basePipelineHandle ||
++        gp->pVertexInputState->vertexAttributeDescriptionCount || gp->pVertexInputState->vertexBindingDescriptionCount ||
++        gp->pMultisampleState->rasterizationSamples!=VK_SAMPLE_COUNT_1_BIT || gp->pMultisampleState->pNext ||
++        p->fetch_mask || p->fetch_zero || p->skip_draws || p->stencil_emu || p->vin_dyn || p->tbany) {
++        q->failure=@"RQ unsupported variant or shader resources"; return q->optional ? 1 : -1;
++    }
++    for (unsigned i=0;i<2;i++) {
++        const VkPipelineShaderStageCreateInfo *s=gp->pStages+i;
++        if (s->pNext || s->flags || s->pSpecializationInfo || strcmp(s->pName,"main")) return q->optional ? 1 : -1;
++    }
++    // Only the single shape accepted below. Hash variable semantic fields,
++    // never Vulkan handles, struct padding or pointers. Fixed definitions
++    // and descriptor-set layout ABI are additionally tied to the image UUID.
++    const VkPipelineColorBlendAttachmentState *b=gp->pColorBlendState->pAttachments;
++    const uint32_t fields[]={p->cfmt,p->ncol,p->samples,gp->pInputAssemblyState->topology,
++        b->blendEnable,b->srcColorBlendFactor,b->dstColorBlendFactor,b->colorBlendOp,
++        b->srcAlphaBlendFactor,b->dstAlphaBlendFactor,b->alphaBlendOp,b->colorWriteMask,
++        pl->setLayoutCount,pl->pushConstantRangeCount,gp->pDynamicState->dynamicStateCount};
++    CC_SHA256_CTX hash;
++    CC_SHA256_Init(&hash);
++    CC_SHA256_Update(&hash,fields,sizeof fields);
++    for (uint32_t i=0;i<pl->pushConstantRangeCount;i++) {
++        VkPushConstantRange r=pl->pPushConstantRanges[i];
++        uint32_t row[]={r.stageFlags,r.offset,r.size};
++        CC_SHA256_Update(&hash,row,sizeof row);
++    }
++    CC_SHA256_Update(&hash,gp->pDynamicState->pDynamicStates,
++        (CC_LONG)(gp->pDynamicState->dynamicStateCount*sizeof(VkDynamicState)));
++    CC_SHA256_Update(&hash,vertex,32);
++    CC_SHA256_Update(&hash,fragment,32);
++    CC_SHA256_Final(h.spirv,&hash);
++    h.domain=2;
++    h.heapSets=pl->setLayoutCount;
++    h.pushBytes=0;
++    return qa_resolve(q,h,NULL,gp,&p->pipe);
++}
++
++
++static bool rq_supported_target(const nvk_rt *rt) {
++    return rt && rt->ncol==1 && (rt->cfmt[0]==VK_FORMAT_B8G8R8A8_UNORM || rt->cfmt[0]==VK_FORMAT_R8G8B8A8_UNORM) && !rt->dfmt &&
++        !rt->discard && !rt->a2c && !rt->a2one && !rt->blend[0].enabled && rt->blend[0].write_mask==15;
++}
++static int rq_pipeline(RQCall *q,const void *v,size_t vn,const void *f,size_t fn,
++                       const nvk_rt *rt,nvk_pipeline *out) {
++    if (!rq_supported_target(rt)) return -1;
++    nvk_pipeline pending={0};
++    int rc=nvmtl_vk_pipeline_create_impl_lifetime_body(v,vn,f,fn,rt->cfmt[0],0,NULL,NULL,1,NULL,rt,&pending,q);
++    if (rc) nvmtl_failed_pipeline(&pending);
++    else *out=pending;
++    return rc;
++}
++
++static NSString *rq_reason(MTLRenderPipelineDescriptor *d) {
++    MTLRenderPipelineDescriptor *base=[MTLRenderPipelineDescriptor new];
++    if (!d || !base) return @"RQ descriptor unavailable";
++    MTLPixelFormat want0 = d.colorAttachments[0].pixelFormat;
++    if (want0 != MTLPixelFormatBGRA8Unorm && want0 != MTLPixelFormatRGBA8Unorm)
++        return @"RQ attachment0 pixel format outside the archived set";
++    base.colorAttachments[0].pixelFormat=want0;
++    for (int i=0;i<2;i++) {
++        XeMTLFunction *f=(id)(i?d.fragmentFunction:d.vertexFunction);
++        if (![f isKindOfClass:XeMTLFunction.class] || f.functionType!=(i?MTLFunctionTypeFragment:MTLFunctionTypeVertex) ||
++            !f->_spirv.length || f->_needsLink || f->_fc.count || f->_sassKernel || f->_translationError ||
++            (f->_air && [f->_air containsString:@"@air.dyld_lib_table"])) return @"RQ non-plain function";
++        MTLLinkedFunctions *l=i?d.fragmentLinkedFunctions:d.vertexLinkedFunctions;
++        if (l.functions.count || l.binaryFunctions.count || l.privateFunctions.count || l.groups.count)
++            return @"RQ linked functions unsupported";
++    }
++    if (d.vertexPreloadedLibraries.count || d.fragmentPreloadedLibraries.count) return @"RQ preloaded libraries";
++#define RQ_CHECK(x) if (d.x!=base.x) return @"RQ unsupported " #x
++    RQ_CHECK(rasterSampleCount); RQ_CHECK(alphaToOneEnabled); RQ_CHECK(alphaToCoverageEnabled);
++    RQ_CHECK(rasterizationEnabled); RQ_CHECK(depthAttachmentPixelFormat); RQ_CHECK(stencilAttachmentPixelFormat);
++    RQ_CHECK(inputPrimitiveTopology); RQ_CHECK(maxVertexAmplificationCount); RQ_CHECK(supportIndirectCommandBuffers);
++    RQ_CHECK(tessellationPartitionMode); RQ_CHECK(maxTessellationFactor); RQ_CHECK(tessellationFactorScaleEnabled);
++    RQ_CHECK(tessellationFactorFormat); RQ_CHECK(tessellationControlPointIndexType);
++    RQ_CHECK(tessellationFactorStepFunction); RQ_CHECK(tessellationOutputWindingOrder);
++    RQ_CHECK(supportAddingVertexBinaryFunctions); RQ_CHECK(supportAddingFragmentBinaryFunctions);
++    RQ_CHECK(maxVertexCallStackDepth); RQ_CHECK(maxFragmentCallStackDepth); RQ_CHECK(shaderValidation);
++    for (NSUInteger i=0;i<8;i++) {
++        if (!d.colorAttachments[i] || !base.colorAttachments[i]) return @"RQ missing attachment";
++        RQ_CHECK(colorAttachments[i].pixelFormat); RQ_CHECK(colorAttachments[i].writeMask);
++        RQ_CHECK(colorAttachments[i].blendingEnabled);
++        RQ_CHECK(colorAttachments[i].rgbBlendOperation); RQ_CHECK(colorAttachments[i].alphaBlendOperation);
++        RQ_CHECK(colorAttachments[i].sourceRGBBlendFactor); RQ_CHECK(colorAttachments[i].destinationRGBBlendFactor);
++        RQ_CHECK(colorAttachments[i].sourceAlphaBlendFactor); RQ_CHECK(colorAttachments[i].destinationAlphaBlendFactor);
++    }
++    MTLVertexDescriptor *z=[MTLVertexDescriptor vertexDescriptor], *a=d.vertexDescriptor;
++    for (NSUInteger i=0;i<31;i++) {
++        RQ_CHECK(vertexBuffers[i].mutability); RQ_CHECK(fragmentBuffers[i].mutability);
++        if (a && (!z || a.attributes[i].format!=z.attributes[i].format ||
++            a.attributes[i].offset!=z.attributes[i].offset || a.attributes[i].bufferIndex!=z.attributes[i].bufferIndex ||
++            a.layouts[i].stride!=z.layouts[i].stride || a.layouts[i].stepFunction!=z.layouts[i].stepFunction ||
++            a.layouts[i].stepRate!=z.layouts[i].stepRate)) return @"RQ vertex layout";
++    }
++#undef RQ_CHECK
++    return nil;
++}
++#include "archive_defaults.inc"
++
++static NSString *qa_reason(MTLComputePipelineDescriptor *d)
++{
++    NSString *reason = qa_descriptor_reason(d);
++    if (reason) return reason;
++    XeMTLFunction *f = (id)d.computeFunction;
++    if (![f isKindOfClass:XeMTLFunction.class]) return @"QA foreign or missing function";
++    if (f.functionType != MTLFunctionTypeKernel) return @"QA functionType";
++    if (!f->_spirv.length) return @"QA missing SPIR-V";
++    if (f->_needsLink) return @"QA unlinked function";
++    if (f->_fc.count) return @"QA function constants";
++    if (f->_translationError) return @"QA translation error";
++    if (f->_sassKernel) return @"QA SASS function";
++    return nil;
++}
++
++static BOOL qa_error(NSError **err, NSInteger code, NSString *message)
++{
++    if (err) *err = [NSError errorWithDomain:MTLBinaryArchiveDomain code:code
++                                    userInfo:@{NSLocalizedDescriptionKey:message}];
++    return NO;
++}
++
++@interface FLMHCompiledLab : NSObject <MTLBinaryArchive>
++@property (atomic,copy) QAIndex *entries;
++@property (atomic,copy) NSString *label;
++@property (nonatomic,strong) XeMTLDevice *owner;
++@end
++@implementation FLMHCompiledLab
++- (id<MTLDevice>)device { return self.owner; }
++
++// Install the newly created immutable record against the current index. A
++// reader or serializer retains its own snapshot, not a live mutable table.
++- (BOOL)publishResult:(RQCall *)q error:(NSError **)err {
++    if (!q->key) return qa_error(err,MTLBinaryArchiveErrorInternalError,@"Missing pipeline key");
++    @synchronized (self) {
++        QAIndex *old=self.entries;
++        NSData *existing=old[q->key];
++        if (existing && !q->file) return YES; // backend-confirmed duplicate
++        size_t used=qa_size(old)-existing.length;
++        if (!q->file || (!existing && old.count>=QA_ENTRIES) || used>QA_LIMIT || q->file.length>QA_LIMIT-used)
++            return qa_error(err,MTLBinaryArchiveErrorInternalError,@"Archive entry or byte limit");
++        NSMutableDictionary *next=[old mutableCopy];
++        if (!next) return qa_error(err,MTLBinaryArchiveErrorInternalError,@"Archive snapshot unavailable");
++        next[q->key]=q->file;
++        self.entries=next;
++        return YES;
++    }
++}
++- (BOOL)addComputePipelineFunctionsWithDescriptor:(MTLComputePipelineDescriptor *)input error:(NSError **)err {
++    if (err) *err=nil;
++    MTLComputePipelineDescriptor *d=[input copy];
++    NSString *why=qa_reason(d);
++    if (why || d.binaryArchives.count)
++        return qa_error(err,MTLBinaryArchiveErrorUnexpectedElement,why ?: @"Lookup list during capture");
++    XeMTLFunction *f=(id)d.computeFunction;
++    RQCall q={.capture=true,.sources=@[self.entries]};
++    nvk_pipeline p={0};
++    int rc=nvmtl_vk_compute_pipeline_create_g_lifetime_body(f->_spirv.bytes,f->_spirv.length,0,&p,&q);
++    nvmtl_failed_pipeline(&p);
++    if (rc) return qa_error(err,MTLBinaryArchiveErrorCompilationFailure,q.failure ?: @"Compute capture failed");
++    return [self publishResult:&q error:err];
++}
++- (BOOL)addRenderPipelineFunctionsWithDescriptor:(MTLRenderPipelineDescriptor *)input error:(NSError **)err {
++    if (err) *err=nil;
++    MTLRenderPipelineDescriptor *d=[input copy];
++    NSString *why=rq_reason(d);
++    if (why || d.binaryArchives.count)
++        return qa_error(err,MTLBinaryArchiveErrorUnexpectedElement,why ?: @"Lookup list during capture");
++    RQCall q={.capture=true,.sources=@[self.entries]};
++    @autoreleasepool {
++        NSError *reason=nil;
++        id<MTLRenderPipelineState> ps=[self.owner newRQPipeline:d call:&q error:&reason];
++        if (!ps) return qa_error(err,MTLBinaryArchiveErrorCompilationFailure,
++            q.failure ?: reason.localizedDescription ?: @"Render capture failed");
++    }
++    return [self publishResult:&q error:err];
++}
++- (BOOL)serializeToURL:(NSURL *)url error:(NSError **)err {
++    if (err) *err=nil;
++    qa_header h;
++    if (!url.isFileURL || !qa_identity(&h))
++        return qa_error(err,MTLBinaryArchiveErrorInvalidFile,@"Invalid archive URL or device");
++    QAIndex *snapshot=self.entries;
++    NSData *bytes=qa_pack(snapshot,&h);
++    if (!bytes) return qa_error(err,MTLBinaryArchiveErrorInternalError,@"Serialization failed");
++    if (qa_verbose()) fprintf(stderr,"QA entries=%lu bytes=%lu\n",(unsigned long)snapshot.count,(unsigned long)bytes.length);
++    return [bytes writeToURL:url options:NSDataWritingAtomic error:err];
++}
++#define LAB_NO(method,type) - (BOOL)method:(type *)d error:(NSError **)err { \
++    return qa_error(err,MTLBinaryArchiveErrorUnexpectedElement,@"Unsupported archive input"); }
++LAB_NO(addTileRenderPipelineFunctionsWithDescriptor,MTLTileRenderPipelineDescriptor)
++LAB_NO(addMeshRenderPipelineFunctionsWithDescriptor,MTLMeshRenderPipelineDescriptor)
++LAB_NO(addLibraryWithDescriptor,MTLStitchedLibraryDescriptor)
++#undef LAB_NO
++- (BOOL)addFunctionWithDescriptor:(MTLFunctionDescriptor *)d library:(id<MTLLibrary>)lib error:(NSError **)err {
++    return qa_error(err,MTLBinaryArchiveErrorUnexpectedElement,@"Unsupported function entry");
++}
++@end
++static id qa_open(XeMTLDevice *owner,MTLBinaryArchiveDescriptor *d, NSError **err)
++{
++    if (err) *err=nil;
++    qa_header h;
++    if (!qa_identity(&h)) {
++        qa_error(err,MTLBinaryArchiveErrorInternalError,@"QA incompatible device or cache control unavailable");
++        return nil;
++    }
++    if (qa_verbose()) fprintf(stderr,"QA process_cache=%d\n",g_vkpc.cache!=VK_NULL_HANDLE);
++    FLMHCompiledLab *a = [FLMHCompiledLab new];
++    a.owner=owner;
++    a.entries = @{};
++    NSURL *url = d.url;
++    if (url) {
++        NSNumber *regular = nil;
++        NSFileHandle *reader = nil;
++        if (url.isFileURL && [url getResourceValue:&regular forKey:NSURLIsRegularFileKey error:NULL] &&
++            regular.boolValue) reader = [NSFileHandle fileHandleForReadingFromURL:url error:NULL];
++        NSMutableData *data = [NSMutableData data];
++        NSError *failure = nil;
++        while (reader && data.length <= QA_LIMIT) {
++            NSData *part = [reader readDataUpToLength:MIN(1024UL * 1024, QA_LIMIT+1-data.length) error:&failure];
++            if (!part.length) break;
++            [data appendData:part];
++        }
++        [reader closeAndReturnError:NULL];
++        QAIndex *index = failure ? nil : qa_unpack(data,&h);
++        if (!index) {
++            qa_error(err,MTLBinaryArchiveErrorInvalidFile,@"QA invalid file, digest or incompatible identity");
++            return nil;
++        }
++        a.entries = index;
++    }
++    return a;
++}
++
++static NSArray<QAIndex *> *qa_read_sources(XeMTLDevice *owner,NSArray *archives,MTLPipelineOption options) {
++    if (options & ~(MTLPipelineOptionFailOnBinaryArchiveMiss|MTLPipelineOptionBindingInfo))return nil;
++    NSMutableArray *sources=[NSMutableArray array];
++    for (id archive in archives) {
++        if (![archive isKindOfClass:FLMHCompiledLab.class] || ((FLMHCompiledLab *)archive).owner!=owner)return nil;
++        [sources addObject:((FLMHCompiledLab *)archive).entries];
++    }
++    return [sources copy];
++}
++static NSArray<QAIndex *> *qa_candidates(XeMTLDevice *owner,NSArray *archives) {
++    NSArray<QAIndex *> *sources=qa_read_sources(owner, archives, MTLPipelineOptionNone);
++    for (QAIndex *one in sources) if (one.count) return sources;
++    return nil;
++}
++static id qa_lookup(XeMTLDevice *owner,MTLComputePipelineDescriptor *input,MTLPipelineOption options,
++                    MTLAutoreleasedComputePipelineReflection *reflection,NSError **err) {
++    if (err) *err=nil;
++    if (reflection) *reflection=nil;
++    MTLComputePipelineDescriptor *d=[input copy];
++    NSString *why=qa_reason(d);
++    if (why)return nvmtl_fail(err,why);
++    RQCall q={.sources=qa_read_sources(owner,d.binaryArchives,options)};
++    if (!q.sources)return nvmtl_fail(err,@"Unsupported compute options or foreign archive");
++    XeMTLFunction *f=(id)d.computeFunction;
++    nvk_pipeline p={0};
++    XeMTLComputePipelineState *ps=[XeMTLComputePipelineState new];
++    if (!ps || nvmtl_vk_compute_pipeline_create_g_lifetime_body(f->_spirv.bytes,f->_spirv.length,0,&p,&q)) {
++        nvmtl_failed_pipeline(&p);
++        return nvmtl_fail(err,q.failure ?: @"Compute lookup failed");
++    }
++    ps->_p=p;
++    ps->_function=f;
++    ps->_attrT=nvmtl_air_max_tg(f);
++    ps->_label=[d.label copy];
++    if (reflection)*reflection=(MTLComputePipelineReflection *)nvmtl_compute_reflection(f);
++    return ps;
++}
++static id rq_lookup(XeMTLDevice *owner,MTLRenderPipelineDescriptor *input,MTLPipelineOption options,
++                    MTLAutoreleasedRenderPipelineReflection *reflection,NSError **err) {
++    if (err)*err=nil;
++    if (reflection)*reflection=nil;
++    MTLRenderPipelineDescriptor *d=[input copy];
++    NSString *why=rq_reason(d);
++    if (why)return nvmtl_fail(err,why);
++    RQCall q={.sources=qa_read_sources(owner,d.binaryArchives,options)};
++    if (!q.sources)return nvmtl_fail(err,@"Unsupported render options or foreign archive");
++    d.binaryArchives=@[];
++    id<MTLRenderPipelineState> ps=[owner newRQPipeline:d call:&q error:err];
++    if (ps && reflection) {
++        *reflection=(MTLRenderPipelineReflection *)nvmtl_render_reflection(d);
++        if (*reflection) nvmtl_gl_tag_reflection(*reflection, d);
++    }
++    return ps;
++}
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 1dc5dd0..88b3020 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -120,6 +120,9 @@ static inline const char *nvmtl_icd_lib_path(void) {
+
+ static void *g_lib;
+ static int g_sample_loader_unwrapped;
++#if FLMH_MIXED_ARCHIVE
++static bool qa_control;
++#endif
+ static VkInstance g_inst; static VkPhysicalDevice g_pdev; static VkDevice g_dev; static VkQueue g_queue;
+ static int g_host_query_reset, g_occlusion_precise;
+ static int g_atomic64_buffer, g_atomic64_shared;
+@@ -1175,6 +1178,21 @@ static int nvmtl_vk_initialize(void)
+     nvlog("vk: tessellation %s, vertex-stage stores %s", g_tess ? "AVAILABLE" : "ABSENT", supported.vertexPipelineStoresAndAtomics ? "on" : "off");
+     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, g_dyn3 ? (const void *)&dyn3 : (const void *)&v11, 0,
+                                1, &qci, 0, NULL, next, next ? exts : NULL, &enabled };
++#if FLMH_MIXED_ARCHIVE
++    VkPhysicalDevicePipelineCreationCacheControlFeatures ctrl = {
++        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES };
++    VkPhysicalDeviceFeatures2 featuresQA = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &ctrl };
++    PFN_vkGetPhysicalDeviceFeatures2 queryQA = (PFN_vkGetPhysicalDeviceFeatures2)
++        pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceFeatures2");
++    if (queryQA && pp.apiVersion >= VK_API_VERSION_1_3) {
++        queryQA(g_pdev, &featuresQA);
++        if (ctrl.pipelineCreationCacheControl) {
++            ctrl.pNext = (void *)dci.pNext;
++            dci.pNext = &ctrl;
++            qa_control = true;
++        }
++    }
++#endif
+     // <wtl> §32.16: WindowServer's queue runs at HIGH priority, so the GuC schedules (and preempts for) its composites
+     // ahead of every app's work; at the default priority one app's long batch held a composite past the flip's 100 ms
+     // bound and the panel froze for that long. The core lets only WindowServer raise it (i915 asks CAP_SYS_NICE); an
+@@ -6137,19 +6155,30 @@ int nvmtl_vk_pipeline_create_rt(const void *vs, size_t vn, const void *fs, size_
+             nvlog("pipeline REFUSED: colour attachments %u and %u blend differently and this device has no independentBlend", f0, i); return -1; }
+     return nvmtl_vk_pipeline_create_impl(vs, vn, fs, fn, rt->ncol ? rt->cfmt[0] : 0u, rt->dfmt, NULL, vin, samples, td, rt, out);
+ }
++#if FLMH_MIXED_ARCHIVE
++#define RQ_ARG , RQCall *rq
++#define RQ_NULL , NULL
++#else
++#define RQ_ARG
++#define RQ_NULL
++#endif
+ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn, const void *fs, size_t fn, uint32_t vkfmt, uint32_t depthfmt, const void *blend_,
+-                                         const void *vin_, uint32_t samples, const nvk_tess_desc *td, const nvk_rt *rt, void *out_);
++                                         const void *vin_, uint32_t samples, const nvk_tess_desc *td, const nvk_rt *rt, void *out_ RQ_ARG);
++#if FLMH_MIXED_ARCHIVE
++static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *,size_t,uint32_t,nvk_pipeline *,RQCall *);
++#include "flmh_archive.inc"
++#endif
+ static int nvmtl_vk_pipeline_create_impl(const void *vs, size_t vn, const void *fs, size_t fn, uint32_t vkfmt, uint32_t depthfmt, const void *blend_,
+                                          const void *vin_, uint32_t samples, const nvk_tess_desc *td, const nvk_rt *rt, void *out_)
+ {
+     nvk_pipeline pending = {0};
+-    int result = nvmtl_vk_pipeline_create_impl_lifetime_body(vs, vn, fs, fn, vkfmt, depthfmt, blend_, vin_, samples, td, rt, &pending);
++    int result = nvmtl_vk_pipeline_create_impl_lifetime_body(vs, vn, fs, fn, vkfmt, depthfmt, blend_, vin_, samples, td, rt, &pending RQ_NULL);
+     if (result) { nvmtl_failed_pipeline(&pending); memset(out_, 0, sizeof pending); }
+     else *(nvk_pipeline *)out_ = pending;
+     return result;
+ }
+ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn, const void *fs, size_t fn, uint32_t vkfmt, uint32_t depthfmt, const void *blend_,
+-                                         const void *vin_, uint32_t samples, const nvk_tess_desc *td, const nvk_rt *rt, void *out_)
++                                         const void *vin_, uint32_t samples, const nvk_tess_desc *td, const nvk_rt *rt, void *out_ RQ_ARG)
+ {
+     const nvk_blend_state *blend = (const nvk_blend_state *)blend_; const nvk_vertex_input *vin = (const nvk_vertex_input *)vin_; nvk_pipeline *out = (nvk_pipeline *)out_;
+     nvk_rt lrt;
+@@ -6160,6 +6189,9 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
+         rt = &lrt;
+     }
+     if (samples != 1 && samples != 2 && samples != 4 && samples != 8) { nvlog("pipeline: rasterSampleCount %u is not carried (1, 2, 4, 8)", samples); return -1; }
++#if FLMH_MIXED_ARCHIVE
++    __attribute__((objc_precise_lifetime))
++#endif
+     NSData *vdata = nvmtl_address_shader(vs, vn), *fdata = nvmtl_address_shader(fs, fn);
+     if (!vdata || !fdata) return -1;
+     vs = vdata.bytes; vn = vdata.length; fs = fdata.bytes; fn = fdata.length;
+@@ -6326,8 +6358,19 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
+     VkGraphicsPipelineCreateInfo gp = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, NULL, 0, nstages, stages,
+         &vi, &ia, td ? &tss : NULL, &vps, &rs, &ms, hasDepth ? &ds : NULL, &cb, &dsci, out->layout, out->rp, 0, VK_NULL_HANDLE, -1 };
+     // NVMTL_PIPELINE_STAGE jumps to pipeline_failed on any result other than VK_SUCCESS.
++#if FLMH_MIXED_ARCHIVE
++    int archive_rc = rq ? rq_create(rq, &gp, &vsm, &fsm, &plci, out) : 1;
++    if (archive_rc < 0) goto pipeline_failed;
++    if (archive_rc > 0) {
++        if (qa_verbose()) fprintf(stderr,"QA normal=render\n");
++#endif
+     NVMTL_PIPELINE_STAGE(nvmtl_opaque_CreateGraphicsPipelines(g_dev, g_vkpc.cache, 1, &gp, NULL, &out->pipe), "vkCreateGraphicsPipelines");
+     pc_created();
++#if FLMH_MIXED_ARCHIVE
++    }
++#endif
++#undef RQ_ARG
++#undef RQ_NULL
+     if (tcm) pvkDestroyShaderModule(g_dev, tcm, NULL);
+     if (tvm) pvkDestroyShaderModule(g_dev, tvm, NULL);
+     pvkDestroyShaderModule(g_dev, fmod, NULL);
+@@ -6394,18 +6437,30 @@ void nvmtl_vk_sampler_destroy(nvk_sampler *s)
+
+ static int nvmtl_vk_compute_pipeline_create_g(const void *cs, size_t n, uint32_t flags, nvk_pipeline *out);
+ int nvmtl_vk_compute_pipeline_create(const void *cs, size_t n, nvk_pipeline *out) { return nvmtl_vk_compute_pipeline_create_g(cs, n, 0, out); }
+-static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size_t n, uint32_t flags, nvk_pipeline *out);
++#if FLMH_MIXED_ARCHIVE
++#define QA_PARAM , RQCall *qa
++#define QA_NULL , NULL
++#else
++#define QA_PARAM
++#define QA_NULL
++#endif
++static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size_t n, uint32_t flags, nvk_pipeline *out QA_PARAM);
+ static int nvmtl_vk_compute_pipeline_create_g(const void *cs, size_t n, uint32_t flags, nvk_pipeline *out)
+ {
+     nvk_pipeline pending = {0};
+-    int result = nvmtl_vk_compute_pipeline_create_g_lifetime_body(cs, n, flags, &pending);
++    int result = nvmtl_vk_compute_pipeline_create_g_lifetime_body(cs, n, flags, &pending QA_NULL);
+     if (result) { nvmtl_failed_pipeline(&pending); memset(out, 0, sizeof pending); }
+     else *(nvk_pipeline *)out = pending;
+     return result;
+ }
+-static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size_t n, uint32_t flags, nvk_pipeline *out)
++static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size_t n, uint32_t flags, nvk_pipeline *out QA_PARAM)
+ {
++#undef QA_PARAM
++#undef QA_NULL
+     const void *const ag_src = cs; const size_t ag_srcn = n; uint32_t ag[4];
++#if FLMH_MIXED_ARCHIVE
++    __attribute__((objc_precise_lifetime))
++#endif
+     NSData *data = nvmtl_address_shader_g(cs, n, flags, ag); if (!data) return -1;
+     if (!(flags & 1) && ag[2]) {
+         const unsigned long long k = atomic_fetch_add(&g_ag_untraceable, 1) + 1;
+@@ -6441,6 +6496,13 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
+     VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
+         { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", NULL },
+         out->layout, VK_NULL_HANDLE, -1 };
++#if FLMH_MIXED_ARCHIVE
++    if (qa) {
++        int archive_rc = qa_compute(qa, &cpi, cs, n, plci.setLayoutCount, &out->pipe);
++        if (archive_rc <= 0) return archive_rc;
++    }
++    if (qa_verbose()) fprintf(stderr,"QA normal=compute\n");
++#endif
+     VKCK(nvmtl_opaque_CreateComputePipelines(g_dev, g_vkpc.cache, 1, &cpi, NULL, &out->pipe), "vkCreateComputePipelines");
+     pc_created();
+     out->mod = mod;

@@ -1,0 +1,49 @@
+diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
+index 198dd28..8a4610b 100644
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -278,6 +278,9 @@ @implementation XeMTLDeferredPublication @end
+ // The lock is its own, never the command-buffer class lock, and nothing that can wait for the accelerator runs under it:
+ // a page-off waiting for a mark holds the accelerator lock, and the release it waits for must always get through.
+ static NSCountedSet *nvmtl_ws_pending_holds;
++// Protected by nvmtl_ws_lock. A fallback mark is a separate coalesced bit.
++// A later numbered release acknowledges only its own token, never that bit.
++static NSMutableSet<NSNumber *> *nvmtl_ws_legacy_holds;
+ static NSMutableDictionary<NSNumber *, NSMutableArray<XeMTLDeferredPublication *> *> *nvmtl_ws_deferred;
+ static NSObject *nvmtl_ws_lock(void) {
+     static NSObject *lock; static dispatch_once_t once;
+@@ -319,14 +322,32 @@ static void nvmtl_ws_release(XeMTLSurfaceHolds *holds, uint32_t sid, NSMutableAr
+         [nvmtl_ws_pending_holds removeObject:n];
+         // §37.30: a numbered mark is this command buffer's own and goes now; the kernel keeps the others' marks
+         const uint32_t seq = [holds->seqs[n] unsignedIntValue];
++        const BOOL more = [nvmtl_ws_pending_holds countForObject:n] != 0;
++        if (!more && seq && [nvmtl_ws_legacy_holds containsObject:n]) {
++            // Retire the deferred legacy bit while this exact token still
++            // protects the surface. Clearing it *after* a numbered failure
++            // could turn a later legacy serial into a spurious retry.
++            nvmtl_ws_mark(sid, NO, NO);
++            [nvmtl_ws_legacy_holds removeObject:n];
++        }
+         if (failed) {
+             [nvmtl_ws_deferred removeObjectForKey:n];
+             if (seq) nvmtl_vk_surface_mark_failed(sid, seq);
+             else nvlog("marks: FAILED submission sid=%u unnumbered legacy mark, release only, no publication", sid);
+         } else if (seq) (void)nvmtl_vk_surface_gpu_mark3(sid, 0, 0, seq, NULL);
+-        if ([nvmtl_ws_pending_holds countForObject:n]) { nvmtl_ws_late_note(holds, sid, NO); return; }
++        if (more) {
++            if (!seq) {
++                if (!nvmtl_ws_legacy_holds) nvmtl_ws_legacy_holds = [NSMutableSet new];
++                [nvmtl_ws_legacy_holds addObject:n];
++            }
++            nvmtl_ws_late_note(holds, sid, NO);
++            return;
++        }
+         nvmtl_ws_late_note(holds, sid, YES);
+-        if (!seq) nvmtl_ws_mark(sid, NO, NO);
++        if (!seq) {
++            nvmtl_ws_mark(sid, NO, NO);
++            [nvmtl_ws_legacy_holds removeObject:n];
++        }
+         NSArray *waiting = nvmtl_ws_deferred[n];
+         if (waiting) { [settled addObjectsFromArray:waiting]; [nvmtl_ws_deferred removeObjectForKey:n]; }
+     }
