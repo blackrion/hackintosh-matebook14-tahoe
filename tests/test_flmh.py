@@ -235,6 +235,32 @@ def test_usb_refuses_esp_target_overlap() -> None:
         r = run(["usb", "--slot", "lab-graphics", "--target", str(target), "--esp", str(esp), "--dry-run"])
         assert r.returncode == 2 and ("overlap" in r.stderr or "OC_ESP" in r.stderr)
 
+def test_usb_refuses_protected_paths():
+    for target in ("/Library/Extensions", "/LIBRARY/Extensions", str(REPO).upper() + "/out-usb"):
+        r = run(["usb", "--slot", "lab-graphics", "--target", target, "--dry-run"])
+        assert r.returncode == 2, (target, r)
+
+def test_usb_refuses_casefolded_esp():
+    with tempfile.TemporaryDirectory() as td:
+        esp = pathlib.Path(td) / "SourceESP"
+        esp.mkdir()
+        target = esp.with_name("sourceesp") / "out-usb"
+        r = run(["usb", "--slot", "lab-graphics", "--esp", str(esp), "--target", str(target), "--dry-run"])
+        assert r.returncode == 2, r
+
+def test_usb_refuses_protected_volumes():
+    with tempfile.TemporaryDirectory() as td:
+        stub = pathlib.Path(td) / "diskutil"
+        stub.write_text('#!/bin/sh\ncd "$(dirname "$0")" || exit 1\ntouch called\ncat info.plist\n')
+        stub.chmod(0o700)
+        called = stub.with_name("called")
+        for info in (dict(Internal=True, TotalSize=209715200), dict(VolumeName="OC_ESP"), dict(DeviceIdentifier="disk0s1")):
+            stub.with_name("info.plist").write_bytes(plistlib.dumps(info))
+            r = run(["usb", "--slot", "lab-graphics", "--target", "/Volumes/FakeVol/sub", "--dry-run"],
+                    {"FLMH_DISKUTIL_CMD": str(stub)})
+            assert r.returncode == 2 and called.is_file(), (info, r)
+            called.unlink()
+
 def test_slot_file_is_valid_and_single_layer() -> None:
     for p in sorted((REPO / "efi" / "slots").glob("*.json")):
         data = json.loads(p.read_text())
