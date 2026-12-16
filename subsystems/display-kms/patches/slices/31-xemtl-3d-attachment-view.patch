@@ -1,0 +1,30 @@
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index d47a3fa..25d21c7 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -7386,20 +7386,19 @@ int nvmtl_vk_cmd_attachment_view(nvk_cmdbuf *c, nvk_image *img, int depth, uint3
+ {
+     const uint32_t mips = img->mips ? img->mips : 1, layers = img->layers ? img->layers : 1;
+     *out = NULL;
+-    if (level >= mips || slice >= layers) { nvlog("encoder: apps2 attachment level %u slice %u is outside the image (%u level(s), %u slice(s)) — pass REFUSED", level, slice, mips, layers); return -1; }
++    if (level >= mips) { nvlog("encoder: apps2 attachment level %u slice %u is outside the image (%u level(s), %u slice(s)) — pass REFUSED", level, slice, mips, layers); return -1; }
++    const uint32_t max_slices = img->mtl_type == 7 ? (level < 32 && (layers >> level) ? layers >> level : 1u) : layers;
++    if (slice >= max_slices) { nvlog("encoder: apps2 attachment level %u slice %u is outside the image (%u level(s), %u slice(s)) — pass REFUSED", level, slice, mips, max_slices); return -1; }
+     *w = img->w >> level ? img->w >> level : 1u; *h = img->h >> level ? img->h >> level : 1u;
+-    if ((mips <= 1 && layers <= 1) || ((depth || img->mtl_type == 7) && !level && !slice)) {
++    if (img->mtl_type != 7 && ((mips <= 1 && layers <= 1) || (depth && !level && !slice))) {
+         if (!img->view) { nvlog("encoder: apps2 attachment image has no view — pass REFUSED"); return -1; }
+-        if (mips > 1 || layers > 1 || img->mtl_type == 7) { static int said; if (said++ < 4) nvlog("encoder: apps2 a %s attachment at level 0 slice 0 of a %u-level %u-slice image uses the image's own view (as before)", depth ? "depth/stencil" : "3D", mips, layers); }
++        if (mips > 1 || layers > 1) { static int said; if (said++ < 4) nvlog("encoder: apps2 a depth/stencil attachment at level 0 slice 0 of a %u-level %u-slice image uses the image's own view (as before)", mips, layers); }
+         *out = img->view; return 0;
+     }
+     if (depth) { nvlog("encoder: apps2 a depth/stencil attachment at level %u slice %u is not carried — pass REFUSED", level, slice); return -1; }
+     if (img->mtl_type == 7 && !(img->vkflags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT)) {
+         nvlog("encoder: apps2 a 3D attachment at level %u slice %u needs 2D_ARRAY_COMPATIBLE, which this image did not get — pass REFUSED", level, slice);
+         return -1; }
+-    if (img->mtl_type == 7 && mips > 1) {
+-        nvlog("encoder: apps2 a 3D attachment at level %u slice %u of a %u-level volume is not carried (a mip's depth is not `layers`) — pass REFUSED", level, slice, mips);
+-        return -1; }
+     uint32_t vt = img->mtl_type <= 1 ? 0u : img->mtl_type == 4 ? 4u : 2u;
+     void *v = NULL;
+     if (nvmtl_vk_image_view_create_range(img, img->fmt, 0, level, 1, slice, 1, vt, &v)) return -1;

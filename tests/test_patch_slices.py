@@ -20,7 +20,7 @@ SLICES = Path("subsystems/display-kms/patches/slices")
 ROUTES = {
     "kms_core": (stack.CORE_INCLUDES, [1, 2, 3, 4, 5, 14, 15, 16, 25, 28]),
     "kms_drm": (stack.DRM_INCLUDES, [3]),
-    "kms_plugin": (stack.PLUGIN_INCLUDES, [1, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 29, 30]),
+    "kms_plugin": (stack.PLUGIN_INCLUDES, [1, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 29, 30, 31]),
 }
 
 def additions(name, directory=SLICES, markers="+"):
@@ -1108,10 +1108,57 @@ int main(void) {{
 """
         run_native("slice30_heap_depth_cmdbuf_desc", src, "m", ARC + ["-Wall", "-Werror", "-framework", "Foundation", "-framework", "Metal"])
 
+    def test_slice31_3d_attachment_view(self):
+        code = patched("31-xemtl-3d-attachment-view.patch")
+        body = code[code.index("const uint32_t mips ="):]
+        src = f"""
+#include <assert.h>
+#include <stdint.h>
+#include <stddef.h>
+#define nvlog(...) ((void)0)
+enum {{ VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT = 0x20 }};
+typedef struct {{ int dummy; }} nvk_cmdbuf;
+typedef struct {{ uint32_t w, h, mips, layers, mtl_type, vkflags, fmt; void *view; }} nvk_image;
+static int created_2d = 0, retired = 0;
+static uint32_t last_vt = 99, last_level = 99, last_slice = 99;
+static char fake_view_img, fake_view_2d;
+static int nvmtl_vk_image_view_create_range(nvk_image *img, uint32_t fmt, int a8, uint32_t lv, uint32_t nl, uint32_t sl, uint32_t ns, uint32_t vt, void **out) {{
+    (void)img; (void)fmt; (void)a8; assert(nl == 1 && ns == 1);
+    created_2d++; last_vt = vt; last_level = lv; last_slice = sl; *out = &fake_view_2d; return 0;
+}}
+static int nvmtl_vk_cmd_retire_view(nvk_cmdbuf *c, void *v) {{ (void)c; assert(v == &fake_view_2d); retired++; return 0; }}
+static int nvmtl_vk_cmd_attachment_view(nvk_cmdbuf *c, nvk_image *img, int depth, uint32_t level, uint32_t slice, void **out, uint32_t *w, uint32_t *h)
+{{
+    {body}
+    if (nvmtl_vk_cmd_retire_view(c, v)) return -1;
+    *out = v; return 0;
+}}
+int main(void) {{
+    nvk_cmdbuf cb = {{ 0 }};
+    void *out = NULL; uint32_t w = 0, h = 0;
+    // 1. 3D volume (16x16x4, 3 mips) at level 0 slice 0 MUST NOT return img->view (3D); must create 2D view (vt=2)
+    nvk_image vol = {{ 16, 16, 3, 4, 7, VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, 37, &fake_view_img }};
+    assert(nvmtl_vk_cmd_attachment_view(&cb, &vol, 0, 0, 0, &out, &w, &h) == 0);
+    assert(out == &fake_view_2d && created_2d == 1 && retired == 1 && last_vt == 2 && w == 16 && h == 16);
+    // 2. 3D volume mip 1 has depth 2 -> slice 1 ok, slice 2 refused; out-of-range level 100 refused without UB
+    assert(nvmtl_vk_cmd_attachment_view(&cb, &vol, 0, 1, 1, &out, &w, &h) == 0 && w == 8 && h == 8);
+    assert(nvmtl_vk_cmd_attachment_view(&cb, &vol, 0, 1, 2, &out, &w, &h) == -1);
+    assert(nvmtl_vk_cmd_attachment_view(&cb, &vol, 0, 100, 0, &out, &w, &h) == -1);
+    // 3. 3D 1-slice 1-mip volume STILL creates 2D view instead of returning 3D img->view
+    nvk_image vol1 = {{ 8, 8, 1, 1, 7, VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, 37, &fake_view_img }};
+    assert(nvmtl_vk_cmd_attachment_view(&cb, &vol1, 0, 0, 0, &out, &w, &h) == 0 && out == &fake_view_2d);
+    // 4. Plain 2D 1-mip 1-layer still takes zero-overhead img->view fastpath
+    nvk_image tex2d = {{ 16, 16, 1, 1, 2, 0, 37, &fake_view_img }};
+    assert(nvmtl_vk_cmd_attachment_view(&cb, &tex2d, 0, 0, 0, &out, &w, &h) == 0 && out == &fake_view_img);
+    return 0;
+}}
+"""
+        run_native("slice31_3d_attachment_view", src, "c", ["-std=c11", "-Wall", "-Werror", "-fsanitize=address,undefined"])
+
     def test_order_and_routing(self):
         manifest = stack.load_manifest()
         files = sorted(p.relative_to(REPO) for p in (REPO / SLICES).glob("*.patch"))
-        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 31)))
+        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 32)))
         docs = (REPO / SLICES.parent / "README.md").read_text()
         targets = {t["groups"][0]: t for t in canary.TARGETS}
         for group, (includes, numbers) in ROUTES.items():
