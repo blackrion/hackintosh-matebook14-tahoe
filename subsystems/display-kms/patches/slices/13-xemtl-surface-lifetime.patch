@@ -1,5 +1,5 @@
 diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
-index 6fe3fce..99a8c07 100644
+index 6fe3fce..4009e49 100644
 --- a/plugin/NVMTLEventSync.m
 +++ b/plugin/NVMTLEventSync.m
 @@ -39,6 +39,7 @@ static inline BOOL nvmtl_xres_decl_one(nvk_cmdbuf *cmd, __unsafe_unretained id o
@@ -315,12 +315,14 @@ index 6fe3fce..99a8c07 100644
      // FLMH (#37): the first surfaces of a boot (the login screen's, before WindowServer's DRM file and marks are all
      // there) failed 3 times and that switched CCS off for the whole session, so the desktop's surfaces were never tried
      // (14:34 boot).  Now 3 failures pause it for 10 s and the surface is tried again later; 24 in all switch it off.
-@@ -1490,17 +1587,27 @@ static void nvmtl_ccs_promote(XeMTLTexture *r)
+@@ -1490,17 +1587,29 @@ static void nvmtl_ccs_promote(XeMTLTexture *r)
      if (atomic_load(&fails) >= 3) atomic_store(&fails, 0);   // the pause is over
      XeMTLTexture *to = [XeMTLTexture new]; to->_tile4 = NO; to->_ccsWant = YES;
      const int ccs_rc = nvmtl_surface_image_create(to, r->_surf, r->_plane, r->_i.w, r->_i.h, r->_i.fmt, r->_i.bpp, 0, r->_i.storage ? 1 : 0);
 -    if (ccs_rc || !to->_i.ccs_token) {
-+    if (ccs_rc || !to->_i.ccs_token || to->_i.ccs_pitch != IOSurfaceGetBytesPerRow(r->_surf)) {
++    const uint32_t surfRow = (uint32_t)IOSurfaceGetBytesPerRow(r->_surf);
++    if (ccs_rc || !to->_i.ccs_token || to->_i.ccs_pitch < surfRow || (to->_i.ccs_pitch & 511u) != 0 ||
++        to->_i.ccs_pitch > surfRow + 4096u) {
          if (ccs_rc == -2) { nvlog("ccs: surface %u: static unsupported -- stays single texture", sid); return; }
          atomic_fetch_add(&fails, 1); nvmtl_po_diag_inc(20); nvmtl_ccs_failed(r, &fails, &total, &pauseUntil, now); nvlog("ccs: surface %u: no compressed image FAIL -- stays over its pages", sid); return; }
 +    // The pending export is not a surface writer. Publishing its blit via
@@ -346,7 +348,7 @@ index 6fe3fce..99a8c07 100644
              r->_surfSeed = IOSurfaceGetSeed(r->_surf); r->_surfSynced = YES;
          }
      }
-@@ -1509,6 +1616,9 @@ static void nvmtl_ccs_promote(XeMTLTexture *r)
+@@ -1509,6 +1618,9 @@ static void nvmtl_ccs_promote(XeMTLTexture *r)
      nvmtl_vk_tile4_note_dim(sid, r->_i.w, r->_i.h, row);
      (void)nvmtl_vk_surface_gpu_mark2(sid, 2, 0);	// the pages are linear from now on (page-off writes them so)
      nvmtl_po_register(r);
@@ -356,7 +358,7 @@ index 6fe3fce..99a8c07 100644
      extern void nvmtl_po_undeny(IOSurfaceRef s); nvmtl_po_undeny(r->_surf);
      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
                     ^{ (void)to; });	// holds the image over the pages until then
-@@ -1517,82 +1627,94 @@ static void nvmtl_ccs_promote(XeMTLTexture *r)
+@@ -1517,82 +1629,94 @@ static void nvmtl_ccs_promote(XeMTLTexture *r)
  // </wtl>
  // §37.7: a second root that cannot share the private copy is about to be made over the surface: the copy goes back to
  // the pages first, so both roots then read and write the same pages
@@ -444,7 +446,7 @@ index 6fe3fce..99a8c07 100644
 +                // accelerator scans that. Retry on commit 0 and every 32nd deferred commit while another root is alive
 +                // (no give-up: the check is one map lookup); non-retry commits fall through to Tile4 while waiting.
 +                if (!r->_ccsTried && r->_plane == 0 && r->_i.w >= 1024 && r->_i.h >= 600 && (r->_i.h & 31u) == 0 &&
-+                    r->_i.bpp == 4 && rrow == r->_i.w * 4u && (rrow & 511u) == 0 &&
++                    r->_i.bpp == 4 && rrow == r->_i.w * 4u && (rrow & 127u) == 0 &&
 +                    isScan && nvmtl_vk_ccs_on() && nvmtl_vk_po_on() &&
 +                    (!r->_ccsRetryAfter || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= r->_ccsRetryAfter)) {
 +                    if ((r->_ccsDefer & 31u) == 0) {

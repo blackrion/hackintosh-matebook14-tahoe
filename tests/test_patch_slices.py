@@ -861,6 +861,102 @@ int main(void) {
         run_native("mip_seed", src, "m", ["-fobjc-arc", "-framework", "Foundation",
                                           "-fsanitize=address,undefined", "-Wall", "-Werror"])
 
+    def test_ccs_padded_pitch_2880(self):
+        c03 = patched("03-boot-display-handoff.patch")
+        c13 = patched("13-xemtl-surface-lifetime.patch")
+        c14 = patched("14-kernel-flip-timeout.patch")
+
+        xg_helper = section(c03, "static inline int\nxg_ccs_pitch_ok", "extern int")
+        xg_check = section(c03, "\tbase_pitch = gXgKmsBasePitch", "\tif (!geom_changed")
+        nv_helper = section(c14, "static inline bool nvXeCcsPitchOk", "static IOReturn nvXePlaneConfigCommit")
+        nv_match = section(c14, "        const bool pitchMatchesCur =", "        if (!geomMatchesCur")
+        pm_gate = section(c13, "    const uint32_t surfRow =", "        if (ccs_rc == -2)")
+        t4_cond = section(c13, "                if (!r->_ccsTried", "                    if ((r->_ccsDefer")
+        self.assertIn("(rrow & 127u) == 0", t4_cond)
+        self.assertIn("(to->_i.ccs_pitch & 511u) != 0", pm_gate)
+
+        src = f"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdbool.h>
+#define EINVAL 22
+static unsigned int gXgPendingW, gXgPendingH, gXgPendingPitch, gXgKmsBasePitch;
+struct fb {{ unsigned int width, height, pitches[1]; int layout; }};
+struct req_s {{ int cur_layout; unsigned int cur_w, cur_h, cur_pitch, pend_w, pend_h, pend_pitch; }};
+static int xg_kms_layout_of(struct fb *f) {{ return f->layout; }}
+static int mutex_unlock(void *m) {{ (void)m; return 0; }}
+static int gXgKmsModeLock;
+
+{xg_helper}
+{nv_helper}
+
+static int test_xg_config(struct fb *old, unsigned int w, unsigned int h, unsigned int pitch, int want) {{
+    struct req_s rq = {{0}}, *req = &rq;
+    unsigned int base_pitch;
+    int geom_changed, ccs_pitch_swap, matched_pending;
+{xg_check}
+    if (want == 2 ? (pitch % 512U) != 0 : (want && (pitch % 128U) != 0)) return -EINVAL;
+    if (matched_pending) {{ gXgKmsBasePitch = gXgPendingPitch; gXgPendingW = gXgPendingH = gXgPendingPitch = 0; }}
+    else if (want != 2) {{ gXgKmsBasePitch = pitch; }}
+    old->width = w; old->height = h; old->pitches[0] = pitch; old->layout = want;
+    return 0;
+}}
+
+static bool test_nv_match(unsigned int w, unsigned int h, unsigned int pitch, unsigned int scanPitch,
+                          bool useCcs, unsigned int gXePlaneW, unsigned int gXePlaneH,
+                          unsigned int gXePlanePitch, int gXePlaneTile4,
+                          unsigned int gXePendingW, unsigned int gXePendingH, unsigned int gXePendingPitch) {{
+    bool geomMatchesPend = false;
+{nv_match}
+    return geomMatchesCur || geomMatchesPend;
+}}
+
+int main() {{
+    // 1. Native 2880x1920 (1440x960@2x): IOSurface pitch 11520 -> ANV CCS pitch 11776 (512B aligned)
+    assert(xg_ccs_pitch_ok(11776, 11520));
+    assert(nvXeCcsPitchOk(11776, 11520));
+    // 3072x2048 (1536x1024@2x): already 512B aligned (12288)
+    assert(xg_ccs_pitch_ok(12288, 12288));
+    assert(nvXeCcsPitchOk(12288, 12288));
+    // Reject unaligned, smaller, or absurdly over-padded pitches
+    assert(!xg_ccs_pitch_ok(11520, 11520));
+    assert(!nvXeCcsPitchOk(11520, 11520));
+    assert(!xg_ccs_pitch_ok(11264, 11520));
+    assert(!nvXeCcsPitchOk(11264, 11520));
+    assert(!xg_ccs_pitch_ok(11520 + 8192, 11520));
+    assert(!nvXeCcsPitchOk(11520 + 8192, 11520));
+
+    // 2. Full XeGfx plane state transitions on 2880x1920
+    struct fb cur = {{ 2880, 1920, {{11520}}, 1 }};
+    gXgKmsBasePitch = 11520;
+    // Promote Tile4(11520) -> Tile4+CCS(11776) without pending resize
+    assert(test_xg_config(&cur, 2880, 1920, 11776, 2) == 0);
+    assert(cur.pitches[0] == 11776 && cur.layout == 2 && gXgKmsBasePitch == 11520);
+    // Steady state CCS(11776) -> CCS(11776)
+    assert(test_xg_config(&cur, 2880, 1920, 11776, 2) == 0);
+    // Reject arbitrary non-base pitch when leaving CCS
+    assert(test_xg_config(&cur, 2880, 1920, 11648, 1) == -EINVAL);
+    // Demote Tile4+CCS(11776) -> Tile4(11520) cleanly
+    assert(test_xg_config(&cur, 2880, 1920, 11520, 1) == 0);
+    assert(cur.pitches[0] == 11520 && cur.layout == 1 && gXgKmsBasePitch == 11520);
+
+    // 3. Pending resize 3072x2048 -> 2880x1920 directly into CCS(11776)
+    cur = (struct fb){{ 3072, 2048, {{12288}}, 2 }};
+    gXgKmsBasePitch = 12288;
+    gXgPendingW = 2880; gXgPendingH = 1920; gXgPendingPitch = 11520;
+    assert(test_xg_config(&cur, 2880, 1920, 11776, 2) == 0);
+    assert(cur.width == 2880 && cur.pitches[0] == 11776 && gXgKmsBasePitch == 11520 && gXgPendingW == 0);
+
+    // 4. XeGfxAccel flip matcher across Tile4 <-> CCS pitch swap
+    assert(test_nv_match(2880, 1920, 11520, 11776, true,  2880, 1920, 11520, 1, 0, 0, 0));
+    assert(test_nv_match(2880, 1920, 11520, 11776, true,  2880, 1920, 11776, 2, 0, 0, 0));
+    assert(test_nv_match(2880, 1920, 11520, 11520, false, 2880, 1920, 11776, 2, 0, 0, 0));
+    assert(!test_nv_match(2880, 1920, 11520, 11648, false, 2880, 1920, 11520, 1, 0, 0, 0));
+    return 0;
+}}
+"""
+        run_native("ccs_padded_pitch_2880", src, "cpp", ["-std=c++17", "-fsanitize=address,undefined", "-Wall", "-Werror"])
+
     def test_order_and_routing(self):
         manifest = stack.load_manifest()
         files = sorted(p.relative_to(REPO) for p in (REPO / SLICES).glob("*.patch"))

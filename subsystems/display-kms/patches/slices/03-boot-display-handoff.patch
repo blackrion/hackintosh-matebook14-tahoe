@@ -463,21 +463,28 @@ index e2fbb80..eac2015 100644
  {
  	int err;
 diff --git a/gpu/xkpi/src/i915/xg_display_hook.c b/gpu/xkpi/src/i915/xg_display_hook.c
-index ea43c55..08a0c1e 100644
+index ea43c55..cd9c117 100644
 --- a/gpu/xkpi/src/i915/xg_display_hook.c
 +++ b/gpu/xkpi/src/i915/xg_display_hook.c
-@@ -1382,6 +1382,10 @@ static DEFINE_MUTEX(gXgKmsModeLock);
+@@ -1382,6 +1382,17 @@ static DEFINE_MUTEX(gXgKmsModeLock);
  /* K4: the mode to boot into, from NVRAM (xg_kext.cpp, before stage 4); 0 = the panel's preferred mode */
  static unsigned int		 gXgBootReqMHz, gXgBootReqW, gXgBootReqH;
  static int			 gXgBootSaved;	/* the boot commit ran the saved mode */
 +/* Atomic zero-black-frame handoff: optional PLANE_SURF_1_A override and deferred A1 setPlane target */
 +unsigned int			 xg_kms_plane_surf_override;
-+static unsigned int		 gXgPendingW, gXgPendingH, gXgPendingPitch;
++static unsigned int		 gXgPendingW, gXgPendingH, gXgPendingPitch, gXgKmsBasePitch;
++
++static inline int
++xg_ccs_pitch_ok(unsigned int ccs_pitch, unsigned int base_pitch)
++{
++	return (base_pitch != 0 && ccs_pitch >= base_pitch &&
++	    (ccs_pitch % 512U) == 0 && ccs_pitch <= base_pitch + 4096U);
++}
 +extern int			 xg_atomic_handoff_enabled(void);
  
  void xg_display_set_boot_mode(unsigned int refresh_mhz, unsigned int width, unsigned int height);
  void
-@@ -1432,9 +1436,15 @@ xg_kms_boot_state(unsigned int *out13)
+@@ -1432,9 +1443,15 @@ xg_kms_boot_state(unsigned int *out13)
  	memset(out13, 0, XG_KMS_TIMING_BYTES);
  	out13[0] = XG_KMS_BOOT_STATE_TAG;
  	out13[1] = (unsigned int)gXgKmsModeCurrent;
@@ -491,12 +498,20 @@ index ea43c55..08a0c1e 100644
 +	} else {
 +		out13[2] = gXgKmsFb->width;
 +		out13[3] = gXgKmsFb->height;
-+		out13[4] = gXgKmsFb->pitches[0];
++		out13[4] = gXgKmsBasePitch ? gXgKmsBasePitch : gXgKmsFb->pitches[0];
 +	}
  	out13[5] = (unsigned int)gXgKmsJoined;
  	out13[6] = (unsigned int)gXgBootSaved;
  	return (XG_KMS_OK);
-@@ -1776,6 +1786,7 @@ xg_kms_set_mode(void *ctx, unsigned int fb_index, unsigned int mode_id)
+@@ -1455,6 +1472,7 @@ xg_kms_capture_fixed_modes(struct intel_display *display, struct intel_crtc *crt
+ 	gXgKmsCrtc = crtc;
+ 	gXgKmsEdp = edp;
+ 	gXgKmsFb = fb;
++	gXgKmsBasePitch = fb != NULL ? fb->pitches[0] : 0;
+ 	gXgKmsModeCount = 0;
+ 	list_for_each_entry(m, &edp->panel.fixed_modes, head) {
+ 		if (gXgKmsModeCount >= XG_KMS_MAX_FIXED_MODES)
+@@ -1776,6 +1794,7 @@ xg_kms_set_mode(void *ctx, unsigned int fb_index, unsigned int mode_id)
  		return (XG_KMS_OK);
  	}
  	gXgKmsCommitted = 2;	/* set_mode in flight; the commit below sets it back to 1 */
@@ -504,7 +519,7 @@ index ea43c55..08a0c1e 100644
  	/* J1: join when this raster or the desktop on the plane is too much for one pipe (300 Hz, HiDPI at 240) */
  	gXgKmsEdp->force_joined_pipes = xg_kms_needs_joiner(m, gXgKmsFb->width, gXgKmsFb->height) ? 2 : 0;
  	{
-@@ -1839,9 +1850,18 @@ xg_kms_backlight(void *ctx, int set_percent, unsigned int *percent_out)
+@@ -1839,9 +1858,18 @@ xg_kms_backlight(void *ctx, int set_percent, unsigned int *percent_out)
  	if (percent_out != NULL)
  		*percent_out = xg_kms_backlight_pct(panel);
  	if (set_percent >= 0) {
@@ -526,7 +541,7 @@ index ea43c55..08a0c1e 100644
  	}
  	drm_modeset_unlock(&dev->mode_config.connection_mutex);
  	return (XG_KMS_OK);
-@@ -1882,9 +1902,9 @@ xg_kms_wait_vblank(void *ctx, unsigned long long last, unsigned int timeout_us,
+@@ -1882,9 +1910,9 @@ xg_kms_wait_vblank(void *ctx, unsigned long long last, unsigned int timeout_us,
  	return (c != last ? XG_KMS_OK : XG_KMS_ERR_BUSY);
  }
  
@@ -538,7 +553,7 @@ index ea43c55..08a0c1e 100644
  {
  	struct intel_display *display = gXgKmsDisplay;
  	struct intel_crtc *crtc = gXgKmsCrtc;
-@@ -1917,7 +1937,9 @@ retry:
+@@ -1917,7 +1945,9 @@ retry:
  	ps->crtc_x = ps->crtc_y = 0;
  	ps->crtc_w = mode->hdisplay;
  	ps->crtc_h = mode->vdisplay;
@@ -548,7 +563,7 @@ index ea43c55..08a0c1e 100644
  out:
  	if (ret == -EDEADLK) {
  		drm_atomic_state_clear(state);
-@@ -1930,6 +1952,12 @@ out:
+@@ -1930,6 +1960,12 @@ out:
  	return (ret);
  }
  
@@ -561,7 +576,7 @@ index ea43c55..08a0c1e 100644
  /*
   * A1: a scaled desktop.  The adapter's scanout and WindowServer's frames are width x height at `pitch`; the plane
   * reads them at that size (the accel still writes only PLANE_SURF, and refuses a frame whose pitch is not the plane's
-@@ -1954,9 +1982,38 @@ xg_kms_set_plane(void *ctx, unsigned int width, unsigned int height, unsigned in
+@@ -1954,9 +1990,39 @@ xg_kms_set_plane(void *ctx, unsigned int width, unsigned int height, unsigned in
  	mutex_lock(&gXgKmsModeLock);
  	if (gXgKmsFb->width == width && gXgKmsFb->height == height && gXgKmsFb->pitches[0] == pitch &&
  	    gXgKmsFb->modifier == DRM_FORMAT_MOD_LINEAR) {
@@ -580,7 +595,8 @@ index ea43c55..08a0c1e 100644
 +		int join = m != NULL && xg_kms_needs_joiner(m, width, height);
 +
 +		if (xg_atomic_handoff_enabled() && (m == NULL || join == gXgKmsJoined) && !gXgKmsJoined) {
-+			if (gXgKmsFb->width == width && gXgKmsFb->height == height && gXgKmsFb->pitches[0] == pitch) {
++			if (gXgKmsFb->width == width && gXgKmsFb->height == height &&
++			    (gXgKmsFb->pitches[0] == pitch || (gXgKmsBasePitch != 0 && gXgKmsBasePitch == pitch))) {
 +				gXgPendingW = gXgPendingH = gXgPendingPitch = 0;
 +			} else {
 +				gXgPendingW = width;
@@ -600,7 +616,19 @@ index ea43c55..08a0c1e 100644
  	cmd.width = width;
  	cmd.height = height;
  	cmd.pixel_format = DRM_FORMAT_XRGB8888;
-@@ -2023,6 +2080,41 @@ xg_kms_set_plane(void *ctx, unsigned int width, unsigned int height, unsigned in
+@@ -1998,8 +2064,10 @@ xg_kms_set_plane(void *ctx, unsigned int width, unsigned int height, unsigned in
+ 	    (unsigned long long)((ktime_get_ns() - t0) / 1000));
+ 	xg_disp_line(gXgKmsDisplay, line);
+ 	drm_framebuffer_put(fb);	/* on success the committed plane state holds its own reference */
+-	if (ret == 0)
++	if (ret == 0) {
+ 		gXgKmsFb = fb;
++		gXgKmsBasePitch = pitch;
++	}
+ 	mutex_unlock(&gXgKmsModeLock);
+ 	return (ret == 0 ? XG_KMS_OK : XG_KMS_ERR_UNSUPPORTED);
+ }
+@@ -2023,6 +2091,41 @@ xg_kms_set_plane(void *ctx, unsigned int width, unsigned int height, unsigned in
   */
  static struct drm_i915_gem_object *gXgKmsCcsObj;	/* our reference; the committed fb holds its own */
  static u64 gXgKmsCcsObjBytes;
@@ -642,7 +670,7 @@ index ea43c55..08a0c1e 100644
  
  static int
  xg_kms_layout_of(const struct drm_framebuffer *fb)
-@@ -2128,6 +2220,180 @@ xg_display_kms_plane_layout(int want, int *cur)
+@@ -2128,6 +2231,188 @@ xg_display_kms_plane_layout(int want, int *cur)
  	return (xg_display_kms_plane_layout2(want < 0 ? -1 : want != 0, cur, 0, 0));
  }
  
@@ -677,8 +705,8 @@ index ea43c55..08a0c1e 100644
 +	struct drm_mode_fb_cmd2 cmd = {};
 +	struct drm_framebuffer *fb, *old;
 +	struct drm_i915_gem_object *obj;
-+	unsigned int w, h, pitch, surf;
-+	int want, geom_changed, ret;
++	unsigned int w, h, pitch, surf, base_pitch;
++	int want, geom_changed, ccs_pitch_swap, matched_pending, ret;
 +	char line[220];
 +	u64 t0, t_phase, mod;
 +	unsigned long long t_lock_us, t_fb_us, t_commit_us, t_join_us = 0;
@@ -711,19 +739,23 @@ index ea43c55..08a0c1e 100644
 +	w = req->width ? req->width : old->width;
 +	h = req->height ? req->height : old->height;
 +	pitch = req->pitch ? req->pitch : old->pitches[0];
++	base_pitch = gXgKmsBasePitch ? gXgKmsBasePitch : old->pitches[0];
 +	geom_changed = (w != old->width || h != old->height || pitch != old->pitches[0]);
-+	if (geom_changed) {
-+		if (gXgPendingW == 0 || w != gXgPendingW || h != gXgPendingH || pitch != gXgPendingPitch) {
-+			req->cur_layout = xg_kms_layout_of(old);
-+			req->cur_w = old->width;
-+			req->cur_h = old->height;
-+			req->cur_pitch = old->pitches[0];
-+			req->pend_w = gXgPendingW;
-+			req->pend_h = gXgPendingH;
-+			req->pend_pitch = gXgPendingPitch;
-+			mutex_unlock(&gXgKmsModeLock);
-+			return (-EINVAL);
-+		}
++	ccs_pitch_swap = (w == old->width && h == old->height && pitch != old->pitches[0]) &&
++	    ((want == 2 && xg_ccs_pitch_ok(pitch, base_pitch)) ||
++	     (xg_kms_layout_of(old) == 2 && want != 2 && pitch == base_pitch));
++	matched_pending = (gXgPendingW != 0 && w == gXgPendingW && h == gXgPendingH &&
++	    (pitch == gXgPendingPitch || (want == 2 && xg_ccs_pitch_ok(pitch, gXgPendingPitch))));
++	if (geom_changed && !ccs_pitch_swap && !matched_pending) {
++		req->cur_layout = xg_kms_layout_of(old);
++		req->cur_w = old->width;
++		req->cur_h = old->height;
++		req->cur_pitch = old->pitches[0];
++		req->pend_w = gXgPendingW;
++		req->pend_h = gXgPendingH;
++		req->pend_pitch = gXgPendingPitch;
++		mutex_unlock(&gXgKmsModeLock);
++		return (-EINVAL);
 +	}
 +	if (!geom_changed && want == xg_kms_layout_of(old) &&
 +	    (want != 2 || (old->offsets[1] == req->ccs_off && old->pitches[1] == req->ccs_pitch))) {
@@ -737,7 +769,7 @@ index ea43c55..08a0c1e 100644
 +		mutex_unlock(&gXgKmsModeLock);
 +		return (0);
 +	}
-+	if (want && (pitch % 128U) != 0) {
++	if (want == 2 ? (pitch % 512U) != 0 : (want && (pitch % 128U) != 0)) {
 +		mutex_unlock(&gXgKmsModeLock);
 +		return (-EINVAL);
 +	}
@@ -795,8 +827,12 @@ index ea43c55..08a0c1e 100644
 +	t_commit_us = (ktime_get_ns() - t_phase) / 1000;
 +	if (ret == 0) {
 +		gXgKmsFb = fb;
-+		if (geom_changed)
++		if (matched_pending) {
++			gXgKmsBasePitch = gXgPendingPitch;
 +			gXgPendingW = gXgPendingH = gXgPendingPitch = 0;
++		} else if (want != 2) {
++			gXgKmsBasePitch = pitch;
++		}
 +		t_phase = ktime_get_ns();
 +		xg_kms_update_joiner();
 +		t_join_us = (ktime_get_ns() - t_phase) / 1000;
@@ -804,7 +840,7 @@ index ea43c55..08a0c1e 100644
 +	}
 +	snprintf(line, sizeof(line), "kms: atomic %s %ux%u pitch %u %s surf 0x%x: %d in %llu us"
 +	    " (lock %llu fb %llu commit %llu join %llu)",
-+	    geom_changed ? "setPlane+layout" : "layout", w, h, pitch,
++	    matched_pending ? "setPlane+layout" : "layout", w, h, pitch,
 +	    want == 2 ? "Tile4+CCS" : want ? "Tile4" : "linear", surf, ret,
 +	    (unsigned long long)((ktime_get_ns() - t0) / 1000), t_lock_us, t_fb_us, t_commit_us, t_join_us);
 +	xg_disp_line(gXgKmsDisplay, line);
@@ -823,7 +859,7 @@ index ea43c55..08a0c1e 100644
  /*
   * C1 hardware cursor (native-display docs/32-FRAME-RATE.md §32.18).  Without one WindowServer draws the pointer into
   * every 3840x2400 composite, so it moves only as often as a whole frame completes.  The cursor plane is i915's, but
-@@ -2575,6 +2841,310 @@ xg_kms_diag(struct intel_display *display, struct intel_connector *conn)
+@@ -2575,6 +2860,310 @@ xg_kms_diag(struct intel_display *display, struct intel_connector *conn)
  	xg_disp_line(display, line);
  }
  
@@ -1134,7 +1170,10 @@ index ea43c55..08a0c1e 100644
  void
  xg_display_kms_check(struct intel_display *display)
  {
-@@ -2632,14 +3202,49 @@ xg_display_kms_check(struct intel_display *display)
+@@ -2629,17 +3218,52 @@ xg_display_kms_check(struct intel_display *display)
+ 	}
+ 	/* sized for the largest scaled desktop (A1), so every placeholder size is a framebuffer over the same pages */
+ 	obj = i915_gem_object_create_shmem(i915, PAGE_ALIGN(XG_KMS_PLANE_MAX_W * 4U * XG_KMS_PLANE_MAX_H));
 +	bool boot_fb_stolen = false;
  	if (IS_ERR(obj))
  		xg_disp_line(display, "kms: placeholder fb: shmem object failed; checking with the plane off");
@@ -1192,7 +1231,7 @@ index ea43c55..08a0c1e 100644
  		}
  	}
  
-@@ -2697,6 +3302,46 @@ xg_display_kms_check(struct intel_display *display)
+@@ -2697,6 +3321,46 @@ xg_display_kms_check(struct intel_display *display)
  			 * 60 Hz commit, a refresh modeset and a joiner modeset after it.  The same rules as K3/J1 (8 bpc, DSC
  			 * above 60 Hz, PSR off).  A refused commit leaves the pipe as it was; the 60 Hz commit follows.
  			 */
@@ -1239,7 +1278,7 @@ index ea43c55..08a0c1e 100644
  			if (want != NULL && (want != m || bw != fb->width || bh != fb->height)) {
  				struct drm_mode_fb_cmd2 bcmd = {};
  				struct drm_framebuffer *bfb = fb;
-@@ -2736,9 +3381,27 @@ xg_display_kms_check(struct intel_display *display)
+@@ -2736,9 +3400,27 @@ xg_display_kms_check(struct intel_display *display)
  				}
  			}
  			if (booted == NULL) {
@@ -1270,7 +1309,7 @@ index ea43c55..08a0c1e 100644
  			}
  		}
  	}
-@@ -2753,6 +3416,8 @@ xg_display_kms_check(struct intel_display *display)
+@@ -2753,6 +3435,8 @@ xg_display_kms_check(struct intel_display *display)
  		xg_kms_update_joiner();
  		wmb();
  		WRITE_ONCE(gXgKmsModesReady, 1);
@@ -1761,7 +1800,7 @@ index ae9c257..e308d28 100644
  SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_present_fail, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntPresentFail, "adapter presents that failed (previous frame kept)");
  SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_present_busy, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntPresentBusy, "adapter presents refused because the K9b flip worker owns the plane");
 diff --git a/kexts/NVRMAGDC/nvrm-agdc.cpp b/kexts/NVRMAGDC/nvrm-agdc.cpp
-index acb77e9..7c7bb75 100644
+index acb77e9..9c630b8 100644
 --- a/kexts/NVRMAGDC/nvrm-agdc.cpp
 +++ b/kexts/NVRMAGDC/nvrm-agdc.cpp
 @@ -7,6 +7,10 @@
@@ -1776,14 +1815,14 @@ index acb77e9..7c7bb75 100644
  #include <kern/thread_call.h>
  #include <kern/clock.h>          // clock_get_uptime/nanoseconds_to_absolutetime: the 0x980 rescan throttle
 @@ -280,7 +284,9 @@ IOReturn NVDADeviceControl::vendor_doDeviceAttribute(unsigned int cmd, unsigned
-
+ 
  static int gAgdcState = 0; static NVDADeviceControl *gAgdc = nullptr; static thread_call_t gAgdcCall = nullptr; static int gAgdcWant = 0;
  static IOService *gAgdcFBRef = nullptr;
 -static SInt32 gAgdcBusy = 0;   // moved up from the worker: the auto poll checks it before retrying an arm
 +#ifndef NMX_XEGFX
 +static SInt32 gAgdcBusy = 0;
 +#endif
-
+ 
  // ---------------------------------------------------------------------------------------------------------------
  // M3d: in-kernel replacement for the two userspace actions that used to finish the AGDC takeover
 @@ -297,20 +303,26 @@ static IOService *gAgdcLoaderSvc = nullptr;       // the loader service: mailbox
@@ -1805,7 +1844,7 @@ index acb77e9..7c7bb75 100644
  static char   gAgdcAutoWhy[96] = "automatic arming not started";
  static int    gAgdcAltLogged = 0;
  static void nvdaAgdcWork(thread_call_param_t, thread_call_param_t);
-
+ 
 +enum AgdcEvent : uint32_t {
 +    kAgdcEventRequest     = 1u << 0,
 +    kAgdcEventFramebuffer = 1u << 1,
@@ -1945,28 +1984,36 @@ index acb77e9..7c7bb75 100644
 +
  static bool nvdaAgdcAutoStart(IOService *loader)
  {
--    gAgdcLoaderSvc = loader;
--    gAgdcAutoState = kAgdcAutoWaitReq;
--    gAgdcAutoEnabled = 1;
--    uint64_t now = 0; clock_get_uptime(&now);
--    uint64_t budget = 0; nanoseconds_to_absolutetime(900000000000ull, &budget);
--    gAgdcAutoDeadline = now + budget;
 +    // Keep scheduler objects alive across stop/start for late notification and sysctl callbacks.
 +    if (!gAgdcLock) gAgdcLock = IOLockAlloc();
 +    if (!gAgdcLock) return false;
 +    if (!gAgdcCall)
 +        gAgdcCall = thread_call_allocate_with_options(nvdaAgdcWork, nullptr,
 +                                                     THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
--    gAgdcAutoCall = thread_call_allocate(nvdaAgdcAutoPoll, nullptr);
 +    if (!gAgdcAutoCall) gAgdcAutoCall = thread_call_allocate(nvdaAgdcAutoPoll, nullptr);
++    if (!gAgdcCall || !gAgdcAutoCall) {
++        return false;
++    }
++
+     gAgdcLoaderSvc = loader;
++    gAgdcStopping = false;
++    gAgdcWant = gAgdcRequestSeen = 0;
++    gAgdcAutoPolls = 0;
+     gAgdcAutoState = kAgdcAutoWaitReq;
+-    gAgdcAutoEnabled = 1;
+-    uint64_t now = 0; clock_get_uptime(&now);
+-    uint64_t budget = 0; nanoseconds_to_absolutetime(900000000000ull, &budget);
++    uint64_t now = 0, budget = 0; clock_get_uptime(&now);
++    nanoseconds_to_absolutetime(900000000000ull, &budget);
+     gAgdcAutoDeadline = now + budget;
+-    gAgdcAutoCall = thread_call_allocate(nvdaAgdcAutoPoll, nullptr);
 -    if (!gAgdcAutoCall) {
 -        gAgdcAutoEnabled = 0; gAgdcAutoState = kAgdcAutoIdle;
 -        snprintf(gAgdcAutoWhy, sizeof gAgdcAutoWhy, "thread call allocation failed: userspace must write debug.xegfx_agdc=1/debug.xegfx_agdc_k5=1");
 -        FBLOG("AGDC auto: %s", gAgdcAutoWhy);
 -        nvdaAgdcPublish();
-+    if (!gAgdcCall || !gAgdcAutoCall) {
-         return false;
-     }
+-        return false;
+-    }
 -    IOService *pci = nvdaAgdcFindRequestPci();
 -    if (pci) {
 -        gAgdcRequestSeen = 1;
@@ -1980,15 +2027,6 @@ index acb77e9..7c7bb75 100644
 -    uint64_t per = 0; nanoseconds_to_absolutetime(500000000ull, &per);
 -    thread_call_enter_delayed(gAgdcAutoCall, now + per);
 -    nvdaAgdcPublish();
-+
-+    gAgdcLoaderSvc = loader;
-+    gAgdcStopping = false;
-+    gAgdcWant = gAgdcRequestSeen = 0;
-+    gAgdcAutoPolls = 0;
-+    gAgdcAutoState = kAgdcAutoWaitReq;
-+    uint64_t now = 0, budget = 0; clock_get_uptime(&now);
-+    nanoseconds_to_absolutetime(900000000000ull, &budget);
-+    gAgdcAutoDeadline = now + budget;
 +    snprintf(gAgdcAutoWhy, sizeof gAgdcAutoWhy, "waiting for XeGfxAccelAgdcRequest (poll 500 ms, 900 s budget)");
 +    nvdaAgdcFailNote(0, "none");
 +    nvdaAgdcSchedule(kAgdcEventRetry); // initial property check, before exposing any producers
@@ -2030,10 +2068,10 @@ index acb77e9..7c7bb75 100644
 +    IOLockUnlock(gAgdcLock);
  }
  #endif
-
+ 
 @@ -673,10 +635,74 @@ static void nvdaAgdcScan(IOService *pci)
  }
-
+ 
  static void nvdaAgdcWorkBody(void);
 +#ifdef NMX_XEGFX
 +// Called unlocked. WorkBody already selects and validates the framebuffer before attach.
@@ -2480,9 +2518,11 @@ index 80e5580..90f4874 100644
  }
  
  static void
+diff --git a/tools/m4a2-bootguard.sh b/tools/m4a2-bootguard.sh
+index 7acad6e..a845ff2 100644
 --- a/tools/m4a2-bootguard.sh
 +++ b/tools/m4a2-bootguard.sh
-@@ -59,7 +59,7 @@
+@@ -59,7 +59,7 @@ set -u
  PATH="/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
  NVRAM=/usr/sbin/nvram
  IOREG=/usr/sbin/ioreg
@@ -2491,7 +2531,7 @@ index 80e5580..90f4874 100644
  PMSET=/usr/bin/pmset
  DATE=/bin/date
  SHUTDOWN=/sbin/shutdown
-@@ -110,6 +110,9 @@
+@@ -110,6 +110,9 @@ if [ "$SIM" = 1 ]; then
      DEADLINE_OPEN=${M4A2_DEADLINE_OPEN:-5}
      DEADLINE_WS=${M4A2_DEADLINE_WS:-6}
      POLL=${M4A2_POLL:-1}
@@ -2501,7 +2541,7 @@ index 80e5580..90f4874 100644
      # The settle window must span more than WS_MAX_CRASH poll ticks, otherwise
      # the fail-ws-crash injection can never reach the crash limit before the
      # window closes (WS_MAX_CRASH defaults to 3, POLL to 1 -> 4s window).
-@@ -121,6 +124,9 @@
+@@ -121,6 +124,9 @@ else
      DEADLINE_OPEN=${M4A2_DEADLINE_OPEN:-120}
      DEADLINE_WS=${M4A2_DEADLINE_WS:-180}
      POLL=${M4A2_POLL:-2}
@@ -2511,7 +2551,7 @@ index 80e5580..90f4874 100644
      WS_SETTLE=${M4A2_WS_SETTLE:-90}
  fi
  WS_MAX_CRASH=${M4A2_WS_MAX_CRASH:-3}
-@@ -163,20 +169,50 @@
+@@ -163,20 +169,50 @@ log "==== $SELF start (pid $$) ===="
  log "boot=${BOOT_UUID} dry_run=${DRY_RUN} sim=${SIM} logdir=${LOG}"
  log "deadlines core=${DEADLINE_CORE}s nub=${DEADLINE_NUB}s fb=${DEADLINE_FB}s open=${DEADLINE_OPEN}s ws=${DEADLINE_WS}s; claim_t_max=${CLAIM_T_MAX}; ws_settle=${WS_SETTLE}s max_crashes=${WS_MAX_CRASH}"
  
@@ -2569,7 +2609,7 @@ index 80e5580..90f4874 100644
  }
  
  # ---------------------------------------------------------------------------
-@@ -246,6 +282,24 @@
+@@ -246,6 +282,24 @@ gate_num() { # name default
  
  GATE_PHASE=0 GATE_TRIAL=0 GATE_FAIL=0 GATE_STARTS=0 GATE_BOOTARM=0
  read_gates() {
@@ -2594,7 +2634,7 @@ index 80e5580..90f4874 100644
      GATE_PHASE=$(gate_num xegfx-disp-phase 0)
      GATE_TRIAL=$(gate_num xegfx-disp-trial 0)
      GATE_FAIL=$(gate_num xegfx-disp-fail 0)
-@@ -281,8 +335,60 @@
+@@ -281,8 +335,60 @@ nv_set_u32() { # name value  (the only NVRAM writer in this daemon)
  # 3. read-only probes
  # ---------------------------------------------------------------------------
  ioreg_bounded() {
@@ -2657,7 +2697,7 @@ index 80e5580..90f4874 100644
  }
  
  ioreg_count() { # className -> number of nodes of that exact class
-@@ -349,20 +455,31 @@
+@@ -349,22 +455,33 @@ claim_snapshot() {
      _out=$(ioreg_bounded -l -w0 -r -c XeGfxFBClaim 2>/dev/null)
      [ -n "$_out" ] || return 0
      CLAIM_PRESENT=1
@@ -2695,14 +2735,16 @@ index 80e5580..90f4874 100644
 +        END { for (i = 1; i <= n; i++) print values[keys[i]] }
 +    ' <<< "$_out")
      return 0
--}
--
--_claim_attr() { # ioreg-dump attr-name -> value without quotes
--    printf '%s\n' "$1" | sed -n "s/.*\"$2\" = //p" | head -1 | tr -d '"' | tr -d '\r'
  }
  
+-_claim_attr() { # ioreg-dump attr-name -> value without quotes
+-    printf '%s\n' "$1" | sed -n "s/.*\"$2\" = //p" | head -1 | tr -d '"' | tr -d '\r'
+-}
+-
  # SIM stage model: 1=core,2=nub,3=fb,4=open,5=ws.  A scenario can hide all
-@@ -427,7 +544,13 @@
+ # stages above its limit; that is how fail-core..fail-ws are injected.
+ SIM_MAX_STAGE=5
+@@ -427,7 +544,13 @@ probe_fb_opened() {
      return 1
  }
  
@@ -2717,7 +2759,7 @@ index 80e5580..90f4874 100644
  
  probe_ws_up() {
      if [ "$SIM" = 1 ]; then sim_stage_reached 5; return $?; fi
-@@ -534,6 +657,7 @@
+@@ -534,6 +657,7 @@ finish() { # result
  # 6. failure path (docs/19 §8.2/§8.3, docs/20 §3)
  # ---------------------------------------------------------------------------
  fail_run() { # reason [detail]
@@ -2725,7 +2767,7 @@ index 80e5580..90f4874 100644
      _reason=$1
      _detail=${2:-}
      E=$(elapsed)
-@@ -620,6 +744,36 @@
+@@ -620,6 +744,36 @@ fail_run() { # reason [detail]
      finish "$_action"
  }
  
@@ -2762,7 +2804,7 @@ index 80e5580..90f4874 100644
  # ---------------------------------------------------------------------------
  # 7. success path (docs/18 acceptance, docs/20 §4)
  # ---------------------------------------------------------------------------
-@@ -630,6 +784,14 @@
+@@ -630,6 +784,14 @@ success_run() {
              "${M4A2_HEALTH_CHECK:-/usr/local/xegfx/m3db-health.py}" >"$LOG/claim-health.json" 2>&1 ||
              fail_run health-check-failed "claim health probe failed or exceeded its 30s deadline"
      fi
@@ -2777,7 +2819,7 @@ index 80e5580..90f4874 100644
      # First-trial policy: success preserves this boot's live display, but the
      # next boot falls back unless the operator deliberately arms another trial.
      if [ "${M4A2_DISARM_ON_SUCCESS:-0}" = 1 ]; then
-@@ -641,7 +803,11 @@
+@@ -641,7 +803,11 @@ success_run() {
      fi
      E=$(elapsed)
      _okfile="$LOGBASE/m4a2-ok-$STAMP.log"
@@ -2790,7 +2832,7 @@ index 80e5580..90f4874 100644
      {
          echo "result=ok"
          echo "stamp=$STAMP"
-@@ -652,8 +818,14 @@
+@@ -652,8 +818,14 @@ success_run() {
          echo "stage_fb_s=${T_FB:-0}"
          echo "stage_open_s=${T_OPEN:-0}"
          echo "stage_ws_s=${T_WS:-0}"
@@ -2806,7 +2848,7 @@ index 80e5580..90f4874 100644
          echo "ws_settle_s=$WS_SETTLE"
          echo "claim_state=${CLAIM_STATE:-?}"
          echo "claim_t=${CLAIM_T:-?}"
-@@ -662,8 +834,8 @@
+@@ -662,8 +834,8 @@ success_run() {
          echo "gates phase=${GATE_PHASE} trial=${GATE_TRIAL} starts=${GATE_STARTS} fail=${GATE_FAIL} bootarm=${GATE_BOOTARM}"
          echo "timing_source=$(ioreg_bounded -l -w0 -r -c XeGfxDisplayNub 2>/dev/null | sed -n 's/.*"XeGfxTimingSource" = //p' | head -1 | tr -d '\"')"
      } >"$_okfile" 2>/dev/null
@@ -2817,7 +2859,7 @@ index 80e5580..90f4874 100644
      log "ok artifact: $_okfile"
      finish ok
  }
-@@ -774,7 +946,15 @@
+@@ -774,7 +946,15 @@ fi
  if [ -f "$TICKET" ]; then
      _tk_boot=$(sed -n 's/^boot_uuid=//p' "$TICKET" 2>/dev/null | head -1)
      _tk_stamp=$(sed -n 's/^stamp=//p' "$TICKET" 2>/dev/null | head -1)
@@ -2834,7 +2876,7 @@ index 80e5580..90f4874 100644
          log "previous claim boot ${_tk_boot} (bootguard ${_tk_stamp:-?}) never settled: panic, hang or power loss"
          cp "$TICKET" "$LOG/stale-ticket.txt" 2>/dev/null || true
          { echo "boot_uuid=$BOOT_UUID"; echo "stamp=$STAMP"; } >"$TICKET" 2>/dev/null
-@@ -794,6 +974,19 @@
+@@ -794,6 +974,19 @@ if ! flush_file "$TICKET"; then
      fail_run boot-ticket-flush-timeout "cannot durably record trial within the file deadline"
  fi
  log "boot ticket written ($TICKET)"
@@ -2854,7 +2896,7 @@ index 80e5580..90f4874 100644
  
  # ---------------------------------------------------------------------------
  # 10. stage watchdog
-@@ -822,11 +1015,15 @@
+@@ -822,11 +1015,15 @@ deadline_exceeded() { # deadline
  }
  
  while [ -z "$T_WS" ]; do
@@ -2871,7 +2913,7 @@ index 80e5580..90f4874 100644
      if [ -f "$LOG/probe-timeout" ]; then
          fail_run registry-probe-timeout "IORegistry query did not return; stop waiting for the display service"
      fi
-@@ -859,81 +1056,260 @@
+@@ -859,81 +1056,260 @@ while [ -z "$T_WS" ]; do
          fail_run "stuck-${CLAIM_STATE:-unknown}" "claim t=${CLAIM_T}s exceeded ${CLAIM_T_MAX}s"
      fi
  
@@ -3060,8 +3102,7 @@ index 80e5580..90f4874 100644
 +
  _ws_last=$WS_FINAL_PID
 -log "WindowServer up (pid ${WS_FINAL_PID:-?}); settling for ${WS_SETTLE}s, tolerating $(( WS_MAX_CRASH - 1 )) restart(s)"
--
-+
+ 
 +if [ "$SIM" != 1 ] || [ "${M4A2_SIM_HANDOFF:-0}" = "1" ]; then
 +    _ab=0 _aiop=0 _apiped=0 _afb=0 _ready=0 _i=0
 +    _max_ready_ticks=${M4A2_READY_MAX_TICKS:-140}
