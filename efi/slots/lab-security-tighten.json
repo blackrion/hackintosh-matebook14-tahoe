@@ -3,7 +3,7 @@
   "layer": "kernel",
   "inherit_smbios": true,
   "marker": true,
-  "notes": "COMBINED three-variable slot for a final smoke test only; use lab-sec-csr, lab-sec-exitbs and lab-sec-advise one at a time for single-variable USB validation.",
+  "notes": "COMBINED three-variable slot for a final smoke test only.",
   "plist_overrides": [
     {
       "path": "Booter/Quirks/ForceExitBootServices",

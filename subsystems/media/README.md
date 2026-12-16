@@ -1,29 +1,6 @@
-# subsystems/media — Sidecar / VT media lab contracts
+# VideoToolbox
 
-`lab-media-vt` is a **userland-only** USB experiment slot. It never touches `daily-lts`, the internal
-`OC_ESP`, `/Library/Extensions` or `/Library/GPUBundles`.
-
-## Inputs
-
-Stage the test payloads under `subsystems/media/dist/` (ignored by git; the slot only references them):
-
-- `SidecarFix-Xe` — wired 60 fps Sidecar bridge (#29), userland bundle/dylib set.
-- `XeDecVT` / `XeEncVT` — `KSLengYu/WTLIntelGfx` 2026-12-10 `GT_MEDIA` hardware decode/encode integration.
-  Keep the contract on `XeGfxResident` Media GT1 readiness and `xegfx-media-gt=3`; do not enable them in the
-  daily slot until the USB boot proves 4-stream decode + HEVC encode and no GPU reset.
-
-## USB-C DP probe (#29)
-
-The slot reserves `EFI/OC/LAB/media/usbc-dp-probe` as the staging point for a future USB-C DP tunnel probe.
-Today it is a placeholder only; no ACPI/kext change is made by this slot.
-
-## Validation
-
-```sh
-./flmh usb --slot lab-media-vt --target /Volumes/LAB --esp /Volumes/OC_ESP --dry-run
-```
-
-The dry-run lists the three staged trees; a real run only writes under the explicit USB target.
+[构建脚本](build_videotoolbox_flmh.py) 在 `dist/` 输出解码、编码库及依赖。
 
 ## QuickTime 全屏与视频层合成调查及安全诊断
 
@@ -32,14 +9,6 @@ The dry-run lists the three staged trees; a real run only writes under the expli
 调用链为 `SkyLight MetalCompositeDetachedIOSurface → render_scaled_iosurface_to_dest_internal → GVAInstance::transfer_image_async → AppleGVACore AVFPixelProcessCore_PrepareToTransferImages → CFRelease`。退出前约 2 秒 `kAVF_PP0_IOServiceInfo` 见 `pIOService == ioServiceMetal != 0`、`lastIOServiceMetal == 0`（具体对应对象未证实）。QuickTime 侧曾见 `420v` 线索，跨进程传入格式未证实。
 
 实机 `NMXAccel` 的 `IOAccelDisplayPipeCapabilities` 仅公布 `DisplayPipeSupported` 与 `TransactionsSupported`。[06 切片](../display-kms/patches/slices/06-xemtl-buffer-pool.patch) 与 [08 切片](../display-kms/patches/slices/08-xemtl-safety-video-qos.patch) 中 IntelXe 两个 VT 注册均跳过 WindowServer，勿把解码注册或媒体 GT 标志当作私有像素转换能力。参考 Apple 文档 [CFRelease](https://developer.apple.com/documentation/corefoundation/cfrelease) 与 [Pixel Transfer Properties](https://developer.apple.com/documentation/videotoolbox/pixel-transfer-properties)。
-
-[planar_gl_test.m](../graphics-metal/planar_gl_test.m) 的 `--planar-only` 只使用系统默认 XeMTL，用于检查 NV12 读取、CPU 写入刷新和 P010 取样。此前 5 项独立进程 VideoToolbox 像素传输实验（已归档在 Git 历史）虽全数通过，但 `0/5` 加载 `AppleGVACore`，未触及 WindowServer 私有异步合成路径。
-
-```sh
-probe_dir=$(mktemp -d) &&
-xcrun clang -fobjc-arc -O2 -framework Foundation -framework Metal -framework IOSurface -framework IOKit subsystems/graphics-metal/planar_gl_test.m -o "$probe_dir/planar_gl_test" &&
-"$probe_dir/planar_gl_test" --planar-only
-```
 
 ### B 版实测（2026-12-14，`25G342`）
 
@@ -65,5 +34,3 @@ xcrun clang -fobjc-arc -O2 -framework Foundation -framework Metal -framework IOS
 2020 年收录的 `MacBookPro14,1` [公开历史样本](https://github.com/khronokernel/DarwinDumped/blob/259dd5d1e48a2370c37d95d1ca27219badd32b36/MacBookPro/MacBookPro14,1/IORegistry/IOregViewer/Resources/dataFiles/IOService/data188.txt)（IOService `data188.txt`）同样见 `Gen95`、`0x1080020` 与 `AppleIntelKBLGraphicsVADriver`。旧样本不能验证 `25G342`，当前仍缺同构建真机运行对照。未证实这四个键造成崩溃，也不将旧平台值移植到 Meteor Lake。
 
 本机默认 Metal 设备的 `registryID` 精确命中唯一 `IOAccelerator` 条目 `NMXAccel`，主屏当前 GPU 也匹配（`main_display_match=true`，结果为 `false` 或 `null` 时不能认为测到主屏）。排查服务匹配时需区分 [Metal registryID 文档](https://developer.apple.com/documentation/metal/mtldevice/registryid) 对应的 `registryID`（可配合 [IORegistryEntryIDMatching 文档](https://developer.apple.com/documentation/iokit/1514880-ioregistryentryidmatching) 查找条目）和 Mach port。
-
-原始采集探针源码见 [gva_service_probe.m](gva_service_probe.m)（按需手动编译采集主屏服务属性，切勿上传全量 IOReg）。

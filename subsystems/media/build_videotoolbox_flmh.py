@@ -1,15 +1,5 @@
 #!/usr/bin/env python3
-"""
-Build IntelXe VideoToolbox 4-codec hardware video decoder libraries
-(libintelxeav1dec.dylib, libavcodec.63.dylib, libavutil.61.dylib, vtdec)
-for HUAWEI MateBook 14 2024 (FLMH-XX-PCB, Core Ultra 5 125H / Meteor Lake
-8086:7D55 + Media GT1 Xe-LPM+ 13.00, macOS 26 Tahoe).
-
-Sources:
-- yusufklncc/intel-gpu-macos-driver (MIT) pinned commit + Gen12 AV1 patch (0032)
-- FFmpeg 9.0.2 (LGPL-2.1-or-later) + upstream Vulkan decode patches
-- Mesa bffd9194 Vulkan + vk_video headers (sparse include/ checkout)
-"""
+"""Build Intel Xe VideoToolbox codecs and their pinned FFmpeg dependencies."""
 from __future__ import annotations
 
 import hashlib
@@ -19,26 +9,13 @@ import shutil
 import subprocess
 import sys
 import urllib.request
-
 _TOOLS_DIR = str(Path(__file__).resolve().parents[2] / "platform" / "tools")
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
-
 from _ci_lib import (
-    apply_patch_series,
-    codesign_bundle,
-    find_sdk,
-    git_shallow_clone,
-    manifest_patches,
-    manifest_upstream,
-    run,
-    sha256_file,
-    toolchain_info,
-    verify_macho_dylib,
-    write_report,
-    zip_and_sha256,
+    apply_patch_series, codesign_bundle, find_sdk, git_shallow_clone, manifest_patches, manifest_upstream,
+    run, sha256_file, toolchain_info, verify_macho_dylib, write_report, zip_and_sha256,
 )
-
 ROOT = Path(__file__).resolve().parent
 WORK = ROOT / "build_videotoolbox"
 IGPU_DIR = WORK / "intel-gpu-macos-driver"
@@ -53,7 +30,6 @@ MESA_REPO, MESA_REV = manifest_upstream("mesa")
 FFMPEG_VER = "9.0.2"
 FFMPEG_URL = f"https://ffmpeg.org/releases/ffmpeg-{FFMPEG_VER}.tar.xz"
 FFMPEG_SHA256 = "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e"
-
 VT_PATCHES = manifest_patches("videotoolbox")
 VT_PATCH = VT_PATCHES[0]
 VT_ENC_PATCH = VT_PATCHES[1]
@@ -63,32 +39,21 @@ LIBENC_ID = f"{INSTALL_DIR}/libintelxevenc.dylib"
 LIBAVCODEC_ID = f"{INSTALL_DIR}/libavcodec.63.dylib"
 LIBAVUTIL_ID = f"{INSTALL_DIR}/libavutil.61.dylib"
 ANV_PATH = f"{INSTALL_DIR}/libvulkan_intel.dylib"
-
 REQUIRED_DEC_EXPORTS = {
-    "_IntelXeAV1_CreateInstance",
-    "_IntelXeH264Dec_CreateInstance",
-    "_IntelXeHEVCDec_CreateInstance",
+    "_IntelXeAV1_CreateInstance", "_IntelXeH264Dec_CreateInstance", "_IntelXeHEVCDec_CreateInstance",
     "_IntelXeVP9Dec_CreateInstance",
 }
 REQUIRED_DEC_STRINGS = [
-    ANV_PATH.encode("utf-8"),
-    b"vkGetPhysicalDeviceVideoCapabilitiesKHR",
-    b"DPB_AND_OUTPUT_COINCIDE",
+    ANV_PATH.encode("utf-8"), b"vkGetPhysicalDeviceVideoCapabilitiesKHR", b"DPB_AND_OUTPUT_COINCIDE",
 ]
 REQUIRED_ENC_EXPORTS = {
-    "_IntelXeHEVC_CreateInstance",
-    "_IntelXeH264_CreateInstance",
-    "_IntelXeAV1_CreateInstance",
-    "_IntelXeVEnc_Register",
-    "_IntelXeVEnc_LastStats",
+    "_IntelXeHEVC_CreateInstance", "_IntelXeH264_CreateInstance", "_IntelXeAV1_CreateInstance",
+    "_IntelXeVEnc_Register", "_IntelXeVEnc_LastStats",
 }
 REQUIRED_ENC_STRINGS = [
-    ANV_PATH.encode("utf-8"),
-    b"io.github.yusufklncc.intelxe.videoencoder.hevc",
-    b"io.github.yusufklncc.intelxe.videoencoder.h264",
-    b"io.github.yusufklncc.intelxe.videoencoder.av1",
+    ANV_PATH.encode("utf-8"), b"io.github.yusufklncc.intelxe.videoencoder.hevc",
+    b"io.github.yusufklncc.intelxe.videoencoder.h264", b"io.github.yusufklncc.intelxe.videoencoder.av1",
 ]
-
 
 def download_verified_ffmpeg(dest: Path) -> str:
     """Download FFmpeg 9.0.2 tarball if missing and verify its pinned SHA-256."""
@@ -108,14 +73,11 @@ def download_verified_ffmpeg(dest: Path) -> str:
     print(f"Verified {dest.name} SHA-256={got}", flush=True)
     return got
 
-
 def retarget_dylib_install_names(stage_dir: Path) -> None:
     """Rewrite upstream /Library/GPUBundles/nvmtl install names/deps to relocatable @loader_path/."""
     targets = {
-        "libavutil.61.dylib": LIBAVUTIL_ID,
-        "libavcodec.63.dylib": LIBAVCODEC_ID,
-        "libintelxeav1dec.dylib": LIBDEC_ID,
-        "libintelxevenc.dylib": LIBENC_ID,
+        "libavutil.61.dylib": LIBAVUTIL_ID, "libavcodec.63.dylib": LIBAVCODEC_ID,
+        "libintelxeav1dec.dylib": LIBDEC_ID, "libintelxevenc.dylib": LIBENC_ID,
     }
     for name, target_id in targets.items():
         dylib = stage_dir / name
@@ -128,32 +90,25 @@ def retarget_dylib_install_names(stage_dir: Path) -> None:
                 run(["install_name_tool", "-change", dep, targets[leaf], str(dylib)])
         codesign_bundle(dylib)
 
-
 def main() -> None:
     WORK.mkdir(parents=True, exist_ok=True)
     DIST.mkdir(parents=True, exist_ok=True)
     assert all(p.is_file() for p in VT_PATCHES), f"Missing patch in {VT_PATCHES}"
-
     sdk = find_sdk()
     jobs = max(2, os.cpu_count() or 4)
     print(f"SDK={sdk} jobs={jobs}", flush=True)
-
     igpu_sha = git_shallow_clone(IGPU_DIR, IGPU_REPO, rev=IGPU_REV, sparse_paths=["videotoolbox"])
     apply_patch_series(IGPU_DIR, VT_PATCHES, use_git=False)
-
     mesa_sha = git_shallow_clone(MESA_DIR, MESA_REPO, rev=MESA_REV, sparse_paths=["include"])
     assert (MESA_DIR / "include" / "vulkan" / "vulkan.h").is_file()
     assert (MESA_DIR / "include" / "vk_video" / "vulkan_video_codec_av1std_decode.h").is_file()
-
     ff_sha = download_verified_ffmpeg(FFMPEG_TARBALL)
     if FFMPEG_SRC.exists():
         shutil.rmtree(FFMPEG_SRC)
     run(["tar", "-xJf", str(FFMPEG_TARBALL), "-C", str(WORK)])
     assert (FFMPEG_SRC / "configure").is_file()
-
     vt_dir = IGPU_DIR / "videotoolbox"
     run(["sh", str(vt_dir / "ffmpeg" / "apply-patches.sh"), str(FFMPEG_SRC)])
-
     # Build FFmpeg from a clean dir using relative PREFIX=install and MESA_INCLUDE=vk-include
     # so avcodec_configuration() never records runner-local paths.
     if FFMPEG_BUILD.exists():
@@ -161,124 +116,76 @@ def main() -> None:
     FFMPEG_BUILD.mkdir(parents=True)
     vk_inc = FFMPEG_BUILD / "vk-include"
     shutil.copytree(MESA_DIR / "include", vk_inc)
-
     ff_env = {
-        **os.environ,
-        "SDKROOT": str(sdk),
-        "MACOSX_DEPLOYMENT_TARGET": "15.0",
-        "FFMPEG_SRC": str(FFMPEG_SRC),
-        "MESA_INCLUDE": "vk-include",
-        "PREFIX": "install",
+        **os.environ, "SDKROOT": str(sdk), "MACOSX_DEPLOYMENT_TARGET": "15.0",
+        "FFMPEG_SRC": str(FFMPEG_SRC), "MESA_INCLUDE": "vk-include", "PREFIX": "install",
     }
     run(["sh", str(vt_dir / "ffmpeg" / "configure-shared.sh")], cwd=FFMPEG_BUILD, env=ff_env)
     run(["make", f"-j{jobs}"], cwd=FFMPEG_BUILD, env=ff_env)
     run(["make", "install"], cwd=FFMPEG_BUILD, env=ff_env)
-
     ff_install = FFMPEG_BUILD / "install"
     assert (ff_install / "lib" / "libavcodec.63.dylib").is_file()
     assert (ff_install / "lib" / "libavutil.61.dylib").is_file()
-
     stage_dir = WORK / "intelxe-videotoolbox-flmh"
     if stage_dir.exists():
         shutil.rmtree(stage_dir)
     stage_dir.mkdir(parents=True)
-
     vt_env = {
-        **os.environ,
-        "SDK": str(sdk),
-        "FFMPEG_INSTALL": str(ff_install),
-        "MESA_INCLUDE": str(vk_inc),
-        "ANV": ANV_PATH,
-        "OUT": str(stage_dir),
+        **os.environ, "SDK": str(sdk), "FFMPEG_INSTALL": str(ff_install), "MESA_INCLUDE": str(vk_inc),
+        "ANV": ANV_PATH, "OUT": str(stage_dir),
     }
     run(["sh", str(vt_dir / "build.sh")], env=vt_env)
     run(["sh", str(vt_dir / "encoder" / "build.sh")], env=vt_env)
-
     # Retarget staged dylibs from upstream /Library/GPUBundles/nvmtl to @loader_path/ and re-sign
     # so the same bundle works in /Library/GPUBundles/xemtl (KMS) and /Library/GPUBundles/nvmtl.
     retarget_dylib_install_names(stage_dir)
-
     # Verify all 7 staged artifacts: regular files, x86_64 Mach-O, clean @loader_path install names, valid ad-hoc signature.
     libdec = stage_dir / "libintelxeav1dec.dylib"
     libenc = stage_dir / "libintelxevenc.dylib"
     libavcodec = stage_dir / "libavcodec.63.dylib"
     libavutil = stage_dir / "libavutil.61.dylib"
-    vtdec_bin = stage_dir / "vtdec"
-    vtenctest_bin = stage_dir / "vtenctest"
-    vtencq_bin = stage_dir / "vtencq"
-
-    for p in (libdec, libenc, libavcodec, libavutil, vtdec_bin, vtenctest_bin, vtencq_bin):
+    tools = [stage_dir / name for name in ("vtdec", "vtenctest", "vtencq")]
+    for p in (libdec, libenc, libavcodec, libavutil, *tools):
         assert p.is_file() and not p.is_symlink(), f"Missing or symlinked staged binary: {p}"
         run(["codesign", "--verify", "--strict", str(p)])
-
     forbidden = ("/opt/homebrew", "/usr/local", "/Library/GPUBundles/nvmtl", str(WORK))
     raw_dec, exp_dec = verify_macho_dylib(
         libdec, LIBDEC_ID, REQUIRED_DEC_EXPORTS, REQUIRED_DEC_STRINGS,
-        required_deps=(LIBAVCODEC_ID, LIBAVUTIL_ID),
-        forbidden_substrings=forbidden,
+        required_deps=(LIBAVCODEC_ID, LIBAVUTIL_ID), forbidden_substrings=forbidden,
     )
     raw_enc, exp_enc = verify_macho_dylib(
         libenc, LIBENC_ID, REQUIRED_ENC_EXPORTS, REQUIRED_ENC_STRINGS,
-        required_deps=(LIBAVCODEC_ID, LIBAVUTIL_ID),
-        forbidden_substrings=forbidden,
+        required_deps=(LIBAVCODEC_ID, LIBAVUTIL_ID), forbidden_substrings=forbidden,
     )
     raw_avc, _ = verify_macho_dylib(
         libavcodec, LIBAVCODEC_ID, {"_avcodec_open2", "_avcodec_send_packet", "_avcodec_receive_frame"}, [],
-        required_deps=(LIBAVUTIL_ID,),
-        forbidden_substrings=forbidden,
+        required_deps=(LIBAVUTIL_ID,), forbidden_substrings=forbidden,
     )
     raw_avu, _ = verify_macho_dylib(
         libavutil, LIBAVUTIL_ID, {"_av_frame_alloc", "_av_hwdevice_ctx_create"}, [],
         forbidden_substrings=forbidden,
     )
-    for tool_bin in (vtdec_bin, vtenctest_bin, vtencq_bin):
+    for tool_bin in tools:
         arch = subprocess.check_output(["lipo", "-archs", str(tool_bin)], text=True).strip()
         assert arch == "x86_64", f"Expected x86_64 {tool_bin.name}, got {arch!r}"
+    def library(raw, exports=None):
+        result = {"size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+        if exports is not None:
+            result["exported_symbol_count"] = len(exports)
+        return result
 
     zip_sha = zip_and_sha256(stage_dir, DIST / "IntelXe-VideoToolbox-FLMH.zip")
     write_report(
         DIST / "VIDEOTOOLBOX-REPORT.json",
         {
-            "intel_gpu_macos_driver_sha": igpu_sha,
-            "mesa_headers_sha": mesa_sha,
-            "ffmpeg_version": FFMPEG_VER,
-            "ffmpeg_tarball_sha256": ff_sha,
-            "patches": [p.name for p in VT_PATCHES],
-            "sdk_used": str(sdk),
-            "toolchain": toolchain_info(sdk),
-            "anv_path": ANV_PATH,
-            "install_dir": INSTALL_DIR,
+            "intel_gpu_macos_driver_sha": igpu_sha, "mesa_headers_sha": mesa_sha,
+            "ffmpeg_version": FFMPEG_VER, "ffmpeg_tarball_sha256": ff_sha,
+            "patches": [p.name for p in VT_PATCHES], "sdk_used": str(sdk),
+            "toolchain": toolchain_info(sdk), "anv_path": ANV_PATH, "install_dir": INSTALL_DIR,
             "binaries": {
-                "libintelxeav1dec.dylib": {
-                    "size": len(raw_dec),
-                    "sha256": hashlib.sha256(raw_dec).hexdigest(),
-                    "exported_symbol_count": len(exp_dec),
-                },
-                "libintelxevenc.dylib": {
-                    "size": len(raw_enc),
-                    "sha256": hashlib.sha256(raw_enc).hexdigest(),
-                    "exported_symbol_count": len(exp_enc),
-                },
-                "libavcodec.63.dylib": {
-                    "size": len(raw_avc),
-                    "sha256": hashlib.sha256(raw_avc).hexdigest(),
-                },
-                "libavutil.61.dylib": {
-                    "size": len(raw_avu),
-                    "sha256": hashlib.sha256(raw_avu).hexdigest(),
-                },
-                "vtdec": {
-                    "size": vtdec_bin.stat().st_size,
-                    "sha256": sha256_file(vtdec_bin),
-                },
-                "vtenctest": {
-                    "size": vtenctest_bin.stat().st_size,
-                    "sha256": sha256_file(vtenctest_bin),
-                },
-                "vtencq": {
-                    "size": vtencq_bin.stat().st_size,
-                    "sha256": sha256_file(vtencq_bin),
-                },
+                libdec.name: library(raw_dec, exp_dec), libenc.name: library(raw_enc, exp_enc),
+                libavcodec.name: library(raw_avc), libavutil.name: library(raw_avu),
+                **{p.name: {"size": p.stat().st_size, "sha256": sha256_file(p)} for p in tools},
             },
             "zip_sha256": zip_sha,
             "required_exports_verified": sorted(REQUIRED_DEC_EXPORTS | REQUIRED_ENC_EXPORTS),
@@ -286,7 +193,6 @@ def main() -> None:
         },
         banner="=== VIDEOTOOLBOX-REPORT.json ===",
     )
-
 
 if __name__ == "__main__":
     main()

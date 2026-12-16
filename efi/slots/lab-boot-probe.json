@@ -1,8 +1,0 @@
-{
-  "name": "lab-boot-probe",
-  "layer": "kernel",
-  "inherit_smbios": true,
-  "marker": true,
-  "boot_args_add": ["io=0x6"],
-  "ops": []
-}

@@ -83,21 +83,6 @@ performance policy.
 The gate runs at command-buffer commit. Offline tests compile the same classification/token model from
 `subsystems/graphics-metal/xemtl_qos_model.h`.
 
-## Offline system shader cache (Mesa FOZ)
-
-Use the target driver's Vulkan `pipelineCacheUUID` (32 lowercase hex digits, no dashes) for all three
-commands. The default device is `anv_7d55`. Repeat `--cache` for additional roots. The tool pairs data
-with the index in the same directory, validates ANV records and writes a deterministic schema 2 pack.
-It includes the target UUID, device, unique key count, anonymized source pairs and the merged
-`shared.foz` and `shared_idx.foz`. Wave 2 preview packs marked schema 1 must pass the same full
-verification. Rebuild older packs without identity from the original caches. `plan` only prints commands.
-
-```sh
-./flmh foz bake --uuid UUID --cache DIR --out shared.fozpack
-./flmh foz verify --uuid UUID shared.fozpack
-./flmh foz plan --uuid UUID shared.fozpack
-```
-
 ## Submit-ahead sync and frame-pacing observation (slices 06 and 12–16)
 
 - Slice 12 replaces the slice 06 pass-wide mutex. The serial picker reserves capacity under the class lock.
@@ -126,7 +111,7 @@ verification. Rebuild older packs without identity from the original caches. `pl
 禁用池复用后仍会逐笔核验后续提交的 completion witness，若反复丢失可能累计额外内存负担。
 该降级路径仅在 fence 已经成功且设备仍健康时触发，遇到真实设备丢失依然直接中止，已被覆盖的序号也不再回池复用。
 
-该改动尚未证明解决 WPS 崩溃，目前仅在本机当前 B 版（macOS `25G342`）上跑通四个无窗口 OpenGL 合成用例（探针见 `subsystems/graphics-metal/indexed_draw_probe.c`），B 版与候选驱动均未完成真实 WPS 验收。
+该改动尚未证明解决 WPS 崩溃，目前仅在本机当前 B 版（macOS `25G342`）上跑通四个无窗口 OpenGL 合成用例，B 版与候选驱动均未完成真实 WPS 验收。
 后续真实 WPS 验收只允许使用合成 PDF 样本，只要出现一次异常就应立即停止排查。
 候选驱动目前仅保留离线状态，不直接安装到系统，后续若涉及替换与回退一律按 [docs/runbooks/recovery.md](../../../docs/runbooks/recovery.md) 执行。
 
@@ -160,5 +145,4 @@ python3 tests/test_patch_slices.py
 python3 tests/test_submit_ahead.py
 python3 tests/test_vk_pcache.py
 FLMH_CANARY_PINS=/path/to/local/repos python3 platform/tools/upstream_canary.py
-python3 tests/test_foz_bake.py
 ```

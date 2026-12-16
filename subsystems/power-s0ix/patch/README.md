@@ -59,12 +59,4 @@ python3 subsystems/power-s0ix/build_s0ixstandby_flmh.py
 ./flmh usb --slot lab-s0ix --target /Volumes/TAHOE_OC --esp /Volumes/OC_ESP --dry-run
 ```
 
-For the standalone script, the following flags match the slot's boot arguments on the reference template. Use an empty local output directory. The script strips inherited PMC dumps and LTR masks, then takes the mask from `lab-s0ix.json` only with `--s0ix-flmh-pc10` and a verified D0 marker.
-
-```bash
-bash subsystems/power-s0ix/stage-s0ix-usb.sh --stage 3 --xegfx-s0ix-pm --s0ix-deep-pm \
-  --s0ix-flmh-pc10 --s0ix-lpssd3 --s0ix-ecfilter --s0ix-tpmidle \
-  --base-efi efi/reference --out "$(mktemp -d)"
-```
-
 Keep the internal boot unchanged. For rollback, remove the test USB and boot the internal `OC_ESP`.

@@ -4,14 +4,6 @@ Audio on FLMH-XX-PCB is handled by upstream `SimpleHDA 1.0.3` (ALC256, `layout-i
 the OpenCore ESP; there is no local source or patch to track here. VoodooHDA_BL.kext stays disabled on
 disk as the rollback slot. See `AGENTS.md` §2 and `efi/reference/OC/config.plist`.
 
-## SOF IPC4 `imic` lab slot (#30)
-
-`efi/slots/lab-audio-sof.json` is a kernel-layer, USB-only experiment: stage the SOF IPC4 topology/kext under
-`subsystems/audio/dist/SOF-IMIC.kext`, then run
-`./flmh usb --slot lab-audio-sof --target /Volumes/LAB --esp /Volumes/OC_ESP --dry-run`.
-It exposes the `imic` endpoint for Siri while `SimpleHDA 1.0.3` remains the daily audio path; the slot never
-edits the internal `OC_ESP` or `/Library`.
-
 ## 2026-12-13 ACE 1.5 PDM DMIC USB 实验结论（暂跳过）
 
 - **已验证打通的链路**：在外部 U 盘实验环境中，`ArlDmic` 伴生 kext（匹配 `8086:7E28`）+ `sof-mtl.ri`（`sof-bin v2026.09.2`，FW `2.15.0.1`，38.4 MHz XTAL）可在 ~109 ms 内正常引导（`ROM_STS=50000005`）并干净下电（`HFDSSCS=00000000`），与 `SimpleHDA` 全双工扬声器桥（`SD10 -> PPLC[10]`）共存且不影响 S0ix。
