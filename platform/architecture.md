@@ -53,6 +53,6 @@ AX201 构建器先按 `patch_sha256.wifi_ax201` 核验四份补丁，再按 `pat
 
 ## 5. 验证、恢复与归档入口
 
-- **离线门禁与只读检查**，仓库根目录支持 `./flmh check`、`./flmh docs`、`./flmh evidence [--artifact FILE]` 与 `./flmh preflight --target DIR [--backup DIR]`，工作区单测与质量口径见 [workspace/README.md](../workspace/README.md) 与 [docs/quality.md](../docs/quality.md)。
+- **离线门禁与只读检查**，仓库根目录支持 `./flmh check`、`./flmh docs`，工作区单测与质量口径见 [workspace/README.md](../workspace/README.md) 与 [docs/quality.md](../docs/quality.md)。
 - **槽位与恢复手册**，槽位定义见 [efi/README.md](../efi/README.md)，写前核验、备份与救援流程统一见 [docs/runbooks/recovery.md](../docs/runbooks/recovery.md)。
 - **历史归档**，旧四阶段重构路线与早期 KMS 迁移记录保留在 [Git 历史](https://github.com/blackrion/hackintosh-matebook14-tahoe/blob/60fa06a07109629f1453e710d6fae0ac12fa5a1e/platform/architecture.md#4-four-phase-refactoring-roadmap)。

@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # _lib.sh -- Shared runtime primitives for FLMH-XX-PCB macOS 26 Tahoe ops scripts.
-# Sourced by macos-dev.sh, nmtrust-ctl.sh and nmtrust-recover.sh. Pure helper functions; zero
-# side effects when sourced.
+# Sourcing this file has no side effects.
 
 sha256_of() {
   openssl dgst -sha256 -r "$1" | awk '{print $1}'

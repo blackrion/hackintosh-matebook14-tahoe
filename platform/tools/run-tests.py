@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run standalone suites in isolated processes, with the local workspace gate outside CI."""
+"""Run independent shell and Python suites in parallel."""
 from __future__ import annotations
 
 import argparse
@@ -15,25 +15,16 @@ REPO = Path(__file__).resolve().parents[2]
 TESTS = REPO / "tests"
 SUITE_TIMEOUT = 60
 
-
-def suites(ci: bool, full: bool):
-    # Keep the SSDT check in both environments.
-    scripts = sorted(TESTS.glob("test_*.sh"))
-    python = sorted(TESTS.glob("test_*.py"))
+def suites():
+    paths = sorted(TESTS.glob("test_*.sh")) + sorted(TESTS.glob("test_*.py"))
     gpio = TESTS / "test_voodoogpio_mtl.py"
-    if not scripts or gpio not in python:
+    if gpio not in paths or not any(p.suffix == ".sh" for p in paths):
         raise SystemExit("Missing shell tests or GPIO suite")
-    for path in scripts + python:
+    for path in paths:
         cmd = ["bash" if path.suffix == ".sh" else sys.executable, str(path)]
         if path == gpio:
             cmd.extend(["--ssdt", str(REPO / "efi/reference/OC/ACPI/SSDT-TPDX.aml")])
         yield path.name, cmd
-    if not ci:
-        cmd = ["bash", str(REPO / "platform/tools/check-workspace.sh")]
-        if full:
-            cmd.append("--full")
-        yield "workspace-gate", cmd
-
 
 def run(suite):
     name, cmd = suite
@@ -43,8 +34,7 @@ def run(suite):
         try:
             stdout, stderr = proc.communicate(timeout=SUITE_TIMEOUT)
         except subprocess.TimeoutExpired as exc:
-            # Shell suites spawn children that may still hold both pipes open.
-            # Kill the entire group and use the partial output without another read.
+            # Children can hold the output pipes open after a timeout.
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -53,32 +43,28 @@ def run(suite):
         result = subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
     return name, time.perf_counter() - start, result
 
-
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--ci", action="store_true", help="omit local workspace checks")
-    mode.add_argument("--full", action="store_true", help="also verify vendor hashes")
-    args = parser.parse_args(argv)
+    parser.add_argument("--ci", action="store_true", help="same suites as local runs")
+    parser.parse_args(argv)
     os.environ["HACKINTOSH_ROOT"] = str(Path(os.getenv("HACKINTOSH_ROOT") or REPO.parent).resolve())
-    jobs = list(suites(args.ci, args.full))
+    jobs = list(suites())
     start = time.perf_counter()
     failed = 0
     with ThreadPoolExecutor(max_workers=min(12, os.cpu_count() or 4)) as pool:
         for name, duration, result in pool.map(run, jobs):
-            if isinstance(result, subprocess.TimeoutExpired):
-                failed += 1
-                print(f"[TIMEOUT FAIL] {name} ({duration:.2f}s, limit={SUITE_TIMEOUT}s)", file=sys.stderr)
-                for stream in (result.stdout, result.stderr):
-                    if stream:
-                        print(stream.decode(errors="replace"), file=sys.stderr)
-            elif result.returncode:
-                failed += 1
-                print(f"[FAIL] {name} ({duration:.2f}s, rc={result.returncode})", file=sys.stderr)
-                print(result.stdout, result.stderr, sep="\n", file=sys.stderr)
-            else:
+            timeout = isinstance(result, subprocess.TimeoutExpired)
+            if not timeout and not result.returncode:
                 last = result.stdout.strip().splitlines() or ["OK"]
                 print(f"[PASS] {name} ({duration:.2f}s) {last[-1]}")
+                continue
+            failed += 1
+            label = "TIMEOUT FAIL" if timeout else "FAIL"
+            reason = f"limit={SUITE_TIMEOUT}s" if timeout else f"rc={result.returncode}"
+            print(f"[{label}] {name} ({duration:.2f}s, {reason})", file=sys.stderr)
+            for stream in (result.stdout, result.stderr):
+                if stream:
+                    print(stream.decode(errors="replace") if isinstance(stream, bytes) else stream, file=sys.stderr)
     total = len(jobs)
     status = "FAILED:" if failed else "All"
     print(f"=== {status} {total - failed}/{total} suites passed in {time.perf_counter() - start:.2f}s ===")

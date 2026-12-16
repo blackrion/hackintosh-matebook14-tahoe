@@ -1,29 +1,5 @@
 #!/usr/bin/env python3
-"""flmh — unified entry point for the White-Mac LTS repo (Python 3 + bash only).
-
-  ./flmh check                     invariants + docs + patch/manifest + builder offline checks + Tahoe ABI
-  ./flmh docs [DIR]                markdown relative links, navigation/adapters, and architecture parity
-  ./flmh evidence [--artifact FILE]
-                                   read-only redacted reference baseline JSON (no hardware/NVRAM access)
-  ./flmh preflight --target DIR [--backup DIR]
-                                   read-only static structure check for experimental EFI/backup trees
-  ./flmh build --src TREE --out OUT [--xemtl-src TREE] [--drm-src TREE]
-  ./flmh deploy --slot daily-lts [--dry-run] [--yes]
-  ./flmh usb --slot lab-graphics --target DIR [--esp DIR] [--dry-run]
-  ./flmh foz bake --uuid UUID --cache DIR --out PACK
-  ./flmh foz verify --uuid UUID PACK
-  ./flmh foz plan --uuid UUID PACK
-                                   UUID = ANV pipelineCacheUUID (32 lowercase hex digits)
-  ./flmh golden verify|seal --target DIR | stage --source DIR --target DIR [--dry-run]
-  ./flmh golden picker --config PLIST --show-picker true|false [--timeout N] [--dry-run]
-  ./flmh longevity plan | validate --pmset SNAPSHOT
-
-Safety rules encoded here:
-  * deploy always plans `tmutil localsnapshot` first and refuses to mix kernel-layer and
-    userland-layer operations in one call;
-  * usb only ever writes to the target directory, inherits the real SMBIOS read-only from a
-    mounted OC_ESP, and never writes it back into the repository.
-"""
+"""Check, build and stage FLMH. Deploy requires --yes and a verified new snapshot."""
 from __future__ import annotations
 
 import argparse
@@ -40,27 +16,27 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent
 SLOTS = pathlib.Path(os.environ.get("FLMH_SLOTS_DIR", ROOT / "efi" / "slots"))
+BUILDER = ROOT / "subsystems/display-kms/builders/stack_build.py"
+TREE_KINDS = {"kext-dir", "acpi", "tree"}
+FILE_KINDS = {"file", "auxkc", "dylib"}
 LAYERS = {"kernel", "userland"}
-
 
 class FlmhError(RuntimeError):
     pass
-
 
 def _run(cmd: list[str]) -> int:
     print("+ " + " ".join(cmd), flush=True)
     return subprocess.run(cmd, cwd=ROOT).returncode
 
-
 def cmd_check(args) -> int:
     abi = ["python3", str(ROOT / "platform/tools/check_tahoe_abi.py")]
-    if args.skip_plugin or not _plugin_installed():
+    if args.skip_plugin or not pathlib.Path("/Library/GPUBundles/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver").is_file():
         abi.append("--skip-plugin")
     if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS") or not pathlib.Path("/Library/Extensions/XeGfxDisplay.kext").is_dir():
         abi.append("--skip-iokit")
     steps = [
         ["python3", str(ROOT / "platform/tools/check_invariants.py"), "repo", str(ROOT)],
-        ["python3", str(ROOT / "subsystems/display-kms/builders/stack_build.py"), "check"],
+        ["python3", str(BUILDER), "check"],
         abi,
     ]
     for cmd in steps:
@@ -69,50 +45,46 @@ def cmd_check(args) -> int:
     print("PASS: flmh check")
     return 0
 
-
-def _plugin_installed() -> bool:
-    return pathlib.Path("/Library/GPUBundles/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver").is_file()
-
-
-def cmd_build(args) -> int:
-    if args.xemtl_src:
-        cmd = ["python3", str(ROOT / "subsystems/display-kms/builders/stack_build.py"),
-               "build-xemtl", "--src", args.xemtl_src, "--out", args.out]
-        return _run(cmd)
-    cmd = ["python3", str(ROOT / "subsystems/display-kms/builders/stack_build.py"),
-           "build-core", "--src", args.src, "--out", args.out]
-    if args.drm_src:
+def cmd_build(args):
+    src = args.xemtl_src or args.src
+    if not src:
+        raise FlmhError("build needs --src (core) or --xemtl-src (plugin tree)")
+    mode = "build-xemtl" if args.xemtl_src else "build-core"
+    cmd = ["python3", str(BUILDER), mode, "--src", src, "--out", args.out]
+    if not args.xemtl_src and args.drm_src:
         cmd += ["--drm-src", args.drm_src]
     return _run(cmd)
 
-
 def load_slot(name: str) -> dict:
+    if not re.fullmatch(r"[\w.-]+", name):
+        raise FlmhError("invalid slot name")
     path = SLOTS / f"{name}.json"
     if not path.is_file():
         raise FlmhError(f"unknown slot {name!r} (looked for {path})")
     data = json.loads(path.read_text(encoding="utf-8"))
+    for flag in ("inherit_smbios", "marker"):
+        if type(data.get(flag, False)) is not bool:
+            raise FlmhError(f"{flag} expects a boolean")
     if data.get("layer") not in LAYERS:
-        raise FlmhError(f"slot {name}: invalid layer {data.get('layer')!r}")
-    ops = data.get("ops", [])
-    layers = {op.get("layer", data["layer"]) for op in ops}
-    if len(layers) > 1:
-        raise FlmhError(f"slot {name}: refuses a mixed kernel+userland plan ({sorted(layers)})")
+        raise FlmhError(f"slot {name}: invalid layer")
+    for key in ("ops", "kernel_add", "kernel_disable", "boot_args_add", "boot_args_remove", "plist_overrides"):
+        if not isinstance(data.get(key, []), list):
+            raise FlmhError(f"{key} must be a list")
+    for key in ("kernel_disable", "boot_args_add", "boot_args_remove"):
+        if not all(isinstance(x, str) and x for x in data.get(key, [])):
+            raise FlmhError(f"{key} expects strings")
+    if any(op.get("layer", data["layer"]) != data["layer"] for op in data.get("ops", [])):
+        raise FlmhError(f"slot {name}: refuses a mixed kernel+userland plan")
     return data
 
-
-def _inside(child: pathlib.Path, parent: pathlib.Path) -> bool:
-    return child == parent or parent in child.parents
-
-
 def _op_paths(op: dict, base_dir: pathlib.Path, check: bool = True) -> tuple[pathlib.Path, pathlib.Path]:
-    src = pathlib.Path(op["source"])
-    dst = pathlib.Path(op["dest"])
-    if not src.is_absolute():
-        src = ROOT / src
-    if not dst.is_absolute():
-        dst = base_dir / dst
+    src, dst = ROOT / op["source"], base_dir / op["dest"]
+    if op["kind"] not in TREE_KINDS | FILE_KINDS:
+        raise FlmhError(f"unknown slot op kind {op['kind']!r}")
     if check and not src.exists():
         raise FlmhError(f"slot op source missing: {src}")
+    if check and not (src.is_dir() if op["kind"] in TREE_KINDS else src.is_file()):
+        raise FlmhError("slot op source type mismatch")
     if check and op.get("kext_markers"):
         binary = src / "Contents/MacOS" / dst.stem
         try:
@@ -124,49 +96,33 @@ def _op_paths(op: dict, base_dir: pathlib.Path, check: bool = True) -> tuple[pat
                 raise FlmhError(f"{binary} lacks required marker {marker!r}")
     return src, dst
 
-
 def _copy(kind: str, src: pathlib.Path, dst: pathlib.Path) -> None:
-    if kind in ("kext-dir", "acpi", "tree"):
+    if kind in TREE_KINDS:
         shutil.copytree(src, dst, dirs_exist_ok=True)
-    elif kind in ("file", "auxkc", "dylib"):
+    elif kind in FILE_KINDS:
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
     else:
         raise FlmhError(f"unknown slot op kind {kind!r}")
 
-
 APFS_SNAPSHOT_RE = re.compile(r"^com\.apple\.TimeMachine\.\d{4}-\d{2}-\d{2}-\d{6}\.local$")
-
 
 def _list_snapshots(cmd_str: str) -> set[str]:
     cp = subprocess.run(cmd_str.split(), cwd=str(ROOT), capture_output=True, text=True)
     if cp.returncode != 0:
         raise FlmhError(f"snapshot list failed (rc={cp.returncode}); deploy aborted before any write")
-    snaps: set[str] = set()
-    for ln in cp.stdout.splitlines():
-        tok = ln.strip()
-        if APFS_SNAPSHOT_RE.fullmatch(tok):
-            snaps.add(tok)
-    return snaps
-
+    return {s.strip() for s in cp.stdout.splitlines() if APFS_SNAPSHOT_RE.fullmatch(s.strip())}
 
 def cmd_deploy(args) -> int:
     slot = load_slot(args.slot)
     if args.layer and args.layer != slot["layer"]:
         raise FlmhError(f"slot {args.slot} is {slot['layer']}-layer, refusing --layer {args.layer}")
-    ops = slot.get("ops", [])
-    for op in ops:
-        if op.get("layer", slot["layer"]) != slot["layer"]:
-            raise FlmhError("mixed-layer operation in one deploy call")
-
+    deploy_root = pathlib.Path(os.environ.get("FLMH_DEPLOY_ROOT", "/Volumes"))
     snapshot = os.environ.get("FLMH_SNAPSHOT_CMD", "tmutil localsnapshot /")
     snapshot_list = os.environ.get("FLMH_SNAPSHOT_LIST_CMD", "tmutil listlocalsnapshots /")
-    deploy_root = pathlib.Path(os.environ.get("FLMH_DEPLOY_ROOT", "/Volumes"))
-
-    # P1: refuse to plan or run a real write without explicit --yes BEFORE the snapshot runs.
     if not args.dry_run and not args.yes:
         raise FlmhError("refusing to write without --yes (nothing was executed)")
-
+    copies = [(op["kind"], *_op_paths(op, deploy_root, not args.dry_run)) for op in slot.get("ops", [])]
     print(f"deploy slot={args.slot} layer={slot['layer']}")
     if args.dry_run:
         print(f"DRY-RUN: snapshot {snapshot}")
@@ -180,34 +136,24 @@ def cmd_deploy(args) -> int:
         if not created:
             raise FlmhError("snapshot verification failed (no new APFS snapshot observed); deploy aborted before any write")
         print(f"+ verified new snapshot: {created[-1]}")
-
-    for op in ops:
-        src, dst = _op_paths(op, deploy_root, check=not args.dry_run)
-        if args.dry_run:
-            print(f"DRY-RUN: {op['kind']} {src} -> {dst}")
-            continue
-        _copy(op["kind"], src, dst)
-        print(f"+ {op['kind']} {src} -> {dst}")
-
+    for kind, src, dst in copies:
+        if not args.dry_run:
+            _copy(kind, src, dst)
+        print(f"{'DRY-RUN:' if args.dry_run else '+'} {kind} {src} -> {dst}")
     print("PASS: deploy plan" if args.dry_run else "PASS: deploy completed")
     return 0
 
-
 def _read_smbios(esp: pathlib.Path) -> dict:
-    # Accept both --esp /Volumes/OC_ESP and --esp /Volumes/OC_ESP/EFI.
-    for src_cfg in (esp / "EFI" / "OC" / "config.plist", esp / "OC" / "config.plist"):
-        if src_cfg.is_file():
-            break
-    else:
+    configs = (esp / "EFI/OC/config.plist", esp / "OC/config.plist")
+    src_cfg = next((p for p in configs if p.is_file()), None)
+    if not src_cfg:
         raise FlmhError(f"OC_ESP config.plist not found under {esp} (pass --esp or --no-inherit)")
     src = plistlib.loads(src_cfg.read_bytes())
     generic = src.get("PlatformInfo", {}).get("Generic", {})
     keys = ("SystemProductName", "SystemSerialNumber", "MLB", "SystemUUID", "ROM")
     return {key: generic[key] for key in keys if key in generic}
 
-
 BOOT_GUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
-
 
 def _plist_set(cfg: dict, path: str, value, encoding: str | None = None) -> None:
     parts = [p for p in path.split("/") if p]
@@ -219,16 +165,19 @@ def _plist_set(cfg: dict, path: str, value, encoding: str | None = None) -> None
         if not isinstance(cur, dict):
             raise FlmhError(f"plist override path is not a dict at {key!r}: {path}")
     if encoding == "hex":
-        value = bytes.fromhex(str(value).removeprefix("0x"))
+        value = bytes.fromhex(value.removeprefix("0x"))
     elif encoding == "base64":
-        value = base64.b64decode(str(value))
+        value = base64.b64decode(value, validate=True)
     elif encoding is not None:
         raise FlmhError(f"unknown plist override encoding {encoding!r}")
+    old = cur.get(parts[-1])
+    if old is not None and type(value) is not type(old):
+        raise FlmhError(f"plist override type mismatch: {path}")
+    if type(value) is int and not -(2**63) <= value < 2**63:
+        raise FlmhError(f"plist override integer out of range: {path}")
     cur[parts[-1]] = value
 
-
-def _plist_write(cfg_path: pathlib.Path, cfg: dict) -> None:
-    data = plistlib.dumps(cfg)
+def _plist_write(cfg_path, data):
     fd = tempfile.NamedTemporaryFile(prefix="." + cfg_path.name + ".", suffix=".tmp",
                                      dir=str(cfg_path.parent), delete=False)
     tmp = pathlib.Path(fd.name)
@@ -242,26 +191,27 @@ def _plist_write(cfg_path: pathlib.Path, cfg: dict) -> None:
         tmp.unlink(missing_ok=True)
         raise
 
-
 def _kernel_apply(cfg: dict, add: list[dict], disable: list[str]) -> None:
     kadd = cfg.setdefault("Kernel", {}).setdefault("Add", [])
     by_path = {e.get("BundlePath"): e for e in kadd if isinstance(e, dict)}
     for item in add:
         bundle = item["bundle_path"]
+        if not bundle or not all(isinstance(item.get(k, ""), str) for k in
+                                 ("bundle_path", "comment", "executable_path", "plist_path")):
+            raise FlmhError("invalid kernel_add fields")
         entry = by_path.get(bundle)
         if entry is None:
-            entry = {"Arch": "x86_64", "BundlePath": bundle, "Comment": item.get("comment", "FLMH lab slot"),
-                     "ExecutablePath": item.get("executable_path", f"Contents/MacOS/{bundle.removesuffix('.kext')}"),
-                     "MaxKernel": "", "MinKernel": "", "PlistPath": item.get("plist_path", "Contents/Info.plist")}
-            kadd.append(entry)
+            entry = dict(Arch="x86_64", BundlePath=bundle, MaxKernel="", MinKernel="")
             by_path[bundle] = entry
-        entry.update({"Enabled": True, "ExecutablePath": item.get("executable_path", entry["ExecutablePath"]),
-                      "PlistPath": item.get("plist_path", entry["PlistPath"]),
-                      "Comment": item.get("comment", entry.get("Comment", "FLMH lab slot"))})
+            kadd.append(entry)
+        entry["Enabled"] = True
+        for key, default in (("comment", "FLMH lab slot"), ("plist_path", "Contents/Info.plist"),
+                             ("executable_path", f"Contents/MacOS/{bundle.removesuffix('.kext')}")):
+            field = key.title().replace("_", "")
+            entry[field] = item.get(key, entry.get(field, default))
     for bundle in disable:
         if bundle in by_path:
             by_path[bundle]["Enabled"] = False
-
 
 def _validate_kernel_patches(patches: list[dict]) -> list[dict]:
     """Decode slot patches into OpenCore entries before touching the USB target."""
@@ -289,50 +239,30 @@ def _validate_kernel_patches(patches: list[dict]) -> list[dict]:
                 raise ValueError(f"{label}.{key} must not be empty")
             if len(data[key]) != len(data["find"]):
                 raise ValueError(f"{label}.{key} must match find byte length")
-        for key in ("arch", "base", "comment", "min_kernel", "max_kernel"):
-            if not isinstance(item.get(key, ""), str):
-                raise ValueError(f"{label}.{key} must be a string")
-        for key in ("count", "limit", "skip"):
-            value = item.get(key, 0)
-            if type(value) is not int or not 0 <= value <= 2**63 - 1:
+        defaults = dict(arch="x86_64", base="", comment="FLMH lab slot", count=1, enabled=True,
+                        limit=0, max_kernel="", min_kernel="", skip=0, identifier="")
+        fields = {k: item.get(k, v) for k, v in defaults.items()}
+        for key, value in fields.items():
+            if type(value) is not type(defaults[key]):
+                raise ValueError(f"{label}.{key} must be {type(defaults[key]).__name__}")
+            if type(value) is int and not 0 <= value < 2**63:
                 raise ValueError(f"{label}.{key} must be an integer in [0, 2^63 - 1]")
-        if not isinstance(item.get("enabled", True), bool):
-            raise ValueError(f"{label}.enabled must be a boolean")
-        entries.append({
-            "Arch": item.get("arch", "x86_64"),
-            "Base": item.get("base", ""),
-            "Comment": item.get("comment", "FLMH lab slot"),
-            "Count": item.get("count", 1),
-            "Enabled": item.get("enabled", True),
-            "Find": data["find"],
-            "Identifier": item["identifier"],
-            "Limit": item.get("limit", 0),
-            "Mask": data["mask"],
-            "MaxKernel": item.get("max_kernel", ""),
-            "MinKernel": item.get("min_kernel", ""),
-            "Replace": data["replace"],
-            "ReplaceMask": data["replace_mask"],
-            "Skip": item.get("skip", 0),
-        })
+        entries.append({k.title().replace("_", ""): v for k, v in {**fields, **data}.items()})
     try:
         plistlib.dumps(entries)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"kernel_patch cannot be serialized as a plist: {exc}") from exc
     return entries
 
-
 def _kernel_patch_apply(cfg: dict, entries: list[dict]) -> None:
     kpatch = cfg.setdefault("Kernel", {}).setdefault("Patch", [])
     for entry in entries:
-        existing = next(
-            (e for e in kpatch if isinstance(e, dict) and e.get("Identifier") == entry["Identifier"] and e.get("Find") == entry["Find"]),
-            None,
-        )
-        if existing is not None:
-            existing.update(entry)
+        for old in kpatch:
+            if isinstance(old, dict) and all(old.get(k) == entry[k] for k in ("Identifier", "Find")):
+                old.update(entry)
+                break
         else:
             kpatch.append(entry)
-
 
 def _boot_args_edit(cfg: dict, add: list[str], remove: list[str]) -> list[str]:
     ba = cfg.setdefault("NVRAM", {}).setdefault("Add", {}).setdefault(BOOT_GUID, {})
@@ -345,16 +275,13 @@ def _boot_args_edit(cfg: dict, add: list[str], remove: list[str]) -> list[str]:
     ba["boot-args"] = " ".join(toks)
     return toks
 
-
-def _configure_usb(cfg_path: pathlib.Path, slot: dict, identity: dict, patches: list[dict]) -> None:
-    """Apply all slot changes in memory before a single atomic plist replacement."""
+def _configure_usb(cfg_path, slot, identity, patches):
     cfg = plistlib.loads(cfg_path.read_bytes())
+    for op in slot.get("plist_overrides", []):
+        _plist_set(cfg, op["path"], op["value"], op.get("encoding"))
+        print(f"+ plist override: {op['path']}")
     if identity:
         cfg.setdefault("PlatformInfo", {}).setdefault("Generic", {}).update(identity)
-        print(f"+ inherited SMBIOS keys: {', '.join(identity)}")
-    for op in slot.get("plist_overrides", []):
-        _plist_set(cfg, op["path"], op.get("value"), op.get("encoding"))
-        print(f"+ plist override: {op['path']}")
     add, disable = slot.get("kernel_add", []), slot.get("kernel_disable", [])
     if add or disable:
         _kernel_apply(cfg, add, disable)
@@ -365,133 +292,81 @@ def _configure_usb(cfg_path: pathlib.Path, slot: dict, identity: dict, patches: 
     if slot.get("boot_args_add") or slot.get("boot_args_remove"):
         toks = _boot_args_edit(cfg, slot.get("boot_args_add", []), slot.get("boot_args_remove", []))
         print(f"+ boot-args: {' '.join(toks)}")
-    _plist_write(cfg_path, cfg)
-
+    return plistlib.dumps(cfg)
 
 def cmd_usb(args) -> int:
     slot = load_slot(args.slot)
-    try:
-        patches = _validate_kernel_patches(slot.get("kernel_patch", []))
-    except ValueError as exc:
-        raise FlmhError(str(exc)) from exc
+    patches = _validate_kernel_patches(slot.get("kernel_patch", []))
     target = pathlib.Path(args.target).resolve()
     esp = pathlib.Path(args.esp or "/Volumes/OC_ESP").resolve()
     oc_esp = pathlib.Path("/Volumes/OC_ESP").resolve()
-
-    if target == ROOT or ROOT in target.parents:
+    if target.is_relative_to(ROOT) or ROOT.is_relative_to(target):
         raise FlmhError("refusing to write a USB slot inside the repository")
-    # P1: never target or overlap the internal steady-state ESP.
-    if _inside(target, oc_esp):
+    if target.is_relative_to(oc_esp) or oc_esp.is_relative_to(target):
         raise FlmhError(f"refusing to write inside the internal OC_ESP ({oc_esp})")
-    if _inside(target, esp) or _inside(esp, target):
+    if target.is_relative_to(esp) or esp.is_relative_to(target):
         raise FlmhError(f"--target {target} and --esp {esp} overlap; use a separate USB target")
-
     base = ROOT / "efi" / "reference" / "OC"
     if not base.is_dir():
         raise FlmhError(f"missing EFI template: {base}")
-    print(f"usb slot={args.slot} layer={slot['layer']} target={target}")
     ops = slot.get("ops", [])
+    copies = [(op["kind"], *_op_paths(op, target, not args.dry_run)) for op in ops]
+    for _, _, dst in copies:
+        if not dst.resolve().is_relative_to(target) or ".." in dst.parts:
+            raise FlmhError("USB operation outside target")
+    inherit = slot.get("inherit_smbios") and not args.no_inherit
+    identity = _read_smbios(esp) if inherit and not args.dry_run else {}
+    data = _configure_usb(base / "config.plist", slot, identity, patches)
+    oc = target / "EFI/OC"
     if args.dry_run:
-        print(f"DRY-RUN: copy {base} -> {target / 'EFI/OC'}")
-        for op in ops:
-            src, dst = _op_paths(op, target, check=False)
-            print(f"DRY-RUN: {op['kind']} {src} -> {dst}")
-        if slot.get("inherit_smbios") and not args.no_inherit:
+        print(f"DRY-RUN: copy {base} -> {oc}")
+        for kind, src, dst in copies:
+            print(f"DRY-RUN: {kind} {src} -> {dst}")
+        if inherit:
             print(f"DRY-RUN: inherit SMBIOS from {esp} (read-only, target only)")
-        if slot.get("boot_args_add") or slot.get("boot_args_remove"):
-            print(f"DRY-RUN: boot-args +{slot.get('boot_args_add', [])} -{slot.get('boot_args_remove', [])}")
-        for op in slot.get("plist_overrides", []):
-            print(f"DRY-RUN: plist {op['path']} = {op.get('value')} ({op.get('encoding', 'native')})")
-        for item in slot.get("kernel_add", []):
-            print(f"DRY-RUN: kernel add {item['bundle_path']} (enable)")
-        if slot.get("kernel_disable"):
-            print(f"DRY-RUN: kernel disable {slot['kernel_disable']}")
-        for item in slot.get("kernel_patch", []):
-            print(f"DRY-RUN: kernel patch {item['identifier']} ({item.get('min_kernel', '')}..{item.get('max_kernel', '')})")
         print("PASS: usb plan")
         return 0
 
-    # Check every payload before replacing the target's existing template.
-    copies = [(op["kind"], *_op_paths(op, target)) for op in ops]
-    identity = _read_smbios(esp) if slot.get("inherit_smbios") and not args.no_inherit else {}
-    shutil.copytree(base, target / "EFI" / "OC", dirs_exist_ok=True)
-    print(f"+ copy {base} -> {target / 'EFI/OC'}")
+    # Existing links could redirect copytree or the marker into the source ESP or repo.
+    for path in [target / "EFI", oc, target / "FLMH-SLOT", *(dst for _, _, dst in copies)]:
+        if path.is_symlink() or path.resolve() != path:
+            raise FlmhError("USB destination contains a symlink")
+        if path.is_dir() and any(p.is_symlink() for p in path.rglob("*")):
+            raise FlmhError("USB destination contains a symlink")
+    shutil.copytree(base, oc, dirs_exist_ok=True)
     for kind, src, dst in copies:
         _copy(kind, src, dst)
-        print(f"+ {kind} {src} -> {dst}")
-    edits = ("plist_overrides", "kernel_add", "kernel_disable", "kernel_patch", "boot_args_add", "boot_args_remove")
-    if identity or any(slot.get(k) for k in edits):
-        _configure_usb(target / "EFI/OC/config.plist", slot, identity, patches)
+    _plist_write(oc / "config.plist", data)
     if slot.get("marker"):
         (target / "FLMH-SLOT").write_text(args.slot + "\n", encoding="utf-8")
     print("PASS: usb slot staged")
     return 0
 
-
-# Subsystem CLIs own their options and validation. Historical tools run in repo cwd;
-# preflight resolves caller-supplied relative paths against the caller's cwd.
-TOOLS = {
-    "foz": "subsystems/graphics-metal/foz_bake.py",
-    "longevity": "subsystems/display-kms/oled_guard.py",
-    "golden": "platform/tools/oc_golden.py",
-    "preflight": "platform/tools/preflight.py",
-}
-CALLER_CWD_TOOLS = frozenset({"preflight"})
-
-
 def main(argv: list[str]) -> int:
-    if argv and argv[0] in TOOLS:
-        tool = ROOT / TOOLS[argv[0]]
-        cwd = None if argv[0] in CALLER_CWD_TOOLS else ROOT
-        return subprocess.run([sys.executable, str(tool), *argv[1:]], cwd=cwd).returncode
-    if argv and argv[0] in ("docs", "evidence"):
-        tool = ROOT / "platform/tools/check_docs.py"
-        return subprocess.run([sys.executable, str(tool), argv[0], *argv[1:]]).returncode
-
-    ap = argparse.ArgumentParser(prog="flmh", description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    if argv and argv[0] == "docs":
+        return subprocess.run([sys.executable, str(ROOT / "platform/tools/check_docs.py"), *argv]).returncode
+    ap = argparse.ArgumentParser(prog="flmh", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
-
-    c = sub.add_parser("check")
-    c.add_argument("--skip-plugin", action="store_true", help="skip the XeMTL plugin check (explicit)")
-
-    b = sub.add_parser("build")
-    b.add_argument("--src", help="WTLNvidiaGfx core tree (build-core)")
-    b.add_argument("--xemtl-src", help="XeMTL plugin tree (build-xemtl)")
-    b.add_argument("--out", required=True)
-    b.add_argument("--drm-src")
-
-    d = sub.add_parser("deploy")
-    d.add_argument("--slot", default="daily-lts")
-    d.add_argument("--layer", choices=sorted(LAYERS))
-    d.add_argument("--dry-run", action="store_true")
-    d.add_argument("--yes", action="store_true")
-
-    for name in ("docs", "evidence", *TOOLS):
-        sub.add_parser(name)
-
-    u = sub.add_parser("usb")
-    u.add_argument("--slot", default="lab-graphics")
-    u.add_argument("--target", required=True)
-    u.add_argument("--esp")
-    u.add_argument("--no-inherit", action="store_true")
-    u.add_argument("--dry-run", action="store_true")
-
+    sub.add_parser("docs", help="validate Markdown links [DIR]")
+    sub.add_parser("check").add_argument("--skip-plugin", action="store_true")
+    build = sub.add_parser("build")
+    for flag in ("--src", "--xemtl-src", "--drm-src", "--out"):
+        build.add_argument(flag, required=flag == "--out")
+    deploy, usb = sub.add_parser("deploy", allow_abbrev=False), sub.add_parser("usb", allow_abbrev=False)
+    for parser, default in ((deploy, "daily-lts"), (usb, "lab-graphics")):
+        parser.add_argument("--slot", default=default)
+        parser.add_argument("--dry-run", action="store_true")
+    deploy.add_argument("--layer", choices=sorted(LAYERS))
+    deploy.add_argument("--yes", action="store_true")
+    usb.add_argument("--target", required=True)
+    usb.add_argument("--esp")
+    usb.add_argument("--no-inherit", action="store_true")
     args = ap.parse_args(argv)
     try:
-        if args.cmd == "check":
-            return cmd_check(args)
-        if args.cmd == "build":
-            if not args.xemtl_src and not args.src:
-                raise FlmhError("build needs --src (core) or --xemtl-src (plugin tree)")
-            return cmd_build(args)
-        if args.cmd == "deploy":
-            return cmd_deploy(args)
-        return cmd_usb(args)
-    except FlmhError as e:
+        return {"check": cmd_check, "build": cmd_build, "deploy": cmd_deploy, "usb": cmd_usb}[args.cmd](args)
+    except (FlmhError, ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError, plistlib.InvalidFileException) as e:
         print(f"flmh: {e}", file=sys.stderr)
         return 2
-
 
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv[1:]))

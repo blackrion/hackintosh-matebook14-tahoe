@@ -21,8 +21,8 @@
 | 保护项 | 当前已实现 | 目标状态（尚未全自动） |
 | --- | --- | --- |
 | APFS 本地快照 | `./flmh deploy` 拒绝 EFI 槽位混装内核与用户态、要求显式 `--yes`，写前调用快照命令并核验前后快照列表新增条目。`xemtl-swap.sh` 自身不建快照 | 所有写盘路径统一内建写前快照增量核验 |
-| 内置 `OC_ESP` 独立 EFI 备份 | 工作区 `seal-golden.sh` 与人工流程支持备份到本机 `firmware/` 或独立介质，`./flmh usb` 与 `./flmh golden` 拒绝写入 `/Volumes/OC_ESP` | 修改内置 `OC_ESP` 前自动核验 APFS 新快照与独立 FAT32 EFI 备份，缺一则阻断 |
-| `OC-GOLDEN` 救援入口 | `./flmh golden stage\|seal\|verify\|picker` 可在外部目录生成并核验 `EFI/OC-GOLDEN` 的 `SHA256SUMS` | 内置 `OC_ESP` 实际落盘并经实机冷启验证可用后，才将其作为可选救援项 |
+| 内置 `OC_ESP` 独立 EFI 备份 | 手工备份到独立介质，`./flmh usb` 拒绝写入 `/Volumes/OC_ESP` | 修改内置 `OC_ESP` 前自动核验 APFS 新快照与独立 FAT32 EFI 备份，缺一则阻断 |
+| `OC-GOLDEN` 救援入口 | 在外部介质核对救援副本与已知可启动版本的哈希 | 内置 `OC_ESP` 实际落盘并经实机冷启验证可用后，才将其作为可选救援项 |
 | 用户态 GPU 插件回退 | `subsystems/graphics-metal/xemtl-swap.sh` 在 `/Library/GPUBundles/.xemtl-backup` 留存最近 3 份旧二进制并同步 `NMTrust`，支持 `rollback` | 配合写前核验的 APFS 快照形成双层回退 |
 | 开机显示兜底 | `m4a2-bootguard` 在开机后 90 秒稳定观察窗口内异常时尝试退回 `XeGfxIntelFB`，正常关机写 `shutdown=clean` | 用更准确的状态信号降低误触发概率 |
 
@@ -34,11 +34,7 @@
 
 ### 2.1 只读检查入口边界
 
-仓库新增三项只读命令用于辅助核对，但各有清晰边界，切勿高估其证明力。
-
-- `./flmh docs` 仅检查仓库文档结构与相对链接。
-- `./flmh evidence`（可选 `--artifact` 指定单个本地文件）仅输出仓库参考配置与可选本地文件的哈希，不证明当前实机正在加载的版本。
-- `./flmh preflight`（须传 `--target` 指定实验目录，可选 `--backup` 指定备份目录）仅只读检查实验目录的 EFI 文件布局，以及可选 `seal-golden.sh` 备份里的 EFI 与其自身 `SHA256SUMS` 哈希是否一致，不核验 APFS 快照，也不证明备份物理独立、备份即为当前运行状态、目标可启动或已获得写入授权。
+`./flmh docs` 仅检查文档链接。启动能力、备份独立性和快照都需要另行核验。
 
 ### 2.2 APFS 快照核验（改系统路径或内置 `OC_ESP` 前均必做）
 
@@ -56,15 +52,11 @@ tmutil listlocalsnapshots /
 
 `OC_ESP` 是 FAT32 分区，不受 APFS 快照保护。改动内置 `OC_ESP` 前，除完成并核验上节的 APFS 新快照外，还必须另做并核验独立 EFI 备份，两项缺一不可。
 
-可将当前可启动 `EFI` 完整备份至工作区本机 `firmware/`（如使用 `seal-golden.sh`，绝不提交进 Git）或独立外部介质，并用 `./flmh preflight --target /tmp/flmh-example-usb --backup /path/to/efi-backup`（替换为实际实验目录与备份目录）及实查确认备份里的 `EFI/OC/OpenCore.efi` 与 `EFI/OC/config.plist` 完整可读。全过程严禁触碰原厂 Windows 11 分区 `disk0s1` 与 `EFI/Microsoft`。
+把当前可启动的 `EFI` 完整复制到独立介质，逐文件比对源和备份的 SHA-256，确认 `EFI/OC/OpenCore.efi`、`EFI/OC/config.plist` 完整可读。备份含机器标识，严禁提交。全过程严禁触碰原厂 Windows 11 分区 `disk0s1` 与 `EFI/Microsoft`。
 
 ### 2.4 `OC-GOLDEN` 救援槽核验
 
-在外部目标卷或暂存卷生成救援槽后，可执行以下命令核对 `OpenCore.efi`、`OC/config.plist` 与 `SHA256SUMS`。
-
-```sh
-./flmh golden verify --target /Volumes/LAB
-```
+在外部目标卷核对救援槽的 `OpenCore.efi`、`config.plist` 与已验证备份的 SHA-256。
 
 `OC-GOLDEN` 仅在目标磁盘已真实存在且经实机开机按 `Option` 选中并实测可用时，才算可选救援入口，离线的哈希校验不代表能够实际引导。
 

@@ -33,13 +33,13 @@
 
 ## 常用检查与测试
 
-下文命令默认在**仓库根目录**执行，而 `make help`、`make test` 等入口须在**外层工作区根目录**（仓库的上一级，存放 `firmware/`、`build/` 等不入 Git 的目录，见 [workspace/README.md](workspace/README.md)）运行。不要将本节笼统视为纯只读，`nmtrust status` 可能挂载 ESP 检查状态，`smooth.sh bench` 会打开动画窗口并写入本地缓存，`make test` 会在临时目录生成缓存文件。涉及写盘的插件替换、`OC_ESP` 校验刷写或回滚步骤，须先完成写前快照与备份核验，统一见 [docs/runbooks/recovery.md](docs/runbooks/recovery.md)，此处不再提供 `sudo` 快捷写盘命令。
+下文命令默认在**仓库根目录**执行，而 `make help`、`make test` 等入口须在**外层工作区根目录**（仓库的上一级，存放 `firmware/`、`build/` 等不入 Git 的目录，见 [workspace/README.md](workspace/README.md)）运行。不要将本节笼统视为纯只读，`nmtrust status` 读取已挂载的 ESP 配置，`smooth.sh bench` 会打开动画窗口并写入本地缓存，`make test` 会在临时目录生成缓存文件。涉及写盘的插件替换、`OC_ESP` 校验刷写或回滚步骤，须先完成写前快照与备份核验，统一见 [docs/runbooks/recovery.md](docs/runbooks/recovery.md)，此处不再提供 `sudo` 快捷写盘命令。
 
 ```bash
 # 仓库根目录执行的体检、压测与状态检查
 bash platform/tools/macos-dev.sh doctor                 # 四层离线 + 实机体检
 bash platform/tools/macos-dev.sh status                 # 显卡、Wi-Fi、内存、kext 与策略状态
-bash platform/tools/macos-dev.sh nmtrust status         # 原生 AMFI / NMTrust 状态（可能挂载 ESP）
+bash platform/tools/macos-dev.sh nmtrust status         # 原生 AMFI / NMTrust 状态（仅查看已挂载的 ESP）
 bash platform/tools/smooth.sh                           # 帧间隔、合成耗时、迟到帧、GPU 频率与建议
 bash platform/tools/smooth.sh bench                     # 稳态与神奇效果动画帧率（会开窗口并写缓存）
 
@@ -60,16 +60,15 @@ python3 platform/tools/upstream_watch.py                # 对比各上游与锁�
 
 | 路径 | 内容 |
 | --- | --- |
-| `flmh` | 统一入口，覆盖 `check`、`docs`、`evidence`、`preflight`、`build`、`deploy`、`usb`、`foz`、`golden`、`longevity` |
+| `flmh` | 统一入口，覆盖 `check`、`docs`、`build`、`deploy`、`usb` |
 | `platform/` | 板级规格、`manifest.json`、Tahoe ABI 基线（`abi/`）、归档报告（`reports/`）与跨域工具（`tools/`） |
-| `subsystems/acpi/` | 自写 Darwin SSDT 源码（`sources/`）与原厂 ACPI dump（`artifacts/dump/`） |
+| `subsystems/acpi/` | 自写 Darwin SSDT 源码（`sources/`） |
 | `subsystems/cpu-pm/` | CPUFriend / `FLMHHybridPM 0.4.0` 构建、HWP/RAPL 单测与 `flmh-perf.sh` 性能温控工具 |
-| `subsystems/display-kms/` | XeGfx 0.0.44 补丁（`patches/`）、四件套构建器（`builders/`）与 OLED 护屏 / EDO142 ICC 工具 |
+| `subsystems/display-kms/` | XeGfx 0.0.44 补丁（`patches/`）、四件套构建器（`builders/`） |
 | `subsystems/graphics-metal/` | Mesa ANV / libdrm 构建与补丁（`patches/`）、XeMTLDriver 交换与直连测试 |
 | `subsystems/media/` | IntelXe VideoToolbox 编解码构建与补丁（`patches/`）、SidecarFix-Xe / GT_MEDIA 实验契约（#29） |
-| `subsystems/power-s0ix/` | S0ixStandby 构建器、补丁与 U 盘分阶段脚本（`lab-s0ix` 槽位） |
-| `subsystems/platform-ec/` | 华为 WMI/EC 充电阈值、VirtualSMC 遥测映射与双系统 UTC/蓝牙同步（当前仅为只读计划） |
-| `subsystems/security/` | NMTrust 构建、同步/恢复与 GPU 插件白名单 |
+| `subsystems/power-s0ix/` | S0ixStandby 构建器、补丁与 U 盘实验配置（`lab-s0ix` 槽位） |
+| `subsystems/security/` | NMTrust 构建、信任列表同步与 GPU 插件白名单 |
 | `subsystems/wireless/` | AirportItlwm AX201 构建器、固件、补丁（`patches/`）与设计文档（`docs/`） |
 | `subsystems/input/` | VoodooI2C/VoodooGPIO 触控板补丁与构建 |
 | `efi/` | 脱敏 OpenCore 模板（`reference/`）、`OC-GOLDEN` 救生舱模板与 `daily-lts` / `lab-*` 槽位 |
@@ -80,21 +79,15 @@ python3 platform/tools/upstream_watch.py                # 对比各上游与锁�
 
 ```sh
 ./flmh check                                            # 门禁 + manifest/补丁 + 构建器离线检查 + Tahoe ABI
-./flmh docs                                             # 检查文档结构与相对链接
-./flmh evidence                                         # 输出仓库参考配置哈希 JSON（只读，可加 --artifact 文件路径）
-./flmh preflight --target /tmp/flmh-example-usb         # 只读预检示例实验目录（非真实目标，可加 --backup 独立备份目录）
+./flmh docs                                             # 检查 Markdown 相对链接及行号范围
 ./flmh build --src <core-tree> --out build/out
 ./flmh deploy --slot daily-lts --dry-run
 ./flmh usb --slot lab-graphics --target /Volumes/LAB --esp /Volumes/OC_ESP --dry-run
-./flmh golden verify --target /Volumes/LAB
-./flmh longevity plan
 ./flmh usb --slot lab-x2apic-nmi --target /Volumes/LAB --dry-run
 ./flmh usb --slot lab-security-tighten --target /Volumes/LAB --dry-run
 ```
 
-新增的三项只读入口各有明确边界。`./flmh docs` 仅检查仓库文档结构与链接。`./flmh evidence`（可选 `--artifact` 指定单个本地文件）仅输出仓库参考配置与可选本地文件的哈希，不证明当前实机正在加载的版本。`./flmh preflight`（须通过 `--target` 指定实验目录，上述 `/tmp/flmh-example-usb` 仅为示例实验目录而非真实目标，可选 `--backup` 指定独立备份目录）仅只读检查实验目录的 EFI 文件布局以及可选 `seal-golden.sh` 独立备份的 EFI 哈希，不核验 APFS 快照，也不代表目标目录能够实际启动。
-
-`deploy` 面向 EFI 槽位（Tier 1 高危层），拒绝在同一次调用里混装内核层与用户态层，写前虽会调用快照命令但仍须确保新快照已落地。改任何 `/Library`、`/usr/local/xegfx`、`AuxKC` 或内置 `OC_ESP` 前均须核验 APFS 新快照，改内置 `OC_ESP` 前还须另做并核验独立 EFI 备份；不动 `OC_ESP` 的图形栈迭代（Tier 2）允许在单次重启内合装，完整风险分级与恢复流程见 [docs/runbooks/recovery.md](docs/runbooks/recovery.md)。`usb` 仅写入目标目录，真实 SMBIOS 从已挂载的 `OC_ESP` 只读继承，绝不回写仓库。
+`deploy` 面向 EFI 槽位（Tier 1 高危层），拒绝在同一次调用里混装内核层与用户态层，写入须传 `--yes`，且快照列表必须新增一条有效记录。改任何 `/Library`、`/usr/local/xegfx`、`AuxKC` 或内置 `OC_ESP` 前均须核验 APFS 新快照，改内置 `OC_ESP` 前还须另做并核验独立 EFI 备份；不动 `OC_ESP` 的图形栈迭代（Tier 2）允许在单次重启内合装，完整风险分级与恢复流程见 [docs/runbooks/recovery.md](docs/runbooks/recovery.md)。`usb` 仅写入目标目录，真实 SMBIOS 从已挂载的 `OC_ESP` 只读继承，绝不回写仓库。
 
 ## GitHub 上的自动化
 
