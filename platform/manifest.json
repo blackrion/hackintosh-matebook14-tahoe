@@ -194,7 +194,8 @@
       "subsystems/display-kms/patches/slices/24-xemtl-mixed-hold-release.patch",
       "subsystems/display-kms/patches/slices/26-xemtl-vk-conformance.patch",
       "subsystems/display-kms/patches/slices/27-xemtl-drawable-blit-refl.patch",
-      "subsystems/display-kms/patches/slices/29-xemtl-unbind-lod-resolve.patch"
+      "subsystems/display-kms/patches/slices/29-xemtl-unbind-lod-resolve.patch",
+      "subsystems/display-kms/patches/slices/30-xemtl-heap-depth-cmdbuf-desc.patch"
     ],
     "mesa_anv": [
       "subsystems/graphics-metal/patches/aw-0033-mesa-anv-xemtl-residency-pointer-push.patch",

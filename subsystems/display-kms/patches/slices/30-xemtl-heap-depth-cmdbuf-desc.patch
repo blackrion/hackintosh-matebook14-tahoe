@@ -1,0 +1,699 @@
+diff --git a/plugin/NVMTLObjects.h b/plugin/NVMTLObjects.h
+index 0ff41f2..0143f00 100644
+--- a/plugin/NVMTLObjects.h
++++ b/plugin/NVMTLObjects.h
+@@ -133,10 +133,16 @@ extern id gNVMTLMainDevice;
+ @interface XeMTLCommandQueue : NSObject <MTLCommandQueue> {
+   @public nvk_queue _q; id _dev; id _completionQueue; dispatch_queue_t _callbackOrderQueue, _presentationQueue; NSMutableArray *_reservations; dispatch_semaphore_t _capacity; NSUInteger _capacityCount;
+ } @end
++@class XeMTLEncoderInfo;
+ @interface XeMTLCommandBuffer : NSObject <MTLCommandBuffer> {
+   NSError *_cbError; BOOL _hasCBError;
+   NSMutableDictionary *_userDictionary;
+-  @public nvk_cmdbuf _c; XeMTLCommandQueue *_queue; uint8_t _relayoutCopies; BOOL _relayout, _committed, _commitMarking, _commitFlushing, _partsRetiring; BOOL _capacityHeld; MTLCommandBufferStatus _cbstatus;   // <wtl>
++  @public BOOL _retainedReferences;
++  MTLCommandBufferErrorOption _errorOptions;
++  os_unfair_lock _infoLock;
++  NSMutableArray<XeMTLEncoderInfo *> *_encoderInfos;
++  id<MTLLogContainer> _logs, _errorLogs;
++  nvk_cmdbuf _c; XeMTLCommandQueue *_queue; uint8_t _relayoutCopies; BOOL _relayout, _committed, _commitMarking, _commitFlushing, _partsRetiring; BOOL _capacityHeld; MTLCommandBufferStatus _cbstatus;   // <wtl>
+   XeMTLTexture *_present;
+   NSMutableArray *_presentations;
+   NSMutableArray *_handlers;
+@@ -213,19 +219,19 @@ extern id gNVMTLMainDevice;
+   @public NSMutableArray<XeMTLIndirectCommand *> *_cmds; id<MTLDevice> _dev; NSString *_label;
+ } @end
+ @interface XeMTLComputeCommandEncoder : NSObject <MTLComputeCommandEncoder> {
+-  @public XeMTLCommandBuffer *_cb; XeMTLComputePipelineState *_ps; NSMutableArray *_scratch; NSMutableDictionary *_samplers;
++  @public XeMTLCommandBuffer *_cb; XeMTLEncoderInfo *_info; XeMTLComputePipelineState *_ps; NSMutableArray *_scratch; NSMutableDictionary *_samplers;
+   NSMutableDictionary *_tgLen;
+   NSMutableDictionary *_bufAt;
+   NSMutableSet *_resources;
+   NSMutableDictionary *_sassTextures, *_sassSamplers;   // by Metal index, for kernels run from machine code
+ } @end
+-@interface XeMTLBlitCommandEncoder : NSObject <MTLBlitCommandEncoder> { @public XeMTLCommandBuffer *_cb; } @end
++@interface XeMTLBlitCommandEncoder : NSObject <MTLBlitCommandEncoder> { @public XeMTLCommandBuffer *_cb; XeMTLEncoderInfo *_info; } @end
+ @interface XeMTLAccelerationStructure : XeMTLBuffer <MTLAccelerationStructure> { @public nvk_accel _as; nvk_buffer _uid; uint32_t _iftAdd; } @end
+-@interface XeMTLAccelerationStructureCommandEncoder : NSObject <MTLAccelerationStructureCommandEncoder> { @public XeMTLCommandBuffer *_cb; } @end
++@interface XeMTLAccelerationStructureCommandEncoder : NSObject <MTLAccelerationStructureCommandEncoder> { @public XeMTLCommandBuffer *_cb; XeMTLEncoderInfo *_info; } @end
+ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int *instance, uint32_t *instance_count, NSMutableSet *track);
+ #define NVMTL_NBUFAT 32   /* buffer argument indices an encoder tracks (Metal has 31) */
+ @interface XeMTLRenderCommandEncoder : NSObject <MTLRenderCommandEncoder> {
+-  @public XeMTLCommandBuffer *_cb; XeMTLTexture *_target; float _clear[4]; BOOL _begun;
++  @public XeMTLCommandBuffer *_cb; XeMTLEncoderInfo *_info; XeMTLTexture *_target; float _clear[4]; BOOL _begun;
+   XeMTLTexture *_resolve; uint32_t _passSamples;
+   __unsafe_unretained XeMTLTexture *_pendingResolve[NVMTL_NCOL]; uint32_t _resolveMask;
+   int _cull; uint32_t _passFmt; int _passDepth;
+@@ -262,7 +268,7 @@ void nvmtl_bind_embedded_dict(XeMTLCommandBuffer *cb, uint32_t set, XeMTLFunctio
+ uint64_t nvmtl_resid_for_texture(id t);
+ uint64_t nvmtl_resid_for_sampler(id s);
+ 
+-@interface XeMTLParallelRenderCommandEncoder : NSObject <MTLParallelRenderCommandEncoder> { @public XeMTLCommandBuffer *_cb; MTLRenderPassDescriptor *_desc;
++@interface XeMTLParallelRenderCommandEncoder : NSObject <MTLParallelRenderCommandEncoder> { @public XeMTLCommandBuffer *_cb; XeMTLEncoderInfo *_info; MTLRenderPassDescriptor *_desc;
+   NSMutableArray *_subs; NSLock *_lock; BOOL _ended; NSString *_label; } @end
+ 
+ @interface XeMTLCounter : NSObject <MTLCounter> @end
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 4cfb166..eee9406 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -3817,6 +3817,71 @@ @interface XeMTLRenderCommandEncoder () {
+     unsigned _groupDepth, _dumpDepth; NSString *_dumpName; BOOL _dumpPso; }
+ - (void)nvmtlDumpBoundFragmentBuffers;
+ @end
++// Only opt-in command buffers keep encoder metadata. Never retain the encoder or its CB.
++@interface XeMTLEncoderInfo : NSObject <MTLCommandBufferEncoderInfo, MTLFunctionLog> {
++@public
++    os_unfair_lock _lock;
++    NSString *_name;
++    NSArray<NSString *> *_signposts;
++    MTLCommandEncoderErrorState _state;
++}
++@end
++@implementation XeMTLEncoderInfo
++- (instancetype)init {
++    if ((self = [super init])) _lock = (os_unfair_lock)OS_UNFAIR_LOCK_INIT;
++    return self;
++}
++// Only immutable snapshots escape through NSError and logs.
++- (NSString *)label { return _name ?: @""; }
++- (NSArray<NSString *> *)debugSignposts { return _signposts ?: @[]; }
++- (MTLCommandEncoderErrorState)errorState { return _state; }
++- (MTLFunctionLogType)type { return MTLFunctionLogTypeValidation; }
++- (NSString *)encoderLabel { return _name; }
++- (id<MTLFunction>)function { return nil; }
++- (id<MTLFunctionLogDebugLocation>)debugLocation { return nil; }
++@end
++
++@interface XeMTLLogs : NSObject <MTLLogContainer> {
++@public NSArray *_entries;
++}
++@end
++@implementation XeMTLLogs
++- (NSUInteger)countByEnumeratingWithState:(NSFastEnumerationState *)state objects:(id __unsafe_unretained [])objects count:(NSUInteger)n {
++    return [_entries countByEnumeratingWithState:state objects:objects count:n];
++}
++@end
++
++static XeMTLEncoderInfo *nvmtl_begin_info(XeMTLCommandBuffer *cb) {
++    XeMTLEncoderInfo *info = [XeMTLEncoderInfo new];
++    os_unfair_lock_lock(&cb->_infoLock);
++    [cb->_encoderInfos addObject:info];
++    os_unfair_lock_unlock(&cb->_infoLock);
++    return info;
++}
++// With diagnostics enabled the live record owns the label. Keep client
++// string copies and final releases outside the leaf lock.
++static void nvmtl_set_label(XeMTLEncoderInfo *info, NSString *s) {
++    NSString *value = [s copy];
++    os_unfair_lock_lock(&info->_lock);
++    __attribute__((objc_precise_lifetime)) NSString *old = info->_name;
++    info->_name = value;
++    os_unfair_lock_unlock(&info->_lock);
++    (void)old;
++}
++static NSString *nvmtl_get_label(XeMTLEncoderInfo *info) {
++    os_unfair_lock_lock(&info->_lock);
++    NSString *value = info->_name;
++    os_unfair_lock_unlock(&info->_lock);
++    return value;
++}
++static void nvmtl_signpost(XeMTLEncoderInfo *info, NSString *s) {
++    if (!info || !s) return;
++    NSString *value = [s copy];
++    os_unfair_lock_lock(&info->_lock);
++    info->_signposts = [(info->_signposts ?: @[]) arrayByAddingObject:value];
++    os_unfair_lock_unlock(&info->_lock);
++}
++
+ @implementation XeMTLRenderCommandEncoder
+ - (NSUInteger)tileWidth { return 0; }
+ - (NSUInteger)tileHeight { return 0; }
+@@ -5100,9 +5165,9 @@ - (void)nvmtlDumpBoundFragmentBuffers {
+ }
+ - (void)popDebugGroup { if (_dumpDepth && _dumpDepth == _groupDepth) { [self nvmtlDumpBoundFragmentBuffers]; _dumpDepth = 0; }
+     if (_cb->_c.skip_group == _groupDepth) _cb->_c.skip_group = 0; if (_groupDepth) _groupDepth--; }
+-- (void)insertDebugSignpost:(NSString *)s {}
+-- (void)setLabel:(NSString *)l { _label = [l copy]; }
+-- (NSString *)label { return _label; }
++- (void)insertDebugSignpost:(NSString *)s { nvmtl_signpost(_info, s); }
++- (void)setLabel:(NSString *)l { if (_info) nvmtl_set_label(_info, l); else _label = [l copy]; }
++- (NSString *)label { return _info ? nvmtl_get_label(_info) : _label; }
+ - (id<MTLDevice>)device { id<MTLDevice> d = _cb ? [_cb device] : nil; return d ? d : (id<MTLDevice>)gNVMTLMainDevice; }
+ - (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i {
+     BOOL resolve = a == MTLStoreActionMultisampleResolve || a == MTLStoreActionStoreAndMultisampleResolve;
+@@ -5340,27 +5405,28 @@ - (void)dealloc { for (uint32_t k = 0; k < _npk; k++) nvmtl_vk_image_destroy(&_p
+     extern int nvmtl_depthfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *aspect);
+     extern nvk_queue *nvmtl_device_queue(void);
+     if (_type != MTLHeapTypePlacement) { nvlog("heap newTextureWithDescriptor:offset: on a non-placement heap"); return nil; }
+-    if (!d) return nil;
++    MTLSizeAndAlign req = [_dev heapTextureSizeAndAlignWithDescriptor:d];
++    if (!req.size || off > _size || req.size > _size - off || off % req.align) return nil;
++    const uint32_t type = (uint32_t)d.textureType, samples = (uint32_t)d.sampleCount;
++    const uint32_t layers = nvmtl_vk_layers_for_desc(type, (uint32_t)d.arrayLength, (uint32_t)d.depth);
+     XeMTLTexture *t = [XeMTLTexture new];
+     t->_isDrawable = nvmtl_desc_drawable(d);
+-    t->_fmt = d.pixelFormat; t->_mips = (uint32_t)(d.mipmapLevelCount ? d.mipmapLevelCount : 1);
+-    t->_usage = d.usage;
+-    uint32_t dvk = 0, dasp = 0;
+-    if (nvmtl_depthfmt_public(d.pixelFormat, &dvk, &dasp) == 0) {
+-        if (nvmtl_vk_depth_create_ex_placed((uint32_t)d.width, (uint32_t)d.height, dvk, dasp, &_hm, off, &t->_i)) { nvlog("heap depth texture FAILED (format %lu offset %lu)", (unsigned long)d.pixelFormat, (unsigned long)off); return nil; }
+-        t->_q = nvmtl_device_queue(); t->_heap = self; t->_heapOffset = off;
+-        nvlog("heap newTextureWithDescriptor: %lux%lu DEPTH offset:%lu -> %p", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)off, (__bridge void *)t);
+-        return t;
++    t->_fmt = d.pixelFormat; t->_mips = (uint32_t)d.mipmapLevelCount;
++    t->_usage = d.usage; t->_ropt = d.resourceOptions;
++    uint32_t vkf = 0, aspect = 0, bpp = 0; int a8 = 0;
++    if (!nvmtl_depthfmt_public(d.pixelFormat, &vkf, &aspect)) {
++        if (nvmtl_vk_depth_create_full_placed((uint32_t)d.width, (uint32_t)d.height, vkf, aspect, samples,
++                                              type, layers, t->_mips, &_hm, off, &t->_i)) return nil;
++    } else {
++        if (nvmtl_pixfmt_public(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
++        if (a8 && nvmtl_heap_invalid_a8(type, samples, (d.usage & MTLTextureUsageShaderWrite) != 0)) return nil;
++        if (nvmtl_vk_image_create_typed_placed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, t->_mips,
++            (d.usage & MTLTextureUsageShaderWrite) != 0, type, layers, samples, &_hm, off, &t->_i)) return nil;
++        nvmtl_texture_desc_swizzle(t, d);
+     }
+-    uint32_t vkf = 0, bpp = 0; int a8 = 0;
+-    if (nvmtl_pixfmt_public(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
+-    int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
+-    if (nvmtl_vk_image_create_typed_placed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex,
+-                                            (uint32_t)d.textureType, nvmtl_vk_layers_for_desc((uint32_t)d.textureType, (uint32_t)d.arrayLength, (uint32_t)d.depth), &_hm, off, &t->_i)) {
+-        nvlog("heap newTextureWithDescriptor: %lux%lu offset:%lu FAILED", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)off); return nil; }
++    if (off + req.size > _used) _used = off + req.size;
+     nvmtl_vk_tc_made(&t->_i, NVMTL_TC_HEAP);   // <wtl> §37.11
+     t->_q = nvmtl_device_queue(); t->_stex = t->_i.storage != 0; t->_heap = self; t->_heapOffset = off;
+-    nvmtl_texture_desc_swizzle(t, d);
+     nvlog("heap newTextureWithDescriptor: %lux%lu%s offset:%lu -> %p", (unsigned long)d.width, (unsigned long)d.height, t->_stex ? " +storage" : "", (unsigned long)off, (__bridge void *)t);
+     return t;
+ }
+@@ -5454,7 +5520,7 @@ - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)a {
+             static int said; if (said++ < 4) nvlog("heap texture: no free range of %lu (align %lu) in a %lu-byte heap with %lu charged - legacy path",
+                                                    (unsigned long)charge, (unsigned long)al, (unsigned long)_size, (unsigned long)_used);
+             return nil; }
+-        if (nvmtl_vk_image_create_typed_placed(w, hh, vkf, bpp, a8, mips, wantStex, type, layers, &_hm, off, &t->_i)
++        if (nvmtl_vk_image_create_typed_placed(w, hh, vkf, bpp, a8, mips, wantStex, type, layers, 1, &_hm, off, &t->_i)
+             || !nvmtl_vk_image_placed_fits(&t->_i, charge)) {
+             if (t->_i.img) { nvmtl_vk_image_destroy(&t->_i); atomic_fetch_add(&gHTMisfit, 1); }
+             const char *why = nvmtl_heap_give(self, off, charge);
+@@ -6220,7 +6286,7 @@ - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained []
+     if (nvmtl_g79_on(NVMTL_G79_BAR)) { _g79Bar = YES; nvmtl_g79_count(G79C_BARLAZY); } else nvmtl_vk_cmd_barrier(&_cb->_c); }
+ - (void)pushDebugGroup:(NSString *)g { nvtrace("GROUP %s", g.UTF8String ?: "?"); }
+ - (void)popDebugGroup {}
+-- (void)insertDebugSignpost:(NSString *)sp {}
++- (void)insertDebugSignpost:(NSString *)sp { nvmtl_signpost(_info, sp); }
+ - (void)endEncoding {
+     if (nvmtl_g79_on(NVMTL_G79_ENC)) {
+         if (_e78NDisp) { _cb->_g79C2C = YES; if (_e78Loose || _g79Bar) _cb->_g79Owed = YES; }
+@@ -6234,8 +6300,8 @@ - (void)endEncoding {
+     // Espresso had recycled the objects they named and .cxx_destruct released freed memory (mediaanalysisd, issue #107).
+     _bufAt = nil; _samplers = nil; _tgLen = nil; _e78Key = nil;
+ }
+-- (void)setLabel:(NSString *)l { _label = [l copy]; }
+-- (NSString *)label { return _label; }
++- (void)setLabel:(NSString *)l { if (_info) nvmtl_set_label(_info, l); else _label = [l copy]; }
++- (NSString *)label { return _info ? nvmtl_get_label(_info) : _label; }
+ - (id<MTLDevice>)device { id<MTLDevice> d = _cb ? [_cb device] : nil; return d ? d : (id<MTLDevice>)gNVMTLMainDevice; }
+ @end
+ 
+@@ -6492,7 +6558,7 @@ - (void)updateFence:(id<MTLFence>)f {}
+ - (void)waitForFence:(id<MTLFence>)f { nvmtl_vk_cmd_barrier(&_cb->_c); }
+ - (void)pushDebugGroup:(NSString *)g { nvtrace("GROUP %s", g.UTF8String ?: "?"); }
+ - (void)popDebugGroup {}
+-- (void)insertDebugSignpost:(NSString *)s {}
++- (void)insertDebugSignpost:(NSString *)s { nvmtl_signpost(_info, s); }
+ - (void)synchronizeResource:(id<MTLResource>)r {
+     if (!r) return;
+     if (!nvmtl_retain_resource(_cb, r)) return;
+@@ -6520,8 +6586,8 @@ - (void)synchronizeTexture:(id<MTLTexture>)t slice:(NSUInteger)s level:(NSUInteg
+ // can keep an ended encoder alive for a long time (a benchmark loop that never drains), and a strong reference here kept
+ // every such command buffer, and every buffer it used, alive with it: VRAM filled until allocations were refused.
+ - (void)endEncoding { if (_cb) { _cb->_nEnd++; _cb = nil; } }
+-- (void)setLabel:(NSString *)l { _label = [l copy]; }
+-- (NSString *)label { return _label; }
++- (void)setLabel:(NSString *)l { if (_info) nvmtl_set_label(_info, l); else _label = [l copy]; }
++- (NSString *)label { return _info ? nvmtl_get_label(_info) : _label; }
+ - (id<MTLDevice>)device { id<MTLDevice> d = _cb ? [_cb device] : nil; return d ? d : (id<MTLDevice>)gNVMTLMainDevice; }
+ @end
+ 
+@@ -6540,6 +6606,33 @@ - (void)nvmtlRecordEncodingError:(NSError *)error {
+     [_completionCondition lock];
+     if (error) __atomic_store_n(&_c.encoding_error, 1, __ATOMIC_RELEASE);
+     if (!_cbError && error) {
++        NSMutableArray *snapshot = nil;
++        if (_encoderInfos) {
++            // Lock order: completion condition -> list -> individual record.
++            // Writers take only one leaf lock and never report errors under it.
++            os_unfair_lock_lock(&_infoLock);
++            // No per-encoder GPU completion witness. Earlier work may be pending,
++            // and a submission failure can affect every encoder in the batch.
++            snapshot = [NSMutableArray arrayWithCapacity:_encoderInfos.count];
++            for (XeMTLEncoderInfo *record in _encoderInfos) {
++                XeMTLEncoderInfo *info = [XeMTLEncoderInfo new];
++                os_unfair_lock_lock(&record->_lock);
++                info->_name = record->_name; info->_signposts = record->_signposts;
++                os_unfair_lock_unlock(&record->_lock);
++                info->_state = record == _encoderInfos.lastObject || _committed
++                    ? MTLCommandEncoderErrorStateAffected : MTLCommandEncoderErrorStatePending;
++                [snapshot addObject:info];
++            }
++            os_unfair_lock_unlock(&_infoLock);
++        }
++        if (snapshot.count) {
++            NSMutableDictionary *details = [error.userInfo mutableCopy] ?: [NSMutableDictionary new];
++            details[MTLCommandBufferEncoderInfoErrorKey] = [snapshot copy];
++            error = [NSError errorWithDomain:error.domain code:error.code userInfo:details];
++            XeMTLLogs *logs = [XeMTLLogs new];
++            logs->_entries = @[snapshot.lastObject];
++            _errorLogs = logs;
++        }
+         _cbError = error;
+         __atomic_store_n(&_hasCBError, YES, __ATOMIC_RELEASE);
+     }
+@@ -6547,12 +6640,20 @@ - (void)nvmtlRecordEncodingError:(NSError *)error {
+ }
+ - (void)setProtectionOptions:(unsigned long long)o { if (o) { static int said; if (!said++) nvlog("setProtectionOptions: 0x%llx asked - no protected-content path; protectionOptions stays 0 (said once)", o); } }
+ - (unsigned long long)globalTraceObjectID { return nvmtl_global_trace_id(self); }
+-- (BOOL)retainedReferences { return YES; }
+-- (MTLCommandBufferErrorOption)errorOptions { return MTLCommandBufferErrorOptionNone; }
+-- (id<MTLLogContainer>)logs { return nil; }
++- (BOOL)retainedReferences { return _retainedReferences; }
++- (MTLCommandBufferErrorOption)errorOptions { return _errorOptions; }
++- (id<MTLLogContainer>)logs {
++    // The first-error release store also publishes the immutable log snapshot.
++    return __atomic_load_n(&_hasCBError, __ATOMIC_ACQUIRE) && _errorLogs ? _errorLogs : _logs;
++}
+ - (unsigned long long)protectionOptions { return 0; }
+ - (instancetype)init {
+     if ((self = [super init])) {
++        // Even for unretained API references, Vulkan retirement and IOSurface
++        // synchronization still require the internal resource and surface lists.
++        _retainedReferences = YES;
++        _errorOptions = MTLCommandBufferErrorOptionNone;
++        _infoLock = (os_unfair_lock)OS_UNFAIR_LOCK_INIT;
+         _completionCondition = [NSCondition new];
+         // Made here, never lazily: two threads encoding into one command buffer could each find it nil and store
+         // their own set, and the set that lost was freed with the resources only it held (and under the other
+@@ -6574,6 +6675,7 @@ - (NSMutableDictionary *)userDictionary {
+     nvmtl_g79_flush(self);
+     XeMTLParallelRenderCommandEncoder *p = [XeMTLParallelRenderCommandEncoder new];
+     _nEnc++;
++    if (_encoderInfos) p->_info = nvmtl_begin_info(self);
+     p->_cb = self; p->_desc = [d copy]; p->_subs = [NSMutableArray new]; p->_lock = [NSLock new];
+     MTLSamplePosition copiedSample[8]; NSUInteger copiedCount = [d getSamplePositions:NULL count:0];
+     if (copiedCount && copiedCount <= 8) [d getSamplePositions:copiedSample count:copiedCount];
+@@ -6583,6 +6685,9 @@ - (NSMutableDictionary *)userDictionary {
+     return p;
+ }
+ - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
++    return [self nvmtlRenderEncoder:d replayInfo:nil];
++}
++- (id<MTLRenderCommandEncoder>)nvmtlRenderEncoder:(MTLRenderPassDescriptor *)d replayInfo:(XeMTLEncoderInfo *)replay {
+     nvmtl_g79_flush(self);
+     XeMTLRenderCommandEncoder *e = [XeMTLRenderCommandEncoder new];
+     _nEnc++;
+@@ -6594,6 +6699,7 @@ - (NSMutableDictionary *)userDictionary {
+     MTLStoreAction sa0 = ca0.storeAction;
+     MTLLoadAction la0 = ca0.loadAction;
+     MTLClearColor cc = ca0.clearColor;
++    if (_encoderInfos) e->_info = replay ?: nvmtl_begin_info(self);
+     e->_cb = self; e->_target = t0;
+     if (!nvmtl_retain_resource(self, t0)) { e->_refused = YES; return e; }
+     if (sa0 == MTLStoreActionMultisampleResolve || sa0 == MTLStoreActionStoreAndMultisampleResolve || sa0 == MTLStoreActionUnknown) {
+@@ -6743,7 +6849,9 @@ - (void)commit {
+         [self waitUntilCompleted]; nvtrace("CB done #%lu status %ld", k, (long)self.status); }
+ }
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
+-    XeMTLComputeCommandEncoder *e = [XeMTLComputeCommandEncoder new]; e->_cb = self; _nEnc++; return e;
++    XeMTLComputeCommandEncoder *e = [XeMTLComputeCommandEncoder new]; e->_cb = self; _nEnc++;
++    if (_encoderInfos) e->_info = nvmtl_begin_info(self);
++    return e;
+ }
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)t {
+     XeMTLComputeCommandEncoder *e = (XeMTLComputeCommandEncoder *)[self computeCommandEncoder];
+@@ -6755,11 +6863,15 @@ - (void)commit {
+ - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)d { return nil; }
+ - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
+     nvmtl_g79_flush(self);
+-    XeMTLBlitCommandEncoder *e = [XeMTLBlitCommandEncoder new]; e->_cb = self; _nEnc++; return e;
++    XeMTLBlitCommandEncoder *e = [XeMTLBlitCommandEncoder new]; e->_cb = self; _nEnc++;
++    if (_encoderInfos) e->_info = nvmtl_begin_info(self);
++    return e;
+ }
+ - (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder {
+     nvmtl_g79_flush(self);
+-    XeMTLAccelerationStructureCommandEncoder *e = [XeMTLAccelerationStructureCommandEncoder new]; e->_cb = self; _nEnc++; return e;
++    XeMTLAccelerationStructureCommandEncoder *e = [XeMTLAccelerationStructureCommandEncoder new]; e->_cb = self; _nEnc++;
++    if (_encoderInfos) e->_info = nvmtl_begin_info(self);
++    return e;
+ }
+ - (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoderWithDescriptor:(MTLAccelerationStructurePassDescriptor *)d { return [self accelerationStructureCommandEncoder]; }
+ - (void)addCompletedHandler:(MTLCommandBufferHandler)h {
+@@ -6879,8 +6991,23 @@ - (void)dealloc { nvmtl_vk_queue_destroy(&_q); }
+     }
+     return cb;
+ }
+-- (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences { return [self commandBuffer]; }
+-- (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)d { return [self commandBuffer]; }
++- (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences {
++    XeMTLCommandBuffer *cb = (XeMTLCommandBuffer *)[self commandBuffer];
++    if (cb) cb->_retainedReferences = NO;
++    return cb;
++}
++- (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)d {
++    XeMTLCommandBuffer *cb = (XeMTLCommandBuffer *)[self commandBuffer];
++    if (cb && d) {
++        cb->_retainedReferences = d.retainedReferences;
++        cb->_errorOptions = d.errorOptions;
++        if (cb->_errorOptions & MTLCommandBufferErrorOptionEncoderExecutionStatus) {
++            cb->_encoderInfos = [NSMutableArray new];
++            cb->_logs = [XeMTLLogs new];
++        }
++    }
++    return cb;
++}
+ - (void)insertDebugCaptureBoundary {}
+ - (void)setLabel:(NSString *)l { _label = [l copy]; }
+ - (NSString *)label { return _label; }
+@@ -7159,7 +7286,7 @@ - (void)endEncoding {
+     if (_ended) { nvlog("parallel encoder: endEncoding twice"); return; }
+     _ended = YES;
+     [_lock lock]; NSArray *subs = [_subs copy]; [_subs removeAllObjects]; [_lock unlock];
+-    XeMTLRenderCommandEncoder *real = (XeMTLRenderCommandEncoder *)[_cb renderCommandEncoderWithDescriptor:_desc];
++    XeMTLRenderCommandEncoder *real = (XeMTLRenderCommandEncoder *)[_cb nvmtlRenderEncoder:_desc replayInfo:_info];
+     NSUInteger n = 0, dropped = 0;
+     for (XeMTLDeferredRenderCommandEncoder *s in subs) {
+         if (!s->_ended) dropped++;
+@@ -7234,8 +7361,8 @@ - (void)endEncoding {
+           dropped ? " (some sub-encoders were never ended)" : "");
+ }
+ - (id<MTLDevice>)device { return gNVMTLMainDevice; }
+-- (NSString *)label { return _label; }
+-- (void)setLabel:(NSString *)l { _label = [l copy]; }
++- (NSString *)label { return _info ? nvmtl_get_label(_info) : _label; }
++- (void)setLabel:(NSString *)l { if (_info) nvmtl_set_label(_info, l); else _label = [l copy]; }
+ - (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i { _desc.colorAttachments[i].storeAction = a; }
+ - (void)setDepthStoreAction:(MTLStoreAction)a { _desc.depthAttachment.storeAction = a; }
+ - (void)setStencilStoreAction:(MTLStoreAction)a { _desc.stencilAttachment.storeAction = a; }
+@@ -7246,7 +7373,7 @@ - (void)setStencilStoreActionOptions:(MTLStoreActionOptions)o {
+         code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:@"stencil store options are illegal"}]];
+     _desc.stencilAttachment.storeActionOptions = o;
+ }
+-- (void)insertDebugSignpost:(NSString *)s {}
++- (void)insertDebugSignpost:(NSString *)s { nvmtl_signpost(_info, s); }
+ - (void)pushDebugGroup:(NSString *)g { nvtrace("GROUP %s", g.UTF8String ?: "?"); }
+ - (void)popDebugGroup {}
+ @end
+@@ -7322,8 +7449,8 @@ - (void)dealloc {
+ 
+ @implementation XeMTLAccelerationStructureCommandEncoder
+ - (id<MTLDevice>)device { return _cb->_queue->_dev; }
+-- (NSString *)label { return _label; }
+-- (void)setLabel:(NSString *)l { _label = [l copy]; }
++- (NSString *)label { return _info ? nvmtl_get_label(_info) : _label; }
++- (void)setLabel:(NSString *)l { if (_info) nvmtl_set_label(_info, l); else _label = [l copy]; }
+ - (void)endEncoding { if (_cb) { _cb->_nEnd++; _cb = nil; } }   // lets go of the command buffer, as the blit encoder does
+ - (void)nvmtlTrack:(id)r { if (!r) return; if (!_cb->_resources) _cb->_resources = [XeMTLResSet new]; [_cb->_resources addObject:r]; }
+ - (void)buildAccelerationStructure:(id<MTLAccelerationStructure>)as descriptor:(MTLAccelerationStructureDescriptor *)desc
+@@ -7441,7 +7568,7 @@ - (void)useHeap:(id<MTLHeap>)h {}
+ - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])hs count:(NSUInteger)n {}
+ - (void)updateFence:(id<MTLFence>)f {}
+ - (void)waitForFence:(id<MTLFence>)f {}
+-- (void)insertDebugSignpost:(NSString *)s {}
++- (void)insertDebugSignpost:(NSString *)s { nvmtl_signpost(_info, s); }
+ - (void)pushDebugGroup:(NSString *)s {}
+ - (void)popDebugGroup {}
+ - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)b atSampleIndex:(NSUInteger)i withBarrier:(BOOL)w { nvmtl_sample_counter(_cb, b, i, self, w); }
+diff --git a/plugin/XeMTLDevice.m b/plugin/XeMTLDevice.m
+index ae8f1d0..48907a5 100644
+--- a/plugin/XeMTLDevice.m
++++ b/plugin/XeMTLDevice.m
+@@ -2643,11 +2643,19 @@ - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)len options:(MTL
+ - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)d {
+     uint32_t dvk = 0, dasp = 0, vkf = 0, bpp = 0; int a8 = 0; size_t sz = 0, al = 256;
+     int depth = d && nvmtl_depthfmt(d.pixelFormat, &dvk, &dasp) == 0;
+-    if (!d || (!depth && nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8))) { MTLSizeAndAlign r = { 0, 256 }; return r; }
++    if (!d || d.textureType > 8 || !d.arrayLength || d.arrayLength > UINT32_MAX / 6 ||
++        !d.depth || d.depth > UINT32_MAX || (d.textureType != MTLTextureType3D && d.depth != 1) ||
++        (d.arrayLength != 1 && d.textureType != MTLTextureType1DArray && d.textureType != MTLTextureType2DArray &&
++         d.textureType != MTLTextureTypeCubeArray && d.textureType != MTLTextureType2DMultisampleArray) ||
++        d.width > UINT32_MAX || d.height > UINT32_MAX || d.mipmapLevelCount > UINT32_MAX || d.sampleCount > 8 ||
++        (!depth && nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8))) { MTLSizeAndAlign r = { 0, 256 }; return r; }
+     uint32_t mtl_type = (uint32_t)d.textureType;
+     uint32_t layers = nvmtl_vk_layers_for_desc(mtl_type, (uint32_t)d.arrayLength, (uint32_t)d.depth);
+-    if (nvmtl_vk_image_size_align((uint32_t)d.width, (uint32_t)d.height, depth ? dvk : vkf, (uint32_t)d.mipmapLevelCount, mtl_type, layers, depth,
+-                                  (d.usage & MTLTextureUsageShaderWrite) != 0 && !a8, &sz, &al)) { sz = d.width * d.height * (bpp ? bpp : 4); al = 256; }
++    const int storage = (d.usage & MTLTextureUsageShaderWrite) != 0;
++    if (a8 && nvmtl_heap_invalid_a8(mtl_type, (uint32_t)d.sampleCount, storage))
++        return (MTLSizeAndAlign){ 0, 256 };
++    if (nvmtl_vk_image_size_align((uint32_t)d.width, (uint32_t)d.height, depth ? dvk : vkf, (uint32_t)d.mipmapLevelCount, mtl_type, layers, (uint32_t)d.sampleCount, depth,
++                                  storage, &sz, &al)) { sz = 0; al = 256; }
+     MTLSizeAndAlign r = { sz, al }; return r;
+ }
+ - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)d
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index cedff34..d47a3fa 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -11048,7 +11048,7 @@ static int placed_ok(const VkMemoryRequirements *mr, const nvk_heap *heap, size_
+ {
+     if (!(mr->memoryTypeBits & (1u << heap->memtype))) { nvlog("vk: %s cannot live in memory type %u", what, heap->memtype); return -1; }
+     if (mr->alignment && (offset % mr->alignment)) { nvlog("vk: %s offset %zu breaks alignment %llu", what, offset, (unsigned long long)mr->alignment); return -1; }
+-    if (offset + mr->size > heap->size) { nvlog("vk: %s at %zu + %llu overruns the heap (%zu)", what, offset, (unsigned long long)mr->size, heap->size); return -1; }
++    if (offset > heap->size || mr->size > heap->size - offset) { nvlog("vk: %s at %zu + %llu overruns the heap (%zu)", what, offset, (unsigned long long)mr->size, heap->size); return -1; }
+     return 0;
+ }
+ int nvmtl_vk_buffer_create_placed(size_t size, nvk_heap *heap, size_t offset, nvk_buffer *out)
+@@ -11416,74 +11416,94 @@ int nvmtl_vk_image_placed_fits(const nvk_image *img, size_t len)
+           img->w, img->h, img->fmt, (unsigned long long)mr.size, len);
+     return 0;
+ }
+-static int nvmtl_vk_image_create_typed_placed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_heap *heap, size_t offset, nvk_image *out);
+-int nvmtl_vk_image_create_typed_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_heap *heap, size_t offset, nvk_image *out)
+-{
+-    nvk_image pending = {0};
+-    int result = nvmtl_vk_image_create_typed_placed_lifetime_body(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, heap, offset, &pending);
+-    if (result) { nvmtl_failed_image(&pending); memset(out, 0, sizeof *out); }
+-    else { nvmtl_commit_image(&pending); *out = pending; }
+-    return result;
++// The requirements probe and the placed allocation must describe the same image.
++static int nvmtl_heap_image_info(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips,
++    uint32_t type, uint32_t layers, uint32_t samples, int depth, int storage, int a8,
++    nvk_image *img, VkImageCreateInfo *ici)
++{
++    const int cube = type == 5 || type == 6, ms = type == 4 || type == 8;
++    if (a8 && nvmtl_heap_invalid_a8(type, samples, storage)) return -1;
++    if (!w || !h || !layers || !mips || type > 8 || (depth && (type < 2 || type == 7))
++        || (type < 2 && h != 1) || ((type == 0 || type == 2 || type == 4) && layers != 1)
++        || (cube && (w != h || layers % 6 || (type == 5 && layers != 6)))
++        || (ms ? (mips != 1 || storage || (samples != 2 && samples != 4 && samples != 8)) : samples != 1))
++        return -1;
++    uint32_t extent = w > h ? w : h;
++    if (type == 7 && layers > extent) extent = layers;
++    if (mips > 32u - __builtin_clz(extent) || nvmtl_vk_init()) return -1;
++    img->w = w; img->h = h; img->fmt = vkfmt; img->mips = mips;
++    img->mtl_type = type; img->layers = layers; img->samples = samples;
++    uint32_t bb = 0;
++    int compressed = !depth && nvmtl_vk_format_block(vkfmt, &img->bw, &img->bh, &bb);
++    if (compressed && ms) return -1;
++    if (compressed) img->bpp = bb;
++    img->storage = storage && !depth && !compressed && nvmtl_vk_format_is_storage(vkfmt);
++    *ici = (VkImageCreateInfo){ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,
++        type == 7 ? VK_IMAGE_TYPE_3D : type < 2 ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D,
++        (VkFormat)vkfmt, { w, h, type == 7 ? layers : 1 }, mips, type == 7 ? 1 : layers,
++        (VkSampleCountFlagBits)samples, VK_IMAGE_TILING_OPTIMAL,
++        depth ? NVMTL_DEPTH_USAGE : ((compressed ? 0 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
++            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
++            (img->storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0)),
++        VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
++    if (!depth) nvmtl_vk_image_mutable(ici, img);
++    img->usage = ici->usage; img->vkflags = ici->flags;
++    PFN_vkGetPhysicalDeviceImageFormatProperties query = (PFN_vkGetPhysicalDeviceImageFormatProperties)
++        pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceImageFormatProperties");
++    VkImageFormatProperties limits;
++    if (!query || query(g_pdev, ici->format, ici->imageType, ici->tiling, ici->usage, ici->flags, &limits) != VK_SUCCESS
++        || !(limits.sampleCounts & samples) || layers > (type == 7 ? limits.maxExtent.depth : limits.maxArrayLayers)
++        || w > limits.maxExtent.width || h > limits.maxExtent.height || mips > limits.maxMipLevels) return -1;
++    return 0;
+ }
+-static int nvmtl_vk_image_create_typed_placed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_heap *heap, size_t offset, nvk_image *out)
++
++static int nvmtl_heap_bind_view(nvk_image *out, VkImageCreateInfo *ici, uint32_t aspect, int a8,
++                                nvk_heap *heap, size_t offset)
+ {
+-    if (!layers || (mtl_type < 2 && h != 1) || mtl_type == 4 || mtl_type > 7
+-        || ((mtl_type == 0 || mtl_type == 2) && layers != 1) || (mtl_type == 5 && layers != 6) || (mtl_type == 6 && layers % 6)) {
+-        nvlog("image_create: textureType %u with %u layer(s) is not carried", mtl_type, layers); return -1; }
+-    if (nvmtl_vk_init() || !heap || !heap->mem) return -1;
+-    if (!mips) mips = 1;
+-    VkFormat fmt = (VkFormat)vkfmt;
+-    storage = storage && !a8 && nvmtl_vk_format_is_storage(vkfmt);
+-    memset(out, 0, sizeof *out); out->w = w; out->h = h; out->mips = mips; out->fmt = vkfmt; out->bpp = bpp ? bpp : 4;
+-    out->storage = storage ? 1 : 0; out->mtl_type = mtl_type; out->layers = layers;
+-    { uint32_t bb = 0; if (nvmtl_vk_format_block(vkfmt, &out->bw, &out->bh, &bb)) { out->bpp = bb; out->storage = 0; storage = 0; } }
+-    VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, (mtl_type == 5 || mtl_type == 6) ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0, mtl_type == 7 ? VK_IMAGE_TYPE_3D : mtl_type < 2 ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D,
+-        fmt, { w, h, mtl_type == 7 ? layers : 1 }, mips, mtl_type == 7 ? 1 : layers, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+-        (out->bw > 1 ? 0 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+-        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0),
+-        VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
+-    nvmtl_vk_image_mutable(&ici, out);
+-    VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(placed)");
++    if (!heap || !heap->mem) return -1;
++    VKCK(nvmtl_opaque_CreateImage(g_dev, ici, NULL, &out->img), "vkCreateImage(placed)");
+     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
+-    if (placed_ok(&mr, heap, offset, "placed image")) { pvkDestroyImage(g_dev, (VkImage)out->img, NULL); memset(out, 0, sizeof *out); return -1; }
++    if (placed_ok(&mr, heap, offset, "placed image")) return -1;
+     VKCK(pvkBindImageMemory(g_dev, out->img, (VkDeviceMemory)heap->mem, offset), "vkBindImageMemory(placed)");
+-    out->mem = heap->mem; out->placed = 1; out->alloc = 0;
++    out->mem = heap->mem; out->placed = 1;
++    const uint32_t mtl_type = out->mtl_type;
+     VkComponentMapping swz = a8 ? (VkComponentMapping){ VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R }
+                                 : (VkComponentMapping){ 0, 0, 0, 0 };
+-    VkImageViewType viewType = mtl_type == 0 ? VK_IMAGE_VIEW_TYPE_1D : mtl_type == 1 ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : mtl_type == 3 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
++    VkImageViewType viewType = mtl_type == 0 ? VK_IMAGE_VIEW_TYPE_1D : mtl_type == 1 ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : (mtl_type == 3 || mtl_type == 8) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
+                              : mtl_type == 5 ? VK_IMAGE_VIEW_TYPE_CUBE : mtl_type == 6 ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : mtl_type == 7 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
+     VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, out->img, viewType,
+-        fmt, swz, { VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, mtl_type == 7 ? 1 : layers } };
++        ici->format, swz, { aspect, 0, ici->mipLevels, 0, ici->arrayLayers } };
+     VKCK(nvmtl_opaque_CreateImageView(g_dev, &vci, NULL, &out->view), "vkCreateImageView(placed)");
+-
+     return 0;
+ }
+-static int nvmtl_vk_depth_create_ex_placed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, nvk_heap *heap, size_t offset, nvk_image *out);
+-int nvmtl_vk_depth_create_ex_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, nvk_heap *heap, size_t offset, nvk_image *out)
++
++static int nvmtl_heap_create(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8,
++    uint32_t mips, int storage, uint32_t type, uint32_t layers, uint32_t samples, uint32_t aspect,
++    nvk_heap *heap, size_t offset, nvk_image *out)
+ {
+     nvk_image pending = {0};
+-    int result = nvmtl_vk_depth_create_ex_placed_lifetime_body(w, h, vkfmt, aspect, heap, offset, &pending);
+-    if (result) { nvmtl_failed_image(&pending); memset(out, 0, sizeof *out); }
+-    else { nvmtl_commit_image(&pending); *out = pending; }
+-    return result;
++    pending.bpp = bpp ? bpp : 4;
++    VkImageCreateInfo ici;
++    if (nvmtl_heap_image_info(w, h, vkfmt, mips, type, layers, samples, aspect != VK_IMAGE_ASPECT_COLOR_BIT,
++                              storage, a8, &pending, &ici)
++        || nvmtl_heap_bind_view(&pending, &ici, aspect, a8, heap, offset)) {
++        nvmtl_failed_image(&pending); memset(out, 0, sizeof *out); return -1;
++    }
++    nvmtl_commit_image(&pending); *out = pending;
++    return 0;
+ }
+-static int nvmtl_vk_depth_create_ex_placed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, nvk_heap *heap, size_t offset, nvk_image *out)
++int nvmtl_vk_image_create_typed_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, uint32_t samples, nvk_heap *heap, size_t offset, nvk_image *out)
+ {
+-    if (nvmtl_vk_init() || !heap || !heap->mem) return -1;
+-    memset(out, 0, sizeof *out); out->w = w; out->h = h; out->fmt = vkfmt; out->bpp = 4; out->mtl_type = 2; out->layers = 1;
+-    VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, VK_IMAGE_TYPE_2D,
+-        (VkFormat)vkfmt, { w, h, 1 }, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+-        NVMTL_DEPTH_USAGE, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
+-    VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(placed depth)");
+-    out->usage = (uint32_t)ici.usage;
+-    VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
+-    if (placed_ok(&mr, heap, offset, "placed depth image")) { pvkDestroyImage(g_dev, (VkImage)out->img, NULL); memset(out, 0, sizeof *out); return -1; }
+-    VKCK(pvkBindImageMemory(g_dev, out->img, (VkDeviceMemory)heap->mem, offset), "vkBindImageMemory(placed depth)");
+-    out->mem = heap->mem; out->placed = 1; out->alloc = 0;
+-    VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, out->img, VK_IMAGE_VIEW_TYPE_2D,
+-        (VkFormat)vkfmt, { 0 }, { (VkImageAspectFlags)aspect, 0, 1, 0, 1 } };
+-    VKCK(nvmtl_opaque_CreateImageView(g_dev, &vci, NULL, &out->view), "vkCreateImageView(placed depth)");
+-    return 0;
++    return nvmtl_heap_create(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, samples,
++                             VK_IMAGE_ASPECT_COLOR_BIT, heap, offset, out);
++}
++int nvmtl_vk_depth_create_full_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, uint32_t samples, uint32_t mtl_type, uint32_t layers, uint32_t mips, nvk_heap *heap, size_t offset, nvk_image *out)
++{
++    nvk_image format = { .fmt = vkfmt };
++    if (!aspect || (aspect & VK_IMAGE_ASPECT_COLOR_BIT) || (aspect & ~nvmtl_barrier_aspect(&format))) {
++        memset(out, 0, sizeof *out); return -1;
++    }
++    return nvmtl_heap_create(w, h, vkfmt, 4, 0, mips, 0, mtl_type, layers, samples, aspect, heap, offset, out);
+ }
+ int nvmtl_vk_buffer_size_align(size_t size, size_t *out_size, size_t *out_align)
+ {
+@@ -11495,26 +11515,12 @@ int nvmtl_vk_buffer_size_align(size_t size, size_t *out_size, size_t *out_align)
+     *out_size = (size_t)mr.size; *out_align = (size_t)(mr.alignment ? mr.alignment : 256);
+     return 0;
+ }
+-static int nvmtl_vk_image_size_align_uncached(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, int depth_attachment, int storage, size_t *out_size, size_t *out_align)
++static int nvmtl_vk_image_size_align_uncached(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, uint32_t samples, int depth_attachment, int storage, size_t *out_size, size_t *out_align)
+ {
+-    if (nvmtl_vk_init()) return -1;
+-    if (!mips) mips = 1;
+-    if (!layers) layers = 1;
+-    uint32_t qbw = 1, qbh = 1, qbb = 0; int compressed = nvmtl_vk_format_block(vkfmt, &qbw, &qbh, &qbb);
+-    storage = storage && !depth_attachment && !compressed && nvmtl_vk_format_is_storage(vkfmt);
+-    VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, (!depth_attachment && (mtl_type == 5 || mtl_type == 6)) ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0, (!depth_attachment && mtl_type == 7) ? VK_IMAGE_TYPE_3D : (!depth_attachment && mtl_type < 2) ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D,
+-        (VkFormat)vkfmt, { w, h, (!depth_attachment && mtl_type == 7) ? layers : 1 }, depth_attachment ? 1 : mips, (depth_attachment || mtl_type == 7) ? 1 : layers, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+-        depth_attachment ? NVMTL_DEPTH_USAGE
+-                         : ((compressed ? 0 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+-                            VK_IMAGE_USAGE_SAMPLED_BIT | (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0)),
+-        VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
++    VkImageCreateInfo ici;
++    nvk_image img = {0};
++    if (nvmtl_heap_image_info(w, h, vkfmt, mips, mtl_type, layers, samples, depth_attachment, storage, 0, &img, &ici)) return -1;
+     VkImage im = VK_NULL_HANDLE;
+-    if (!depth_attachment) ici.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+-    if (!depth_attachment && nvmtl_vk_cube_compat(mtl_type, w, h, layers))
+-        ici.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+-    if (!depth_attachment && ici.imageType == VK_IMAGE_TYPE_3D && (ici.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+-        && nvmtl_vk_3d_slice_ok(ici.format, ici.usage))
+-        ici.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+     VKCK(nvmtl_typed_CreateImage(g_dev, &ici, NULL, &im), "vkCreateImage(size query)");
+     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, im, &mr); pvkDestroyImage(g_dev, im, NULL);
+     *out_size = (size_t)mr.size; *out_align = (size_t)(mr.alignment ? mr.alignment : 256);
+@@ -11523,7 +11529,7 @@ static int nvmtl_vk_image_size_align_uncached(uint32_t w, uint32_t h, uint32_t v
+ 
+ typedef struct {
+     VkDevice dev;
+-    uint32_t key[8];
++    uint32_t key[9];
+     size_t size, align;
+     int valid;
+ } nvmtl_sizequery_entry;
+@@ -11531,10 +11537,10 @@ static nvmtl_sizequery_entry nvmtl_sizequeries[256];
+ static unsigned nvmtl_sizequery_next;
+ static pthread_mutex_t nvmtl_sizequery_lock = PTHREAD_MUTEX_INITIALIZER;
+ static _Atomic unsigned long g_sq_hit, g_sq_miss;
+-int nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, int depth_attachment, int storage, size_t *out_size, size_t *out_align)
++int nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, uint32_t samples, int depth_attachment, int storage, size_t *out_size, size_t *out_align)
+ {
+     if (nvmtl_vk_init()) return -1;
+-    const uint32_t key[8] = {w, h, vkfmt, mips, mtl_type, layers,
++    const uint32_t key[9] = {w, h, vkfmt, mips, mtl_type, layers, samples,
+                             (uint32_t)depth_attachment, (uint32_t)storage};
+     const char *disable = getenv("XEMTL_NO_SIZEQUERY_CACHE");
+     const int enabled = !(disable && disable[0] && disable[0] != '0');
+@@ -11553,7 +11559,7 @@ int nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t m
+         pthread_mutex_unlock(&nvmtl_sizequery_lock);
+     }
+     const int rc = nvmtl_vk_image_size_align_uncached(w, h, vkfmt, mips, mtl_type,
+-                      layers, depth_attachment, storage, out_size, out_align);
++                      layers, samples, depth_attachment, storage, out_size, out_align);
+     unsigned long mn = ++g_sq_miss;
+     if (!(mn & (mn - 1))) nvlog("sizequery: %s %ux%u fmt %u rc %d [%lu hit, %lu miss]", enabled ? "miss" : "OFF", w, h, vkfmt, rc, (unsigned long)g_sq_hit, mn);
+     if (!rc && enabled) {
+diff --git a/plugin/nvmtl_vk.h b/plugin/nvmtl_vk.h
+index 2853f86..8a37f53 100644
+--- a/plugin/nvmtl_vk.h
++++ b/plugin/nvmtl_vk.h
+@@ -409,10 +409,15 @@ int  nvmtl_vk_buffer_create_placed(size_t size, nvk_heap *heap, size_t offset, n
+ int  nvmtl_vk_image_create_buffer_alias(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, int storage, int render,
+                                         const nvk_buffer *b, size_t offset, size_t row_pitch, nvk_image *out);
+ int  nvmtl_vk_image_placed_fits(const nvk_image *img, size_t len);
+-int  nvmtl_vk_image_create_typed_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_heap *heap, size_t offset, nvk_image *out);
+-int  nvmtl_vk_depth_create_ex_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, nvk_heap *heap, size_t offset, nvk_image *out);
++int nvmtl_vk_image_create_typed_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, uint32_t samples, nvk_heap *heap, size_t offset, nvk_image *out);
++int nvmtl_vk_depth_create_full_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, uint32_t samples, uint32_t mtl_type, uint32_t layers, uint32_t mips, nvk_heap *heap, size_t offset, nvk_image *out);
+ int  nvmtl_vk_buffer_size_align(size_t size, size_t *out_size, size_t *out_align);
+-int  nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, int depth_attachment, int storage, size_t *out_size, size_t *out_align);
++// A8 uses a swizzled R8 sampling view. Reject unsupported usages before
++// looking up R8 memory requirements or creating a placement image.
++static inline int nvmtl_heap_invalid_a8(uint32_t type, uint32_t samples, int storage) {
++    return type == 4 || type == 8 || samples > 1 || storage;
++}
++int  nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, uint32_t samples, int depth_attachment, int storage, size_t *out_size, size_t *out_align);
+ int nvmtl_vk_copy_buffer_to_image_layer(nvk_queue *q, nvk_buffer *b, size_t off, uint32_t row_bytes,
+                                   nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t layer);
+ int nvmtl_vk_copy_image_to_buffer_layer(nvk_queue *q, nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h,

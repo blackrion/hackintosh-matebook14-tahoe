@@ -20,7 +20,7 @@ SLICES = Path("subsystems/display-kms/patches/slices")
 ROUTES = {
     "kms_core": (stack.CORE_INCLUDES, [1, 2, 3, 4, 5, 14, 15, 16, 25, 28]),
     "kms_drm": (stack.DRM_INCLUDES, [3]),
-    "kms_plugin": (stack.PLUGIN_INCLUDES, [1, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 29]),
+    "kms_plugin": (stack.PLUGIN_INCLUDES, [1, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 29, 30]),
 }
 
 def additions(name, directory=SLICES, markers="+"):
@@ -1044,10 +1044,74 @@ int main(void) {{
 """
         run_native("slice29_unbind_lod_resolve", src, "m", ARC + ["-Wall", "-Werror", "-framework", "Foundation"])
 
+    def test_slice30_heap_depth_cmdbuf_desc(self):
+        code = patched("30-xemtl-heap-depth-cmdbuf-desc.patch")
+        added = additions("30-xemtl-heap-depth-cmdbuf-desc.patch")
+        a8_fn = section(code, "static inline int nvmtl_heap_invalid_a8(", "int  nvmtl_vk_image_size_align(")
+        info_cls = section(code, "@interface XeMTLEncoderInfo", "@implementation XeMTLRenderCommandEncoder")
+        self.assertIn("uint32_t key[9];", added)
+        self.assertIn("if (offset > heap->size || mr->size > heap->size - offset)", added)
+        self.assertIn("details[MTLCommandBufferEncoderInfoErrorKey] = [snapshot copy];", added)
+        self.assertIn("nvmtl_vk_depth_create_full_placed(", added)
+        src = f"""
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <assert.h>
+#include <os/lock.h>
+{a8_fn}
+@class XeMTLEncoderInfo;
+@interface XeMTLCommandBuffer : NSObject {{
+@public
+    os_unfair_lock _infoLock;
+    NSMutableArray<XeMTLEncoderInfo *> *_encoderInfos;
+}}
+@end
+@implementation XeMTLCommandBuffer
+- (instancetype)init {{
+    if ((self = [super init])) {{
+        _infoLock = OS_UNFAIR_LOCK_INIT;
+        _encoderInfos = [NSMutableArray new];
+    }}
+    return self;
+}}
+@end
+{info_cls}
+int main(void) {{
+    @autoreleasepool {{
+        // 1. A8 invalid placement guard: 2D 1x non-storage allowed; MSAA or storage refused
+        assert(nvmtl_heap_invalid_a8(2, 1, 0) == 0);
+        assert(nvmtl_heap_invalid_a8(3, 1, 0) == 0);
+        assert(nvmtl_heap_invalid_a8(4, 4, 0) != 0);
+        assert(nvmtl_heap_invalid_a8(8, 4, 0) != 0);
+        assert(nvmtl_heap_invalid_a8(2, 2, 0) != 0);
+        assert(nvmtl_heap_invalid_a8(2, 1, 1) != 0);
+        // 2. Encoder info + signpost + MTLLogContainer fast enumeration
+        XeMTLCommandBuffer *cb = [XeMTLCommandBuffer new];
+        XeMTLEncoderInfo *inf = nvmtl_begin_info(cb);
+        assert(cb->_encoderInfos.count == 1 && [inf.label isEqualToString:@""]);
+        nvmtl_set_label(inf, @"ShadowPass");
+        assert([nvmtl_get_label(inf) isEqualToString:@"ShadowPass"]);
+        nvmtl_signpost(inf, @"Cascade0");
+        nvmtl_signpost(inf, @"Cascade1");
+        assert(inf.debugSignposts.count == 2 && [inf.debugSignposts[1] isEqualToString:@"Cascade1"]);
+        XeMTLLogs *logs = [XeMTLLogs new];
+        logs->_entries = @[inf];
+        int seen = 0;
+        for (id<MTLFunctionLog> e in logs) {{
+            assert([e.encoderLabel isEqualToString:@"ShadowPass"]);
+            seen++;
+        }}
+        assert(seen == 1);
+    }}
+    return 0;
+}}
+"""
+        run_native("slice30_heap_depth_cmdbuf_desc", src, "m", ARC + ["-Wall", "-Werror", "-framework", "Foundation", "-framework", "Metal"])
+
     def test_order_and_routing(self):
         manifest = stack.load_manifest()
         files = sorted(p.relative_to(REPO) for p in (REPO / SLICES).glob("*.patch"))
-        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 30)))
+        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 31)))
         docs = (REPO / SLICES.parent / "README.md").read_text()
         targets = {t["groups"][0]: t for t in canary.TARGETS}
         for group, (includes, numbers) in ROUTES.items():

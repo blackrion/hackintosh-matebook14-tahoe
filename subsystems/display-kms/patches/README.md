@@ -1,6 +1,6 @@
 # FLMH-XX-PCB graphics patch slices (Phase 3B)
 
-The active i915 KMS + XeMTL graphics stack is applied from **twenty-nine topic slices** under
+The active i915 KMS + XeMTL graphics stack is applied from **thirty topic slices** under
 [`slices/`](slices/). `platform/manifest.json` is the machine-checked source of truth: `patches.kms_core`,
 `patches.kms_drm` and `patches.kms_plugin` give the per-tree application order. A shared slice appears once in each affected group.
 
@@ -35,6 +35,7 @@ The active i915 KMS + XeMTL graphics stack is applied from **twenty-nine topic s
 | `27-xemtl-drawable-blit-refl` | Implement native `-[XeMTLTexture isDrawable]`, full multi-slice/multi-mip `copyFromTexture:toTexture:` with cross-type guard and 3D barrier fix, and preserve shader reflection across pixel-coord sampler specialization | plugin |
 | `28-kernel-irq-boost-restore` | Eliminate hard-IRQ `IOMallocZero`/`lck_spin_alloc_init` in `xg_irqoff_mark()`, defer race-loser `lck_spin_free`/`IOFree` after unlock, guard `xgGtMin` with `xg_sleep_gate_enter/leave`, and retry failed GPU boost floor restores instead of stranding GT at 2200 MHz | core |
 | `29-xemtl-unbind-lod-resolve` | Implement Render & Compute `nil` single/batch resource unbinding (with dynamic SSBO range conformance), per-sampler cached dynamic `lodMinClamp:lodMaxClamp:` across Render/Compute with bounded variant caches, and deferred `MTLStoreActionUnknown` MSAA resolve with command-buffer-owned fallback render pass | plugin |
+| `30-xemtl-heap-depth-cmdbuf-desc` | Unify Placement Heap size/align queries and creation for multi-mip, array, cube, and MSAA depth/color textures (with consistent A8 MSAA/storage refusal), and implement `MTLCommandBufferDescriptor` (`retainedReferences`, `errorOptions`, thread-safe `MTLCommandBufferEncoderInfoErrorKey` and `MTLLogContainer`) | plugin |
 
 Slice 17 removes only the empty `tail call void asm sideeffect "", ""()` marker with the observed ANGLE fragment metadata and attributes. Only affected modules get the `-call1` cache suffix. Ordinary tail calls keep their original AIR and cache keys, including WindowServer's `fixed_frag_lph_cph`. Fetch layouts are published together. Heap exhaustion cannot trigger a texture-only fallback, and pipelines requiring an absent sampler binding are rejected.
 
