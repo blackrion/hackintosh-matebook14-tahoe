@@ -1,0 +1,89 @@
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 9f6dfe3..95eae2d 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -6505,15 +6505,6 @@ - (NSMutableDictionary *)userDictionary {
+             nvmtl_surf_dirty(self, sr);
+         }
+     }
+-    const float defaultBlend[4] = { 0, 0, 0, 0 };
+-    nvmtl_vk_cmd_set_blend_color(&_c, defaultBlend);
+-    nvmtl_vk_cmd_set_line_width(&_c, 1.0f);
+-    (void)nvmtl_vk_cmd_set_polygon_mode(&_c, 0);
+-    // Metal encoder state starts fresh even when the command buffer also contains an earlier GL render pass.
+-    _c.restart_off = 0;
+-    nvmtl_vk_cmd_set_depth_bias(&_c, 0.0f, 0.0f, 0.0f);
+-    nvmtl_vk_cmd_set_provoking_last(&_c, 0);
+-    (void)nvmtl_vk_cmd_set_depth_clip(&_c, 1);
+     e->_visBuf = (XeMTLBuffer *)visBuf;
+     // FLMH (#38): no more unconditional pre-pass copy.  The copy happens lazily at the first self-sampling bind while
+     // the target still holds the pass-start pixels, or is skipped when the snapshot is still synchronised (epochs).
+@@ -6528,7 +6519,17 @@ - (NSMutableDictionary *)userDictionary {
+         e->_refused = YES;
+         if (d.depthAttachment.texture && d.stencilAttachment.texture && d.depthAttachment.texture != d.stencilAttachment.texture)
+             [e nvmtlSamplePositionError:@"split DS pass setup failed"];
++        return e;
+     }
++    const float defaultBlend[4] = { 0, 0, 0, 0 };
++    nvmtl_vk_cmd_set_blend_color(&_c, defaultBlend);
++    nvmtl_vk_cmd_set_line_width(&_c, 1.0f);
++    (void)nvmtl_vk_cmd_set_polygon_mode(&_c, 0);
++    // Metal encoder state starts fresh even after a GL pass or split depth/stencil gather pass.
++    _c.restart_off = 0;
++    nvmtl_vk_cmd_set_depth_bias(&_c, 0.0f, 0.0f, 0.0f);
++    nvmtl_vk_cmd_set_provoking_last(&_c, 0);
++    (void)nvmtl_vk_cmd_set_depth_clip(&_c, 1);
+     return e;
+ }
+ - (void)nvmtlRecordDrawable:(id<MTLDrawable>)drawable presentation:(dispatch_block_t)action {
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 88b3020..9333953 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -1152,6 +1152,18 @@ static int nvmtl_vk_initialize(void)
+     VkPhysicalDeviceFeatures supported; pvkGetPhysicalDeviceFeatures(g_pdev, &supported);
+     if (!supported.shaderInt64) { nvlog("vk: 64-bit shader addresses unavailable"); return -1; }
+     VkPhysicalDeviceFeatures enabled = {0}; enabled.shaderInt64 = VK_TRUE;
++    enabled.shaderInt16 = supported.shaderInt16;
++    enabled.fragmentStoresAndAtomics = supported.fragmentStoresAndAtomics;
++    enabled.depthClamp = supported.depthClamp;
++    enabled.depthBiasClamp = supported.depthBiasClamp;
++    enabled.fillModeNonSolid = supported.fillModeNonSolid;
++    enabled.textureCompressionBC = supported.textureCompressionBC;
++    enabled.multiDrawIndirect = supported.multiDrawIndirect;
++    enabled.drawIndirectFirstInstance = supported.drawIndirectFirstInstance;
++    enabled.shaderImageGatherExtended = supported.shaderImageGatherExtended;
++    enabled.shaderStorageImageExtendedFormats = supported.shaderStorageImageExtendedFormats;
++    enabled.shaderStorageImageReadWithoutFormat = supported.shaderStorageImageReadWithoutFormat;
++    enabled.shaderStorageImageWriteWithoutFormat = supported.shaderStorageImageWriteWithoutFormat;
+     enabled.sampleRateShading = supported.sampleRateShading;
+     enabled.occlusionQueryPrecise = supported.occlusionQueryPrecise;
+     g_occlusion_precise = supported.occlusionQueryPrecise == VK_TRUE;
+@@ -11091,6 +11103,9 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
+         nvlog("buffer texture: VkFormat %u linear features 0x%x drop%s%s", vkfmt, (unsigned)lf, wantS != storage ? " ShaderWrite" : "", wantR != render ? " RenderTarget" : "");
+     memset(out, 0, sizeof *out); out->w = w; out->h = h; out->mips = 1; out->fmt = vkfmt; out->bpp = bpp;
+     out->storage = storage ? 1 : 0; out->mtl_type = 2; out->layers = 1;
++    /* Vulkan requires initialLayout=UNDEFINED for DRM_FORMAT_MODIFIER_EXT (VUID-12478) and external memory (VUID-01443);
++       non-CCS linear/Tile4 ANV alias images preserve backing pages across the first layout transition. */
++    const VkImageLayout init_layout = (g_linmod || b->imported) ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_PREINITIALIZED;
+     VkSubresourceLayout pl = { 0, 0, (VkDeviceSize)row_pitch, 0, 0 };
+     VkImageDrmFormatModifierExplicitCreateInfoEXT eci = { VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, NULL,
+         mod, 1, &pl };
+@@ -11098,7 +11113,7 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
+         { w, h, 1 }, 1, 1, VK_SAMPLE_COUNT_1_BIT, g_linmod ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : VK_IMAGE_TILING_LINEAR,
+         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+             | (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0) | (render ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0),
+-        VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_PREINITIALIZED };
++        VK_SHARING_MODE_EXCLUSIVE, 0, NULL, init_layout };
+     // <wtl> host-pointer memory (an IOSurface's pages on Intel/AMD) takes only images that say so; ANV wants the explicit layout too
+     VkExternalMemoryImageCreateInfo emi = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, ici.pNext, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT };
+     if (b->imported) {
+@@ -11162,7 +11177,7 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
+         }
+     }
+     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(buffer texture)");
+-    out->layout = VK_IMAGE_LAYOUT_PREINITIALIZED;
++    out->layout = init_layout;
+     out->vkflags = (uint32_t)ici.flags; out->usage = (uint32_t)ici.usage; out->vpair = vp;
+     if (!g_linmod) {
+         PFN_vkGetImageSubresourceLayout gsl = (PFN_vkGetImageSubresourceLayout)pvkGetInstanceProcAddr(g_inst, "vkGetImageSubresourceLayout");

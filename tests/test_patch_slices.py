@@ -20,7 +20,7 @@ SLICES = Path("subsystems/display-kms/patches/slices")
 ROUTES = {
     "kms_core": (stack.CORE_INCLUDES, [1, 2, 3, 4, 5, 14, 15, 16, 25]),
     "kms_drm": (stack.DRM_INCLUDES, [3]),
-    "kms_plugin": (stack.PLUGIN_INCLUDES, [1, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24]),
+    "kms_plugin": (stack.PLUGIN_INCLUDES, [1, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24, 26]),
 }
 
 def additions(name, directory=SLICES, markers="+"):
@@ -781,10 +781,76 @@ int main() {{
 """
         run_native("ccs_padded_pitch_2880", src, "cpp", ["-std=c++17", "-fsanitize=address,undefined", "-Wall", "-Werror"])
 
+    def test_slice26_vk_conformance(self):
+        added = additions("26-xemtl-vk-conformance.patch")
+        # 1. Extract and compile the real early-return + dynamic-state reset sequence from slice 26
+        reset_lines = [l for l in added.splitlines()
+                       if any(k in l for k in ("return e;", "defaultBlend", "nvmtl_vk_cmd_set_", "_c.restart_off"))]
+        self.assertEqual(reset_lines[0].strip(), "return e;")
+        # 2. Extract and compile the real init_layout and feature gating logic from slice 26
+        init_line = next(l.strip() for l in added.splitlines() if "const VkImageLayout init_layout =" in l)
+        feat_lines = [l.strip() for l in added.splitlines() if l.strip().startswith("enabled.") and "= supported." in l]
+        self.assertEqual(len(feat_lines), 12)
+        reset_body = "\n".join("    " + l.strip() for l in reset_lines[1:])
+        src = f"""
+#include <assert.h>
+typedef enum {{ VK_IMAGE_LAYOUT_UNDEFINED = 0, VK_IMAGE_LAYOUT_PREINITIALIZED = 8 }} VkImageLayout;
+typedef struct {{
+    int shaderInt16, fragmentStoresAndAtomics, depthClamp, depthBiasClamp, fillModeNonSolid;
+    int textureCompressionBC, multiDrawIndirect, drawIndirectFirstInstance;
+    int shaderImageGatherExtended, shaderStorageImageExtendedFormats;
+    int shaderStorageImageReadWithoutFormat, shaderStorageImageWriteWithoutFormat;
+}} VkPhysicalDeviceFeatures;
+struct buf {{ int imported; }};
+struct cmd {{ int restart_off; unsigned emitted; }};
+static void nvmtl_vk_cmd_set_blend_color(struct cmd *c, const float *b) {{ (void)b; c->emitted |= 1u << 0; }}
+static void nvmtl_vk_cmd_set_line_width(struct cmd *c, float w) {{ (void)w; c->emitted |= 1u << 1; }}
+static int nvmtl_vk_cmd_set_polygon_mode(struct cmd *c, int m) {{ (void)m; c->emitted |= 1u << 2; return 0; }}
+static void nvmtl_vk_cmd_set_depth_bias(struct cmd *c, float a, float b, float d) {{ (void)a; (void)b; (void)d; c->emitted |= 1u << 3; }}
+static void nvmtl_vk_cmd_set_provoking_last(struct cmd *c, int v) {{ (void)v; c->emitted |= 1u << 4; }}
+static int nvmtl_vk_cmd_set_depth_clip(struct cmd *c, int v) {{ (void)v; c->emitted |= 1u << 5; return 0; }}
+static int run_encoder_init(struct cmd *cp, int build_pass_ok) {{
+    struct cmd _c = *cp;
+    int e = 1;
+    if (!build_pass_ok) {{
+        {reset_lines[0].strip()}
+    }}
+    _c.emitted = 0; // models xeSplitMS() wiping dynamic state inside nvmtlBuildPass:
+{reset_body}
+    *cp = _c;
+    return e;
+}}
+static VkImageLayout pick_layout(int g_linmod, int imported) {{
+    struct buf bv = {{ imported }}, *b = &bv;
+    {init_line}
+    return init_layout;
+}}
+int main(void) {{
+    struct cmd fail_c = {{ 1, 0 }};
+    assert(run_encoder_init(&fail_c, 0) == 1 && fail_c.emitted == 0 && fail_c.restart_off == 1);
+    struct cmd ok_c = {{ 1, 0 }};
+    assert(run_encoder_init(&ok_c, 1) == 1 && ok_c.emitted == 0x3fu && ok_c.restart_off == 0);
+    assert(pick_layout(1, 0) == VK_IMAGE_LAYOUT_UNDEFINED);
+    assert(pick_layout(0, 1) == VK_IMAGE_LAYOUT_UNDEFINED);
+    assert(pick_layout(1, 1) == VK_IMAGE_LAYOUT_UNDEFINED);
+    assert(pick_layout(0, 0) == VK_IMAGE_LAYOUT_PREINITIALIZED);
+    VkPhysicalDeviceFeatures supported = {{ 1, 0, 1, 0, 1, 1, 0, 1, 1, 0, 1, 0 }};
+    VkPhysicalDeviceFeatures enabled = {{ 0 }};
+    {chr(10).join("    " + l for l in feat_lines)}
+    assert(enabled.shaderInt16 == 1 && enabled.fragmentStoresAndAtomics == 0);
+    assert(enabled.depthClamp == 1 && enabled.depthBiasClamp == 0 && enabled.fillModeNonSolid == 1);
+    assert(enabled.textureCompressionBC == 1 && enabled.multiDrawIndirect == 0 && enabled.drawIndirectFirstInstance == 1);
+    assert(enabled.shaderImageGatherExtended == 1 && enabled.shaderStorageImageExtendedFormats == 0);
+    assert(enabled.shaderStorageImageReadWithoutFormat == 1 && enabled.shaderStorageImageWriteWithoutFormat == 0);
+    return 0;
+}}
+"""
+        run_native("slice26_vk_conformance", src, "c", ["-std=c11", "-Wall", "-Werror"])
+
     def test_order_and_routing(self):
         manifest = stack.load_manifest()
         files = sorted(p.relative_to(REPO) for p in (REPO / SLICES).glob("*.patch"))
-        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 26)))
+        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 27)))
         docs = (REPO / SLICES.parent / "README.md").read_text()
         targets = {t["groups"][0]: t for t in canary.TARGETS}
         for group, (includes, numbers) in ROUTES.items():

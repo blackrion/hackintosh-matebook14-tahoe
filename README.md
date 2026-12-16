@@ -5,7 +5,7 @@
 - 最高原则、核心安全红线与按需导航见 [AGENTS.md](AGENTS.md)，工程协作与门禁规范见 [docs/engineering.md](docs/engineering.md)，质量与验证矩阵见 [docs/quality.md](docs/quality.md)
 - 系统运行路径、清单约束与硬件边界见 [platform/architecture.md](platform/architecture.md)，版本与补丁真源见 [platform/manifest.json](platform/manifest.json)
 - 写前快照核验、EFI 备份、带写权限的部署回滚与故障恢复统一见 [docs/runbooks/recovery.md](docs/runbooks/recovery.md)
-- 显卡栈 25 份切片的应用顺序与运行时开关见 [subsystems/display-kms/patches/README.md](subsystems/display-kms/patches/README.md)
+- 显卡栈 26 份切片的应用顺序与运行时开关见 [subsystems/display-kms/patches/README.md](subsystems/display-kms/patches/README.md)
 - 实测记录在 `git log`、[Issues](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues) 与本机 `~/Library/Logs/flmh-kpi/`
 
 > **克隆提示**，`efi/reference/OC/config.plist` 里的 SMBIOS（`MLB`、`SystemSerialNumber`、`SystemUUID`、`ROM`）已经清零，首次引导前请用 [GenSMBIOS](https://github.com/corpnewt/GenSMBIOS)（`MacBookPro16,1`）自行生成。

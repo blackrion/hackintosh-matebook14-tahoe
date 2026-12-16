@@ -1,6 +1,6 @@
 # FLMH-XX-PCB graphics patch slices (Phase 3B)
 
-The active i915 KMS + XeMTL graphics stack is applied from **twenty-five topic slices** under
+The active i915 KMS + XeMTL graphics stack is applied from **twenty-six topic slices** under
 [`slices/`](slices/). `platform/manifest.json` is the machine-checked source of truth: `patches.kms_core`,
 `patches.kms_drm` and `patches.kms_plugin` give the per-tree application order. A shared slice appears once in each affected group.
 
@@ -31,6 +31,7 @@ The active i915 KMS + XeMTL graphics stack is applied from **twenty-five topic s
 | `23-xemtl-binary-archive` | Mixed Metal binary archive capture and backend cache reuse for compute, BGRA8 and RGBA8 pipelines with safe fallback | plugin |
 | `24-xemtl-mixed-hold-release` | Track deferred unnumbered IOSurface marks so a trailing numbered release clears the legacy kernel bit cleanly | plugin |
 | `25-kernel-boost-cadence` | Anchor late-frame boost cadence to mark-wait completion so sustained slow frames do not suppress GPU frequency boost | core |
+| `26-xemtl-vk-conformance` | Reset default raster dynamic states after `nvmtlBuildPass:` split gather, enable supported Vulkan 1.0 shader/raster features (`shaderInt16`, etc.), and use `UNDEFINED` initialLayout for DRM-modifier/external buffer images | plugin |
 
 Slice 17 removes only the empty `tail call void asm sideeffect "", ""()` marker with the observed ANGLE fragment metadata and attributes. Only affected modules get the `-call1` cache suffix. Ordinary tail calls keep their original AIR and cache keys, including WindowServer's `fixed_frag_lph_cph`. Fetch layouts are published together. Heap exhaustion cannot trigger a texture-only fallback, and pipelines requiring an absent sampler binding are rejected.
 
@@ -143,6 +144,8 @@ Slice 23 enables mixed `MTLBinaryArchive` capture and lookup by default (`-DFLMH
 Slice 24 records when an unnumbered legacy `IOSurface` mark finishes while numbered writers are still pending on the same surface. When the final numbered writer releases (on either success or failure), it retires the deferred legacy kernel bit under `nvmtl_ws_lock` before releasing its own sequence token so the legacy bit cannot leak and stall subsequent `nvSurfWaitReadyEx` waits.
 
 Slice 25 updates `nvAccelXeFlipArm` so `gXeBoostLastFrameAbs` is recorded after the mark wait finishes (keeping the pre-wait timestamp on failed waits) rather than before waiting. Because the flip worker is serialized, counting a >25 ms mark wait as an idle frame gap previously suppressed `nvXeBoostLate` during sustained slow frames.
+
+Slice 26 closes seven Vulkan Validation Layer errors observed on Intel Arc ANV: it emits per-encoder default raster dynamic states after `[e nvmtlBuildPass:d]` (so 4x MSAA split depth/stencil gather passes do not invalidate `DEPTH_BIAS_ENABLE`, `POLYGON_MODE_EXT`, `DEPTH_CLIP_ENABLE_EXT`, and `PROVOKING_VERTEX_MODE_EXT`), enables supported Vulkan 1.0 features required by CoreImage and Metal shaders (`shaderInt16`, `fragmentStoresAndAtomics`, `depthClamp`, `depthBiasClamp`, `fillModeNonSolid`, `textureCompressionBC`, `multiDrawIndirect`, `drawIndirectFirstInstance`, and storage/gather image features), and sets `initialLayout = VK_IMAGE_LAYOUT_UNDEFINED` when creating `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT` or external host-pointer buffer textures.
 
 ## Board parameters
 
