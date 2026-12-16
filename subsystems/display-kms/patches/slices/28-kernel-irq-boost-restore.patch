@@ -1,0 +1,208 @@
+diff --git a/gpu/xegfx/shim/include/xg_xnu.h b/gpu/xegfx/shim/include/xg_xnu.h
+index d3076ed..7f7f2ca 100644
+--- a/gpu/xegfx/shim/include/xg_xnu.h
++++ b/gpu/xegfx/shim/include/xg_xnu.h
+@@ -27,6 +27,7 @@ typedef struct xg_lck_grp xg_lck_grp_t;
+ typedef struct xg_lck_spin xg_lck_spin_t;
+ extern xg_lck_grp_t *lck_grp_alloc_init(const char *grp_name, void *attr);
+ extern xg_lck_spin_t *lck_spin_alloc_init(xg_lck_grp_t *grp, void *attr);
++extern void lck_spin_free(xg_lck_spin_t *lck, xg_lck_grp_t *grp);
+ extern void lck_spin_lock(xg_lck_spin_t *lck);
+ extern void lck_spin_unlock(xg_lck_spin_t *lck);
+ extern int ml_set_interrupts_enabled(int enable);
+diff --git a/gpu/xegfx/shim/src/fbsd/xg_kern.c b/gpu/xegfx/shim/src/fbsd/xg_kern.c
+index 3c049d2..a6143e6 100644
+--- a/gpu/xegfx/shim/src/fbsd/xg_kern.c
++++ b/gpu/xegfx/shim/src/fbsd/xg_kern.c
+@@ -57,24 +57,44 @@ xg_curcpu(void)
+ 	return (cpu_number());
+ }
+ 
+-struct thread *
+-xg_curthread(void)
++static inline u_int
++xg_td_hash(void *k)
++{
++	return ((u_int)(((uintptr_t)k >> 4) * 2654435761u) % XG_TD_SLOTS);
++}
++
++/* Safe in the interrupt filter: never allocate a missing shadow. */
++static struct thread *
++xg_curthread_lookup(void)
+ {
+ 	void *k = current_thread();
+-	u_int h = (u_int)(((uintptr_t)k >> 4) * 2654435761u) % XG_TD_SLOTS;
+-	struct thread *td;
+-	int en;
++	u_int h = xg_td_hash(k);
+ 
+ 	/* lock-free lookup: slots are only ever filled, never cleared */
+ 	for (u_int i = 0; i < XG_TD_SLOTS; i++) {
+ 		u_int s = (h + i) % XG_TD_SLOTS;
+-		void *sk = atomic_load_acq_ptr((volatile uintptr_t *)&xg_td[s].key) ? xg_td[s].key : NULL;
++		void *sk = (void *)atomic_load_acq_ptr((volatile uintptr_t *)&xg_td[s].key);
+ 		if (sk == k)
+ 			return (xg_td[s].td);
+ 		if (sk == NULL)
+ 			break;
+ 	}
++	return (NULL);
++}
++
++struct thread *
++xg_curthread(void)
++{
++	struct thread *td = xg_curthread_lookup(), *dup = NULL;
++	void *k;
++	u_int h;
++	int en;
++
++	if (td != NULL)
++		return (td);
+ 	/* first FreeBSD-side call on this XNU thread: make its shadow */
++	k = current_thread();
++	h = xg_td_hash(k);
+ 	td = IOMallocZero(sizeof(*td) + sizeof(xg_lck_spin_t *));
+ 	if (td == NULL)
+ 		panic("xegfx: no memory for a thread shadow");
+@@ -93,7 +113,7 @@ xg_curthread(void)
+ 	for (u_int i = 0; i < XG_TD_SLOTS; i++) {
+ 		u_int s = (h + i) % XG_TD_SLOTS;
+ 		if (xg_td[s].key == k) {	/* raced with ourselves through an interrupt: keep the first */
+-			IOFree(td, sizeof(*td) + sizeof(xg_lck_spin_t *));	/* its lck_spin is leaked: rare race */
++			dup = td;
+ 			td = xg_td[s].td;
+ 			break;
+ 		}
+@@ -107,7 +127,12 @@ xg_curthread(void)
+ 	}
+ 	xg_spin_unlock(&xg_td_lock);
+ 	ml_set_interrupts_enabled(en);
+-	xg_sched_td_register(td);	/* tid lookup (tdfind) and proc0's thread list */
++	if (dup != NULL) {
++		lck_spin_free(XG_TD_CRIT(dup), xg_lck_grp);
++		IOFree(dup, sizeof(*dup) + sizeof(xg_lck_spin_t *));
++	} else {
++		xg_sched_td_register(td);	/* tid lookup (tdfind) and proc0's thread list */
++	}
+ 	return (td);
+ }
+ 
+@@ -124,7 +149,7 @@ static volatile u_int xg_dpcpu_lock;
+ void *
+ xg_dpcpu_block(const void *tmpl, unsigned long size)
+ {
+-	void *blk = NULL;
++	void *blk = NULL, *dup = NULL;
+ 	int i;
+ 
+ 	xg_spin_lock(&xg_dpcpu_lock);
+@@ -148,13 +173,15 @@ xg_dpcpu_block(const void *tmpl, unsigned long size)
+ 	if (i == XG_DPCPU_MAX)
+ 		panic("xegfx: too many DPCPU variables");
+ 	if (xg_dpcpu[i].tmpl == tmpl) {
+-		IOFree(blk, size * XG_MAXCPU);
++		dup = blk;
+ 		blk = xg_dpcpu[i].blk;
+ 	} else {
+ 		xg_dpcpu[i].blk = blk;
+ 		xg_dpcpu[i].tmpl = tmpl;
+ 	}
+ 	xg_spin_unlock(&xg_dpcpu_lock);
++	if (dup != NULL)
++		IOFree(dup, size * XG_MAXCPU);
+ 	return (blk);
+ }
+ 
+@@ -189,7 +216,7 @@ xg_irqoff_mark(int what, const void *pc)
+ 	if (c < XG_IRQOFF_CPUS) {
+ 		xg_irqoff[c].pc = (uintptr_t)pc;
+ 		xg_irqoff[c].what = what;
+-		xg_irqoff[c].td = curthread;
++		xg_irqoff[c].td = xg_curthread_lookup();
+ 		xg_irqoff[c].lock = NULL;
+ 		xg_irqoff[c].t0 = mach_absolute_time();
+ 	}
+diff --git a/gpu/xegfx/shim/src/xnu/xg_kext.cpp b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+index 67eaefe..e00387c 100644
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+@@ -674,12 +674,13 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
+ 	/* "xgGtMin" (int set_mhz or 0 to read, int *min out, int *max out): §37.29 -- XeGfxAccel raises the GPU clock floor
+ 	 * while compositor frames miss their vblank and puts it back after.  Thread context, sleeps (an SLPC request). */
+ 	if (name && name->isEqualTo("xgGtMin") && p2) {
+-		if (xg_sleep_gate_closed())
++		if (!xg_sleep_gate_enter())
+ 			return kIOReturnNotReady;
+ 		const int r = xg_i915_gt_min_mhz((int)(intptr_t)p1);
+ 		*(int *)p2 = r;
+ 		if (p3)
+ 			*(int *)p3 = xg_i915_gt_max_mhz();
++		xg_sleep_gate_leave();
+ 		return (r < 0 ? kIOReturnError : kIOReturnSuccess);
+ 	}
+ 	if (name && name->isEqualTo("xgFlipSnapFree")) {
+diff --git a/gpu/xegfx/tools/xnu-allow.txt b/gpu/xegfx/tools/xnu-allow.txt
+index c55a3d1..ff06a28 100644
+--- a/gpu/xegfx/tools/xnu-allow.txt
++++ b/gpu/xegfx/tools/xnu-allow.txt
+@@ -17,6 +17,7 @@ IOMallocZero
+ kernel_thread_start
+ lck_grp_alloc_init
+ lck_spin_alloc_init
++lck_spin_free
+ lck_spin_lock
+ lck_spin_unlock
+ mach_absolute_time
+diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
+index 0ef10c3..5178c3f 100644
+--- a/kexts/NVRM/accel/nvrm-accel.cpp
++++ b/kexts/NVRM/accel/nvrm-accel.cpp
+@@ -2121,6 +2121,7 @@ static int gXeBoostFloor;		// MHz the floor was raised to, 0 when it is not rais
+ static int gXeBoostSaved;		// the floor before
+ static uint64_t gXeBoostUntil, gXeBoostSince, gXeBoostCooldownTil, gXeBoostLastFrameAbs;
+ static bool gXeBoostCapped;
++static bool gXeBoostRestorePending;
+ static IOLock *gXeBoostLock;
+ static thread_call_t gXeBoostCall;
+ static volatile unsigned int gSurfLateId;	// the surface a flip last gave up waiting for, until its mark clears
+@@ -2634,8 +2635,20 @@ static void nvXeBoostExpire(void *, void *)
+     }
+     if (gXeBoostFloor) {
+         int now = 0;
+-        (void)nvAccelResidentCall("xgGtMin", (void *)(intptr_t)gXeBoostSaved, &now, nullptr, nullptr);
++        const IOReturn rc = nvAccelResidentCall("xgGtMin", (void *)(intptr_t)gXeBoostSaved, &now, nullptr, nullptr);
++        if (rc != kIOReturnSuccess) {
++            // Keep the original floor across sleep and transient SLPC failures.
++            const uint64_t retryMs = gXeBoostRestorePending && rc != kIOReturnNotReady ? 1000 : 500;
++            uint64_t retry;
++            nanoseconds_to_absolutetime(retryMs * 1000000ull, &retry);
++            gXeBoostRestorePending = true;
++            gXeBoostUntil = mach_absolute_time() + retry;
++            thread_call_enter_delayed(gXeBoostCall, gXeBoostUntil);
++            IOLockUnlock(gXeBoostLock);
++            return;
++        }
+         gXeBoostFloor = 0;
++        gXeBoostRestorePending = false;
+         if (gXeBoostCapped) {
+             uint64_t cooldown;
+             nanoseconds_to_absolutetime(250ull * 1000000, &cooldown);
+@@ -2662,7 +2675,7 @@ static void nvXeBoostLate(void)
+     const uint64_t now = mach_absolute_time();
+     uint64_t limit;
+     nanoseconds_to_absolutetime(15000ull * 1000000, &limit);
+-    if (gXeBoostCapped || now < gXeBoostCooldownTil) {
++    if (gXeBoostRestorePending || gXeBoostCapped || now < gXeBoostCooldownTil) {
+         IOLockUnlock(gXeBoostLock);
+         return;
+     }
+@@ -2700,7 +2713,7 @@ static void nvXeBoostExtendActive(void)
+     nanoseconds_to_absolutetime((uint64_t)(gIopXeBoostHoldMs > 0 ? gIopXeBoostHoldMs : 250) * 1000000ull, &hold);
+     nanoseconds_to_absolutetime(15000ull * 1000000, &limit);
+     IOLockLock(gXeBoostLock);
+-    if (gXeBoostFloor && !gXeBoostCapped) {
++    if (gXeBoostFloor && !gXeBoostCapped && !gXeBoostRestorePending) {
+         const uint64_t now = mach_absolute_time();
+         const uint64_t cap = gXeBoostSince + limit;
+         const uint64_t until = now + hold < cap ? now + hold : cap;

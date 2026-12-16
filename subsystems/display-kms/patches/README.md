@@ -1,6 +1,6 @@
 # FLMH-XX-PCB graphics patch slices (Phase 3B)
 
-The active i915 KMS + XeMTL graphics stack is applied from **twenty-seven topic slices** under
+The active i915 KMS + XeMTL graphics stack is applied from **twenty-eight topic slices** under
 [`slices/`](slices/). `platform/manifest.json` is the machine-checked source of truth: `patches.kms_core`,
 `patches.kms_drm` and `patches.kms_plugin` give the per-tree application order. A shared slice appears once in each affected group.
 
@@ -33,6 +33,7 @@ The active i915 KMS + XeMTL graphics stack is applied from **twenty-seven topic 
 | `25-kernel-boost-cadence` | Anchor late-frame boost cadence to mark-wait completion so sustained slow frames do not suppress GPU frequency boost | core |
 | `26-xemtl-vk-conformance` | Reset default raster dynamic states after `nvmtlBuildPass:` split gather, enable supported Vulkan 1.0 shader/raster features (`shaderInt16`, etc.), and use `UNDEFINED` initialLayout for DRM-modifier/external buffer images | plugin |
 | `27-xemtl-drawable-blit-refl` | Implement native `-[XeMTLTexture isDrawable]`, full multi-slice/multi-mip `copyFromTexture:toTexture:` with cross-type guard and 3D barrier fix, and preserve shader reflection across pixel-coord sampler specialization | plugin |
+| `28-kernel-irq-boost-restore` | Eliminate hard-IRQ `IOMallocZero`/`lck_spin_alloc_init` in `xg_irqoff_mark()`, defer race-loser `lck_spin_free`/`IOFree` after unlock, guard `xgGtMin` with `xg_sleep_gate_enter/leave`, and retry failed GPU boost floor restores instead of stranding GT at 2200 MHz | core |
 
 Slice 17 removes only the empty `tail call void asm sideeffect "", ""()` marker with the observed ANGLE fragment metadata and attributes. Only affected modules get the `-call1` cache suffix. Ordinary tail calls keep their original AIR and cache keys, including WindowServer's `fixed_frag_lph_cph`. Fetch layouts are published together. Heap exhaustion cannot trigger a texture-only fallback, and pipelines requiring an absent sampler binding are rejected.
 

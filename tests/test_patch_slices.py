@@ -18,7 +18,7 @@ import upstream_canary as canary
 CPP_FLAGS = ["-std=c++17", "-Wall", "-Werror"]
 SLICES = Path("subsystems/display-kms/patches/slices")
 ROUTES = {
-    "kms_core": (stack.CORE_INCLUDES, [1, 2, 3, 4, 5, 14, 15, 16, 25]),
+    "kms_core": (stack.CORE_INCLUDES, [1, 2, 3, 4, 5, 14, 15, 16, 25, 28]),
     "kms_drm": (stack.DRM_INCLUDES, [3]),
     "kms_plugin": (stack.PLUGIN_INCLUDES, [1, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27]),
 }
@@ -887,10 +887,100 @@ int main(void) {{
 """
         run_native("slice27_drawable_blit_refl", src, "m", ARC + ["-Wall", "-Werror", "-framework", "Foundation"])
 
+    def test_slice28_kernel_irq_boost_restore(self):
+        code = patched("28-kernel-irq-boost-restore.patch")
+        added = additions("28-kernel-irq-boost-restore.patch")
+        self.assertIn("extern void lck_spin_free(xg_lck_spin_t *lck, xg_lck_grp_t *grp);", added)
+        self.assertIn("lck_spin_free", added)
+        self.assertIn("xg_irqoff[c].td = xg_curthread_lookup();", added)
+        self.assertIn("if (!xg_sleep_gate_enter())", added)
+        self.assertIn("xg_sleep_gate_leave();", added)
+        lookup_fn = section(code, "static inline u_int", "struct thread *\nxg_curthread(void)")
+        gt_min_blk = section(code, 'if (name && name->isEqualTo("xgGtMin") && p2) {', "if (name && name->isEqualTo(\"xgFlipSnapFree\")) {")
+        expire_blk = section(code, "const IOReturn rc = nvAccelResidentCall", "if (gXeBoostCapped) {")
+        src = f"""
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <sys/types.h>
+struct thread {{ int id; }};
+enum {{ XG_TD_SLOTS = 16 }};
+struct {{ void *key; struct thread *td; }} xg_td[XG_TD_SLOTS];
+static void *cur_key;
+static int alloc_calls;
+static void *current_thread() {{ return cur_key; }}
+static uintptr_t atomic_load_acq_ptr(volatile uintptr_t *p) {{ return __atomic_load_n(p, __ATOMIC_ACQUIRE); }}
+{lookup_fn}
+using IOReturn = int;
+constexpr IOReturn kIOReturnSuccess = 0, kIOReturnError = -1, kIOReturnNotReady = -2;
+struct Symbol {{ bool isEqualTo(const char *s) const {{ return !std::strcmp(s, "xgGtMin"); }} }};
+static bool gate_closed, slpc_fail;
+static int gate_depth, gt_min = 2200;
+static bool xg_sleep_gate_enter() {{ if (gate_closed) return false; ++gate_depth; return true; }}
+static void xg_sleep_gate_leave() {{ assert(gate_depth > 0); --gate_depth; }}
+static int xg_i915_gt_min_mhz(int v) {{ assert(gate_depth == 1); if (slpc_fail) return -1; if (v) gt_min = v; return gt_min; }}
+static int xg_i915_gt_max_mhz() {{ assert(gate_depth == 1); return 2200; }}
+static IOReturn resident_gt_min(const Symbol *name, void *p1, void *p2, void *p3) {{
+    {gt_min_blk}
+    return kIOReturnError;
+}}
+struct IOLock {{ bool held; }} lock_obj;
+static IOLock *gXeBoostLock = &lock_obj;
+using thread_call_t = void (*)(void *, void *);
+static void dummy_cb(void *, void *) {{}}
+static thread_call_t gXeBoostCall = dummy_cb;
+static int gXeBoostFloor = 2200, gXeBoostSaved = 650;
+static bool gXeBoostRestorePending = false;
+static uint64_t ticks = 1000, gXeBoostUntil = 0, armed_deadline = 0;
+static uint64_t mach_absolute_time() {{ return ticks; }}
+static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) {{ *out = ns / 1000000ull; }}
+static void IOLockUnlock(IOLock *l) {{ assert(l->held); l->held = false; }}
+static void thread_call_enter_delayed(thread_call_t fn, uint64_t d) {{ assert(lock_obj.held && fn == gXeBoostCall); armed_deadline = d; }}
+static IOReturn nvAccelResidentCall(const char *fn, void *p1, void *p2, void *p3, void *) {{
+    assert(lock_obj.held && !std::strcmp(fn, "xgGtMin"));
+    Symbol sym;
+    return resident_gt_min(&sym, p1, p2, p3);
+}}
+static void run_expire() {{
+    lock_obj.held = true;
+    int now = 0;
+    {expire_blk}
+    lock_obj.held = false;
+}}
+int main() {{
+    // 1. Lock-free lookup misses cleanly without allocation, hits after publication
+    alignas(16) char k1[32], k2[32];
+    cur_key = k1;
+    assert(xg_curthread_lookup() == nullptr && alloc_calls == 0);
+    struct thread t1 = {{ 42 }};
+    u_int h = xg_td_hash(k1);
+    xg_td[h].td = &t1;
+    xg_td[h].key = k1;
+    assert(xg_curthread_lookup() == &t1);
+    cur_key = k2;
+    assert(xg_curthread_lookup() == nullptr);
+    // 2. Sleep-closed retry (500 ms), SLPC transient retry (1000 ms), then exact restore
+    gate_closed = true;
+    run_expire();
+    assert(!lock_obj.held && gate_depth == 0 && gXeBoostRestorePending && gXeBoostFloor == 2200 && armed_deadline == ticks + 500);
+    gate_closed = false;
+    slpc_fail = true;
+    ticks = armed_deadline;
+    run_expire();
+    assert(!lock_obj.held && gate_depth == 0 && gXeBoostRestorePending && gXeBoostFloor == 2200 && armed_deadline == ticks + 1000);
+    slpc_fail = false;
+    ticks = armed_deadline;
+    run_expire();
+    assert(!lock_obj.held && gate_depth == 0 && !gXeBoostRestorePending && gXeBoostFloor == 0 && gt_min == 650);
+    return 0;
+}}
+"""
+        run_native("slice28_kernel_irq_boost_restore", src, "cpp", CPP_FLAGS + ["-fsanitize=address,undefined"])
+
     def test_order_and_routing(self):
         manifest = stack.load_manifest()
         files = sorted(p.relative_to(REPO) for p in (REPO / SLICES).glob("*.patch"))
-        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 28)))
+        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 29)))
         docs = (REPO / SLICES.parent / "README.md").read_text()
         targets = {t["groups"][0]: t for t in canary.TARGETS}
         for group, (includes, numbers) in ROUTES.items():
