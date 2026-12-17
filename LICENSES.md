@@ -8,7 +8,7 @@ and bundled third-party files keep the upstream licence listed below; an `SPDX-L
 | 路径 | 内容 | 许可证 | 说明 |
 | --- | --- | --- | --- |
 | 下表没有列出的所有文件（`platform/` 脚本与文档、`subsystems/` 原创构建器/脚本与测试、`tests/`、`flmh`、`workspace/`、`subsystems/acpi/sources/`、`efi/reference/OC/config.plist`） | 本仓库原创 | **BSD-2-Clause** | 随便用、改、商用，保留版权声明即可 |
-| `subsystems/display-kms/patches/**/*.patch`（含 `slices/` 下的 9 个正交切片与 `kernel/xegfx-*.patch`） | XeGfx 内核驱动、XeGfxDisplay/Accel/AGDC/IntelFB、XeMTL/NVMTL Metal 插件补丁（基于 NullMoth 驱动，经 WTLNvidiaGfx / WTLIntelGfx / ArrowWhatever） | **PolyForm Noncommercial 1.0.0**（[全文](licenses/POLYFORM-NONCOMMERCIAL-1.0.0.txt)） | 只能非商业使用。Required Notice: Copyright (c) 2026 NullMoth Systems (<https://nullmothsystems.com>) |
+| `subsystems/display-kms/patches/**/*.patch`（含 `slices/` 下的正交切片与 `kernel/xegfx-*.patch`） | XeGfx 内核驱动、XeGfxDisplay/Accel/AGDC/IntelFB、XeMTL/NVMTL Metal 插件补丁（基于 NullMoth 驱动，经 WTLNvidiaGfx / WTLIntelGfx / ArrowWhatever） | **PolyForm Noncommercial 1.0.0**（[全文](licenses/POLYFORM-NONCOMMERCIAL-1.0.0.txt)） | 只能非商业使用。Required Notice: Copyright (c) 2026 NullMoth Systems (<https://nullmothsystems.com>) |
 | `subsystems/display-kms/patches/kernel/xegfx-drm-shmem-multipage.patch`、`subsystems/display-kms/patches/slices/03-boot-display-handoff.patch` | freebsd/drm-kmod（drm / i915）补丁 | 与被修改文件相同（drm/i915 为 MIT） | |
 | `subsystems/graphics-metal/patches/*.patch` | Mesa ANV 补丁 | **MIT** | |
 | `subsystems/media/patches/videotoolbox-*.patch` | yusufklncc/intel-gpu-macos-driver 的 VideoToolbox 编解码器补丁 | **MIT** | |

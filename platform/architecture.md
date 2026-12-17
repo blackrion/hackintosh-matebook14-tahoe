@@ -24,7 +24,7 @@
 | `L1_sealed_os_base` | 声明原生系统基底与回退槽边界 | `/System` 100% SSV 封存、原生 AMFI 配 `NMTrust`、无侵入音频、禁用态 `AMFIPass.kext` 与 `VoodooHDA_BL.kext` |
 | `L2_thin_kernel_userspace` | 声明精简内核与用户态图形媒体栈约束 | `shmem_contig_default_pages` 默认值对齐、禁止 DIY 缩放器与排除实验回流 |
 | `L3_protocol_alignment` | 声明显示、输入、无线、S0ix 与异构电源协议对齐状态 | `APIC-FLMH-BSP0.aml`、`SSDT-TPDX.aml`、AX201 Gen3 TX 环防回归、`S0ixStandby` 标记 |
-| `L4_source_of_truth_gates` | 声明事实源清单、门禁脚本与补丁切片的索引绑定 | `manifest.json`、27 份主题切片（`patches.kms_*`）、上游 SHA 绑定、[check_tahoe_abi.py](tools/check_tahoe_abi.py) |
+| `L4_source_of_truth_gates` | 声明事实源清单、门禁脚本与补丁切片的索引绑定 | `manifest.json`、[主题切片](../subsystems/display-kms/patches/README.md)（按 `patches.kms_core`、`kms_drm`、`kms_plugin` 各自顺序应用，跨树共享切片只计一次）、上游 SHA 绑定、[check_tahoe_abi.py](tools/check_tahoe_abi.py) |
 
 AX201 构建器先按 `patch_sha256.wifi_ax201` 核验四份补丁，再按 `patches.wifi_ax201` 顺序应用。共存补丁仅对 `0x7e40` 且固件名为 `iwlwifi-ma-b0-hr-b0-83.ucode` 的设备启用 `NW` 仲裁。固件支持 cap67 时模块为 `0x15`，否则为 `0x14`。其他设备保持 `WIFI + 0`。仅目标设备的 legacy 和 long 组 `0xce` 通知静默处理，不确认待完成命令。
 
@@ -49,7 +49,7 @@ AX201 构建器先按 `patch_sha256.wifi_ax201` 核验四份补丁，再按 `pat
 | 无线与蓝牙 | Intel AX201 CNVi，Wi-Fi `8086:7E40`（MA-B0 API 83），蓝牙 `8087:0026`，磁盘保留禁用态 `IntelBTPatcher.kext` 回退槽 |
 | 音频与麦克风 | Realtek `ALC256` 扬声器，磁盘保留禁用态 `VoodooHDA_BL.kext` 回退槽。内置 DMIC 麦克风在原厂 Windows 11 下同样无收音，现状见 [音频子系统说明](../subsystems/audio/README.md) |
 | 触控板与传感器 | 触控板为 `INTC1083` 原生 GPIO 中断（`\_SB.GPI0` 引脚 `0x0049`，`SSDT-TPDX.aml`）。摄像头为 USB UVC FHD（`0x3277:0x00A0`）。指纹为 SPI `SIL6250`（无 macOS 驱动）。无物理 SD 读卡器 |
-| 睡眠与电源策略 | 平台仅支持 S0ix 待机。合盖约 `1.25s` 唤醒为此前 U 盘实测历史记录，在长睡稳定且 `PC10 / SLP_S0` 离开 `0%` 前，日常策略维持 `pmset sleep 0 disablesleep 1`，详见 [S0ix 补丁说明](../subsystems/power-s0ix/patch/README.md) |
+| 睡眠与电源策略 | 平台仅支持 S0ix 待机。生产版 U 盘六轮短睡已记录 PC10 和 SLP_S0 驻留。整夜掉电与长睡恢复验证通过前，日常策略维持 `pmset sleep 0 disablesleep 1`，详见 [S0ix 补丁说明](../subsystems/power-s0ix/patch/README.md) |
 
 ## 5. 验证、恢复与归档入口
 

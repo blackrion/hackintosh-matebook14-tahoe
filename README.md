@@ -5,8 +5,8 @@
 - 最高原则、核心安全红线与按需导航见 [AGENTS.md](AGENTS.md)，工程协作与门禁规范见 [docs/engineering.md](docs/engineering.md)，质量与验证矩阵见 [docs/quality.md](docs/quality.md)
 - 系统运行路径、清单约束与硬件边界见 [platform/architecture.md](platform/architecture.md)，版本与补丁真源见 [platform/manifest.json](platform/manifest.json)
 - 写前快照核验、EFI 备份、带写权限的部署回滚与故障恢复统一见 [docs/runbooks/recovery.md](docs/runbooks/recovery.md)
-- 显卡栈 27 份切片的应用顺序与运行时开关见 [subsystems/display-kms/patches/README.md](subsystems/display-kms/patches/README.md)
-- 实测记录在 `git log`、[Issues](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues) 与本机 `~/Library/Logs/flmh-kpi/`
+- 显卡栈 39 份主题切片（跨源码树去重）的应用顺序与运行时开关见 [subsystems/display-kms/patches/README.md](subsystems/display-kms/patches/README.md)
+- 实测记录在 `git log`、[Issues](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues) 与[分场景验证矩阵](docs/quality.md)
 
 > **克隆提示**，`efi/reference/OC/config.plist` 里的 SMBIOS（`MLB`、`SystemSerialNumber`、`SystemUUID`、`ROM`）已经清零，首次引导前请用 [GenSMBIOS](https://github.com/corpnewt/GenSMBIOS)（`MacBookPro16,1`）自行生成。
 >
@@ -16,22 +16,25 @@
 
 | 功能 | 状态 | 说明 |
 | --- | --- | --- |
-| 显卡加速（Metal / Vulkan，i915 KMS） | ✅ | `XeGfx 0.0.44`（动态 PSR1 `SRDENT`/`LINK_FULL_OFF` + DMC DC5 实测跑通、`debug.xegfx_pm_diag`）+ `XeGfxAccel`（120 Hz `boost_us=5800`）+ XeMTL 插件（WindowServer 自采样跳过冗余快照拷贝），支持启动画面接管，K4 无闪黑仍待冷启验证，异常时由开机保护兜底回退 IntelFB，分场景状态见 [质量与验证矩阵](docs/quality.md) |
+| 显卡加速（Metal / Vulkan，i915 KMS） | ✅ | `XeGfx 0.0.44`（动态 PSR1 `SRDENT`/`LINK_FULL_OFF` + DMC DC5 实测跑通、`debug.xegfx_pm_diag`）+ `XeGfxAccel`（120 Hz `boost_us=5800`）+ XeMTL 插件（WindowServer 自采样跳过冗余快照拷贝），K4 保留启动画面并拦截初始全黑线性帧，U 盘短测通过，内盘多轮冷启待验证，异常时由开机保护兜底回退 IntelFB，分场景状态见 [质量与验证矩阵](docs/quality.md) |
 | 120 Hz OLED、DPCD 背光、3:2 HiDPI | ✅ | 流畅度建议见下文 |
-| 视频硬解（H.264 / HEVC 8&10-bit / AV1 / VP9） | ✅ | VideoToolbox 零拷贝 |
-| 视频硬编（HEVC） | ✅ | 0 错误，122.5 fps |
+| 视频硬解（H.264 / HEVC 8&10-bit / AV1 / VP9） | ⚠️ | 先初始化 Metal 设备后五组各解出 60/60 帧。新进程直接请求强制硬解失败（`-12906`），见 [VideoToolbox 冷启动](subsystems/media/README.md) |
+| 视频硬编（HEVC） | ⚠️ | 先初始化 Metal 设备后，1080p 编码和回解各 60/60 帧。直接冷启强制硬编失败（`-12908`） |
+| QuickTime 全屏 / WPS PDF | ⚠️ | QuickTime 两段 1080p60 样本进出全屏通过。WPS 12.1.30324 窗口就绪后翻页、缩放通过，旧版崩溃仍待同版复验。见[应用验证记录](docs/quality.md) |
 | 触控板（`INTC1083` 原生 GPIO 中断） | ✅ | VoodooI2C 2.9.2 |
-| Wi-Fi 6（AX201，160 MHz）/ 蓝牙与 BLE 接力 | ✅ | 自研 `AirportItlwm-Tahoe`（AX201 API83 开启蓝牙与 Wi-Fi 硬件共存仲裁）+ `BlueToolFixup` + `BTLEAdvFixup 0.9.13`（BLE 广播/IRK/本地密钥，含 AX201 EP0 限流修复，磁盘保留禁用态 `IntelBTPatcher` 回退槽） |
+| Wi-Fi 6（AX201，160 MHz）/ 蓝牙与 BLE 扫描 | ✅ | 已验证 160 MHz 链路和 BLE 扫描，吞吐及跨设备接力待验证。自研 `AirportItlwm-Tahoe`（AX201 API83 开启蓝牙与 Wi-Fi 硬件共存仲裁）+ `BlueToolFixup` + `BTLEAdvFixup 0.9.13`（BLE 广播/IRK/本地密钥，含 AX201 EP0 限流修复，磁盘保留禁用态 `IntelBTPatcher` 回退槽） |
 | 扬声器 | ✅ | SimpleHDA，ALC256 `layout-id=95` |
-| CPU 大核满睿频、大小核调度与散热控制 | ✅ | `FLMHHybridPM 0.4.0`（`flmhpmepp=48 flmhpmcst=1`、实时封装温度/双 RAPL `MSR 0x610`、华为原生 `WMI1.WMAA` 双风扇与充电上限、`subsystems/cpu-pm/flmh-perf.sh`）+ 上游 `IntelHybridCores`（实机已验证 `0.5.0`，参考升级目标 `0.5.1` 待 USB 验证；`hcpower=4,4 hcboost=8 -hctput`、前台大核/后台小核 QoS 分流、`hw.nperflevels=2`） |
+| CPU 大核满睿频、大小核调度与散热控制 | ✅ | [FLMHHybridPM 0.4.0](subsystems/cpu-pm/hybridpm/README.md)（大核按比例换算频率请求，插电和电池分别设置能耗偏好，保留系统限频、实时封装温度/双 RAPL `MSR 0x610`、华为原生 `WMI1.WMAA` 双风扇与充电上限、`subsystems/cpu-pm/flmh-perf.sh`）+ 上游 `IntelHybridCores`（实机已验证 `0.5.0`，参考升级目标 `0.5.1` 待 USB 验证；`hcpower=4,4 hcboost=8 -hctput`、前台大核/后台小核 QoS 分流、`hw.nperflevels=2`） |
 | 原生 AMFI（不关系统安全） | ✅ | NMTrust CDHash 白名单，`/System` 保持封存 |
-| 睡眠（S0ix） | 🔄 | 2026-12-14 [U 盘 Run 7](subsystems/power-s0ix/patch/README.md) 诊断版短睡通过。XeGfx s2idle RC6 + SN740 D0 L1.2 + `s0ixltrignore=0x02000000` 下，PC10 99%，SLP_S0 99.89%（128.43 s），SOC-M 和 IOE-P 的 S0i2.1 均为 99.95%，误醒 0 次。仅 [lab-s0ix](efi/slots/lab-s0ix.json) 槽添加该 LTR 参数，公共参考配置不带此参数。精简版复测、整夜掉电率（mAh/h）和内盘推广待完成，日常保留 `disablesleep=1`。见 [#27](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/27) |
+| 睡眠（S0ix） | 🔄 | 2026-12-17 [生产版 U 盘测试](subsystems/power-s0ix/patch/README.md) 连续六轮短睡唤醒通过，PC10 89%–99%，末轮 SLP_S0 99.8%。外置盘留插曾触发周期性 DarkWake。整夜掉电与内盘推广待验证，日常维持 `disablesleep=1`，见 [#27](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/27) |
 | 内置麦克风 | ❌ | [#30](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/30)（ACE 1.5 `sof-mtl.ri` 引导与全双工扬声器桥已验证，但本机 Windows 11 下同样无收音，暂跳过） |
 | USB-C 外接显示 | ❌ | [#29](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/29) |
 | AirDrop / AWDL（Wi-Fi 侧） | ❌ | 蓝牙 BLE 广播/IRK 已由 `BTLEAdvFixup 0.9.13` 打通，Wi-Fi 侧需 MLD API 83 版 `awdl0`，见 [#28](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/28) |
 | 指纹 | ❌ | 没有 macOS 驱动，本机没有物理 SD 读卡器 |
 
 ## 常用检查与测试
+
+排查问题时，先记录能复现的应用操作、预期行为和实际结果，再按[工程指南](docs/engineering.md)选择工具。判断与原生 Mac 的差距时，按[质量矩阵](docs/quality.md)分别记录构建结果、实机表现和同条件对照。以下仓库命令无需个人 Agent 配置。
 
 下文命令默认在**仓库根目录**执行，而 `make help`、`make test` 等入口须在**外层工作区根目录**（仓库的上一级，存放 `firmware/`、`build/` 等不入 Git 的目录，见 [workspace/README.md](workspace/README.md)）运行。不要将本节笼统视为纯只读，`nmtrust status` 读取已挂载的 ESP 配置，`smooth.sh bench` 会打开动画窗口并写入本地缓存，`make test` 会在临时目录生成缓存文件。涉及写盘的插件替换、`OC_ESP` 校验刷写或回滚步骤，须先完成写前快照与备份核验，统一见 [docs/runbooks/recovery.md](docs/runbooks/recovery.md)，此处不再提供 `sudo` 快捷写盘命令。
 
@@ -49,11 +52,13 @@ make test                                               # 全部测试套件（�
 python3 platform/tools/upstream_watch.py                # 对比各上游与锁定版本差异（仓库根目录）
 ```
 
-## 流畅度建议（2026-12-10 实测）
+## 流畅度建议
+
+2026-12-17 原模式稳态约 120 fps，神奇效果动画仍出现超过 100 ms 的帧间隔。下面的分辨率和透明度数据来自 12 月 10 日，仅供对照。
 
 - **原生 2 倍分辨率更顺**，执行 `bash platform/tools/smooth.sh display 1440` 后合成 GPU 耗时约降 40%（3.7 → 2.2 ms），界面略大 7%，切回用 `display 1536`。
 - **铺满屏幕的半透明窗口**持续重绘时，每帧重算整屏模糊约占 5 ms，可在 系统设置 → 辅助功能 → 显示 开启降低透明度。
-- 自采样快照已改为按需触发加按 scissor 局部拷贝并默认开启，`/Library/GPUBundles/.xemtl-no-selfsnap` 仅留作临时 A/B 开关，`/tmp` 哨兵已删，见 [#38](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/38)。
+- XeMTL 在支持反馈环的目标上可直接读取当前渲染附件，减少快照拷贝和渲染中断。其他目标保留按需快照路径，见[自采样与回退条件](subsystems/display-kms/patches/README.md)。
 - CCS 瞬态锁死已在 [#37](https://github.com/blackrion/hackintosh-matebook14-tahoe/issues/37) 修复，120 Hz 迟到帧阈值默认 5800 us，不再靠开机 LaunchDaemon 改 sysctl。
 
 ## 目录说明

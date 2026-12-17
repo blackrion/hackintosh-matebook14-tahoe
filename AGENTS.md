@@ -25,6 +25,9 @@
 
 ## 3. Universal Engineering Rules
 
+- Before editing, check the working tree, upstream pins and applied patches. Preserve unrelated changes. Select tools by symptom using [engineering.md](docs/engineering.md) and rerun the original failing case after the fix.
+- Follow [quality.md](docs/quality.md) when comparing with a native Mac. Report what was built, what actually ran and which comparisons remain unverified. Keep personal hooks, skills, paths and raw diagnostics out of public changes.
+
 - Never push directly to `main`; keep PRs small (1–3 fixes); edit real checked-out source and regenerate `.patch` via `git diff`; no fake standalone mock tests or brittle `.patch` regexes.
 - Zero-glue: no new `/tmp`/`.xemtl-*` polling sentinels or boot sysctl `LaunchDaemon`s; keep board constants in `flmh_board_*` / `IOKitPersonalities`; isolate upstream patches as thin hooks.
 - Keep system `xcode-select` at `/Library/Developer/CommandLineTools` (pass per-command `DEVELOPER_DIR` for full Xcode).

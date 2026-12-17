@@ -177,7 +177,9 @@ daemon. The old 3000 us value was tuned for 240 Hz and pinned the iGPU floor alm
 
 ## Self-sampling snapshot (`#38`)
 
-A pass that samples its own render target reads the pixels the pass started with. The snapshot copy is now:
+Slice 39 uses Vulkan attachment feedback loops for eligible targets when the device supports the extension and feature. This lets a pass sample its attachment without a snapshot copy or pass split. For a controlled comparison, launch the test process with `XEMTL_NO_FEEDBACK_LOOP=1` and compare pixel readback and `w3_diag2` counters. Extension availability alone does not prove a draw took this path.
+
+The snapshot fallback works as follows:
 
 1. **lazy** — slice 13 freezes the snapshot at first self-bind, deferring a pending copy until draw when required;
 2. **full first copy** — the initial snapshot is a complete surface copy, because a blur shader can sample neighbours
@@ -201,10 +203,10 @@ performance policy.
 
 - `WindowServer` → high Vulkan global queue priority, never throttled;
 - foreground/interactive app → medium priority, generous submission budget;
-- `mediaanalysisd` / `photoanalysisd` / `mds*` / `backupd*` / Spotlight-like daemons → low priority and a
+- `mediaanalysisd` / `photoanalysisd` / `mds*` / `backupd*` / `corespotlightd` / `spotlightknowledged` → low priority and a
   60 submits/s token bucket (4 burst), so a Photos or Spotlight batch cannot starve the compositor.
 
-The gate runs at command-buffer commit. Offline tests compile the same classification/token model from
+Slice 38 excludes the interactive Spotlight UI from background classification. Explicit low queue priority also enters the gate, subject to interactive thread overrides. The gate runs at command-buffer commit. Offline tests compile the same classification/token model from
 `subsystems/graphics-metal/xemtl_qos_model.h`.
 
 ## Submit-ahead sync and frame-pacing observation (slices 06 and 12–16)

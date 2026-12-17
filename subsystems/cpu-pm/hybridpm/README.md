@@ -2,9 +2,13 @@
 
 **问题（2026-12-10 实测）**：macOS 的 XCPM 早于 Intel 大小核，写 `IA32_HWP_REQUEST` 时按 100 MHz 一档算；Meteor Lake 大核的 HWP 一档只有 80 MHz（Linux `intel_pstate` 的 hybrid scaling factor）。所以 125H 大核标称 4.5 GHz，实测单线程只有 **3.37 GHz**，全核约 3.6 GHz。
 
-**做法**：Lilu 插件 route XCPM 写本核 HWP 请求的静态函数（`_xcpm_enable_pstate_ctrs + 0x1190`，26.7.1 `25G241` 与本机 26.7.3 `25G342` 逐字节相同；其它版本会在 0x4000 范围内找唯一匹配，找不到就不动，`route=3`）。苹果写完之后，如果本核 `HWP_CAPABILITIES` 的 highest 大于请求的 max，就把 max 换成 highest、desired 按同一比例放大（`hwp_math.h`）。小核的单位就是 100 MHz，highest 不超过 max，所以不受影响。
+**做法**：Lilu 插件 route XCPM 写本核 HWP 请求的静态函数（`_xcpm_enable_pstate_ctrs + 0x1190`，26.7.1 `25G241` 与本机 26.7.3 `25G342` 逐字节相同；其它版本会在 0x4000 范围内找唯一匹配，找不到就不动，`route=3`）。插件读取核心和包级请求中实际生效的上限，按 `highest / turbo_max` 换算大核性能档位。125H 上满档由 45 映射到 57，电池限频时 26 映射到 33，保留 XCPM 的限频意图。换算规则见 [hwp_math.h](hwp_math.h)。
 
-和参考实现（JulioNectar 的 XE-PM，Raptor Lake）的区别：这里是独立重写，**全程不用 `mp_rendezvous`**（本机以前就是被 rendezvous 类写法在 GuC 中断下搞出 panic，见 AGENTS.md 里的 `IntelSpeedShiftEPP`），所有 MSR 都在 XCPM 本来就在跑的那颗核上写；也不改功耗墙、不碰 PCI 设备。
+[FLMHHybridPM.cpp](FLMHHybridPM.cpp) 监听 `IOPMPowerSource` 事件。插电或电源未知时选用 `epp`，确认电池供电后选用 `epp_bat`。两者默认值 `-1` 表示沿用系统偏好。当系统 EPP 高于 128 或有效上限低于睿频上限时，插件拒绝把 EPP 调得比系统更低，避免抵消节能策略。
+
+2026-12-17 的[切电实测](../../../docs/quality.md)记录了插电 EPP 48、拔电 EPP 128。下方早期数据仅用于说明满档换算，不能据此推算电池续航。
+
+和参考实现（JulioNectar 的 XE-PM，Raptor Lake）的区别：这里是独立重写，**全程不用 `mp_rendezvous`**（本机以前就是被 rendezvous 类写法在 GuC 中断下搞出 panic，见 AGENTS.md 里的 `IntelSpeedShiftEPP`），所有 MSR 都在 XCPM 本来就在跑的那颗核上写；频率换算本身不写功耗墙，PL1 调节由独立选项控制。
 
 ## 实测（2026-12-10，25G342，U 盘 EFI，同一次开机里用 sysctl 现场开关对比）
 
@@ -27,7 +31,8 @@ XCPM 在这台机器上用的是 **HWP 包级请求**：每个核的请求都带
 | 方式 | 作用 |
 | --- | --- |
 | boot-arg `-flmhpm` | 必须加才生效（不加时 kext 加载了也什么都不做） |
-| `flmhpmepp=N`（0–255） | 覆盖 XCPM 的能耗偏好 EPP（XCPM 默认 128；2026-12-13 实测 `48` 为 1T/4T/16T 甜蜜点，全核比 `0` 高 ~10% 且单核省 6 W） |
+| `flmhpmepp=N`（0–255） | 设置外电能耗偏好 EPP（受系统节能限制；2026-12-13 实测 `48` 为 1T/4T/16T 甜蜜点，全核比 `0` 高 ~10% 且单核省 6 W） |
+| `flmhpmeppbat=N`（0–255） | 电池供电时的独立 EPP 偏好。读取 `sysctl debug.flmhpm.ac debug.flmhpm.epp debug.flmhpm.epp_bat debug.flmhpm.turbo_max` 可核对电源与配置，配置值不代表最终生效值 |
 | `flmhpmcst=1` | XCPM 空闲表里改开 C8/C10、关 C3（只在表项正好是 0x60/0x40/0x10 时才改），配合 `EPP=48` 与 `-hctput` 降低空载功耗 |
 | `flmhpmpl1=W`（15–65） | （`0.2.0+` 新增，默认关闭）写包级 `MSR 0x610` PL1（仅未锁位 `lock=0` 时生效，保留 PL2 与时间窗；配合 `IntelHybridCores` `hcpl1` 同步抬升 MMIO+MSR 双功耗墙） |
 | `-flmhpmoff` | 彻底关掉插件 |
@@ -40,14 +45,15 @@ XCPM 在这台机器上用的是 **HWP 包级请求**：每个核的请求都带
 ## 构建与测试
 
 ```bash
-bash build.sh <Lilu-1.7.3-DEBUG/Lilu.kext> <MacKernelSDK> <out>   # 与 NMTrust 同一套工具链，不需要 Xcode
+# 在仓库根目录执行，三个环境变量分别指向 Lilu DEBUG kext、MacKernelSDK 和输出目录的绝对路径
+bash subsystems/cpu-pm/hybridpm/build.sh "${LILU_DEBUG:?}" "${MAC_KERNEL_SDK:?}" "${OUT_DIR:?}"
 python3 tests/test_hybridpm.py   # 换算单测 + 本机内核里 XCPM 函数逐字节存在的检查
 ```
 
 ## 部署（必须先在 U 盘 EFI 上试）
 
 1. kext 放进 `EFI/OC/Kexts/`，`config.plist` 的 `Kernel → Add` 放在 `Lilu.kext` 之后，boot-args 加 `-flmhpm`。
-2. 开机后看 `sysctl debug.flmhpm.route`（应为 1）、`highest`（应约 56），再用 `sudo powermetrics --samplers cpu_power` 看单线程频率是否到 4.4 GHz 以上。
+2. 开机后看 `sysctl debug.flmhpm.route`（应为 1）、`highest`（本机实测 57），再用 `sudo powermetrics --samplers cpu_power` 看单线程频率是否到 4.4 GHz 以上。
 3. 回退：去掉 `-flmhpm`，或者在 OpenCore 菜单里换回内置盘 EFI。
 
 许可证：BSD-2-Clause（本仓库原创）。思路与 XCPM 位置来自 JulioNectar 的公开说明（Hackintosh-XPS13Plus-IrisXe-Tahoe，XE-PM），没有复制其代码。

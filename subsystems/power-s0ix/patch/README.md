@@ -15,7 +15,9 @@ On 2026-12-14, Run 7 on this MateBook (Tahoe 26.7.3, 25G342) used the **diagnost
 
 Run 7 reported `D0 verified`, `SleepAction same`, `WakeAction same` and `D0 restored` in IORegistry. The production patch keeps that summary and the standard residency counters. It omits the experimental dual-PMC SSRAM discovery, IOE-P MMIO and page dumps used to measure both tiles.
 
-Repeat the USB test with the stripped build, then measure overnight battery drain (mAh/h), unwanted wakes and lid-open recovery. Internal deployment is pending. Keep daily `pmset sleep 0 disablesleep 1` until those checks pass (#27).
+On 2026-12-17 the stripped production build completed six Deep Idle cycles in the [USB lab slot](../../../efi/slots/lab-s0ix.json). PC10 ranged from 89% to 99%. SLP_S0 totaled 118.90 s and reached 99.8% in the final cycle. All six cycles reported SN740 D0 restoration. These results apply to the tested USB build. The version string alone cannot identify the loaded variant.
+
+The external drive on SS02 triggered periodic XHCI DarkWake. No DarkWake occurred during a 127 s observation after unplugging it. Measure overnight battery drain (mAh/h), unwanted wakes and lid-open recovery with that drive removed. See the [validation matrix](../../../docs/quality.md). Internal deployment is pending. Keep daily `pmset sleep 0 disablesleep 1` until those checks pass (#27).
 
 ## Reference and lab settings
 
@@ -37,7 +39,7 @@ Repeat the USB test with the stripped build, then measure overnight battery drai
    - PCIe §5.5.4 sequence on the observed zeroed registers, root port first at each step: CTL2 `0x29` on both → CTL1 timing `0x40723c00/0x40720000` → CTL1 bit 0 `0x40723c01/0x40720001`. The L1.2 path never writes PMCSR or LnkCtl, even with the legacy `-s0ixclkpm` flag.
    - Each write checks identity, D0 and both register images, then reads back the result. SleepAction and WakeAction only inspect L1.2. On return to D0, `powerStateDidChangeTo()` disables the endpoint first, then the port, before restoring timing. Interrupted writes use the same guarded rollback. Foreign changes block restoration and further programming.
    - A zero capability mask from `registerInterestedDriver()` keeps the registration. If the PM root is missing, the existing battery timer retries without registering the endpoint twice.
-   - If recovery completes after the normal 500 ms wake report, a one-shot workloop timer refreshes only `PCI-PM L1.2 last sleep` (including failure outcomes). The 15 s display check keeps its original deadline.
+   - If recovery completes after the normal 500 ms wake report, the workloop timer refreshes only `PCI-PM L1.2 last sleep` (including failure outcomes). D0 recovery allows up to 15 retries at 100 ms intervals. A skipped cycle cannot inherit an earlier transaction’s result. The 15 s display check keeps its original deadline.
 3. **Meteor Lake SoC-M LTR map**:
    - The 26-entry `kLtrMtl` map identifies `IOE_PMC` at index 25 on the existing SoC-M PMC page. For Deep Idle only, the upstream LTR path ORs bit 25 into `LTR_IGNORE` and restores its saved value at wake. Run 7 recorded `0x00000000 → 0x02000000` during the halt.
 

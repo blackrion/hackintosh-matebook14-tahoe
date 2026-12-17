@@ -12,7 +12,7 @@
   Run `python3 subsystems/power-s0ix/build_s0ixstandby_flmh.py` to build the signed bundle at
   `subsystems/power-s0ix/dist/0.10.0-flmh-d0/S0ixStandby.kext`. Before copying, `flmh usb` checks
   the binary for `SN740 D0 pre-notify` and both FLMH and TPM markers. A dry run only prints the plan.
-  The slot does not supply the XeGfx s2idle RC6 fix. See the [Run 7 evidence and limits](../subsystems/power-s0ix/patch/README.md).
+  The slot does not supply the XeGfx s2idle RC6 fix. See the [diagnostic Run 7 and production USB results](../subsystems/power-s0ix/patch/README.md).
 - `slots/lab-hybridcores.json` is the IntelHybridCores 0.5.1 USB lab slot (single kernel layer; instruction-signature
   offset resolver + `debug.hc_selftest` + runtime-toggleable `debug.hc_boost`). Supply the verified bundle before staging.
 - `slots/lab-mixed-refused.json` exists so the tests can prove a kernel+userland mixed plan is rejected.
