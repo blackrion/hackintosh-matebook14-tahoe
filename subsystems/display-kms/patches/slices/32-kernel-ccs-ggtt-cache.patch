@@ -1,0 +1,521 @@
+diff --git a/gpu/xegfx/shim/include/xg_i915.h b/gpu/xegfx/shim/include/xg_i915.h
+index 44291b0..e920dcc 100644
+--- a/gpu/xegfx/shim/include/xg_i915.h
++++ b/gpu/xegfx/shim/include/xg_i915.h
+@@ -68,6 +68,7 @@ void xg_i915_flip_snap_free(void *snap);
+ int xg_flip_init(unsigned long long surface_bytes, unsigned int slots, unsigned long long *ggtt_out,
+     unsigned int *count_out);
+ /* §37.14: every 4 KiB page of a GEM object the plugin pinned for scanout (XG_DRM_IOCTL_BO_SCANOUT), by its token */
++int xg_scanout_bo_pin(unsigned int token, int acquire);
+ int xg_scanout_bo_phys(unsigned int token, unsigned long long *phys, unsigned int cap, unsigned int *npages,
+     unsigned long long *bytes);
+ int xg_flip_map(unsigned int slot, unsigned long long surface_bytes, const unsigned long long *phys,
+diff --git a/gpu/xegfx/shim/src/xnu/xg_kext.cpp b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+index e00387c..b7ba32a 100644
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+@@ -573,6 +573,11 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
+ 		int err = xg_flip_unmap((unsigned int)(uintptr_t)p1, (unsigned long long)(uintptr_t)p2);
+ 		return (err == 0 ? kIOReturnSuccess : kIOReturnError);
+ 	}
++	/* "xgScanoutPin" (token, acquire != 0): hold/release an accel pin on a scanout BO independent of DRM close. */
++	if (name && name->isEqualTo("xgScanoutPin")) {
++		int err = xg_scanout_bo_pin((unsigned int)(uintptr_t)p1, (int)(uintptr_t)p2);
++		return (err == 0 ? kIOReturnSuccess : err == -EINVAL ? kIOReturnBadArgument : kIOReturnNotFound);
++	}
+ 	/* "xgScanoutPhys" (token, u64 *phys out, capacity, u64 out[2] = { pages, bytes }): §37.14 -- the pages of a GEM object
+ 	 * the plugin pinned for scanout, one per 4 KiB as xgFlipMap takes them; kIOReturnNoSpace (with out set) if too few. */
+ 	if (name && name->isEqualTo("xgScanoutPhys") && p4) {
+diff --git a/gpu/xkpi/src/i915/xg_i915_map.c b/gpu/xkpi/src/i915/xg_i915_map.c
+index c1122a2..fe4d315 100644
+--- a/gpu/xkpi/src/i915/xg_i915_map.c
++++ b/gpu/xkpi/src/i915/xg_i915_map.c
+@@ -75,6 +75,8 @@ struct xg_scan {
+ 	struct list_head		link;
+ 	void				*key;
+ 	u32				token;
++	unsigned int			accel_refs;
++	bool				drm_dead;
+ 	struct drm_i915_gem_object	*obj;
+ };
+ 
+@@ -307,21 +309,68 @@ static int
+ xg_scan_del(void *key, struct xg_drm_bo_scanout *a)
+ {
+ 	struct xg_scan *e, *found = NULL;
++	bool matched = false;
+ 
+ 	mutex_lock(&xg_scans_lock);
+ 	list_for_each_entry(e, &xg_scans, link)
+ 		if (e->key == key && e->token == a->token) {
+-			list_del(&e->link);
+-			found = e;
++			matched = true;
++			e->drm_dead = true;
++			e->key = NULL;
++			if (e->accel_refs == 0) {
++				list_del(&e->link);
++				found = e;
++			}
+ 			break;
+ 		}
+ 	mutex_unlock(&xg_scans_lock);
+-	if (found == NULL)
++	if (!matched)
+ 		return -EINVAL;
+-	xg_scan_free(found);
++	if (found != NULL)
++		xg_scan_free(found);
+ 	return 0;
+ }
+ 
++/*
++ * "xgScanoutPin" (xg_kext.cpp): keep a registered scanout GEM object referenced and its pages pinned
++ * independently of the DRM file lifetime while XeGfxAccel holds or scans it.
++ */
++int
++xg_scanout_bo_pin(unsigned int token, int acquire)
++{
++	struct xg_scan *e, *drop = NULL;
++	int err = -ENOENT;
++
++	if (token == 0)
++		return -EINVAL;
++	mutex_lock(&xg_scans_lock);
++	list_for_each_entry(e, &xg_scans, link) {
++		if (e->token != token)
++			continue;
++		if (acquire) {
++			if (e->drm_dead) {
++				err = -ENOENT;
++			} else {
++				e->accel_refs++;
++				err = 0;
++			}
++		} else {
++			if (e->accel_refs > 0)
++				e->accel_refs--;
++			if (e->drm_dead && e->accel_refs == 0) {
++				list_del(&e->link);
++				drop = e;
++			}
++			err = 0;
++		}
++		break;
++	}
++	mutex_unlock(&xg_scans_lock);
++	if (drop != NULL)
++		xg_scan_free(drop);
++	return err;
++}
++
+ /*
+  * "xgScanoutPhys" (xg_kext.cpp): the physical address of every 4 KiB page of token's object, as xg_flip_map takes
+  * them; *npages and *bytes say how many there are.  -ENOSPC (with both set) when cap is too small.
+@@ -854,8 +903,12 @@ xg_map_close(void *key)
+ 
+ 		mutex_lock(&xg_scans_lock);
+ 		list_for_each_entry_safe(e, et, &xg_scans, link)
+-			if (e->key == key)
+-				list_move(&e->link, &gone);
++			if (e->key == key) {
++				e->drm_dead = true;
++				e->key = NULL;
++				if (e->accel_refs == 0)
++					list_move(&e->link, &gone);
++			}
+ 		mutex_unlock(&xg_scans_lock);
+ 		list_for_each_entry_safe(e, et, &gone, link)
+ 			xg_scan_free(e);
+diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
+index 5178c3f..43e040c 100644
+--- a/kexts/NVRM/accel/nvrm-accel.cpp
++++ b/kexts/NVRM/accel/nvrm-accel.cpp
+@@ -418,12 +418,14 @@ public:
+     }
+     void free() APPLE_KEXT_OVERRIDE {
+         nvSurfClose(&fMarks);
++        nvXePoDropClient(this);
++        nvXeCcsDropClient(this);
+         dropRemoteDrmMinors();
+         if (fRes) { fRes->release(); fRes = nullptr; }
+         if (fDrmLock) { IOLockFree(fDrmLock); fDrmLock = nullptr; }
+         IOUserClient::free();
+     }
+-    IOReturn clientClose() APPLE_KEXT_OVERRIDE { nvSurfClose(&fMarks); dropRemoteDrmMinors(); nvXePoDropClient(this); nvXeCcsDropClient(this); terminate(); return kIOReturnSuccess; }
++    IOReturn clientClose() APPLE_KEXT_OVERRIDE { nvSurfClose(&fMarks); nvXePoDropClient(this); nvXeCcsDropClient(this); dropRemoteDrmMinors(); terminate(); return kIOReturnSuccess; }
+     IOReturn externalMethod(uint32_t sel, IOExternalMethodArguments *a, IOExternalMethodDispatch *,
+                             OSObject *, void *) APPLE_KEXT_OVERRIDE {
+         static IOService *res;
+@@ -1923,6 +1925,8 @@ struct NVXeFlipMapping {
+     IOSurface *surf;
+     IOMemoryDescriptor *md;
+     uint32_t sid;
++    unsigned int ccsToken;
++    uint64_t ccsGen;
+     unsigned long long bytes;
+     bool valid;
+ };
+@@ -1951,9 +1955,11 @@ struct NVXeMapGuard {
+ static void nvXeFlipReleaseMapping(NVXeFlipMapping &m)
+ {
+     if (!m.valid) return;
+-    m.md->complete(kIODirectionNone);
+-    m.md->release();
+-    ((OSObject *)m.surf)->release();
++    if (m.md) {
++        m.md->complete(kIODirectionNone);
++        m.md->release();
++    }
++    if (m.surf) ((OSObject *)m.surf)->release();
+     m = {};
+ }
+ 
+@@ -1962,6 +1968,17 @@ static void nvXeFlipCacheClearSlot(unsigned slot)
+     nvXeFlipReleaseMapping(gXeFlipCache[slot]);
+ }
+ 
++static void nvXeFlipCacheDropCcsLocked(unsigned int token, uint64_t gen)
++{
++    if (!token && !gen) return;
++    for (unsigned i = 0; i < NV_XE_FLIP_SLOTS; ++i) {
++        const NVXeFlipMapping &m = gXeFlipCache[i];
++        if (!m.valid || !m.ccsToken) continue;
++        if ((gen && m.ccsGen == gen) || (token && m.ccsToken == token))
++            nvXeFlipCacheClearSlot(i);
++    }
++}
++
+ static void nvXeFlipCacheClearAll()
+ {
+     for (unsigned i = 0; i < NV_XE_FLIP_SLOTS; ++i) {
+@@ -2289,11 +2306,14 @@ struct NVXeCcsImg {
+     unsigned int sid, token, mainPitch, ccsOff, ccsPitch, npages, busy;
+     unsigned int retired;	// a newer image of the surface was registered: kept only until it is unregistered
+     void *client;	// the DRM client that registered it: its images go when it closes (§37.17)
++    uint64_t gen;	// monotonic registration ID so cached GGTT slots never alias reused tokens
++    bool pinned;	// accel holds an independent xgScanoutPin reference on token
+     unsigned long long bytes;
+     unsigned long long *phys;	// IOMalloc'd, npages entries
+ };
+ #define NV_XE_CCS_MAX 8
+ static NVXeCcsImg gXeCcs[NV_XE_CCS_MAX];
++static uint64_t gXeCcsGen;
+ static IOLock *gXeCcsLock;
+ static unsigned int gXeCcsFrontTok, gXeCcsPrevTok, gXeCcsUncertainTok;	// tokens the display may still scan
+ static IOLock *nvXeCcsLock(void)
+@@ -2439,16 +2459,50 @@ static int nvXeCcsTake(unsigned int sid, NVXeCcsImg *out)
+     return found;
+ }
+ static void nvXeCcsFreeLocked(NVXeCcsImg *e);
++static void nvXeCcsReleasePins(const unsigned int *toks, unsigned n)
++{
++    for (unsigned i = 0; i < n; i++) {
++        if (toks[i]) (void)nvAccelResidentCall("xgScanoutPin", (void *)(uintptr_t)toks[i], nullptr, nullptr, nullptr);
++    }
++}
++static unsigned nvXeCcsReapLocked(unsigned int *relToks, unsigned cap, bool hasMapLock)
++{
++    unsigned n = 0;
++    for (unsigned i = 0; i < NV_XE_CCS_MAX; i++) {
++        NVXeCcsImg *e = &gXeCcs[i];
++        if (!e->sid || !e->retired || e->client || e->busy) continue;
++        if (e->token == gXeCcsFrontTok || e->token == gXeCcsPrevTok || e->token == gXeCcsUncertainTok) continue;
++        if (hasMapLock) nvXeFlipCacheDropCcsLocked(e->token, e->gen);
++        if (e->pinned && n < cap) relToks[n++] = e->token;
++        nvXeCcsFreeLocked(e);
++    }
++    return n;
++}
++static void nvXeCcsReapRetired(void)
++{
++    IOLock *l = nvXeCcsLock(); if (!l) return;
++    unsigned int relToks[NV_XE_CCS_MAX];
++    unsigned relN = 0;
++    {
++        NVXeMapGuard mapGuard;
++        IOLockLock(l);
++        relN = nvXeCcsReapLocked(relToks, NV_XE_CCS_MAX, mapGuard.lock != nullptr);
++        IOLockUnlock(l);
++    }
++    nvXeCcsReleasePins(relToks, relN);
++}
+ static void nvXeCcsGive(unsigned int token)
+ {
+     IOLock *l = nvXeCcsLock(); if (!l) return;
++    bool needReap = false;
+     IOLockLock(l);
+     for (unsigned i = 0; i < NV_XE_CCS_MAX; i++) if (gXeCcs[i].token == token && gXeCcs[i].busy) {
+         gXeCcs[i].busy--;
+-        if (!gXeCcs[i].busy && gXeCcs[i].retired && !gXeCcs[i].client) nvXeCcsFreeLocked(&gXeCcs[i]);   // its client is gone (§37.17)
++        if (!gXeCcs[i].busy && gXeCcs[i].retired && !gXeCcs[i].client) needReap = true;   // its client is gone (§37.17)
+         break;
+     }
+     IOLockUnlock(l);
++    if (needReap) nvXeCcsReapRetired();
+ }
+ static void nvXeCcsFreeLocked(NVXeCcsImg *e)
+ {
+@@ -2460,9 +2514,18 @@ static IOReturn nvXeCcsRegister(unsigned int sid, unsigned int token, unsigned i
+ {
+     if (!gIopXeCcs || !gIopXeTile4) return kIOReturnUnsupported;
+     if (!sid || !token || !mainPitch || (mainPitch & 511u) || (ccsOff & 0xfffu) || ccsPitch != ((mainPitch + 511u) / 512u) * 64u) return kIOReturnBadArgument;
++    const IOReturn pinRc = nvAccelResidentCall("xgScanoutPin", (void *)(uintptr_t)token, (void *)1, nullptr, nullptr);
++    if (pinRc != kIOReturnSuccess) {
++        OSAddAtomic64(1, &gCntXeCcsFail);
++        return pinRc;
++    }
++    const bool pinned = true;
++    auto releaseNewPin = [&]() {
++        if (pinned) (void)nvAccelResidentCall("xgScanoutPin", (void *)(uintptr_t)token, nullptr, nullptr, nullptr);
++    };
+     const unsigned int cap = NV_XE_FLIP_MAX_PAGES;
+     unsigned long long *phys = (unsigned long long *)IOMalloc(cap * sizeof(unsigned long long));
+-    if (!phys) return kIOReturnNoMemory;
++    if (!phys) { releaseNewPin(); return kIOReturnNoMemory; }
+     unsigned long long out[2] = { 0, 0 };
+     IOReturn rc = nvAccelResidentCall("xgScanoutPhys", (void *)(uintptr_t)token, phys, (void *)(uintptr_t)cap, out);
+     const unsigned int npages = (unsigned int)out[0];
+@@ -2471,29 +2534,45 @@ static IOReturn nvXeCcsRegister(unsigned int sid, unsigned int token, unsigned i
+         rc = kIOReturnBadArgument;
+     if (rc != kIOReturnSuccess) {
+         IOFree(phys, cap * sizeof(unsigned long long));
++        releaseNewPin();
+         OSAddAtomic64(1, &gCntXeCcsFail);
+         ALOG("iop: CCS: surface %u token %u: no pages (0x%x, %u pages, %llu bytes)", sid, token, rc, npages, bytes);
+         return rc;
+     }
+     unsigned long long *exact = (unsigned long long *)IOMalloc(npages * sizeof(unsigned long long));
+-    if (!exact) { IOFree(phys, cap * sizeof(unsigned long long)); return kIOReturnNoMemory; }
++    if (!exact) { IOFree(phys, cap * sizeof(unsigned long long)); releaseNewPin(); return kIOReturnNoMemory; }
+     memcpy(exact, phys, npages * sizeof(unsigned long long));
+     IOFree(phys, cap * sizeof(unsigned long long));
+-    IOLock *l = nvXeCcsLock(); if (!l) { IOFree(exact, npages * sizeof(unsigned long long)); return kIOReturnNoMemory; }
+-    IOLockLock(l);
++    IOLock *l = nvXeCcsLock(); if (!l) { IOFree(exact, npages * sizeof(unsigned long long)); releaseNewPin(); return kIOReturnNoMemory; }
++    unsigned int relToks[NV_XE_CCS_MAX];
++    unsigned relN = 0;
+     int slot = -1;
+-    for (unsigned i = 0; i < NV_XE_CCS_MAX && slot < 0; i++)
+-        if (gXeCcs[i].sid == sid && gXeCcs[i].client == client && !gXeCcs[i].busy && gXeCcs[i].token != gXeCcsFrontTok && gXeCcs[i].token != gXeCcsPrevTok &&
+-            gXeCcs[i].token != gXeCcsUncertainTok) { nvXeCcsFreeLocked(&gXeCcs[i]); slot = (int)i; }
+-    for (unsigned i = 0; i < NV_XE_CCS_MAX && slot < 0; i++) if (!gXeCcs[i].sid) slot = (int)i;
+-    if (slot >= 0) for (unsigned i = 0; i < NV_XE_CCS_MAX; i++) if (gXeCcs[i].sid == sid) gXeCcs[i].retired = 1;
+-    if (slot >= 0) {
+-        NVXeCcsImg *e = &gXeCcs[slot];
+-        e->sid = sid; e->token = token; e->mainPitch = mainPitch; e->ccsOff = ccsOff; e->ccsPitch = ccsPitch;
+-        e->npages = npages; e->bytes = bytes; e->phys = exact; e->busy = 0; e->client = client;
++    {
++        // Keep global lock hierarchy gXeMapLock -> gXeCcsLock (matching nvAccelXeFlipArm).
++        NVXeMapGuard mapGuard;
++        IOLockLock(l);
++        for (unsigned i = 0; i < NV_XE_CCS_MAX && slot < 0; i++)
++            if (gXeCcs[i].sid == sid && gXeCcs[i].client == client && !gXeCcs[i].busy && gXeCcs[i].token != gXeCcsFrontTok && gXeCcs[i].token != gXeCcsPrevTok &&
++                gXeCcs[i].token != gXeCcsUncertainTok) {
++                if (mapGuard.lock) nvXeFlipCacheDropCcsLocked(gXeCcs[i].token, gXeCcs[i].gen);
++                if (gXeCcs[i].pinned && relN < NV_XE_CCS_MAX) relToks[relN++] = gXeCcs[i].token;
++                nvXeCcsFreeLocked(&gXeCcs[i]);
++                slot = (int)i;
++            }
++        for (unsigned i = 0; i < NV_XE_CCS_MAX && slot < 0; i++) if (!gXeCcs[i].sid) slot = (int)i;
++        if (slot >= 0) for (unsigned i = 0; i < NV_XE_CCS_MAX; i++) if (gXeCcs[i].sid == sid) {
++            if (mapGuard.lock) nvXeFlipCacheDropCcsLocked(gXeCcs[i].token, gXeCcs[i].gen);
++            gXeCcs[i].retired = 1;
++        }
++        if (slot >= 0) {
++            NVXeCcsImg *e = &gXeCcs[slot];
++            e->sid = sid; e->token = token; e->mainPitch = mainPitch; e->ccsOff = ccsOff; e->ccsPitch = ccsPitch;
++            e->npages = npages; e->bytes = bytes; e->phys = exact; e->busy = 0; e->client = client; e->gen = ++gXeCcsGen; e->pinned = pinned;
++        }
++        IOLockUnlock(l);
+     }
+-    IOLockUnlock(l);
+-    if (slot < 0) { IOFree(exact, npages * sizeof(unsigned long long)); OSAddAtomic64(1, &gCntXeCcsFail); return kIOReturnNoResources; }
++    nvXeCcsReleasePins(relToks, relN);
++    if (slot < 0) { IOFree(exact, npages * sizeof(unsigned long long)); releaseNewPin(); OSAddAtomic64(1, &gCntXeCcsFail); return kIOReturnNoResources; }
+     const SInt64 n = OSAddAtomic64(1, &gCntXeCcsRegs);
+     if (n < 32 || (n & 0xff) == 0)
+         ALOG("iop: CCS: surface %u token %u registered: %llu bytes (%u pages), pitch %u, CCS at %u pitch %u", sid, token, bytes,
+@@ -2503,36 +2582,53 @@ static IOReturn nvXeCcsRegister(unsigned int sid, unsigned int token, unsigned i
+ // §37.17: a closing DRM client (WindowServer exits or restarts) takes its images along.  They were left behind before:
+ // eight restarts filled the table, and worse, IOSurface IDs are reused -- the next WindowServer's scanout surface could
+ // match a dead one's entry, and its flips mapped pages the core had already unpinned (11-03 18:2x: the top of the screen
+-// white until compressed scanout was switched off).  An entry being mapped right now (busy) is only marked retired.
++// white until compressed scanout was switched off).  An entry still being mapped or scanned stays pinned until retired.
+ static void nvXeCcsDropClient(void *client)
+ {
+     IOLock *l = nvXeCcsLock(); if (!l || !client) return;
+     unsigned dropped = 0, kept = 0;
+-    IOLockLock(l);
+-    for (unsigned i = 0; i < NV_XE_CCS_MAX; i++) {
+-        NVXeCcsImg *e = &gXeCcs[i];
+-        if (!e->sid || e->client != client) continue;
+-        if (e->busy) { e->retired = 1; e->client = nullptr; kept++; continue; }
+-        nvXeCcsFreeLocked(e); dropped++;
++    unsigned int relToks[NV_XE_CCS_MAX];
++    unsigned relN = 0;
++    {
++        NVXeMapGuard mapGuard;
++        IOLockLock(l);
++        for (unsigned i = 0; i < NV_XE_CCS_MAX; i++) {
++            NVXeCcsImg *e = &gXeCcs[i];
++            if (!e->sid || e->client != client) continue;
++            if (mapGuard.lock) nvXeFlipCacheDropCcsLocked(e->token, e->gen);
++            if (e->busy || e->token == gXeCcsFrontTok || e->token == gXeCcsPrevTok || e->token == gXeCcsUncertainTok) {
++                e->retired = 1; e->client = nullptr; kept++; continue;
++            }
++            if (e->pinned && relN < NV_XE_CCS_MAX) relToks[relN++] = e->token;
++            nvXeCcsFreeLocked(e); dropped++;
++        }
++        IOLockUnlock(l);
+     }
+-    IOLockUnlock(l);
+-    if (dropped || kept) ALOG("iop: CCS: client closed, %u compressed image(s) dropped%s", dropped, kept ? " (some still being mapped: retired)" : "");
++    nvXeCcsReleasePins(relToks, relN);
++    if (dropped || kept) ALOG("iop: CCS: client closed, %u compressed image(s) dropped%s", dropped, kept ? " (some still being mapped/scanned: retired)" : "");
+ }
+ // selector 10: busy while the display may still scan it or a flip is mapping it; the plugin tries again later
+ static IOReturn nvXeCcsUnregister(unsigned int sid, unsigned int token)
+ {
+     IOLock *l = nvXeCcsLock(); if (!l) return kIOReturnNoMemory;
+     IOReturn rc = kIOReturnNotFound;
+-    IOLockLock(l);
+-    for (unsigned i = 0; i < NV_XE_CCS_MAX; i++) {
+-        NVXeCcsImg *e = &gXeCcs[i];
+-        if (e->sid != sid || e->token != token) continue;
+-        if (e->busy || token == gXeCcsFrontTok || token == gXeCcsPrevTok || token == gXeCcsUncertainTok) { rc = kIOReturnBusy; break; }
+-        nvXeCcsFreeLocked(e); rc = kIOReturnSuccess; break;
++    unsigned int relTok = 0;
++    {
++        NVXeMapGuard mapGuard;
++        IOLockLock(l);
++        for (unsigned i = 0; i < NV_XE_CCS_MAX; i++) {
++            NVXeCcsImg *e = &gXeCcs[i];
++            if (e->sid != sid || e->token != token) continue;
++            if (e->busy || token == gXeCcsFrontTok || token == gXeCcsPrevTok || token == gXeCcsUncertainTok) { rc = kIOReturnBusy; break; }
++            if (mapGuard.lock) nvXeFlipCacheDropCcsLocked(e->token, e->gen);
++            if (e->pinned) relTok = e->token;
++            nvXeCcsFreeLocked(e); rc = kIOReturnSuccess; break;
++        }
++        // a token no longer registered may still be on the panel (a newer image replaced it in the table)
++        if (rc == kIOReturnNotFound && (token == gXeCcsFrontTok || token == gXeCcsPrevTok || token == gXeCcsUncertainTok)) rc = kIOReturnBusy;
++        IOLockUnlock(l);
+     }
+-    // a token no longer registered may still be on the panel (a newer image replaced it in the table)
+-    if (rc == kIOReturnNotFound && (token == gXeCcsFrontTok || token == gXeCcsPrevTok || token == gXeCcsUncertainTok)) rc = kIOReturnBusy;
+-    IOLockUnlock(l);
++    if (relTok) nvXeCcsReleasePins(&relTok, 1);
+     return rc;
+ }
+ // The surfaces flipped lately: the plugin draws these Tile4.
+@@ -2726,6 +2822,12 @@ static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitc
+                              void (*armed)(void *) = nullptr, void *armedArg = nullptr, void *snap = nullptr,
+                              bool *kept = nullptr, uint64_t epoch = 0)
+ {
++    // Deferred CCS pin release runs after NVXeMapGuard unlocks on return.
++    struct CcsPinReleaser {
++        unsigned int toks[NV_XE_CCS_MAX];
++        unsigned n;
++        ~CcsPinReleaser() { nvXeCcsReleasePins(toks, n); }
++    } ccsPinRel = { {}, 0 };
+     // Reserve the leave symbol before admission so cleanup never needs to allocate.
+     IOService *resident = nvAccelResident();
+     const OSSymbol *leave = OSSymbol::withCStringNoCopy("xgSleepGateLeave");
+@@ -2953,15 +3055,19 @@ static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitc
+     const uint32_t sid = s->getSurfaceID();
+     unsigned int slot = 0;
+     bool hit = false;
+-    for (unsigned i = 0; !useCcs && i < gXeFlipSlots; ++i) {
++    for (unsigned i = 0; i < gXeFlipSlots; ++i) {
+         const NVXeFlipMapping &m = gXeFlipCache[i];
+-        if (i != gXeFlipLive && m.valid && m.surf == s && m.sid == sid && m.bytes == bytes) {
+-            slot = i;
+-            hit = true;
+-            gXeFlipNext = (slot + 1) % gXeFlipSlots;
+-            // Old residents may not expose this optional PSR wakeup.
+-            (void)nvAccelResidentCall("xgFlipKick", nullptr, nullptr, nullptr, nullptr);
+-            OSAddAtomic64(1, &gCntXeFlipMapHits);
++        if (i == gXeFlipLive || !m.valid || m.sid != sid || m.bytes != bytes) continue;
++        const bool match = useCcs
++            ? (m.ccsToken != 0 && m.ccsToken == ccs.token && m.ccsGen == ccs.gen)
++            : (m.ccsToken == 0 && m.surf == s);
++        if (match) {
++            if (nvAccelResidentCall("xgFlipKick", nullptr, nullptr, nullptr, nullptr) == kIOReturnSuccess) {
++                slot = i;
++                hit = true;
++                gXeFlipNext = (slot + 1) % gXeFlipSlots;
++                OSAddAtomic64(1, &gCntXeFlipMapHits);
++            }
+             break;
+         }
+     }
+@@ -2971,12 +3077,14 @@ static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitc
+     }
+     if (slot == gXeFlipLive) { OSAddAtomic64(1, &gCntXeFlipMiss); return (false); }
+     if (!hit) nvXeFlipCacheClearSlot(slot);
+-    if (useCcs) {
++    if (useCcs && !hit) {
+         // §37.14: the object stays pinned by its token until the plugin unregisters it (refused while it is scanned)
+         const IOReturn ccsRc = nvAccelResidentCall("xgFlipMap", (void *)(uintptr_t)slot, ccs.phys, (void *)(uintptr_t)ccs.npages,
+                                                    (void *)(uintptr_t)bytes);
+         if (ccsRc != kIOReturnSuccess) { OSAddAtomic64(1, &gCntXeCcsFail); OSAddAtomic64(1, &gCntXeFlipFail); return (false); }
+-    } else if (!hit) {
++        gXeFlipCache[slot] = { nullptr, nullptr, sid, ccs.token, ccs.gen, bytes, true };
++        OSAddAtomic64(1, &gCntXeFlipMapMisses);
++    } else if (!useCcs && !hit) {
+     IOMemoryDescriptor *md = s->getMemoryDescriptor();
+     if (!md || md->getLength() < bytes) { OSAddAtomic64(1, &gCntXeFlipFail); return (false); }
+     if (md->prepare(kIODirectionNone) != kIOReturnSuccess) { OSAddAtomic64(1, &gCntXeFlipFail); return (false); }
+@@ -3003,7 +3111,7 @@ static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitc
+     }
+     ((OSObject *)s)->retain();
+     md->retain();
+-    gXeFlipCache[slot] = { s, md, sid, bytes, true };
++    gXeFlipCache[slot] = { s, md, sid, 0, 0, bytes, true };
+     OSAddAtomic64(1, &gCntXeFlipMapMisses);
+     }
+     // Pipe teardown can still invalidate the epoch during mapping.
+@@ -3054,7 +3162,14 @@ static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitc
+     nvAccelXeFlipDrop(&gXeFlipPrev);
+     gXeFlipPrev = gXeFlipFront;
+     gXeFlipFront = s; ((OSObject *)s)->retain();
+-    gXeCcsPrevTok = gXeCcsFrontTok; gXeCcsFrontTok = useCcs ? ccs.token : 0;	// §37.14
++    if (IOLock *cl = nvXeCcsLock()) {
++        IOLockLock(cl);
++        gXeCcsPrevTok = gXeCcsFrontTok; gXeCcsFrontTok = useCcs ? ccs.token : 0;	// §37.14
++        ccsPinRel.n = nvXeCcsReapLocked(ccsPinRel.toks, NV_XE_CCS_MAX, true);
++        IOLockUnlock(cl);
++    } else {
++        gXeCcsPrevTok = gXeCcsFrontTok; gXeCcsFrontTok = useCcs ? ccs.token : 0;	// §37.14
++    }
+     nvXeFlipReleaseMapping(gXeHeldLive);
+     gXeFlipLive = slot; gXeFlipNext = (slot + 1) % gXeFlipSlots;
+     nvXeScanoutNote(s->getSurfaceID());
+@@ -3411,6 +3526,11 @@ static IOReturn nvXePresent(struct XeGfxPresent *p, bool home = false)
+         if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gXePresentLock)) IOLockFree(l);
+     }
+     if (!gXePresentLock) { OSAddAtomic64(1, &gCntPresentFail); return kIOReturnNoMemory; }
++    struct PresentCcsPinReleaser {
++        unsigned int toks[NV_XE_CCS_MAX];
++        unsigned n;
++        ~PresentCcsPinReleaser() { nvXeCcsReleasePins(toks, n); }
++    } ccsPinRel = { {}, 0 };
+     IOLockLock(gXePresentLock);
+     NVXeMapGuard mapping;
+     if (!mapping.lock) { IOLockUnlock(gXePresentLock); return kIOReturnNoMemory; }
+@@ -3549,7 +3669,14 @@ static IOReturn nvXePresent(struct XeGfxPresent *p, bool home = false)
+             nvAccelXeFlipDrop(&gXeFlipUncertain);
+             nvAccelXeFlipDrop(&gXeFlipPrev);
+             nvAccelXeFlipDrop(&gXeFlipFront);
+-            gXeCcsUncertainTok = gXeCcsPrevTok = gXeCcsFrontTok = 0;	// §37.14: the adapter's buffer is on the panel
++            if (IOLock *cl = nvXeCcsLock()) {
++                IOLockLock(cl);
++                gXeCcsUncertainTok = gXeCcsPrevTok = gXeCcsFrontTok = 0;	// §37.14: the adapter's buffer is on the panel
++                ccsPinRel.n = nvXeCcsReapLocked(ccsPinRel.toks, NV_XE_CCS_MAX, true);
++                IOLockUnlock(cl);
++            } else {
++                gXeCcsUncertainTok = gXeCcsPrevTok = gXeCcsFrontTok = 0;	// §37.14: the adapter's buffer is on the panel
++            }
+             gXeFlipLive = ~0u;
+             gXeUncertainSlot = ~0u;
+             nvXeFlipCacheClearAll();

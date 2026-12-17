@@ -165,7 +165,8 @@
       "subsystems/display-kms/patches/slices/15-kernel-rw-fence.patch",
       "subsystems/display-kms/patches/slices/16-kernel-rq-stats.patch",
       "subsystems/display-kms/patches/slices/25-kernel-boost-cadence.patch",
-      "subsystems/display-kms/patches/slices/28-kernel-irq-boost-restore.patch"
+      "subsystems/display-kms/patches/slices/28-kernel-irq-boost-restore.patch",
+      "subsystems/display-kms/patches/slices/32-kernel-ccs-ggtt-cache.patch"
     ],
     "kms_drm": [
       "subsystems/display-kms/patches/kernel/xegfx-drm-shmem-multipage.patch",
@@ -196,7 +197,8 @@
       "subsystems/display-kms/patches/slices/27-xemtl-drawable-blit-refl.patch",
       "subsystems/display-kms/patches/slices/29-xemtl-unbind-lod-resolve.patch",
       "subsystems/display-kms/patches/slices/30-xemtl-heap-depth-cmdbuf-desc.patch",
-      "subsystems/display-kms/patches/slices/31-xemtl-3d-attachment-view.patch"
+      "subsystems/display-kms/patches/slices/31-xemtl-3d-attachment-view.patch",
+      "subsystems/display-kms/patches/slices/33-xemtl-multiqueue-fence-retire.patch"
     ],
     "mesa_anv": [
       "subsystems/graphics-metal/patches/aw-0033-mesa-anv-xemtl-residency-pointer-push.patch",

@@ -1,0 +1,163 @@
+diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
+index 8a4610b..68d7253 100644
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -1322,15 +1322,47 @@ static void nvmtl_pump_buffers(void) {
+                     dispatch_sync(nvmtl_ahead, ^{ nvmtl_gsub_ahead_pass(nil); });
+                 }
+                 BOOL progress = NO;
++                BOOL keepLooping = NO;
++                const uint64_t passNowNs = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++                XeMTLCommandBuffer *waitCbs[64];
++                nvmtl_inflight *waitInfs[64];
++                unsigned nWaiting = 0;
++                XeMTLCommandBuffer *oldestStalledCb = nil;
++                uint64_t oldestStalledAge = 0;
+                 for (XeMTLCommandBuffer *cb in batch) {
+                     BOOL eligible;
++                    nvmtl_inflight *pendingInf = NULL;
+                     @synchronized ([XeMTLCommandBuffer class]) {
+                         NSMutableArray *reservations = cb->_queue->_reservations;
+                         while (reservations.count && !((XeMTLQueueReservation *)reservations.firstObject)->buffer)
+                             [reservations removeObjectAtIndex:0];
+                         eligible = reservations.firstObject == cb->_reservation;
++                        if (eligible && !cb->_executionDone && !cb.error && cb->_nextPart < cb->_parts.count) {
++                            const BOOL flushBlocked = cb->_commitFlushing && (cb->_nextPart >= cb->_nextSubmit || cb->_nextSubmit >= cb->_parts.count);
++                            if (!flushBlocked) {
++                                XeMTLSubmissionPart *p = cb->_parts[cb->_nextPart];
++                                if ([p isKindOfClass:[XeMTLSubmissionPart class]] && !p->aheadBusy && p->inflight)
++                                    pendingInf = p->inflight;
++                            }
++                        }
+                     }
+                     if (!eligible) continue;
++                    // Avoid head-of-line blocking faster independent queues on a slower
++                    // queue's pending fence: defer un-signaled fences during the non-blocking pass,
++                    // while tracking each inflight's own wait age independently of other queues.
++                    if (pendingInf && nvmtl_vk_inflight_ready(pendingInf) == 0) {
++                        const uint64_t age = nvmtl_vk_inflight_wait_age_ns(pendingInf, passNowNs);
++                        if (age >= 500000000ull && age > oldestStalledAge) {
++                            oldestStalledAge = age;
++                            oldestStalledCb = cb;
++                        }
++                        if (nWaiting < 64) {
++                            waitCbs[nWaiting] = cb;
++                            waitInfs[nWaiting] = pendingInf;
++                            nWaiting++;
++                        }
++                        continue;
++                    }
+                     if ([cb nvmtlAdvancePart]) progress = YES;
+                     BOOL doneNow = NO;
+                     @synchronized ([XeMTLCommandBuffer class]) {
+@@ -1342,8 +1374,41 @@ static void nvmtl_pump_buffers(void) {
+                     }
+                     if (doneNow) [cb nvmtlFinishCallbacks];
+                 }
++                // Escalate the oldest stalled inflight (>500 ms) to the full watchdog even
++                // if other queues kept making progress, so no hung submission can be masked.
++                if (oldestStalledCb) {
++                    if ([oldestStalledCb nvmtlAdvancePart]) progress = YES;
++                    BOOL doneNow = NO;
++                    @synchronized ([XeMTLCommandBuffer class]) {
++                        if (oldestStalledCb->_executionDone) {
++                            [oldestStalledCb nvmtlReleaseReservation];
++                            [nvmtl_pending_buffers removeObjectIdenticalTo:oldestStalledCb];
++                            doneNow = YES;
++                        }
++                    }
++                    if (doneNow) [oldestStalledCb nvmtlFinishCallbacks];
++                } else if (!progress && nWaiting >= 1) {
++                    // Wake as soon as ANY queue head finishes on GPU, or within 4 ms
++                    // so a faster independent queue committed mid-wait joins immediately.
++                    const int wr = nvmtl_vk_inflight_wait_any(waitInfs, nWaiting, 4000000ull);
++                    if (wr < 0) {
++                        XeMTLCommandBuffer *cb = waitCbs[0];
++                        if ([cb nvmtlAdvancePart]) progress = YES;
++                        BOOL doneNow = NO;
++                        @synchronized ([XeMTLCommandBuffer class]) {
++                            if (cb->_executionDone) {
++                                [cb nvmtlReleaseReservation];
++                                [nvmtl_pending_buffers removeObjectIdenticalTo:cb];
++                                doneNow = YES;
++                            }
++                        }
++                        if (doneNow) [cb nvmtlFinishCallbacks];
++                    } else {
++                        keepLooping = YES;
++                    }
++                }
+                 @synchronized ([XeMTLCommandBuffer class]) {
+-                    if (!progress && generation == nvmtl_pump_generation) {
++                    if (!progress && !keepLooping && generation == nvmtl_pump_generation) {
+                         nvmtl_pumping = NO; return;
+                     }
+                 }
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 25d21c7..998f833 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -8292,7 +8292,7 @@ static void nvmtl_pre_drop(nvmtl_prologue *p)
+     for (unsigned i = 0; i < p->nhold; i++) nvmtl_pre_release(p->hold[i].object);
+     p->nhold = 0;
+ }
+-struct nvmtl_inflight { nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8]; nvmtl_loss_context loss; };
++struct nvmtl_inflight { nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8]; nvmtl_loss_context loss; uint64_t wait_first_ns; };
+ nvmtl_inflight *nvmtl_vk_inflight_new(void) { return calloc(1, sizeof(nvmtl_inflight)); }
+ void nvmtl_vk_inflight_free(nvmtl_inflight *f) { free(f); }
+ void nvmtl_vk_gsub_nvk_stats(uint64_t *out, unsigned n)
+@@ -8572,6 +8572,40 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
+     return 0;
+ }
+ 
++int nvmtl_vk_inflight_ready(const nvmtl_inflight *f)
++{
++    if (!f || f->fence == VK_NULL_HANDLE) return 1;
++    if (g_state != 1 || !pvkGetFenceStatus) return -1;
++    VkResult st = pvkGetFenceStatus(g_dev, f->fence);
++    if (st == VK_SUCCESS) return 1;
++    if (st == VK_NOT_READY) return 0;
++    return -1;
++}
++
++uint64_t nvmtl_vk_inflight_wait_age_ns(nvmtl_inflight *f, uint64_t now_ns)
++{
++    if (!f) return 0;
++    if (!f->wait_first_ns) f->wait_first_ns = now_ns ? now_ns : 1;
++    return now_ns > f->wait_first_ns ? now_ns - f->wait_first_ns : 0;
++}
++
++int nvmtl_vk_inflight_wait_any(nvmtl_inflight *const *fs, unsigned count, uint64_t timeout_ns)
++{
++    if (g_state != 1 || !pvkWaitForFences || !fs || count == 0) return -1;
++    VkFence fences[64];
++    uint32_t n = 0;
++    for (unsigned i = 0; i < count && n < 64; i++) {
++        if (fs[i] && fs[i]->fence != VK_NULL_HANDLE) fences[n++] = fs[i]->fence;
++    }
++    if (!n) return 1;
++    const uint64_t w0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++    VkResult r = pvkWaitForFences(g_dev, n, fences, VK_FALSE, timeout_ns);
++    atomic_fetch_add(&g_submit_wait_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - w0);
++    if (r == VK_SUCCESS) return 1;
++    if (r == VK_TIMEOUT) return 0;
++    return -1;
++}
++
+ static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b);
+ void nvmtl_vk_buffer_destroy(nvk_buffer *b)
+ {
+diff --git a/plugin/nvmtl_vk.h b/plugin/nvmtl_vk.h
+index 8a37f53..bc2db23 100644
+--- a/plugin/nvmtl_vk.h
++++ b/plugin/nvmtl_vk.h
+@@ -249,6 +249,9 @@ int  nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
+ #define nvmtl_vk_submit_wait(c) nvmtl_vk_submit_wait_at((c), __func__)
+ #define nvmtl_vk_submit_begin(c, f) nvmtl_vk_submit_begin_at((c), (f), __func__)
+ int  nvmtl_vk_submit_finish(nvmtl_inflight *f);
++int  nvmtl_vk_inflight_ready(const nvmtl_inflight *f);
++uint64_t nvmtl_vk_inflight_wait_age_ns(nvmtl_inflight *f, uint64_t now_ns);
++int  nvmtl_vk_inflight_wait_any(nvmtl_inflight *const *fs, unsigned count, uint64_t timeout_ns);
+ void nvmtl_vk_gsub_nvk_stats(uint64_t *out, unsigned n);
+ int nvmtl_vk_pre_open(void);
+ int nvmtl_vk_pre_copy(nvk_buffer *src, size_t srcOff, nvk_buffer *dst, size_t dstOff, size_t size);

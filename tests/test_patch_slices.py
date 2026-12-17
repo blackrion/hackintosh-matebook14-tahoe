@@ -18,9 +18,9 @@ import upstream_canary as canary
 CPP_FLAGS = ["-std=c++17", "-Wall", "-Werror"]
 SLICES = Path("subsystems/display-kms/patches/slices")
 ROUTES = {
-    "kms_core": (stack.CORE_INCLUDES, [1, 2, 3, 4, 5, 14, 15, 16, 25, 28]),
+    "kms_core": (stack.CORE_INCLUDES, [1, 2, 3, 4, 5, 14, 15, 16, 25, 28, 32]),
     "kms_drm": (stack.DRM_INCLUDES, [3]),
-    "kms_plugin": (stack.PLUGIN_INCLUDES, [1, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 29, 30, 31]),
+    "kms_plugin": (stack.PLUGIN_INCLUDES, [1, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 29, 30, 31, 33]),
 }
 
 def additions(name, directory=SLICES, markers="+"):
@@ -1155,10 +1155,77 @@ int main(void) {{
 """
         run_native("slice31_3d_attachment_view", src, "c", ["-std=c11", "-Wall", "-Werror", "-fsanitize=address,undefined"])
 
+    def test_slice32_kernel_ccs_ggtt_cache(self):
+        added = additions("32-kernel-ccs-ggtt-cache.patch")
+        self.assertIn("xg_scanout_bo_pin", added)
+        self.assertIn('"xgScanoutPin"', added)
+        self.assertIn("if (pinRc != kIOReturnSuccess)", added)
+        self.assertNotIn("pinRc != kIOReturnUnsupported", added)
+        self.assertIn("nvXeFlipCacheDropCcsLocked", added)
+        self.assertIn("nvXeCcsDropClient(this); dropRemoteDrmMinors();", added)
+        self.assertIn('nvAccelResidentCall("xgFlipKick", nullptr, nullptr, nullptr, nullptr) == kIOReturnSuccess', added)
+        # Verify monotonic generation + fail-closed pin refcount model
+        src = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+typedef struct { uint32_t token; unsigned accel_refs; bool drm_dead; bool freed; } Scan;
+static void drm_close(Scan *s) { s->drm_dead = true; if (s->accel_refs == 0) s->freed = true; }
+static int pin_op(Scan *s, int acq) {
+    if (acq) { if (s->drm_dead) return -2; s->accel_refs++; return 0; }
+    if (s->accel_refs > 0) s->accel_refs--;
+    if (s->drm_dead && s->accel_refs == 0) s->freed = true;
+    return 0;
+}
+int main(void) {
+    Scan s = { 7, 0, false, false };
+    assert(pin_op(&s, 1) == 0 && s.accel_refs == 1 && !s.freed);
+    drm_close(&s);
+    assert(s.drm_dead && !s.freed);          // pages stay pinned while scanout holds accel_refs
+    assert(pin_op(&s, 1) == -2);             // cannot re-pin dead token
+    assert(pin_op(&s, 0) == 0 && s.freed);   // freed only once accel drops its ref
+    return 0;
+}
+"""
+        run_native("slice32_ccs_pin_model", src, "c", ["-std=c11", "-Wall", "-Werror"])
+
+    def test_slice33_multiqueue_fence_retire(self):
+        added = additions("33-xemtl-multiqueue-fence-retire.patch")
+        self.assertIn("nvmtl_vk_inflight_ready", added)
+        self.assertIn("nvmtl_vk_inflight_wait_age_ns", added)
+        self.assertIn("nvmtl_vk_inflight_wait_any", added)
+        self.assertIn("VK_FALSE, timeout_ns", added)
+        self.assertIn("oldestStalledCb", added)
+        # Verify per-inflight wait age is NEVER reset by progress on another queue
+        src = r"""
+#include <assert.h>
+#include <stdint.h>
+typedef struct { uint64_t wait_first_ns; } Inf;
+static uint64_t wait_age(Inf *f, uint64_t now_ns) {
+    if (!f->wait_first_ns) f->wait_first_ns = now_ns ? now_ns : 1;
+    return now_ns > f->wait_first_ns ? now_ns - f->wait_first_ns : 0;
+}
+int main(void) {
+    Inf hungA = { 0 }, fastB = { 0 };
+    uint64_t t = 1000000000ULL;
+    assert(wait_age(&hungA, t) == 0);
+    // Queue B finishes 6 fast submissions every 100 ms; hungA's age MUST still reach >= 500 ms!
+    for (int i = 1; i <= 6; i++) {
+        t += 100000000ULL;
+        fastB.wait_first_ns = 0;
+        (void)wait_age(&fastB, t);
+        if (i < 5) assert(wait_age(&hungA, t) < 500000000ULL);
+        else assert(wait_age(&hungA, t) >= 500000000ULL);
+    }
+    return 0;
+}
+"""
+        run_native("slice33_wait_age_model", src, "c", ["-std=c11", "-Wall", "-Werror"])
+
     def test_order_and_routing(self):
         manifest = stack.load_manifest()
         files = sorted(p.relative_to(REPO) for p in (REPO / SLICES).glob("*.patch"))
-        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 32)))
+        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 34)))
         docs = (REPO / SLICES.parent / "README.md").read_text()
         targets = {t["groups"][0]: t for t in canary.TARGETS}
         for group, (includes, numbers) in ROUTES.items():
