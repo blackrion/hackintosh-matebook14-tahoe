@@ -1,0 +1,158 @@
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 2610210..ee8b6d0 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -5704,6 +5704,14 @@ static uint32_t nvmtl_rt_shape(const nvk_pipeline *p, uint32_t cf[NVMTL_NCOL], u
+     for (uint32_t i = 0; i < n; i++) cf[i] = p->cfmts[i];
+     return n;
+ }
++// Private variant bits above the public load mask. Only one-colour, single-
++// sample passes use these (at most 8 load masks x 5 layout combinations).
++#define NVMTL_RP_READ_ONLY (1u << 10)
++#define NVMTL_RP_GENERAL   (1u << 11)
++#define NVMTL_RP_KEEP_READ (1u << 12)
++#define NVMTL_RP_LAYOUT_BITS (NVMTL_RP_READ_ONLY | NVMTL_RP_GENERAL | NVMTL_RP_KEEP_READ)
++_Static_assert(!(NVMTL_LOAD_ALL & NVMTL_RP_LAYOUT_BITS), "overlapping render pass keys");
++
+ static VkResult nvmtl_make_render_pass(const nvk_pipeline *p, uint32_t load, VkRenderPass *out)
+ {
+     VkSampleCountFlagBits sc = (VkSampleCountFlagBits)(p->samples > 1 ? p->samples : 1);
+@@ -5715,11 +5723,14 @@ static VkResult nvmtl_make_render_pass(const nvk_pipeline *p, uint32_t load, VkR
+         cref[i] = rref[i] = (VkAttachmentReference){ VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+         if (!cf[i]) continue;
+         int ld = (load & NVMTL_LOAD_COLOUR(i)) != 0;
++        VkImageLayout final = (load & NVMTL_RP_GENERAL) ? VK_IMAGE_LAYOUT_GENERAL :
++            (load & NVMTL_RP_READ_ONLY) ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++        VkImageLayout initial = (load & NVMTL_RP_KEEP_READ) ? final : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+         cref[i].attachment = n;
+         atts[n++] = (VkAttachmentDescription){ 0, (VkFormat)cf[i], sc,
+             ld ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+             VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+-            ld ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL };
++            ld ? initial : VK_IMAGE_LAYOUT_UNDEFINED, final };
+     }
+     if (p->has_depth) {
+         int dl = (load & NVMTL_LOAD_DEPTH) != 0, sl = p->has_stencil ? (load & NVMTL_LOAD_STENCIL) != 0 : dl;
+@@ -6932,7 +6943,7 @@ static void *nvmtl_rp_variant(nvk_pipeline *p, uint32_t load)
+     uint32_t cf[NVMTL_NCOL], rmask, ncol = nvmtl_rt_shape(p, cf, &rmask), keep = 0;
+     for (uint32_t i = 0; i < ncol; i++) if (cf[i]) keep |= NVMTL_LOAD_COLOUR(i);
+     if (p->has_depth) keep |= NVMTL_LOAD_DEPTH | (p->has_stencil ? NVMTL_LOAD_STENCIL : 0u);
+-    load &= keep;
++    load &= keep | NVMTL_RP_LAYOUT_BITS;
+     {
+         static uint32_t seenmrt, seenany;
+         if (ncol >= 2 && !(__atomic_fetch_or(&seenmrt, 1u << ncol, __ATOMIC_RELAXED) & (1u << ncol)))
+@@ -7171,8 +7182,26 @@ static int nvmtl_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p,
+     const int dsLoad = ps->load & (NVMTL_LOAD_DEPTH | (p->has_stencil ? NVMTL_LOAD_STENCIL : 0u));
+     if (p->has_depth && dsLoad && !ps->ds) { nvlog("vk: unknown depth LOAD layout; pass refused"); return -1; }
+     c->sample_pattern = pattern;
++    // Preserve the transfer path for exports, host aliases, subresources and
++    // resolves. The outgoing external dependency already covers shader access.
++    nvk_image *colour = ncol == 1 && cf[0] && p->samples <= 1 ? ps->col[0] : NULL;
++    uint32_t layoutKey = 0;
++    if (colour && colour->mtl_type == 2 && colour->mips == 1 && colour->layers == 1 &&
++        !colour->ccs_token && (colour->usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
++        (colour->kind == NVMTL_TC_PLAIN || colour->kind == NVMTL_TC_PAGEOFF || colour->kind == NVMTL_TC_COPIED)) {
++        VkImageLayout sample = nvmtl_sample_layout(colour);
++        layoutKey = sample == VK_IMAGE_LAYOUT_GENERAL ? NVMTL_RP_GENERAL : NVMTL_RP_READ_ONLY;
++        // A snapshot copy leaves the source transfer-ready. LOAD directly
++        // from either known layout, including the fullclear fallback below.
++        if (ps->load & NVMTL_LOAD_COLOUR(0)) {
++            nvmtl_image_state *st = nvmtl_image_state_for(c, colour, 0);
++            if (!st) return -1;
++            if (!st->dirty && st->layout == sample) layoutKey |= NVMTL_RP_KEEP_READ;
++        }
++    }
+     for (uint32_t i = 0; i < ncol; ++i) if (cf[i]) {
+-        nvmtl_attachment_layout(c, ps->col[i], 0, ps->load & NVMTL_LOAD_COLOUR(i));
++        if (!(layoutKey & NVMTL_RP_KEEP_READ))
++            nvmtl_attachment_layout(c, ps->col[i], 0, ps->load & NVMTL_LOAD_COLOUR(i));
+         if (p->samples > 1 && (rmask & (1u << i))) nvmtl_attachment_layout(c, ps->res[i], 0, 0);
+     }
+     if (p->has_depth) {
+@@ -7269,12 +7298,13 @@ static int nvmtl_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p,
+     const int dres = p->samples > 1 && p->has_depth && ps->dres && ps->dresview && (ps->dresmode || ps->sresmode);
+     void *rpShape = NULL;
+     const int shaped = p->samples > 1 && (prm != (rmask & ((1u << ncol) - 1u)) || dres);
++    const uint32_t variant = (ps->load & NVMTL_LOAD_ALL) | layoutKey;
+     VkRenderPass owned = VK_NULL_HANDLE;
+     if (transient) {
+         // Build only the final LOAD/resolve variant. Never cache a stack pipeline.
+         VkResult rc = shaped ? nvmtl_make_render_pass_shape(p, ps->load, prm,
+             dres ? ps->dresmode : 0, dres ? ps->sresmode : 0, &owned)
+-            : nvmtl_make_render_pass(p, ps->load, &owned);
++            : nvmtl_make_render_pass(p, variant, &owned);
+         if (rc != VK_SUCCESS) { nvlog("vk: transient empty pass creation failed: %d", rc); return -1; }
+         rpShape = (void *)owned;
+     } else if (shaped) {
+@@ -7292,7 +7322,7 @@ static int nvmtl_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p,
+         views[nviews++] = (VkImageView)ps->resview[i];
+     }
+     if (dres) views[nviews++] = (VkImageView)ps->dresview;
+-    void *rpUse = rpShape ? rpShape : nvmtl_rp_variant(p, ps->load);
++    void *rpUse = rpShape ? rpShape : nvmtl_rp_variant(p, variant);
+     if (!rpUse) { nvlog("vk: render pass variant unavailable; pass refused"); return -1; }
+     static int fb_cache_on = -1;
+     if (fb_cache_on < 0) {
+@@ -7338,9 +7368,17 @@ static int nvmtl_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p,
+               c->pt_k[c->pt_n] = tci ? tci->kind : 0; c->pt_iw[c->pt_n] = tci ? tci->w : 0; c->pt_ih[c->pt_n] = tci ? tci->h : 0; }
+       } }
+     pvkCmdBeginRenderPass(c->cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+-    // These are the local final layouts, not yet submitted.
++    // Keep the active target unavailable to sampled bindings until End.
++    // Store the image, never a row pointer (the row array can grow).
++    c->sample_after_pass = layoutKey ? colour : NULL;
++    if (layoutKey && c->table) {
++        nvmtl_bindtable *table = c->table;
++        table->emb_fn[0] = table->emb_fn[1] = NULL;
++    }
+     for (uint32_t i = 0; i < ncol; ++i) if (cf[i]) {
+-        nvmtl_record_layout(c, ps->col[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
++        nvmtl_record_layout(c, ps->col[i], layoutKey ?
++            (nvmtl_fbfetch_on() ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) :
++            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+         if (prm & (1u << i)) nvmtl_record_layout(c, ps->res[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+     }
+     if (p->has_depth && ps->ds) nvmtl_record_layout(c, ps->ds, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+@@ -8115,6 +8153,11 @@ static void nvmtl_tc_dump(void)
+ // </wtl>
+ void nvmtl_vk_cmd_end_render(nvk_cmdbuf *c) {
+     pvkCmdEndRenderPass(c->cb); c->in_rp = 0;
++    if (c->sample_after_pass) {
++        nvk_image *img = c->sample_after_pass;
++        nvmtl_record_layout(c, img, nvmtl_sample_layout(img));
++        c->sample_after_pass = NULL;
++    }
+     if (c->pt_open && c->pt_pool) { pvkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, (VkQueryPool)c->pt_pool, 2 * c->pt_n + 1); c->pt_n++; c->pt_open = 0; g_pt_left--; }
+     (void)nvmtl_counter_flush(c); }
+ 
+@@ -8122,6 +8165,7 @@ static void nvmtl_cmd_retire(nvk_cmdbuf *c)
+ {
+     if (c->images) { free(c->images); c->images = NULL; }
+     c->nimages = c->capimages = 0;
++    c->sample_after_pass = NULL;
+     const int keep = nvmtl_keep_verdict(c->wseq);
+     nvmtl_counter_retire(c);
+     nvmtl_vk_cmd_retire_occlusion(c);
+@@ -9871,6 +9915,9 @@ static void nvmtl_image_transition(nvk_cmdbuf *c, nvk_image *img, VkImageLayout
+ int nvmtl_vk_cmd_prepare_sampled_image(nvk_cmdbuf *c, nvk_image *img)
+ {
+     if (!c || !img || nvmtl_vk_image_upload_failed(img)) return -1;
++    // Framebuffer fetch also uses GENERAL. That does not authorize ordinary
++    // sampled descriptors to read the active storage-capable attachment.
++    if (c->in_rp && c->sample_after_pass == img) return 1;
+     const VkImageLayout to = nvmtl_sample_layout(img);
+     const unsigned before = c->nimages;
+     nvmtl_image_state *st = nvmtl_image_state_for(c, img, 1);
+diff --git a/plugin/nvmtl_vk.h b/plugin/nvmtl_vk.h
+index bc2db23..af3004c 100644
+--- a/plugin/nvmtl_vk.h
++++ b/plugin/nvmtl_vk.h
+@@ -84,6 +84,7 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
+                  nvk_setref dcache[64]; unsigned ndcache;
+                  void *mip_uploads; /* borrowed from the sealed part's scratch array */
+                  unsigned in_rp, occlusion_reset; uint32_t wseq, relayout;
++                 nvk_image *sample_after_pass; /* pending implicit final transition */
+                  void *fetchview[NVMTL_NCOL];   /* the open pass's colour views, read by [[color(n)]] framebuffer fetch */
+                  unsigned fetch_draw, topo;   /* the bound pipeline reads [[color(n)]] in this pass; last MTLPrimitiveType set */
+                  unsigned self_tex;   /* FLMH (WTLIntelGfx 3d35d48): a texture bound in the open pass is also its colour attachment */

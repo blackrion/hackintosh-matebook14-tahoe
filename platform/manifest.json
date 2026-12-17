@@ -200,7 +200,8 @@
       "subsystems/display-kms/patches/slices/31-xemtl-3d-attachment-view.patch",
       "subsystems/display-kms/patches/slices/33-xemtl-multiqueue-fence-retire.patch",
       "subsystems/display-kms/patches/slices/34-xemtl-ahead-fallback-nonblocking.patch",
-      "subsystems/display-kms/patches/slices/35-xemtl-iosurface-intra-encoder-selfsnap.patch"
+      "subsystems/display-kms/patches/slices/35-xemtl-iosurface-intra-encoder-selfsnap.patch",
+      "subsystems/display-kms/patches/slices/36-xemtl-pass-sample-final-layout.patch"
     ],
     "mesa_anv": [
       "subsystems/graphics-metal/patches/aw-0033-mesa-anv-xemtl-residency-pointer-push.patch",
