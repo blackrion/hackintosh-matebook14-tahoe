@@ -1,5 +1,5 @@
 #!/bin/bash
-# Fast parallel non-destructive unit tests for platform/tools/macos-dev.sh identity gate, verify-esp, and transactional deploy (12 scenarios).
+# Fast parallel non-destructive unit tests for platform/tools/macos-dev.sh status, identity gate, verify-esp, and transactional deploy.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 source ../platform/tools/macos-dev.sh
@@ -9,6 +9,12 @@ trap 'rm -rf "$scratch"' EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 reject() { if ( "$@" >/dev/null 2>&1 ); then fail "$* unexpectedly succeeded"; fi; }
+
+# Status. Exercise the production formatter with macOS /usr/bin/awk.
+single="$(format_status_sysctl debug.test <<< '42')"
+[ "$single" = "$(printf '  %-34s = 42' debug.test)" ] || fail status-single
+multi="$(format_status_sysctl debug.test <<< $'42\nsecond line')"
+[ "$multi" = "$(printf '%s\n  %-34s   second line' "$single" '')" ] || fail status-multiline
 
 # Rebuild the two signed Wi-Fi fixtures inside this run's private directory.
 build_mock_kext() {
@@ -175,4 +181,4 @@ PY
 rc=0
 for pid in "${PIDS[@]}"; do wait "$pid" || rc=1; done
 [ "$rc" -eq 0 ] || exit 1
-echo "PASS: macos-dev.sh identity gate, verify-esp git/error gate, KMS deploy guard, path smoke & transactional deploy tests (14 scenarios)"
+echo "PASS: macos-dev.sh identity gate, verify-esp git/error gate, KMS deploy guard, path smoke, transactional deploy & status formatting (15 scenarios)"

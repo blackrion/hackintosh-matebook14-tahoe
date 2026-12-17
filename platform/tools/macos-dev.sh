@@ -41,6 +41,10 @@ format_kms_late_cumulative() {
   }'
 }
 
+format_status_sysctl() {
+  /usr/bin/awk -v key="$1" '{printf "  %-34s %s %s\n", (NR==1?key:""), (NR==1?"=":" "), $0}'
+}
+
 cmd_status() {
   echo "=== System ==="; sw_vers
   echo "boot-args: $(nvram boot-args 2>/dev/null || echo '(unreadable)')"
@@ -87,7 +91,7 @@ cmd_status() {
   fi
   for k in "${sysctl_keys[@]}"; do
     val="$(sysctl -n "$k" 2>/dev/null || echo '<unset>')"
-    awk -v key="$k" '{printf "  %-34s %s %s\n", NR==1?key:"", NR==1?"=":" ", $0}' <<< "$val"
+    format_status_sysctl "$k" <<< "$val"
   done
   local xegfx_gt xegfx_mem kms_late kms_boosts kms_mark kms_ccs kms_to kms_t4 late_pct wired_gib ws_stat
   xegfx_gt="$(sysctl -n debug.xegfx_gt 2>/dev/null || echo '<unset>')"
