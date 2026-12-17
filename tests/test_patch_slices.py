@@ -18,7 +18,7 @@ import upstream_canary as canary
 CPP_FLAGS = ["-std=c++17", "-Wall", "-Werror"]
 SLICES = Path("subsystems/display-kms/patches/slices")
 ROUTES = {
-    "kms_core": (stack.CORE_INCLUDES, [1, 2, 3, 4, 5, 14, 15, 16, 25, 28, 32]),
+    "kms_core": (stack.CORE_INCLUDES, [1, 2, 3, 4, 5, 14, 15, 16, 25, 28, 32, 37]),
     "kms_drm": (stack.DRM_INCLUDES, [3]),
     "kms_plugin": (stack.PLUGIN_INCLUDES, [1, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 29, 30, 31, 33, 34, 35, 36]),
 }
@@ -1279,10 +1279,56 @@ int main(void) {
         self.assertIn("!colour->ccs_token", added)
         self.assertIn("c->in_rp && c->sample_after_pass == img", added)
 
+    def test_slice37_kernel_boot_handoff_seamless(self):
+        added = additions("37-kernel-boot-handoff-seamless.patch")
+        self.assertIn("xg_boot_arg_boot_mode", added)
+        self.assertIn('PE_parse_boot_argn("xegfx_bootmode"', added)
+        self.assertIn("gXgBootSaved = 1;", added)
+        self.assertIn("nvXeBootSurfaceIsAllBlack", added)
+        self.assertIn("nvaccel_boot_hold_frames", added)
+        self.assertIn("isTile4", added)
+        # Verify bootmode parser rejects malformed, truncated, or out-of-range strings and accepts 2880x1920@120
+        src = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+static bool parse_bootmode(const char *arg, uint32_t *mhz, uint32_t *w, uint32_t *h) {
+    if (!arg) return false;
+    const char *p = arg;
+    uint64_t pw = 0, ph = 0, phz = 0;
+    if (*p < '0' || *p > '9') return false;
+    while (*p >= '0' && *p <= '9') { pw = pw * 10u + (uint64_t)(*p++ - '0'); if (pw > 3840u) return false; }
+    if (*p != 'x' && *p != 'X') return false;
+    p++;
+    if (*p < '0' || *p > '9') return false;
+    while (*p >= '0' && *p <= '9') { ph = ph * 10u + (uint64_t)(*p++ - '0'); if (ph > 2400u) return false; }
+    if (*p != '@') return false;
+    p++;
+    if (*p < '0' || *p > '9') return false;
+    while (*p >= '0' && *p <= '9') { phz = phz * 10u + (uint64_t)(*p++ - '0'); if (phz > 300u) return false; }
+    if (*p != '\0' || pw < 640u || ph < 400u || (pw & 15u) != 0 || phz < 30u) return false;
+    *w = (uint32_t)pw; *h = (uint32_t)ph; *mhz = (uint32_t)(phz * 1000u);
+    return true;
+}
+int main(void) {
+    uint32_t mhz = 0, w = 0, h = 0;
+    assert(parse_bootmode("2880x1920@120", &mhz, &w, &h) && w == 2880 && h == 1920 && mhz == 120000);
+    assert(parse_bootmode("3072X2048@60", &mhz, &w, &h) && w == 3072 && h == 2048 && mhz == 60000);
+    assert(!parse_bootmode("2881x1920@120", &mhz, &w, &h));
+    assert(!parse_bootmode("4096x2160@120", &mhz, &w, &h));
+    assert(!parse_bootmode("2880x1920@120.5", &mhz, &w, &h));
+    assert(!parse_bootmode("2880x1920@15", &mhz, &w, &h));
+    assert(!parse_bootmode("", &mhz, &w, &h));
+    return 0;
+}
+"""
+        run_native("slice37_bootmode_parser", src, "c", ["-std=c11", "-Wall", "-Werror"])
+
     def test_order_and_routing(self):
         manifest = stack.load_manifest()
         files = sorted(p.relative_to(REPO) for p in (REPO / SLICES).glob("*.patch"))
-        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 37)))
+        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 38)))
         docs = (REPO / SLICES.parent / "README.md").read_text()
         targets = {t["groups"][0]: t for t in canary.TARGETS}
         for group, (includes, numbers) in ROUTES.items():

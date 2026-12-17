@@ -1,0 +1,262 @@
+diff --git a/gpu/xegfx/shim/src/xnu/xg_kext.cpp b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+index b7ba32a..f51fec1 100644
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+@@ -2843,6 +2843,52 @@ xg_nvram_flag(const char *key)
+ 	return armed;
+ }
+ 
++/* K4: boot-arg xegfx_bootmode=WxH@Hz overrides stale NVRAM xegfx-disp-bootmode without writing NVRAM */
++static bool
++xg_boot_arg_boot_mode(uint32_t *mhz, uint32_t *w, uint32_t *h)
++{
++	char arg[64] = {};
++	if (!PE_parse_boot_argn("xegfx_bootmode", arg, sizeof(arg)))
++		return false;
++	if (arg[sizeof(arg) - 1] != '\0')
++		return false;
++	const char *p = arg;
++	uint64_t pw = 0, ph = 0, phz = 0;
++	if (*p < '0' || *p > '9')
++		return false;
++	while (*p >= '0' && *p <= '9') {
++		pw = pw * 10u + (uint64_t)(*p++ - '0');
++		if (pw > 3840u)
++			return false;
++	}
++	if (*p != 'x' && *p != 'X')
++		return false;
++	p++;
++	if (*p < '0' || *p > '9')
++		return false;
++	while (*p >= '0' && *p <= '9') {
++		ph = ph * 10u + (uint64_t)(*p++ - '0');
++		if (ph > 2400u)
++			return false;
++	}
++	if (*p != '@')
++		return false;
++	p++;
++	if (*p < '0' || *p > '9')
++		return false;
++	while (*p >= '0' && *p <= '9') {
++		phz = phz * 10u + (uint64_t)(*p++ - '0');
++		if (phz > 300u)
++			return false;
++	}
++	if (*p != '\0' || pw < 640u || ph < 400u || (pw & 15u) != 0 || phz < 30u)
++		return false;
++	*w = (uint32_t)pw;
++	*h = (uint32_t)ph;
++	*mhz = (uint32_t)(phz * 1000u);
++	return true;
++}
++
+ /* K4: NVRAM xegfx-disp-bootmode, 16 bytes LE: 'XBM1', refresh mHz, desktop width, height (the adapter writes it) */
+ static bool
+ xg_nvram_boot_mode(uint32_t *mhz, uint32_t *w, uint32_t *h)
+@@ -3239,7 +3285,11 @@ _start(kmod_info_t *ki, void *)
+ 				if (kms >= 3) {
+ 					uint32_t mhz = 0, bw = 0, bh = 0;
+ 
+-					if (xg_nvram_boot_mode(&mhz, &bw, &bh)) {
++					if (xg_boot_arg_boot_mode(&mhz, &bw, &bh)) {
++						xg_display_set_boot_mode(mhz, bw, bh);
++						IOLog("XeGfx: K4 boot mode from boot-arg xegfx_bootmode: %u.%03u Hz, desktop %ux%u\n",
++						    mhz / 1000, mhz % 1000, bw, bh);
++					} else if (xg_nvram_boot_mode(&mhz, &bw, &bh)) {
+ 						xg_display_set_boot_mode(mhz, bw, bh);
+ 						IOLog("XeGfx: K4 boot mode from NVRAM xegfx-disp-bootmode: %u.%03u Hz, desktop %ux%u\n",
+ 						    mhz / 1000, mhz % 1000, bw, bh);
+diff --git a/gpu/xkpi/src/i915/xg_display_hook.c b/gpu/xkpi/src/i915/xg_display_hook.c
+index 216c09f..7ed0054 100644
+--- a/gpu/xkpi/src/i915/xg_display_hook.c
++++ b/gpu/xkpi/src/i915/xg_display_hook.c
+@@ -3805,6 +3805,8 @@ xg_display_kms_check(struct intel_display *display)
+ 
+ 				if (gop_matches && xg_kms_try_fastset(display, active, edp, fb, m) == 0) {
+ 					booted = m;
++					if (want != NULL && want == m && bw == fb->width && bh == fb->height)
++						gXgBootSaved = 1;
+ 				} else {
+ 					snprintf(tag, sizeof(tag), "%dx%d@%d/8bpc", m->hdisplay, m->vdisplay, want_hz);
+ 					xg_kms_check_one(display, active, edp, fb, m, false, 8, true, tag);
+diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
+index 43e040c..4325fc8 100644
+--- a/kexts/NVRM/accel/nvrm-accel.cpp
++++ b/kexts/NVRM/accel/nvrm-accel.cpp
+@@ -213,6 +213,12 @@ struct XeGfxCursorImage {                  // B: 56 bytes, version 2 (skeleton:
+ };
+ static int gXePresent = 1;                 // debug.xegfxaccel_present: master switch for the B direction
+ static int gXePresentKeepBoot = 1;         // debug.nvaccel_present_keep_boot: #32 preserve EFI boot FB across first handshake
++static int gXeBootHoldBlack = 1;           // debug.nvaccel_boot_hold_black: hold EFI boot FB across all-black initial WS frames
++static int gXeBootHoldMaxMs = 3500;        // debug.nvaccel_boot_hold_ms: hard safety cap from first black WS frame
++static volatile int gXeBootHoldActive = 0; // armed once by keepBoot present; cleared permanently on first latched lit frame or timeout
++static uint64_t gXeBootHoldArmedAbs = 0;   // wall-clock anchor at keepBoot arming (12 s absolute cap)
++static uint64_t gXeBootHoldStartAbs = 0;   // wall-clock anchor at first black WS flip
++static SInt64 gCntXeBootHoldFrames = 0;    // debug.nvaccel_boot_hold_frames: black WS frames held before first lit frame
+ static bool nvXePublishPresentAPI(IOService *fb, const char *why, IOService *accel);
+ static IOReturn nvXeKmsScanoutInfo(IOService *fb, struct NVRMVramRequest *r);
+ #endif
+@@ -2093,6 +2099,7 @@ static IOReturn nvXeE2PowerNote(void *, void *, UInt32 msg, IOService *, void *,
+ {
+     if (msg == kIOMessageSystemWillSleep || msg == kIOMessageSystemHasPoweredOn ||
+         msg == kIOMessageSystemWillPowerOff || msg == kIOMessageSystemWillRestart) {
++        __atomic_store_n(&gXeBootHoldActive, 0, __ATOMIC_RELEASE);
+         NVXeMapGuard guard;
+         if (guard.lock) nvXeFlipCacheClearAll();
+     }
+@@ -2818,6 +2825,42 @@ static void nvXeBoostExtendActive(void)
+     }
+     IOLockUnlock(gXeBoostLock);
+ }
++static bool nvXeBootSurfaceIsAllBlack(IOSurface *s, unsigned w, unsigned h, unsigned pitch, unsigned long long bytes)
++{
++    if (!s || w < 64 || h < 64 || pitch < w * 4u || bytes < (unsigned long long)pitch * h) return false;
++    IOMemoryDescriptor *md = s->getMemoryDescriptor();
++    if (!md || md->getLength() < bytes) return false;
++    if (md->prepare(kIODirectionNone) != kIOReturnSuccess) return false;
++    uint32_t buf[64];
++    bool hasLit = false;
++    const unsigned long long maxOff = bytes >= sizeof(buf) ? (bytes - sizeof(buf)) : 0ull;
++    const auto checkOffset = [&](unsigned long long off) {
++        if (hasLit) return;
++        const unsigned long long clOff = (off <= maxOff ? off : maxOff) & ~3ull;
++        if (md->readBytes((IOByteCount)clOff, buf, sizeof(buf)) != sizeof(buf)) { hasLit = true; return; }
++        for (unsigned k = 0; k < 64; k++) {
++            if ((buf[k] & 0x00FFFFFFu) != 0) { hasLit = true; return; }
++        }
++    };
++    // Center band [34%..72%] of height right on horizontal center (Apple Logo + progress bar)
++    const unsigned centerXBytes = ((w > 64u ? (w / 2u - 32u) : 0u) * 4u);
++    for (unsigned i = 0; i < 24 && !hasLit; i++) {
++        const unsigned y = (h * 34u) / 100u + ((h * 38u / 100u) * i) / 24u;
++        checkOffset((unsigned long long)y * pitch + centerXBytes);
++    }
++    // Sparse full-frame grid (16 rows x 3 columns) for desktop/wallpaper/login UI
++    for (unsigned r = 0; r < 16 && !hasLit; r++) {
++        const unsigned y = (h * 10u) / 100u + ((h * 80u / 100u) * r) / 16u;
++        for (unsigned c = 0; c < 3 && !hasLit; c++) {
++            const unsigned x = (w * (20u + c * 30u)) / 100u;
++            const unsigned xBytes = (x + 64u <= w ? x : (w > 64u ? w - 64u : 0u)) * 4u;
++            checkOffset((unsigned long long)y * pitch + xBytes);
++        }
++    }
++    md->complete(kIODirectionNone);
++    return !hasLit;
++}
++
+ static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitch, bool waitIdle,
+                              void (*armed)(void *) = nullptr, void *armedArg = nullptr, void *snap = nullptr,
+                              bool *kept = nullptr, uint64_t epoch = 0)
+@@ -2958,6 +3001,36 @@ static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitc
+         if (kept) *kept = true;
+         return false;
+     }
++    bool bootHoldReleasing = false;
++    const char *bootHoldReason = nullptr;
++    SInt64 bootHoldElapsedMs = 0;
++    if (__builtin_expect(__atomic_load_n(&gXeBootHoldActive, __ATOMIC_ACQUIRE) != 0, 0)) {
++        const bool isTile4 = (!useCcs && gIopXeTile4 && nvSurfLayoutGet(s->getSurfaceID()) != 0);
++        if (!kept || gXeBootHoldBlack == 0 || useCcs || isTile4) {
++            bootHoldReleasing = true;
++            bootHoldReason = useCcs ? "ccs" : isTile4 ? "tile4" : !kept ? "sync" : "disabled";
++        } else {
++            const uint64_t nowAbs = mach_absolute_time();
++            if (!gXeBootHoldStartAbs) gXeBootHoldStartAbs = nowAbs;
++            bootHoldElapsedMs = nvIopUsBetween(gXeBootHoldStartAbs, nowAbs) / 1000;
++            const SInt64 armedMs = gXeBootHoldArmedAbs ? (nvIopUsBetween(gXeBootHoldArmedAbs, nowAbs) / 1000) : 0;
++            const int capMs = gXeBootHoldMaxMs > 0 ? gXeBootHoldMaxMs : 3500;
++            if (bootHoldElapsedMs >= capMs || armedMs >= 12000) {
++                bootHoldReleasing = true;
++                bootHoldReason = "timeout";
++            } else if (nvXeBootSurfaceIsAllBlack(s, w, h, pitch, bytes)) {
++                const SInt64 n = OSAddAtomic64(1, &gCntXeBootHoldFrames) + 1;
++                if (n <= 4 || (n % 30) == 0)
++                    ALOG("iop: boot-handoff holding EFI boot-fb across black WS frame #%lld (sid=%u, %ux%u, +%lld ms)",
++                         (long long)n, s->getSurfaceID(), w, h, (long long)bootHoldElapsedMs);
++                *kept = true;
++                return false;
++            } else {
++                bootHoldReleasing = true;
++                bootHoldReason = "first-lit";
++            }
++        }
++    }
+ #endif
+     // Claim under the watchdog's lock before colour or layout can commit a
+     // plane. Only the reservation spans hardware calls, mapping and latch.
+@@ -3159,6 +3232,12 @@ static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitc
+         IODelay(250);
+     }
+     nvXeTlNote(&NVXeTl::latch);
++    if (__builtin_expect(bootHoldReleasing, 0)) {
++        __atomic_store_n(&gXeBootHoldActive, 0, __ATOMIC_RELEASE);
++        ALOG("iop: boot-handoff released (%s, sid=%u, held %lld black frames, +%lld ms)",
++             bootHoldReason ? bootHoldReason : "lit", s->getSurfaceID(),
++             (long long)gCntXeBootHoldFrames, (long long)bootHoldElapsedMs);
++    }
+     nvAccelXeFlipDrop(&gXeFlipPrev);
+     gXeFlipPrev = gXeFlipFront;
+     gXeFlipFront = s; ((OSObject *)s)->retain();
+@@ -3663,6 +3742,7 @@ static IOReturn nvXePresent(struct XeGfxPresent *p, bool home = false)
+             gXeFlipLive = presentSlot; gXeFlipNext = presentSlot + 1;
+         }
+         if (home && latched) {
++            __atomic_store_n(&gXeBootHoldActive, 0, __ATOMIC_RELEASE);
+             OSAddAtomic64(1, &gCntIopFlipHome);
+             // The adapter buffer is now latched: retired compositor pages can
+             // safely leave the display's front/previous/uncertain reference set.
+@@ -3696,10 +3776,21 @@ static IOReturn nvXePresent(struct XeGfxPresent *p, bool home = false)
+         const SInt64 us = nvIopUsBetween((uint64_t)tStart, mach_absolute_time());
+         gXePresentLastUs = us;
+         if (us > gXePresentMaxUs) gXePresentMaxUs = us;
+-        if (gCntPresentOk == 1)
++        if (gCntPresentOk == 1) {
++            if (keepBoot) {
++                int holdArg = 1;
++                if (PE_parse_boot_argn("xegfx_boot_hold_black", &holdArg, sizeof(holdArg)))
++                    gXeBootHoldBlack = (holdArg != 0);
++                if (gXeBootHoldBlack) {
++                    gXeBootHoldArmedAbs = mach_absolute_time();
++                    gXeBootHoldStartAbs = 0;
++                    __atomic_store_n(&gXeBootHoldActive, 1, __ATOMIC_RELEASE);
++                }
++            }
+             ALOG("present: first adapter frame on head 4: %ux%u pitch %u -> ggtt 0x%x%s (flip %llu, %lld us, latched %d)",
+                  w, h, pitch, wroteGgtt, keepBoot ? " (boot-fb preserved)" : "",
+                  (unsigned long long)p->flipCount, (long long)us, latched ? 1 : 0);
++        }
+     } while (0);
+     if (gXeFlipLock) IOLockLock(gXeFlipLock);
+     __atomic_store_n(&gXePresentActive, 0, __ATOMIC_RELEASE);
+@@ -5180,9 +5271,14 @@ static void nvaccelInstallSysctl(void)
+     sysctl_register_oid(&sysctl__debug_nvaccel_boot_delay_ms);    sysctl_register_oid(&sysctl__debug_nvaccel_boot_head_wait_ms);
+     sysctl_register_oid(&sysctl__debug_nvaccel_boot_pipe_wait_ms); sysctl_register_oid(&sysctl__debug_nvaccel_boot_budget_ms);
+     // M3d: the adapter present path (docs/20-M3D-ACCEL.md)
+-    { extern struct sysctl_oid sysctl__debug_nvaccel_present, sysctl__debug_nvaccel_present_keep_boot;
++    { extern struct sysctl_oid sysctl__debug_nvaccel_present, sysctl__debug_nvaccel_present_keep_boot,
++          sysctl__debug_nvaccel_boot_hold_black, sysctl__debug_nvaccel_boot_hold_ms,
++          sysctl__debug_nvaccel_boot_hold_frames;
+       sysctl_register_oid(&sysctl__debug_nvaccel_present);
+-      sysctl_register_oid(&sysctl__debug_nvaccel_present_keep_boot); }
++      sysctl_register_oid(&sysctl__debug_nvaccel_present_keep_boot);
++      sysctl_register_oid(&sysctl__debug_nvaccel_boot_hold_black);
++      sysctl_register_oid(&sysctl__debug_nvaccel_boot_hold_ms);
++      sysctl_register_oid(&sysctl__debug_nvaccel_boot_hold_frames); }
+     { extern struct sysctl_oid sysctl__debug_nvaccel_present_ok, sysctl__debug_nvaccel_present_fail,
+           sysctl__debug_nvaccel_present_busy, sysctl__debug_nvaccel_present_not_ready,
+           sysctl__debug_nvaccel_present_badarg, sysctl__debug_nvaccel_present_latch_timeouts,
+@@ -6763,6 +6859,12 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_present, CTLFLAG_RW | CTLFLAG_LOCKED | CTLF
+            "M3d: accept adapter xgFlipPresent calls (1) or leave the plane untouched (0)");
+ SYSCTL_INT(_debug, OID_AUTO, nvaccel_present_keep_boot, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXePresentKeepBoot, 0,
+            "M3d #32: preserve live EFI boot PLANE_SURF across initial adapter handshake (1) or overwrite with scanout (0)");
++SYSCTL_INT(_debug, OID_AUTO, nvaccel_boot_hold_black, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeBootHoldBlack, 0,
++           "K4 boot handoff: hold live EFI boot FB across all-black initial WindowServer frames until first lit frame (1)");
++SYSCTL_INT(_debug, OID_AUTO, nvaccel_boot_hold_ms, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeBootHoldMaxMs, 0,
++           "K4 boot handoff: maximum milliseconds to hold EFI boot FB across black initial frames");
++SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_boot_hold_frames, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXeBootHoldFrames,
++            "K4 boot handoff: all-black initial WindowServer frames held on EFI boot FB");
+ SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_present_ok, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntPresentOk, "adapter frames programmed on head 4");
+ SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_present_fail, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntPresentFail, "adapter presents that failed (previous frame kept)");
+ SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_present_busy, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntPresentBusy, "adapter presents refused because the K9b flip worker owns the plane");
