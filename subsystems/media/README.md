@@ -2,6 +2,12 @@
 
 [构建脚本](build_videotoolbox_flmh.py) 在 `dist/` 输出解码、编码库及依赖。
 
+### 直接 VT 冷启（2026-12-17，25G342）
+
+本机 HEVC 强制硬解和硬编在复制候选列表后才经 Metal 枚举触发 Xe 注册，首轮未选到硬件。提前注册或预取设备可出帧，仅装载库无效。同进程重试不能覆盖 VP9，后者还有独立启用检查。本次 AVFoundation 读、抽帧和 HEVC 写入有硬件执行证据。ffmpeg 9.1-tessus 的 H.264 请求回退，HEVC 解码硬件未证实，HEVC 编码建会话失败。
+
+本版普通 `/Library/Video/Plug-Ins` 搜索路径受 CoreMedia 的 Apple 签名要求约束，当前临时签名样本未通过。未找到同时保持 SSV、签名校验和宿主隔离，且无需客户端配合即可覆盖编解码首调的全局方案。[MediaExtension](https://developer.apple.com/documentation/mediaextension) 需应用选择使用，未提供对应的通用 HEVC 编码器注册入口。
+
 ## QuickTime 全屏与视频层合成调查及安全诊断
 
 **A** 为 `#67` 之前的安装版（与 `18f2134` 重建二进制核对一致），**B** 为 `#67` 合并版 `e9fd759`。在 macOS Tahoe `25G342` 上，运行 A 时，QuickTime 全屏期间 WindowServer 主线程因 `CFRelease(NULL)` 退出。
@@ -41,7 +47,7 @@
 
 1. **崩溃点（`AppleGVACore`）**：`AVFPixelProcessCore_PrepareToTransferImages → kAVF_PP0_IOServiceInfo → loadGPUAccelerator` 调用 `IORegistryEntryCreateCFProperty(svc, CFSTR("IODVDBundleName"))`。`NMXAccel` 无该键而返回 `NULL`，随后无条件跳转执行 `CFRelease(NULL)`（触发 `*** CFRelease() called with NULL ***` + `ud2`）。`AppleGVACore` 还会从原装 VA bundle 动态解析 `AVD_CreateAVDAccelerator` / `AVD_DestroyAVDAccelerator`，因此**绝不可**把旧代 Gen95/Gen11 的 `IODVDBundleName` 等键伪造到 Meteor Lake。
 2. **分流门控（`SkyLight`）**：`CompositorMetal::new_compositor` 仅通过 `[device.name rangeOfString:@"Intel"].location != NSNotFound` 判定是否启用独立 Intel GVA 视频合成分支，未发现对 `IOGVAScaler`、`DisplayPipeSupported` 或 `TransactionsSupported` 的额外门控。
-3. **当前状态**：`XeMTLDriver` 的 WindowServer 中性设备名策略（`xemtl_ws_neutral_name()` 返回 `Xe Graphics (XeMTL)`）正命中上述 `SkyLight` 门控，同时完整保留 `registryID`、`acceleratorPort` 与显示管线事务能力。QuickTime 全屏实机受控验收仍待执行，未实测前不宣称已关闭。
+3. **当前状态**（2026-12-17 15:35，25G342，XeMTLDriver 0.1，14:31:12 文件）。WindowServer 映射与磁盘节点一致，二进制含 `Xe Graphics (XeMTL)`。QuickTime 10.5 的 H.264 与 HEVC 1080p60 各一次全屏进出、静置和续播通过，旧崩溃未复现。控件隐藏由像素间接判断。指定进程日志未命中 `AppleGVACore`、`PixelProcess`、`CFRelease`。未直接观测设备名、私有分流或硬解状态，不能据此认定旧路径已消除。
 
 ## USB-C 外接显示（DP，`#29`）VBT 与阻断位置
 
