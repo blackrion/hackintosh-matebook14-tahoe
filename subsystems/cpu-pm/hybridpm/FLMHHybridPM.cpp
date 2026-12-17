@@ -19,7 +19,9 @@
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_util.hpp>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IORegistryEntry.h>
+#include <IOKit/IOService.h>
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <kern/thread_call.h>
 #include <sys/sysctl.h>
@@ -27,9 +29,11 @@
 
 static inline uint64_t rdmsr64(uint32_t m) { uint32_t lo, hi; asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(m)); return ((uint64_t)hi << 32) | lo; }
 static inline void wrmsr64(uint32_t m, uint64_t v) { asm volatile("wrmsr" : : "c"(m), "a"((uint32_t)v), "d"((uint32_t)(v >> 32))); }
+extern "C" int rdmsr_carefully(uint32_t msr, uint32_t *lo, uint32_t *hi);
 
 enum : uint32_t {
     MSR_TEMPERATURE_TARGET = 0x1A2,
+    MSR_TURBO_RATIO_LIMIT = 0x1AD,
     MSR_IA32_PKG_THERM_STATUS = 0x1B1,
     MSR_RAPL_POWER_UNIT = 0x606,
     MSR_PKG_POWER_LIMIT = 0x610,
@@ -43,7 +47,14 @@ enum : uint32_t {
 static constexpr uint32_t kPl1MinW = 15, kPl1MaxW = 65;
 
 static int gOn = 0;              // debug.flmhpm.on: rescale active (set 20 s after boot, writable for A/B)
-static int gEpp = -1;            // debug.flmhpm.epp: -1 keeps XCPM's EPP
+static int gEpp = -1;            // debug.flmhpm.epp: AC EPP override 0..255, -1 keeps XCPM's
+static int gEppBat = -1;         // debug.flmhpm.epp_bat: battery EPP override 0..255, -1 keeps XCPM's
+static int gAcOnline = -1;       // debug.flmhpm.ac: 1=AC, 0=Battery, -1=unknown (event-driven via IOPMPowerSource)
+static uint32_t gTurboMax = 0;   // debug.flmhpm.turbo_max: MSR_TURBO_RATIO_LIMIT[7:0] (1-core turbo, 45 on 125H)
+static IONotifier *gPsMatchNotifier = nullptr, *gPsInterestNotifier = nullptr;
+static IOLock *gPsLock = nullptr;
+static IOService *gPsProvider = nullptr;
+static bool gPsRegistering = false;
 static int gRoute = 0;           // 1 routed; 2 symbol missing; 3 site not found; 4 route failed
 static int gCst = 0;             // 1 C8/C10 on; 0 stock; 2 table missing; 3 unexpected hints; 4 write failed
 static int gCstWant = 0;
@@ -116,12 +127,16 @@ static uint64_t flmhSetReq(uint64_t mult, uint64_t a1, uint64_t a2, uint64_t a3)
     record(cpu.lastPkgReq, pkg0);
     if (v0 & FLMH_HWP_PKG_CONTROL) countCall(cpu.skipPkg);
     else if (highest <= ((v0 >> 8) & 0xff)) countCall(cpu.skipNotHigher);
-    if (gOn || gEpp >= 0) {
-        const uint64_t nv = flmh_hwp_rescale_any(v0, pkg0, gOn ? highest : 0, gEpp);
+    const int on = __atomic_load_n(&gOn, __ATOMIC_RELAXED);
+    const int ac = __atomic_load_n(&gAcOnline, __ATOMIC_RELAXED);
+    const int eppAc = __atomic_load_n(&gEpp, __ATOMIC_RELAXED);
+    const int eppBat = __atomic_load_n(&gEppBat, __ATOMIC_RELAXED);
+    if (on || eppAc >= 0 || eppBat >= 0) {
+        const uint64_t nv = flmh_hwp_rescale_scaled(v0, pkg0, on ? highest : 0, gTurboMax, ac, eppAc, eppBat);
         if (nv != v0) {
             wrmsr64(MSR_HWP_REQUEST, nv);
             countCall(cpu.rescaled);
-            if (gOn && ((nv >> 8) & 0xff) == highest && highest > __atomic_load_n(&cpu.highestApplied, __ATOMIC_RELAXED))
+            if (on && ((nv >> 8) & 0xff) == highest && highest > __atomic_load_n(&cpu.highestApplied, __ATOMIC_RELAXED))
                 __atomic_store_n(&cpu.highestApplied, highest, __ATOMIC_RELAXED);
         }
     }
@@ -199,15 +214,103 @@ static int msrPl1Apply(int watts)
     return 0;
 }
 
+static void updatePowerSourceFor(IOService *svc)
+{
+    if (!svc || !gPsLock) return;
+    OSObject *obj = svc->copyProperty("ExternalConnected");
+    int val = -2;
+    if (auto *b = OSDynamicCast(OSBoolean, obj)) val = b->isTrue() ? 1 : 0;
+    OSSafeReleaseNULL(obj);
+    if (val < 0) return;
+    IOLockLock(gPsLock);
+    if (gPsProvider == svc) __atomic_store_n(&gAcOnline, val, __ATOMIC_RELEASE);
+    IOLockUnlock(gPsLock);
+}
+
+static IOReturn onPowerSourceMsg(void *, void *, UInt32 messageType, IOService *provider, void *, vm_size_t)
+{
+    if (!provider || !gPsLock) return kIOReturnSuccess;
+    if (messageType == kIOMessageServiceIsTerminated) {
+        IONotifier *old = nullptr;
+        IOLockLock(gPsLock);
+        if (gPsProvider == provider) {
+            old = gPsInterestNotifier;
+            gPsInterestNotifier = nullptr;
+            gPsProvider = nullptr;
+            __atomic_store_n(&gAcOnline, -1, __ATOMIC_RELEASE);
+        }
+        IOLockUnlock(gPsLock);
+        if (old) old->remove();
+        return kIOReturnSuccess;
+    }
+    updatePowerSourceFor(provider);
+    return kIOReturnSuccess;
+}
+
+static bool onPowerSourceMatched(void *, void *, IOService *newService, IONotifier *)
+{
+    if (!newService || !gPsLock) return true;
+    IOLockLock(gPsLock);
+    if (gPsProvider || gPsRegistering) {
+        IOLockUnlock(gPsLock);
+        return true;
+    }
+    gPsRegistering = true;
+    gPsProvider = newService;
+    IOLockUnlock(gPsLock);
+
+    IONotifier *n = newService->registerInterest(gIOGeneralInterest, onPowerSourceMsg, nullptr, nullptr);
+
+    IONotifier *drop = nullptr;
+    bool active = false;
+    IOLockLock(gPsLock);
+    gPsRegistering = false;
+    if (!n) {
+        if (gPsProvider == newService) gPsProvider = nullptr;
+    } else if (gPsProvider != newService) {
+        drop = n;
+    } else {
+        gPsInterestNotifier = n;
+        active = true;
+    }
+    IOLockUnlock(gPsLock);
+
+    if (drop) drop->remove();
+    else if (active) updatePowerSourceFor(newService);
+    return true;
+}
+
 static void applyProfile(thread_call_param_t, thread_call_param_t)
 {
+    if (!gPsLock) gPsLock = IOLockAlloc();
+    if (gPsLock && !gPsMatchNotifier) {
+        if (OSDictionary *match = IOService::serviceMatching("IOPMPowerSource")) {
+            gPsMatchNotifier = IOService::addMatchingNotification(gIOMatchedNotification, match,
+                                                                  onPowerSourceMatched, nullptr, nullptr, 0);
+            match->release();
+        }
+    }
     if (gCstWant) gCst = cstSet(true);
     cstDescribe();
     if (gPl1Want >= (int)kPl1MinW && gPl1Want <= (int)kPl1MaxW) (void)msrPl1Apply(gPl1Want);
-    if (gOrgSetReq) gOn = 1;   // takes effect at XCPM's next request on each CPU
+    if (gOrgSetReq) __atomic_store_n(&gOn, 1, __ATOMIC_RELEASE);   // takes effect at XCPM's next request on each CPU
     const uint32_t curPl1 = gPowerUnitMsr ? flmh_rapl_pl1_watts(gPowerUnitMsr, rdmsr64(MSR_PKG_POWER_LIMIT)) : 0;
-    SYSLOG("flmhpm", "profile: route %d (+0x%llx), rescale %d, EPP %d, C8/C10 %d, msr_pl1 %uW (want %dW), idle table [%s]",
-           gRoute, gRouteOff, gOn, gEpp, gCst, curPl1, gPl1Want, gCstHints);
+    SYSLOG("flmhpm", "profile: route %d (+0x%llx), rescale %d, turbo_max %u, ac %d, EPP(ac=%d,bat=%d), C8/C10 %d, msr_pl1 %uW (want %dW), idle table [%s]",
+           gRoute, gRouteOff, __atomic_load_n(&gOn, __ATOMIC_RELAXED), gTurboMax, __atomic_load_n(&gAcOnline, __ATOMIC_RELAXED),
+           __atomic_load_n(&gEpp, __ATOMIC_RELAXED), __atomic_load_n(&gEppBat, __ATOMIC_RELAXED), gCst, curPl1, gPl1Want, gCstHints);
+}
+
+template <int *Var, bool Writable, int Lo, int Hi>
+static int sysctlAtomicInt SYSCTL_HANDLER_ARGS
+{
+    int v = __atomic_load_n(Var, __ATOMIC_RELAXED);
+    int err = SYSCTL_OUT(req, &v, sizeof(v));
+    if (err || !req->newptr) return err;
+    if (!Writable) return EPERM;
+    if ((err = SYSCTL_IN(req, &v, sizeof(v)))) return err;
+    if (v < Lo || v > Hi) return EINVAL;
+    __atomic_store_n(Var, v, __ATOMIC_RELEASE);
+    return 0;
 }
 
 static int sysctlPkgTemp SYSCTL_HANDLER_ARGS
@@ -618,8 +721,15 @@ static int sysctlHighest SYSCTL_HANDLER_ARGS
 }
 
 SYSCTL_NODE(_debug, OID_AUTO, flmhpm, CTLFLAG_RW, 0, "FLMH hybrid P-core HWP rescale");
-SYSCTL_INT(_debug_flmhpm, OID_AUTO, on, CTLFLAG_RW, &gOn, 0, "1 = rescale P-core HWP requests (root, live)");
-SYSCTL_INT(_debug_flmhpm, OID_AUTO, epp, CTLFLAG_RW, &gEpp, 0, "EPP override 0..255, -1 = XCPM's (root, live)");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, on, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0,
+            (sysctlAtomicInt<&gOn, true, 0, 1>), "I", "1 = rescale P-core HWP requests (root, live)");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, epp, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0,
+            (sysctlAtomicInt<&gEpp, true, -1, 255>), "I", "AC EPP override 0..255, -1 = XCPM's (root, live)");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, epp_bat, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0,
+            (sysctlAtomicInt<&gEppBat, true, -1, 255>), "I", "battery EPP override 0..255, -1 = XCPM's (root, live)");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, ac, CTLTYPE_INT | CTLFLAG_RD, nullptr, 0,
+            (sysctlAtomicInt<&gAcOnline, false, -1, 1>), "I", "live power source: 1=AC, 0=battery, -1=unknown");
+SYSCTL_UINT(_debug_flmhpm, OID_AUTO, turbo_max, CTLFLAG_RD, &gTurboMax, 0, "MSR_TURBO_RATIO_LIMIT 1-core turbo ratio (100 MHz units)");
 SYSCTL_INT(_debug_flmhpm, OID_AUTO, route, CTLFLAG_RD, &gRoute, 0, "1 routed, 2 symbol missing, 3 site not found, 4 route failed");
 SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, route_off, CTLFLAG_RD, &gRouteOff, "routed site offset from _xcpm_enable_pstate_ctrs");
 SYSCTL_PROC(_debug_flmhpm, OID_AUTO, rescaled, CTLTYPE_QUAD | CTLFLAG_RD, nullptr, 0,
@@ -710,6 +820,11 @@ static void onPatcherLoad(void *, KernelPatcher &patcher)
     if (gHasHwp) {
         gPowerUnitMsr = rdmsr64(MSR_RAPL_POWER_UNIT);
         gBiosPl1Msr = rdmsr64(MSR_PKG_POWER_LIMIT);
+        uint32_t trlLo = 0, trlHi = 0;
+        if (rdmsr_carefully(MSR_TURBO_RATIO_LIMIT, &trlLo, &trlHi) == 0) {
+            const uint32_t trl = trlLo & 0xffu;
+            if (trl >= 10u && trl < 0xffu) gTurboMax = trl;
+        }
     }
     gCstTablePtr = patcher.solveSymbol(KernelPatcher::KernelID, "_xcpm_cstate_table");
     patcher.clearError();
@@ -729,6 +844,9 @@ static void onPatcherLoad(void *, KernelPatcher &patcher)
     sysctl_register_oid(&sysctl__debug_flmhpm);
     sysctl_register_oid(&sysctl__debug_flmhpm_on);
     sysctl_register_oid(&sysctl__debug_flmhpm_epp);
+    sysctl_register_oid(&sysctl__debug_flmhpm_epp_bat);
+    sysctl_register_oid(&sysctl__debug_flmhpm_ac);
+    sysctl_register_oid(&sysctl__debug_flmhpm_turbo_max);
     sysctl_register_oid(&sysctl__debug_flmhpm_route);
     sysctl_register_oid(&sysctl__debug_flmhpm_route_off);
     sysctl_register_oid(&sysctl__debug_flmhpm_rescaled);
@@ -772,6 +890,8 @@ static void pluginStart()
     if (!checkKernelArgument("-flmhpm")) { SYSLOG("flmhpm", "inactive (add -flmhpm)"); return; }
     int v = -1;
     if (PE_parse_boot_argn("flmhpmepp", &v, sizeof(v)) && v >= 0 && v <= 255) gEpp = v;
+    v = -1;
+    if (PE_parse_boot_argn("flmhpmeppbat", &v, sizeof(v)) && v >= 0 && v <= 255) gEppBat = v;
     v = 0;
     if (PE_parse_boot_argn("flmhpmcst", &v, sizeof(v))) gCstWant = v != 0;
     v = 0;

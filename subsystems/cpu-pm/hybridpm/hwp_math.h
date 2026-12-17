@@ -34,6 +34,7 @@ static inline uint64_t flmh_hwp_rescale(uint64_t req, uint32_t highest, int epp)
 #define FLMH_HWP_VALID_EPP (1ULL << 60)
 #define FLMH_HWP_VALID_DES (1ULL << 61)
 #define FLMH_HWP_VALID_MAX (1ULL << 62)
+#define FLMH_HWP_VALID_MIN (1ULL << 63)
 static inline uint64_t flmh_hwp_rescale_any(uint64_t req, uint64_t pkg, uint32_t highest, int epp)
 {
     if (!(req & FLMH_HWP_PKG_CONTROL)) return flmh_hwp_rescale(req, highest, epp);
@@ -49,6 +50,66 @@ static inline uint64_t flmh_hwp_rescale_any(uint64_t req, uint64_t pkg, uint32_t
         }
     }
     if (epp >= 0 && epp <= 255) nv = (nv & ~0xFF000000ULL) | ((uint64_t)epp << 24) | FLMH_HWP_VALID_EPP;
+    return nv;
+}
+
+// White-Mac adaptive EPP: pick AC vs battery target (-1 keeps XCPM's own EPP) while NEVER overriding XCPM downward
+// when macOS explicitly asks for efficiency (Low Power Mode / battery saver: xcpm_epp > 128) or caps frequency below turbo.
+static inline int flmh_hwp_effective_epp(uint32_t xcpm_epp, int ac_online, int epp_ac, int epp_bat,
+                                         uint32_t eff_max, uint32_t turbo_max)
+{
+    const int target = (ac_online == 0) ? epp_bat : epp_ac;
+    if (target < 0 || target > 255) return -1;
+    if (xcpm_epp > 128u && (uint32_t)target < xcpm_epp) return -1;
+    if (turbo_max > 0u && eff_max > 0u && eff_max < turbo_max && (uint32_t)target < xcpm_epp) return -1;
+    return target;
+}
+
+// Proportional P-core unit rescaling + AC/battery/LPM-aware EPP:
+// XCPM writes 100 MHz ratio units where full turbo = turbo_max (MSR_TURBO_RATIO_LIMIT[7:0], 45 on 125H).
+// Hybrid P-cores use smaller units (highest ~57 > 45). Scaling by highest/turbo_max restores full 4.5 GHz turbo
+// when XCPM asks for max == turbo_max, while proportionally preserving intentional XCPM caps (Low Power Mode /
+// thermal limits where max < turbo_max) instead of overriding them back up to highest.
+static inline uint64_t flmh_hwp_rescale_scaled(uint64_t req, uint64_t pkg, uint32_t highest, uint32_t turbo_max,
+                                               int ac_online, int epp_ac, int epp_bat)
+{
+    const int pkg_ctl = (req & FLMH_HWP_PKG_CONTROL) != 0;
+    const uint32_t min_r = pkg_ctl ? ((req & FLMH_HWP_VALID_MIN) ? (uint32_t)(req & 0xffu) : (uint32_t)(pkg & 0xffu))
+                                   : (uint32_t)(req & 0xffu);
+    const uint32_t max = pkg_ctl ? ((req & FLMH_HWP_VALID_MAX) ? (uint32_t)(req >> 8) & 0xffu : (uint32_t)(pkg >> 8) & 0xffu)
+                                 : (uint32_t)(req >> 8) & 0xffu;
+    const uint32_t des = pkg_ctl ? ((req & FLMH_HWP_VALID_DES) ? (uint32_t)(req >> 16) & 0xffu : (uint32_t)(pkg >> 16) & 0xffu)
+                                 : (uint32_t)(req >> 16) & 0xffu;
+    const uint32_t xcpm_epp = pkg_ctl ? ((req & FLMH_HWP_VALID_EPP) ? (uint32_t)(req >> 24) & 0xffu : (uint32_t)(pkg >> 24) & 0xffu)
+                                      : (uint32_t)(req >> 24) & 0xffu;
+    uint64_t nv = req;
+    if (max != 0 && highest > 0 && highest < 0xffu) {
+        if (turbo_max > 0u) {
+            if (highest > turbo_max && min_r <= highest) {
+                uint32_t smax = (max >= turbo_max) ? highest : (max * highest + turbo_max / 2u) / turbo_max;
+                if (smax < min_r) smax = min_r;
+                if (smax > highest) smax = highest;
+                nv = (nv & ~0xFF00ULL) | ((uint64_t)smax << 8) | (pkg_ctl ? FLMH_HWP_VALID_MAX : 0ULL);
+                if (des) {
+                    uint32_t sdes = (des * highest + turbo_max / 2u) / turbo_max;
+                    if (sdes < min_r) sdes = min_r;
+                    if (sdes > smax) sdes = smax;
+                    nv = (nv & ~0xFF0000ULL) | ((uint64_t)sdes << 16) | (pkg_ctl ? FLMH_HWP_VALID_DES : 0ULL);
+                }
+            }
+        } else if (highest > max) {
+            nv = (nv & ~0xFF00ULL) | ((uint64_t)highest << 8) | (pkg_ctl ? FLMH_HWP_VALID_MAX : 0ULL);
+            if (des) {
+                uint32_t sdes = (des * highest + max / 2u) / max;
+                if (sdes > highest) sdes = highest;
+                nv = (nv & ~0xFF0000ULL) | ((uint64_t)sdes << 16) | (pkg_ctl ? FLMH_HWP_VALID_DES : 0ULL);
+            }
+        }
+    }
+    const int eff_epp = flmh_hwp_effective_epp(xcpm_epp, ac_online, epp_ac, epp_bat, max, turbo_max);
+    if (eff_epp >= 0 && eff_epp <= 255) {
+        nv = (nv & ~0xFF000000ULL) | ((uint64_t)eff_epp << 24) | (pkg_ctl ? FLMH_HWP_VALID_EPP : 0ULL);
+    }
     return nv;
 }
 

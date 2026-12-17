@@ -41,7 +41,7 @@ def hot_path_test() -> None:
 #include <assert.h>
 #include <stdio.h>
 #include "hwp_math.h"
-static int current, gOn = 1, gEpp = -1, gHighestSeen; static bool gHasHwp, gHasHwpPkg;
+static int current, gOn = 1, gEpp = -1, gEppBat = -1, gAcOnline = 1, gHighestSeen; static uint32_t gTurboMax = 45; static bool gHasHwp, gHasHwpPkg;
 static uint64_t now, gLastPmEnable, written, msrs[0x775], reads[0x775];
 extern "C" int cpu_number() { return current; }
 static uint64_t mach_absolute_time() { return ++now; }
@@ -61,7 +61,7 @@ int main() {
     msrs[0x770] = 1; msrs[0x771] = 56; msrs[0x774] = FLMH_HWP_PKG_CONTROL; msrs[0x772] = 45 << 8;
     run(0); assert(!reads[0x772] && !written); gHasHwpPkg = true;
     run(0); run(0); assert(reads[0x770] == 4 && reads[0x771] == 1 && reads[0x772] == 2 && reads[0x774] == 3);
-    assert(written == flmh_hwp_rescale_any(msrs[0x774], msrs[0x772], 56, -1));
+    assert(written == flmh_hwp_rescale_scaled(msrs[0x774], msrs[0x772], 56, 45, 1, -1, -1));
     assert(readValue(sysctlCpuLast<&FlmhPerCpu::lastPkgReq>) == msrs[0x772]);
     assert(readValue(sysctlCpuLast<&FlmhPerCpu::lastReq>) == FLMH_HWP_PKG_CONTROL);
     msrs[0x771] = 36; msrs[0x774] = 45 << 8; run(1);

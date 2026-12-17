@@ -71,7 +71,63 @@ int main(void) {
     eq("rapl restore lock refused", flmh_rapl_restore_pl1(rapl_rt | FLMH_RAPL_LOCK_BIT, rapl45), rapl_rt | FLMH_RAPL_LOCK_BIT);
     eq("rapl restore zero bios noop", flmh_rapl_restore_pl1(rapl_rt, 0), rapl_rt);
 
+    // Proportional P-core HWP scaling (turbo_max=45, P-core highest=57, E-core highest=36) + adaptive AC/battery/LPM EPP
+    const uint64_t pkg_turbo = req(4, 45, 45, 0x80);
+    const uint64_t pkg_lpm   = req(4, 25, 20, 0xC0); // Low Power Mode: max=25 (2.5GHz), EPP=192
+    const uint64_t pkg_therm = req(4, 20, 20, 0x80); // Thermal cap: max=20 (2.0GHz), EPP=128
+    const uint64_t req_pkg   = FLMH_HWP_PKG_CONTROL | req(4, 45, 45, 0x80);
+    // 1. AC normal turbo: P-core scales 45->57 and applies AC EPP 48
+    eq("scaled ac turbo pcore",
+       flmh_hwp_rescale_scaled(req_pkg, pkg_turbo, 57, 45, 1, 48, -1),
+       (req_pkg & ~0xFFFFFF00ULL) | (57ULL << 8) | (57ULL << 16) | (48ULL << 24) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES | FLMH_HWP_VALID_EPP);
+    // 2. Battery normal turbo (epp_bat=-1): P-core still scales 45->57, keeps XCPM battery EPP (no VALID_EPP override)
+    eq("scaled bat turbo pcore keeps xcpm epp",
+       flmh_hwp_rescale_scaled(req_pkg, pkg_turbo, 57, 45, 0, 48, -1),
+       (req_pkg & ~0xFFFF00ULL) | (57ULL << 8) | (57ULL << 16) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES);
+    // 3. Battery with explicit epp_bat=160: applies 160 on normal EPP=128
+    eq("scaled bat explicit epp 160",
+       flmh_hwp_rescale_scaled(req_pkg, pkg_turbo, 57, 45, 0, 48, 160),
+       (req_pkg & ~0xFFFFFF00ULL) | (57ULL << 8) | (57ULL << 16) | (160ULL << 24) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES | FLMH_HWP_VALID_EPP);
+    // 4. Low Power Mode on AC: max=25 scales proportionally to 32 (NOT slammed to 57!), des=20->25, and EPP=192 is NOT lowered to 48!
+    eq("scaled lpm preserves cap and high epp",
+       flmh_hwp_rescale_scaled(req_pkg, pkg_lpm, 57, 45, 1, 48, -1),
+       (req_pkg & ~0xFFFF00ULL) | (32ULL << 8) | (25ULL << 16) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES);
+    // 5. Thermal cap on AC (max=20 < turbo_max=45, EPP=128): max scales to 25, EPP=128 is NOT lowered to 48!
+    eq("scaled thermal cap preserves cap and epp",
+       flmh_hwp_rescale_scaled(req_pkg, pkg_therm, 57, 45, 1, 48, -1),
+       (req_pkg & ~0xFFFF00ULL) | (25ULL << 8) | (25ULL << 16) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES);
+    // 6. E-core (highest=36 <= turbo_max=45): frequency untouched, AC EPP 48 applies in normal mode, untouched on battery
+    eq("scaled ecore ac normal",
+       flmh_hwp_rescale_scaled(req_pkg, pkg_turbo, 36, 45, 1, 48, -1),
+       (req_pkg & ~0xFF000000ULL) | (48ULL << 24) | FLMH_HWP_VALID_EPP);
+    eq("scaled ecore bat keeps xcpm",
+       flmh_hwp_rescale_scaled(req_pkg, pkg_turbo, 36, 45, 0, 48, -1),
+       req_pkg);
+    // 7. Unknown power source (-1 before battery matched): falls back to AC EPP 48 in normal mode
+    eq("scaled unknown ac fallback",
+       flmh_hwp_rescale_scaled(req_pkg, pkg_turbo, 36, 45, -1, 48, -1),
+       (req_pkg & ~0xFF000000ULL) | (48ULL << 24) | FLMH_HWP_VALID_EPP);
+    // 8. Package control with VALID_MIN=0: stale req.min (45 or 255) must NOT override pkg.min=4 or breach cap!
+    const uint64_t req_pkg_stale_min45  = FLMH_HWP_PKG_CONTROL | req(45, 45, 45, 0x80);
+    const uint64_t req_pkg_stale_min255 = FLMH_HWP_PKG_CONTROL | req(255, 45, 45, 0x80);
+    eq("scaled pkg ignores invalid req.min=45",
+       flmh_hwp_rescale_scaled(req_pkg_stale_min45, pkg_therm, 57, 45, 1, 48, -1),
+       (req_pkg_stale_min45 & ~0xFFFF00ULL) | (25ULL << 8) | (25ULL << 16) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES);
+    eq("scaled pkg ignores invalid req.min=255",
+       flmh_hwp_rescale_scaled(req_pkg_stale_min255, pkg_therm, 57, 45, 1, 48, -1),
+       (req_pkg_stale_min255 & ~0xFFFF00ULL) | (25ULL << 8) | (25ULL << 16) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES);
+    // 9. Valid min > highest: leave frequency fields untouched (no contradictory min > max or exceeding highest)
+    const uint64_t req_pkg_high_min = FLMH_HWP_PKG_CONTROL | FLMH_HWP_VALID_MIN | req(60, 45, 45, 0x80);
+    eq("scaled valid min > highest skips freq",
+       flmh_hwp_rescale_scaled(req_pkg_high_min, pkg_therm, 57, 45, 1, 48, -1),
+       req_pkg_high_min);
+    // 10. Valid min <= highest clamps scaled max/des up to valid min without exceeding highest
+    const uint64_t req_pkg_valid_min30 = FLMH_HWP_PKG_CONTROL | FLMH_HWP_VALID_MIN | req(30, 45, 45, 0x80);
+    eq("scaled valid min=30 clamps smax and sdes",
+       flmh_hwp_rescale_scaled(req_pkg_valid_min30, pkg_therm, 57, 45, 1, 48, -1),
+       (req_pkg_valid_min30 & ~0xFFFF00ULL) | (30ULL << 8) | (30ULL << 16) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES);
+
     if (fails) return 1;
-    printf("PASS: hwp_math (33 cases)\n");
+    printf("PASS: hwp_math (45 cases)\n");
     return 0;
 }
