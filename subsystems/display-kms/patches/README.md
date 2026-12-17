@@ -1,6 +1,6 @@
 # FLMH-XX-PCB graphics patch slices (Phase 3B)
 
-The active i915 KMS + XeMTL graphics stack is applied from **thirty-nine topic slices** under
+The active i915 KMS + XeMTL graphics stack is applied from **forty topic slices** under
 [`slices/`](slices/). `platform/manifest.json` is the machine-checked source of truth: `patches.kms_core`,
 `patches.kms_drm` and `patches.kms_plugin` give the per-tree application order. A shared slice appears once in each affected group.
 
@@ -45,6 +45,7 @@ The active i915 KMS + XeMTL graphics stack is applied from **thirty-nine topic s
 | `37-kernel-boot-handoff-seamless` | Add read-only `xegfx_bootmode=WxH@Hz` K4 boot-arg override (preventing stale NVRAM `xegfx-disp-bootmode` second full-screen reconfiguration while keeping zero runtime NVRAM writes), preserve `gXgBootSaved` on native `gop_matches` fastset, and hold the live EFI boot framebuffer across all-black initial linear WindowServer frames (`nvXeBootSurfaceIsAllBlack`) until the first lit frame latches (with Tile4/CCS pass-through, sleep/home cancellation, and hard 3.5s/12s safety caps) | core |
 | `38-xemtl-qos-priority-and-ws-telemetry` | Remove interactive `Spotlight` UI from the background QoS throttle list (keeping `corespotlightd`/`spotlightknowledged` throttled), align `XeMTLCommandQueue` foreground/background GPU priority validation with native `IOAcceleratorFamily2` (`fg ∈ {0,1,2,4,5}`, `bg ∈ {2,3}`) and route explicit Low priority to the QoS gate while honoring UserInteractive/UserInitiated threads, plus `surfin_copy`/`host_in`/`snap` counters in `ws late` logs | plugin |
 | `39-xemtl-attachment-feedback-loop` | Implement zero-copy, zero-split in-pass self-sampling via `VK_EXT_attachment_feedback_loop_layout` (for both single-mip CCS/pageoff/plain/heap targets and multi-mip pyramid chains under unified `ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT` layout), explicit `(view, kind)` bindless descriptor heap keys, unified full-slot fallback rebinding, narrow `MTLBarrierScopeRenderTargets` / `textureBarrier` local barriers (preserving full external barriers for `MTLBarrierScopeTextures`), `NVMTL_TC_HEAP` sample-ready final layouts, `XEMTL_NO_FEEDBACK_LOOP=1` kill switch, and `w3_diag2` telemetry | plugin |
+| `40-xemtl-scheduled-after-submit` | Publish `Scheduled` after successful submission, release waiters on first-submit failure, and dispatch scheduled handlers independently of ordered completion callbacks. | plugin |
 
 Slice 17 removes only the empty `tail call void asm sideeffect "", ""()` marker with the observed ANGLE fragment metadata and attributes. Only affected modules get the `-call1` cache suffix. Ordinary tail calls keep their original AIR and cache keys, including WindowServer's `fixed_frag_lph_cph`. Fetch layouts are published together. Heap exhaustion cannot trigger a texture-only fallback, and pipelines requiring an absent sampler binding are rejected.
 

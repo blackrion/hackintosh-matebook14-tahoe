@@ -1,0 +1,245 @@
+diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
+index b22ac9e..088e3ec 100644
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -19,7 +19,7 @@ @interface XeMTLSubmissionPart : NSObject {
+     nvmtl_inflight *inflight;
+     int aheadFailed;
+     BOOL waitFolded;
+-    BOOL aheadEmpty;
++    BOOL aheadEmpty, terminal;
+     BOOL claimed;
+     BOOL aheadBusy, aheadFallback;
+     uint64_t aheadTicket;
+@@ -643,6 +643,7 @@ - (void)nvmtlSealPartWithSignal:(id)event value:(uint64_t)value restart:(BOOL)re
+     if (!_parts) _parts = [NSMutableArray new];
+     nvmtl_g79_flush(self);
+     XeMTLSubmissionPart *part = [XeMTLSubmissionPart new];
++    part->terminal = !restart;
+     part->commands = _c;
+     if (_mipUploads.count) {
+         // Event boundaries can interleave submissions. Keep one immutable CPU
+@@ -714,40 +715,53 @@ - (void)nvmtlRecordSignal:(id)event value:(uint64_t)value {
+ }
+ - (void)nvmtlDispatchHandlers:(NSArray *)handlers scheduled:(BOOL)scheduled {
+     if (!handlers.count) return;
+-    dispatch_queue_t order;
+-    dispatch_queue_t target;
+-    // the class, not the queue: apps may hold @synchronized(queue) while they wait for this command buffer
+-    @synchronized ([XeMTLCommandQueue class]) {
++    // One batch per phase. Scheduled handlers must run independently of
++    // parent callbacks that may be waiting for this buffer to schedule.
++    dispatch_queue_t order = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
++    dispatch_queue_t target = nil;
++    if (!scheduled) {
++        // Only ordered retirement publishes completed batches for this queue.
+         if (!_queue->_callbackOrderQueue)
+             _queue->_callbackOrderQueue = dispatch_queue_create("com.nvmtl.command-callbacks", DISPATCH_QUEUE_SERIAL);
+         order = _queue->_callbackOrderQueue;
+-        target = _queue->_completionQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
++        target = _queue->_completionQueue;
+     }
+     for (NSUInteger i = 0; i < handlers.count; ++i) {
+         dispatch_group_enter(_callbackGroup);
+         if (scheduled) dispatch_group_enter(_scheduledGroup);
+     }
+     dispatch_async(order, ^{
+-        dispatch_sync(target, ^{
++        if (!scheduled) dispatch_group_wait(self->_scheduledGroup, DISPATCH_TIME_FOREVER);
++        dispatch_block_t invoke = ^{
+             for (MTLCommandBufferHandler handler in handlers) {
+                 handler(self);
+                 if (scheduled) dispatch_group_leave(self->_scheduledGroup);
+                 dispatch_group_leave(self->_callbackGroup);
+             }
+-        });
++        };
++        if (target) dispatch_sync(target, invoke);
++        else invoke();
+     });
+ }
+-- (void)nvmtlMarkScheduled {
+-    if (_scheduleAfterPublish) return;
+-    [_completionCondition lock];
+-    if (!_wasScheduled) {
++// Called under _completionCondition. Enqueue callbacks before waking either
++// waiter, including on first-submit failure (which never enters Scheduled).
++- (void)nvmtlResolveSchedulingLocked:(BOOL)failed {
++    if (_wasScheduled) return;
++    if (failed) {
++        _cbstatus = MTLCommandBufferStatusError;
++    } else {
+         _wasScheduled = YES; _cbstatus = MTLCommandBufferStatusScheduled;
+-        XeMTLSurfaceHolds *wh = objc_getAssociatedObject(self, nvmtl_ws_marks_key);   // §37.29
++        XeMTLSurfaceHolds *wh = objc_getAssociatedObject(self, nvmtl_ws_marks_key);
+         if (wh && !wh->tSched) wh->tSched = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+-        NSArray *handlers = [_scheduledHandlers copy]; [_scheduledHandlers removeAllObjects];
+-        [self nvmtlDispatchHandlers:handlers scheduled:YES];
+-        [_completionCondition broadcast];
+     }
++    NSArray *handlers = [_scheduledHandlers copy]; [_scheduledHandlers removeAllObjects];
++    [self nvmtlDispatchHandlers:handlers scheduled:YES];
++    [_completionCondition broadcast];
++}
++- (void)nvmtlMarkScheduled {
++    if (_scheduleAfterPublish) return;
++    [_completionCondition lock];
++    [self nvmtlResolveSchedulingLocked:NO];
+     [_completionCondition unlock];
+ }
+ - (void)nvmtlCollectDeviceTiming:(nvk_cmdbuf *)commands {
+@@ -771,7 +785,6 @@ - (BOOL)nvmtlFinishExecution:(NSError *)error {
+             }
+         }
+     }
+-    if (_scheduleAfterPublish) { _scheduleAfterPublish = NO; [self nvmtlMarkScheduled]; }
+     for (NSUInteger i = _nextPart; i < _parts.count; i++) {
+         XeMTLSubmissionPart *p = _parts[i];
+         if (![p isKindOfClass:[XeMTLSubmissionPart class]]) continue;
+@@ -811,6 +824,8 @@ - (BOOL)nvmtlFinishExecution:(NSError *)error {
+     // GPU retirement and public completion are distinct. Release capacity
+     // and the reservation before any drawable can reenter this queue.
+     _executionFailed = _cbError != nil;
++    // Only empty buffers, explicitly delayed surface writes or errors remain.
++    [self nvmtlResolveSchedulingLocked:_executionFailed];
+     _executionDone = YES;
+     [_completionCondition broadcast];
+     [_completionCondition unlock];
+@@ -950,10 +965,29 @@ static void nvmtl_prepare_submission_copies(XeMTLSubmissionPart *part) {
+     }
+     part->copyInputsPrepared = YES;
+ }
++// Even with XEMTL_SKIP_EMPTY=0 an empty prefix cannot certify a later read.
++static BOOL nvmtl_part_has_work(XeMTLSubmissionPart *p) {
++    return p->encoders || p->resources.count || p->surfaces.count || p->scratch.count;
++}
++// With skipping disabled, a submitted empty tail can resolve an all-empty
++// buffer. Do it before the picker can advance to the next queue reservation.
++static BOOL nvmtl_schedules_on_submit(XeMTLSubmissionPart *p) {
++    return p->terminal || nvmtl_part_has_work(p);
++}
++static void nvmtl_submit_accepted(void *context) {
++    [(__bridge XeMTLCommandBuffer *)context nvmtlMarkScheduled];
++}
++static int nvmtl_submit_sync(XeMTLCommandBuffer *cb, XeMTLSubmissionPart *part) {
++    if (!nvmtl_xres_declare(part)) return -2;
++    return nvmtl_vk_submit_wait_notify(&part->commands, __func__,
++        nvmtl_schedules_on_submit(part) ? nvmtl_submit_accepted : NULL, (__bridge void *)cb);
++}
+ // Executed on nvmtl.begins. The block retains both objects through
+ // publication. No picker, class, completion or ticket lock around Vulkan.
+ static void nvmtl_ahead_begin(XeMTLCommandBuffer *cb, XeMTLSubmissionPart *part, nvmtl_inflight *f) {
+     const int r = nvmtl_xres_declare(part) ? nvmtl_vk_submit_begin(&part->commands, f) : -2;
++    // aheadBusy still excludes retirement and the next same-queue begin.
++    if (!r && nvmtl_schedules_on_submit(part)) [cb nvmtlMarkScheduled];
+     const uint64_t ticket = part->aheadTicket;
+     unsigned long long n = 0;
+     @synchronized ([XeMTLCommandBuffer class]) {
+@@ -986,7 +1020,7 @@ static void nvmtl_ahead_begin(XeMTLCommandBuffer *cb, XeMTLSubmissionPart *part,
+ // picker. The worker owns terminal empty parts (including split signal tails).
+ typedef enum { NVPickBlocked, NVPickBusy, NVPickWait, NVPickEmpty, NVPickSubmit } NVPickAction;
+ static BOOL nvmtl_part_empty(XeMTLSubmissionPart *p) {
+-    return !p->encoders && !p->resources.count && !p->surfaces.count && !p->scratch.count && nvmtl_skip_empty_on();
++    return !nvmtl_part_has_work(p) && nvmtl_skip_empty_on();
+ }
+ static NVPickAction nvmtl_pick_action(XeMTLSubmissionPart *p, BOOL last) {
+     if (![p isKindOfClass:[XeMTLSubmissionPart class]] || p->claimed || p->aheadFailed || p->aheadFallback)
+@@ -1058,7 +1092,6 @@ static uint64_t nvmtl_gsub_ahead_pass(XeMTLCommandBuffer *flush) {
+                                 continue;
+                             }
+                             if (action == NVPickEmpty) {
+-                                [b nvmtlMarkScheduled];
+                                 if (!b->_legacyKernelStart) b->_legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+                                 nvmtl_vk_cmd_abandon(&part->commands);
+                                 part->aheadEmpty = YES; b->_nextSubmit++;
+@@ -1108,7 +1141,6 @@ static uint64_t nvmtl_gsub_ahead_pass(XeMTLCommandBuffer *flush) {
+                 continue;
+             }
+             for (XeMTLBuffer *buffer in pickPart->copyInputs) nvmtl_buffer_sync_in(buffer);
+-            [pickCb nvmtlMarkScheduled];
+             if (!pickCb->_legacyKernelStart) pickCb->_legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+             pickPart->aheadTicket = ++nvmtl_ahead_issued;
+             if (flush && pickCb->_queue == flush->_queue) {
+@@ -1176,17 +1208,22 @@ - (BOOL)nvmtlAdvancePart {
+                 userInfo:@{NSLocalizedDescriptionKey:@"Cannot wait on an event from another backend"}]];
+         }
+         uint64_t have = ((uint64_t(*)(id,SEL))objc_msgSend)(part->waitEvent,@selector(signaledValue));
+-        if (have < part->value) { @synchronized ([XeMTLCommandBuffer class]) { part->claimed = NO; } return NO; }
++        if (have < part->value) {
++            // Ordered execution has retired the prefix successfully. Only a
++            // live wait can require the submitting CPU to signal after return.
++            [self nvmtlMarkScheduled];
++            @synchronized ([XeMTLCommandBuffer class]) { part->claimed = NO; }
++            return NO;
++        }
+     }
+     if (!ahead && part->commands.cb && nvmtl_part_empty(part)) {
+-        [self nvmtlMarkScheduled];
+         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+         nvmtl_vk_cmd_abandon(&part->commands);
++        if (part->terminal) [self nvmtlMarkScheduled];
+         const unsigned long long k = atomic_fetch_add(&gSkipEmpty, 1);
+         if (!k || ((k + 1) & 0xFFF) == 0) nvlog("commit: %llu empty submission parts NOT submitted (no encoder, no resources) - each WAS a full submit + wait", k + 1);
+     }
+     if (part->commands.cb || ahead) {
+-        [self nvmtlMarkScheduled];
+         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+         int result;
+         if (part->inflight) result = nvmtl_gsub_finish(part);
+@@ -1221,6 +1258,7 @@ - (BOOL)nvmtlAdvancePart {
+                     for (XeMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
+                     const int r = nvmtl_xres_declare(part) ? nvmtl_vk_submit_begin(&part->commands, f) : -2;
+                     if (r == 0) {
++                        if (nvmtl_schedules_on_submit(part)) [self nvmtlMarkScheduled];
+                         unsigned long long n = 0;
+                         @synchronized ([XeMTLCommandBuffer class]) {
+                             --gsub_pending;
+@@ -1244,7 +1282,7 @@ - (BOOL)nvmtlAdvancePart {
+                 } else {
+                     for (XeMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
+                     atomic_fetch_add_explicit(&g_ahead_fb_sync, 1, memory_order_relaxed);
+-                    result = nvmtl_xres_declare(part) ? nvmtl_vk_submit_wait(&part->commands) : -2;
++                    result = nvmtl_submit_sync(self, part);
+                     @synchronized ([XeMTLCommandBuffer class]) {
+                         --gsub_pending;
+                         nvmtl_space_changed_locked();
+@@ -1253,7 +1291,7 @@ - (BOOL)nvmtlAdvancePart {
+             } else {
+                 for (XeMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
+                 atomic_fetch_add_explicit(&g_ahead_fb_sync, 1, memory_order_relaxed);
+-                result = nvmtl_xres_declare(part) ? nvmtl_vk_submit_wait(&part->commands) : -2;
++                result = nvmtl_submit_sync(self, part);
+             }
+         }
+         if (result == -2 && !part->aheadFailed) { // failed begins are handled in nvmtlFinishExecution
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index d3c496c..568347c 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -8534,9 +8534,14 @@ static void nvmtl_subwho_note(const char *who, uint64_t ns)
+     }
+ }
+ int nvmtl_vk_submit_wait_at(nvk_cmdbuf *c, const char *who)
++{
++    return nvmtl_vk_submit_wait_notify(c, who, NULL, NULL);
++}
++int nvmtl_vk_submit_wait_notify(nvk_cmdbuf *c, const char *who, void (*accepted)(void *), void *context)
+ {
+     nvmtl_inflight f;
+     const int r = nvmtl_vk_submit_begin_at(c, &f, who);
++    if (!r && accepted) accepted(context);
+     return r ? r : nvmtl_vk_submit_finish(&f);
+ }
+ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
+diff --git a/plugin/nvmtl_vk.h b/plugin/nvmtl_vk.h
+index 44fd6a9..ae33e4d 100644
+--- a/plugin/nvmtl_vk.h
++++ b/plugin/nvmtl_vk.h
+@@ -233,6 +233,7 @@ void nvmtl_vk_cmd_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t
+ void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tg[3]);
+ void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off, const uint32_t tg[3]);
+ void nvmtl_vk_cmd_end_render(nvk_cmdbuf *c);
++int nvmtl_vk_submit_wait_notify(nvk_cmdbuf *c, const char *who, void (*accepted)(void *), void *context);
+ int  nvmtl_vk_submit_wait_at(nvk_cmdbuf *c, const char *who);
+ typedef struct nvmtl_inflight nvmtl_inflight;
+ nvmtl_inflight *nvmtl_vk_inflight_new(void);

@@ -204,7 +204,8 @@
       "subsystems/display-kms/patches/slices/35-xemtl-iosurface-intra-encoder-selfsnap.patch",
       "subsystems/display-kms/patches/slices/36-xemtl-pass-sample-final-layout.patch",
       "subsystems/display-kms/patches/slices/38-xemtl-qos-priority-and-ws-telemetry.patch",
-      "subsystems/display-kms/patches/slices/39-xemtl-attachment-feedback-loop.patch"
+      "subsystems/display-kms/patches/slices/39-xemtl-attachment-feedback-loop.patch",
+      "subsystems/display-kms/patches/slices/40-xemtl-scheduled-after-submit.patch"
     ],
     "mesa_anv": [
       "subsystems/graphics-metal/patches/aw-0033-mesa-anv-xemtl-residency-pointer-push.patch",
