@@ -44,6 +44,7 @@
 | `38-xemtl-qos-priority-and-ws-telemetry` | plugin |
 | `39-xemtl-attachment-feedback-loop` | plugin |
 | `40-xemtl-scheduled-after-submit` | plugin |
+| `41-xemtl-protected-ccs-scanout` | plugin |
 
 ## Metal comparisons
 
