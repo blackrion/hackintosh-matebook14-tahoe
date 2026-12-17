@@ -90,10 +90,10 @@ SECRET_TOKEN_RES = (
 )
 REAL_MAC_RE = re.compile(r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:])")
 BENIGN_MACS = frozenset({"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"})
-LF_EXTS = {".sh", ".py", ".md", ".dsl", ".patch", ".yml", ".yaml"}
-PATH_EXTS = {".sh", ".py", ".md", ".yml", ".yaml"}
+LF_EXTS = {".mdc", ".sh", ".py", ".md", ".dsl", ".patch", ".yml", ".yaml"}
+PATH_EXTS = {".mdc", ".json", ".plist", ".patch", ".txt", ".sh", ".py", ".md", ".yml", ".yaml"}
 DANGER_EXTS = {".sh", ".py", ".yml", ".yaml"}
-PRIVACY_EXTS = {".sh", ".py", ".md", ".dsl", ".patch", ".yml", ".yaml", ".json", ".txt", ".plist"}
+PRIVACY_EXTS = {".mdc", ".sh", ".py", ".md", ".dsl", ".patch", ".yml", ".yaml", ".json", ".txt", ".plist"}
 _TEXT_SCAN_EXTS = LF_EXTS | PATH_EXTS | DANGER_EXTS | PRIVACY_EXTS
 VER_RE = re.compile(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?")
 C_COMMENT_RE = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
@@ -740,8 +740,11 @@ def check_repo(repo_root: pathlib.Path, max_kexts: int = 28) -> tuple[list[str],
             continue
         if p.name in LEGACY_BLOCKLIST_ARCHIVES:
             errors.append(f"Quarantined legacy archive in repo: {rel}")
-        # The extensionless CLI is Python and must pass the same checks.
-        suf = ".py" if rel == "flmh" else p.suffix
+        suf = p.suffix
+        if rel == "flmh":
+            suf = ".py"
+        elif rel.startswith(".githooks/") and not suf:
+            suf = ".sh"
         if suf not in _TEXT_SCAN_EXTS:
             continue
         raw = p.read_bytes()

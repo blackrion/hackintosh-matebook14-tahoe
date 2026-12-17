@@ -261,6 +261,22 @@ def test_usb_refuses_protected_volumes():
             assert r.returncode == 2 and called.is_file(), (info, r)
             called.unlink()
 
+def test_slot_output_preserves_boot_guards():
+    cli = _load_flmh()
+    ref = REPO / "efi/reference/OC/config.plist"
+    from check_invariants import PUBLIC_ZERO_SMBIOS
+    for slot in (REPO / "efi/slots").glob("*.json"):
+        data = json.loads(slot.read_text())
+        if slot.name == "lab-mixed-refused.json":
+            continue
+        cfg = plistlib.loads(cli._configure_usb(ref, data, None, []))
+        assert cfg["NVRAM"]["WriteFlash"] is False, slot
+        for field, zero in PUBLIC_ZERO_SMBIOS.items():
+            assert cfg["PlatformInfo"]["Generic"][field] == zero, (slot, field)
+        assert not any(k["Enabled"] and k["BundlePath"] == "IntelSpeedShiftEPP.kext"
+                       for k in cfg["Kernel"]["Add"]), slot
+
+
 def test_slot_file_is_valid_and_single_layer() -> None:
     for p in sorted((REPO / "efi" / "slots").glob("*.json")):
         data = json.loads(p.read_text())

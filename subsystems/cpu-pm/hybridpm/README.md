@@ -8,7 +8,7 @@
 
 2026-12-17 的[切电实测](../../../docs/quality.md)记录了插电 EPP 48、拔电 EPP 128。下方早期数据仅用于说明满档换算，不能据此推算电池续航。
 
-和参考实现（JulioNectar 的 XE-PM，Raptor Lake）的区别：这里是独立重写，**全程不用 `mp_rendezvous`**（本机以前就是被 rendezvous 类写法在 GuC 中断下搞出 panic，见 AGENTS.md 里的 `IntelSpeedShiftEPP`），所有 MSR 都在 XCPM 本来就在跑的那颗核上写；频率换算本身不写功耗墙，PL1 调节由独立选项控制。
+和参考实现（JulioNectar 的 XE-PM，Raptor Lake）的区别：这里是独立重写，**全程不用 `mp_rendezvous`**（本机以前就是被 rendezvous 类写法在 GuC 中断下搞出 panic，见 [CPU 0 记录](../../../platform/reports/2026-12-10-cpu0-rendezvous-panics.md)），所有 MSR 都在 XCPM 本来就在跑的那颗核上写；频率换算本身不写功耗墙，PL1 调节由独立选项控制。
 
 ## 实测（2026-12-10，25G342，U 盘 EFI，同一次开机里用 sysctl 现场开关对比）
 

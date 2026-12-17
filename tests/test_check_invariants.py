@@ -276,6 +276,12 @@ def main() -> int:
         _expect_fail(nmi_errs, "stackshot forbidden", "stackshot in shell script")
         _expect_fail(nmi_errs, "fs_usage forbidden", "fs_usage in shell script")
 
+        for name in ("rule.mdc", "hook.json", "note.txt"):
+            (nmi_repo / name).write_text("local /Us" + "ers/alice/file")
+        path_errors, _ = ci.check_repo(nmi_repo)
+        for name in ("rule.mdc", "hook.json", "note.txt"):
+            _expect_fail(path_errors, name + ":1: hardcoded user path", name)
+
         # Public-repo privacy gate: non-zero SMBIOS, tokens, private keys, Notion links, real MACs rejected
         assert not ci.check_public_privacy(REPO / "efi/reference/OC/config.plist")[0]
         for field, bad_val in (

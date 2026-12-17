@@ -5,7 +5,7 @@
 这里是驱动整个工作区的 `Makefile` 与门禁脚本。工作区根目录里同名的入口都是指向这里的链接：
 
 ```bash
-cd ~/Hackintosh                      # 工作区根 = 仓库的父目录
+cd "$(git rev-parse --show-toplevel)/.."
 ln -s hackintosh-matebook14-tahoe/workspace/Makefile Makefile
 ln -s hackintosh-matebook14-tahoe/platform/tools  scripts
 make help                            # check / test / doctor / smooth ...

@@ -4,6 +4,13 @@
 # 2. Blocks commits authored with a local hostname email (*.local).
 set -euo pipefail
 
+while read -r _ _ remote_ref _; do
+  if [[ "$remote_ref" == refs/heads/main ]]; then
+    echo "Push a topic branch and merge through a pull request." >&2
+    exit 1
+  fi
+done
+
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 

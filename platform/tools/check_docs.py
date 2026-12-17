@@ -12,7 +12,9 @@ import sys
 import urllib.parse
 
 DEFAULT_ROOT = pathlib.Path(__file__).resolve().parents[2]
-DOC_DIRS = ("docs", "efi", "platform", "subsystems", "workspace")
+DOC_DIRS = ("docs", "efi", "platform", "subsystems", "workspace",
+            ".agents/skills", ".claude/skills")
+RULES = ".cursor/rules"
 
 INLINE_CODE_RE = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1(?!`)")
 INLINE_LINK_RE = re.compile(r"\[[^\]\n]+\]\(\s*(?:<([^>\n]+)>|([^\s)\n]+))(?:\s+[^)\n]*)?\)")
@@ -24,18 +26,20 @@ LINE_FRAG_RE = re.compile(r"^L(\d+)(?:-L?(\d+))?$")
 def markdown(root):
     if (root / ".git").exists():
         files = subprocess.check_output(
-            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.md"], cwd=root)
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+             "--", "*.md", f":(glob){RULES}/**/*.mdc"], cwd=root)
         for rel in sorted(set(os.fsdecode(files).split("\0"))):
             if rel and not rel.startswith("platform/reports/") and os.path.lexists(root / rel):
                 yield root / rel
     else:
         yield from root.glob("*.md")
-        for folder in DOC_DIRS:
+        for folder in (*DOC_DIRS, RULES):
             base = root / folder
-            if not base.is_symlink():
-                for path in base.rglob("*.md"):
-                    if "platform/reports" not in path.relative_to(root).as_posix():
-                        yield path
+            if base.parent.is_symlink() or base.is_symlink():
+                continue
+            for path in base.rglob("*.mdc" if folder == RULES else "*.md"):
+                if not path.relative_to(root).as_posix().startswith("platform/reports/"):
+                    yield path
 
 
 def _non_fenced(text):

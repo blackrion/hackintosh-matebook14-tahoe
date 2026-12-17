@@ -123,7 +123,7 @@ def state(row: dict) -> str:
 
 
 def render(rows: list[dict]) -> str:
-    out = ["本表由 `platform/tools/upstream_watch.py` 自动生成（每周一次）。“落后”只是提示，升级仍按 AGENTS.md 单变量、可回滚的方式评估。", "",
+    out = ["本表由 `platform/tools/upstream_watch.py` 自动生成（每周一次）。“落后”只是提示，升级风险与回退见 docs/runbooks/recovery.md。", "",
            "## 已锁定（platform/manifest.json）", "",
            "| 名称 | 上游 | 锁定版本 | 状态 | 上游最新 | 最新 Release |", "| --- | --- | --- | --- | --- | --- |"]
     for r in (r for r in rows if r.get("pinned")):

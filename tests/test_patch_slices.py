@@ -12,6 +12,7 @@ from unittest import mock
 from _paths import REPO
 from _native import run_native, headers, ARC
 
+import slice_index
 import stack_build as stack
 import upstream_canary as canary
 
@@ -1364,6 +1365,8 @@ int main(void) {
         files = sorted(p.relative_to(REPO) for p in (REPO / SLICES).glob("*.patch"))
         self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 41)))
         docs = (REPO / SLICES.parent / "README.md").read_text()
+        self.assertEqual([line for line in docs.splitlines() if line.startswith("| `")],
+                         slice_index.render(manifest["patches"]).splitlines()[2:])
         targets = {t["groups"][0]: t for t in canary.TARGETS}
         for group, (includes, numbers) in ROUTES.items():
             self.assertEqual(list(includes), targets[group]["includes"])
