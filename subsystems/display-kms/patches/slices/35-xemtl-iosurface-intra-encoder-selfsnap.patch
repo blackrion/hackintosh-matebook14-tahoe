@@ -1,0 +1,248 @@
+diff --git a/plugin/NVMTLObjects.h b/plugin/NVMTLObjects.h
+index 0143f00..f5541e6 100644
+--- a/plugin/NVMTLObjects.h
++++ b/plugin/NVMTLObjects.h
+@@ -61,6 +61,7 @@ static inline void *nvmtl_buf_cpu(XeMTLBuffer *b) { nvmtl_buf_settle(b); return
+   uint16_t _ccsDefer; uint8_t _ccsDemotes;
+   _Atomic unsigned _recordingRefs;
+   _Atomic bool _bindlessBound; // permanent on the root, even after a view goes away
++  _Atomic bool _writeAliasBound; // permanent on the root if any wrapper/view had ShaderWrite or Unknown usage
+   uint64_t _ccsRetryAfter;
+   uint64_t _ccsLastDemoteNs;
+   unsigned _ccsBusy; /* FLMH (#37): bounded retry on transient multi-root/demote */
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index eee9406..dfd1cf2 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -66,8 +66,39 @@ void nvmtl_vk_memory_stats_ex(nvmtl_memory_stats *out, nvmtl_snap_stats *snap) {
+ static void nvmtl_snap_note_write(XeMTLTexture *t) {
+     if (!t) return;
+     XeMTLTexture *root = t->_parent ?: t;
+-    atomic_fetch_add_explicit(&root->_snapWr, 1, memory_order_relaxed);
++    atomic_fetch_add_explicit(&root->_snapWr, 1, memory_order_release);
+ }
++static _Atomic uint64_t g_w3_snap_first, g_w3_snap_local, g_w3_snap_full, g_w3_snap_skip;
++static _Atomic uint64_t g_w3_snap_surf_local, g_w3_snap_surf_skip;
++static _Atomic uint64_t g_w3_split_copy, g_w3_split_prep, g_w3_split_ext;
++extern void nvmtl_ahead_fb_stats(uint64_t *async_n, uint64_t *sync_n) __attribute__((weak));
++void nvmtl_w3_diag_dump(FILE *f) {
++    if (!f) return;
++    uint64_t fb_async = 0, fb_sync = 0;
++    if (nvmtl_ahead_fb_stats) nvmtl_ahead_fb_stats(&fb_async, &fb_sync);
++    fprintf(f, "# w3_diag: snap first=%llu local=%llu full=%llu skip=%llu surf_local=%llu surf_skip=%llu copy_mb=%.1f | splits copy=%llu prep=%llu ext=%llu | ahead_fb async=%llu sync=%llu\n",
++            (unsigned long long)atomic_load_explicit(&g_w3_snap_first, memory_order_relaxed),
++            (unsigned long long)atomic_load_explicit(&g_w3_snap_local, memory_order_relaxed),
++            (unsigned long long)atomic_load_explicit(&g_w3_snap_full, memory_order_relaxed),
++            (unsigned long long)atomic_load_explicit(&g_w3_snap_skip, memory_order_relaxed),
++            (unsigned long long)atomic_load_explicit(&g_w3_snap_surf_local, memory_order_relaxed),
++            (unsigned long long)atomic_load_explicit(&g_w3_snap_surf_skip, memory_order_relaxed),
++            (double)atomic_load_explicit(&nvmtl_snap_copy_bytes, memory_order_relaxed) / (1024.0 * 1024.0),
++            (unsigned long long)atomic_load_explicit(&g_w3_split_copy, memory_order_relaxed),
++            (unsigned long long)atomic_load_explicit(&g_w3_split_prep, memory_order_relaxed),
++            (unsigned long long)atomic_load_explicit(&g_w3_split_ext, memory_order_relaxed),
++            (unsigned long long)fb_async, (unsigned long long)fb_sync);
++}
++static int nvmtl_surf_snap_partial_off(void) {
++    static int envOff;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        const char *e = getenv("XEMTL_NO_SURF_SNAP_PARTIAL");
++        envOff = (e && e[0] == '1') ? 1 : 0;
++    });
++    return envOff;
++}
++int nvmtl_roots_others(IOSurfaceRef s, XeMTLTexture *except);
+ // No untracked alias or shader writes. An outstanding/failed upload cannot
+ // justify either reuse or a scissor bound, even if the write count matches.
+ static BOOL nvmtl_snap_tracked(XeMTLTexture *root) {
+@@ -76,6 +107,28 @@ static BOOL nvmtl_snap_tracked(XeMTLTexture *root) {
+            !atomic_load_explicit(&root->_bindlessBound, memory_order_relaxed) &&
+            !__atomic_load_n(&root->_i.host_dirty, __ATOMIC_ACQUIRE) && !__atomic_load_n(&root->_i.up_token, __ATOMIC_ACQUIRE);
+ }
++// Intra-encoder refresh isolation for an exclusive GPU-private page-off/CCS
++// IOSurface root. Never used for cross-encoder snapshot reuse (nvmtl_snap_current
++// keeps !root->_surf so the initial self-sample copy is always full-image).
++static BOOL nvmtl_snap_surf_isolated(XeMTLTexture *root, XeMTLTexture *target) {
++    if (nvmtl_surf_snap_partial_off()) return NO;
++    if (!root || !root->_surf || !root->_po || root->_hostImg || root->_poDemote) return NO;
++    // Page-off private IOSurface images unconditionally allocate VK_IMAGE_USAGE_STORAGE_BIT
++    // (root->_stex) for compatible formats so a later ShaderWrite wrapper can share the image;
++    // gate on explicit Metal usage (rejecting ShaderWrite, Unknown, and any writable wrapper
++    // ever created over this root via _writeAliasBound) instead of _stex.
++    if (root->_backBuf || root->_subHeap || root->_heap || root->_shareable ||
++        root->_usage == MTLTextureUsageUnknown || (root->_usage & MTLTextureUsageShaderWrite) ||
++        atomic_load_explicit(&root->_writeAliasBound, memory_order_acquire) ||
++        (target && target != root &&
++         (target->_usage == MTLTextureUsageUnknown || (target->_usage & MTLTextureUsageShaderWrite))) ||
++        atomic_load_explicit(&root->_bindlessBound, memory_order_relaxed) ||
++        (target && target != root && atomic_load_explicit(&target->_bindlessBound, memory_order_relaxed)) ||
++        __atomic_load_n(&root->_i.host_dirty, __ATOMIC_ACQUIRE) ||
++        __atomic_load_n(&root->_i.up_token, __ATOMIC_ACQUIRE))
++        return NO;
++    return nvmtl_roots_others(root->_surf, root) == 0;
++}
+ static BOOL nvmtl_snap_current(XeMTLTexture *root, XeMTLTexture *snap) {
+     return nvmtl_snap_tracked(root) && snap->_snapValid &&
+            snap->_snapValid == atomic_load_explicit(&root->_snapWr, memory_order_relaxed) + 1;
+@@ -4039,12 +4092,17 @@ - (BOOL)nvmtlBindSamplerPipeline {
+         XeMTLTexture *root = _target->_parent ? _target->_parent : _target;
+         nvmtl_snap_note_write(root);
+         if (_snap) ++_snapDraws;
+-        const uint32_t x0 = _hasSC ? _sc[0] : 0, y0 = _hasSC ? _sc[1] : 0;
+-        const uint32_t x1 = _hasSC ? _sc[0] + _sc[2] : _pass.w, y1 = _hasSC ? _sc[1] + _sc[3] : _pass.h;
+-        if (!_scUInit) { _scU[0] = x0; _scU[1] = y0; _scU[2] = x1; _scU[3] = y1; _scUInit = 1; }
+-        else {
+-            if (x0 < _scU[0]) _scU[0] = x0; if (y0 < _scU[1]) _scU[1] = y0;
+-            if (x1 > _scU[2]) _scU[2] = x1; if (y1 > _scU[3]) _scU[3] = y1;
++        const uint32_t x0 = _hasSC ? MIN(_sc[0], _pass.w) : 0, y0 = _hasSC ? MIN(_sc[1], _pass.h) : 0;
++        const uint64_t rx1 = _hasSC ? (uint64_t)_sc[0] + (uint64_t)_sc[2] : (uint64_t)_pass.w;
++        const uint64_t ry1 = _hasSC ? (uint64_t)_sc[1] + (uint64_t)_sc[3] : (uint64_t)_pass.h;
++        const uint32_t x1 = (uint32_t)MIN(rx1, (uint64_t)_pass.w);
++        const uint32_t y1 = (uint32_t)MIN(ry1, (uint64_t)_pass.h);
++        if (x0 < x1 && y0 < y1) {
++            if (!_scUInit) { _scU[0] = x0; _scU[1] = y0; _scU[2] = x1; _scU[3] = y1; _scUInit = 1; }
++            else {
++                if (x0 < _scU[0]) _scU[0] = x0; if (y0 < _scU[1]) _scU[1] = y0;
++                if (x1 > _scU[2]) _scU[2] = x1; if (y1 > _scU[3]) _scU[3] = y1;
++            }
+         }
+     }
+     return YES;
+@@ -4443,6 +4501,7 @@ - (void)setFragmentBytes:(const void *)b length:(NSUInteger)l atIndex:(NSUIntege
+ - (BOOL)nvmtlPrepareSample:(nvk_image *)im {
+     int rc = nvmtl_vk_cmd_prepare_sampled_image(&_cb->_c, im);
+     if (rc == 1 && _begun) {
++        atomic_fetch_add_explicit(&g_w3_split_prep, 1, memory_order_relaxed);
+         [self nvmtlSuspendPass];
+         rc = nvmtl_vk_cmd_prepare_sampled_image(&_cb->_c, im);
+         if (!rc) return [self nvmtlResumePass];
+@@ -4457,7 +4516,7 @@ - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
+     }
+     if (!nvmtl_retain_resource(_cb, nt)) return;
+     nvmtl_surface_in_for_cb(_cb, nt);
+-    if (nt->_usage & MTLTextureUsageShaderWrite) nvmtl_snap_note_write(nt);
++    if (nt->_usage == MTLTextureUsageUnknown || (nt->_usage & MTLTextureUsageShaderWrite)) nvmtl_snap_note_write(nt);
+     if (nt->_tbView) nvmtl_vk_bind_texel_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, nt->_tbView, nt->_tbStorage);
+     else {
+     nvk_image *im = [nt nvi];
+@@ -4509,7 +4568,7 @@ - (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
+     }
+     nvtrace("FTEX[%lu] %ux%u surf %u view %d", (unsigned long)i, [nt nvi]->w, [nt nvi]->h,
+         rt->_surf ? (unsigned)IOSurfaceGetID(rt->_surf) : 0u, nt->_parent != nil);
+-    if (nt->_usage & MTLTextureUsageShaderWrite) nvmtl_snap_note_write(nt);
++    if (nt->_usage == MTLTextureUsageUnknown || (nt->_usage & MTLTextureUsageShaderWrite)) nvmtl_snap_note_write(nt);
+     // Freeze on the first bind, including views. Rebinding without a barrier must keep reading the same pixels.
+     __unsafe_unretained XeMTLTexture *root = _target ? (_target->_parent ?: _target) : nil;
+     if (root && nvmtl_snap_alias(rt, root) && !nvmtl_self_snap_off()) {
+@@ -5026,7 +5085,10 @@ - (BOOL)nvmtlResumePass {
+ - (void)nvmtlExternalBarrier {
+     if (_refused) return;
+     const BOOL restart = _begun;
+-    if (restart) [self nvmtlSuspendPass];
++    if (restart) {
++        atomic_fetch_add_explicit(&g_w3_split_ext, 1, memory_order_relaxed);
++        [self nvmtlSuspendPass];
++    }
+     nvmtl_vk_cmd_barrier(&_cb->_c);
+     if (restart) [self nvmtlResumePass];
+ }
+@@ -5035,20 +5097,34 @@ - (void)nvmtlExternalBarrier {
+ - (BOOL)nvmtlCopySnap:(BOOL)refresh allowSkip:(BOOL)allowSkip {
+     XeMTLTexture *root = _target->_parent ?: _target;
+     nvk_image *t = [root nvi], *sn = [_snap nvi];
+-    const uint64_t epoch = atomic_load_explicit(&root->_snapWr, memory_order_relaxed);
++    const uint64_t epoch = atomic_load_explicit(&root->_snapWr, memory_order_acquire);
+     // The epoch used to justify a partial copy must also be the one published.
+     // A barrier by itself is not a write. Never consume a racing invalidation.
++    const BOOL current = refresh && !_snapPend && _snap->_snapValid &&
++        _snap->_snapOwner == _cb && _snap->_snapPart == _cb->_parts.count &&
++        epoch + 1 == _snap->_snapValid + _snapDraws;
+     const BOOL tracked = nvmtl_snap_tracked(root);
++    BOOL surfIsolated = NO;
+     BOOL isolated = tracked && root.storageMode == MTLStorageModePrivate && !_pass.ds;
++    if (!isolated && current && !_pass.ds && nvmtl_snap_surf_isolated(root, _target)) {
++        // Re-check backing state, writable-alias flag, and write epoch after
++        // nvmtl_roots_others() so a racing demotion/promotion/write cannot slip past.
++        if (root->_po && !root->_hostImg && !root->_poDemote &&
++            !atomic_load_explicit(&root->_writeAliasBound, memory_order_acquire) &&
++            atomic_load_explicit(&root->_snapWr, memory_order_acquire) == epoch) {
++            isolated = YES;
++            surfIsolated = YES;
++        }
++    }
+     for (unsigned i = 1; isolated && i < NVMTL_NCOL; ++i)
+         if (_pass.col[i]) isolated = NO;
+-    const BOOL current = refresh && !_snapPend && _snap->_snapValid &&
+-        _snap->_snapOwner == _cb && _snap->_snapPart == _cb->_parts.count &&
+-        epoch + 1 == _snap->_snapValid + _snapDraws;
++    if (!isolated) surfIsolated = NO;
+     // A split just stored the producers and restarted with LOAD. There are no
+     // intervening draws to order. Never elide a fence or a mixed resource scope.
+     if (allowSkip && isolated && current && _snapFresh && !_snapDraws && !_scUInit) {
+         NVMTL_SNAP_COUNT(skipped);
++        atomic_fetch_add_explicit(&g_w3_snap_skip, 1, memory_order_relaxed);
++        if (surfIsolated) atomic_fetch_add_explicit(&g_w3_snap_surf_skip, 1, memory_order_relaxed);
+         return YES;
+     }
+     // Secondary attachments may address another mip of the same root.
+@@ -5056,7 +5132,10 @@ - (BOOL)nvmtlCopySnap:(BOOL)refresh allowSkip:(BOOL)allowSkip {
+     const BOOL restart = _begun;
+     _snapFresh = NO;
+     _snap->_snapValid = 0;
+-    if (restart) [self nvmtlSuspendPass];
++    if (restart) {
++        atomic_fetch_add_explicit(&g_w3_split_copy, 1, memory_order_relaxed);
++        [self nvmtlSuspendPass];
++    }
+     _snapPend = NO;
+     uint64_t bytes = 0;
+     const uint32_t first = partial ? _pass.col_level[0] : 0;
+@@ -5072,11 +5151,17 @@ - (BOOL)nvmtlCopySnap:(BOOL)refresh allowSkip:(BOOL)allowSkip {
+         bytes += (uint64_t)w * h * t->bpp;
+     }
+     atomic_fetch_add_explicit(&nvmtl_snap_copy_bytes, bytes, memory_order_relaxed);
+-#if NVMTL_SNAP_DIAGNOSTICS
+-    if (!refresh) NVMTL_SNAP_COUNT(first);
+-    else if (partial && (t->mips > 1 || bytes < (uint64_t)t->w * t->h * t->bpp)) NVMTL_SNAP_COUNT(local);
+-    else NVMTL_SNAP_COUNT(full);
+-#endif
++    if (!refresh) {
++        NVMTL_SNAP_COUNT(first);
++        atomic_fetch_add_explicit(&g_w3_snap_first, 1, memory_order_relaxed);
++    } else if (partial && (t->mips > 1 || bytes < (uint64_t)t->w * t->h * t->bpp)) {
++        NVMTL_SNAP_COUNT(local);
++        atomic_fetch_add_explicit(&g_w3_snap_local, 1, memory_order_relaxed);
++        if (surfIsolated) atomic_fetch_add_explicit(&g_w3_snap_surf_local, 1, memory_order_relaxed);
++    } else {
++        NVMTL_SNAP_COUNT(full);
++        atomic_fetch_add_explicit(&g_w3_snap_full, 1, memory_order_relaxed);
++    }
+     if (restart && ![self nvmtlResumePass]) return NO;
+     _snap->_snapValid = epoch + 1;
+     _snapFresh = restart;
+diff --git a/plugin/XeMTLDevice.m b/plugin/XeMTLDevice.m
+index 48907a5..d848ac3 100644
+--- a/plugin/XeMTLDevice.m
++++ b/plugin/XeMTLDevice.m
+@@ -1550,6 +1550,8 @@ static void nvmtl_roots_log(IOSurfaceRef surf, size_t w, size_t h, MTLTextureDes
+         XeMTLTexture *alias = (XeMTLTexture *)[backing newTextureViewWithPixelFormat:d.pixelFormat];
+         if (alias) {
+             alias->_viewParent = nil; alias->_usage = d.usage; alias->_ropt = t->_ropt; alias->_fbo = t->_fbo;
++            if (d.usage == MTLTextureUsageUnknown || (d.usage & MTLTextureUsageShaderWrite))
++                atomic_store_explicit(&backing->_writeAliasBound, true, memory_order_release);
+             alias->_isDrawable = t->_isDrawable;
+             alias->_tile4 = backing->_tile4;   // <wtl> §32.16
+             nvmtl_texture_desc_swizzle(alias, d);
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 998f833..2610210 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -8108,6 +8108,8 @@ static void nvmtl_tc_dump(void)
+             (unsigned long long)atomic_load(&g_fetch_elided_pipes));
+     extern void nvmtl_po_diag_dump(FILE *f);
+     nvmtl_po_diag_dump(f);
++    extern void nvmtl_w3_diag_dump(FILE *f) __attribute__((weak));
++    if (nvmtl_w3_diag_dump) nvmtl_w3_diag_dump(f);
+     fclose(f);
+ }
+ // </wtl>

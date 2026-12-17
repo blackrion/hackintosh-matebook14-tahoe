@@ -198,7 +198,9 @@
       "subsystems/display-kms/patches/slices/29-xemtl-unbind-lod-resolve.patch",
       "subsystems/display-kms/patches/slices/30-xemtl-heap-depth-cmdbuf-desc.patch",
       "subsystems/display-kms/patches/slices/31-xemtl-3d-attachment-view.patch",
-      "subsystems/display-kms/patches/slices/33-xemtl-multiqueue-fence-retire.patch"
+      "subsystems/display-kms/patches/slices/33-xemtl-multiqueue-fence-retire.patch",
+      "subsystems/display-kms/patches/slices/34-xemtl-ahead-fallback-nonblocking.patch",
+      "subsystems/display-kms/patches/slices/35-xemtl-iosurface-intra-encoder-selfsnap.patch"
     ],
     "mesa_anv": [
       "subsystems/graphics-metal/patches/aw-0033-mesa-anv-xemtl-residency-pointer-push.patch",

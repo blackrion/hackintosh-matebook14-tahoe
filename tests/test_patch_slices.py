@@ -20,7 +20,7 @@ SLICES = Path("subsystems/display-kms/patches/slices")
 ROUTES = {
     "kms_core": (stack.CORE_INCLUDES, [1, 2, 3, 4, 5, 14, 15, 16, 25, 28, 32]),
     "kms_drm": (stack.DRM_INCLUDES, [3]),
-    "kms_plugin": (stack.PLUGIN_INCLUDES, [1, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 29, 30, 31, 33]),
+    "kms_plugin": (stack.PLUGIN_INCLUDES, [1, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 29, 30, 31, 33, 34, 35]),
 }
 
 def additions(name, directory=SLICES, markers="+"):
@@ -1168,6 +1168,7 @@ int main(void) {{
         src = r"""
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 typedef struct { uint32_t token; unsigned accel_refs; bool drm_dead; bool freed; } Scan;
 static void drm_close(Scan *s) { s->drm_dead = true; if (s->accel_refs == 0) s->freed = true; }
@@ -1222,10 +1223,57 @@ int main(void) {
 """
         run_native("slice33_wait_age_model", src, "c", ["-std=c11", "-Wall", "-Werror"])
 
+    def test_slice34_ahead_fallback_nonblocking(self):
+        added = additions("34-xemtl-ahead-fallback-nonblocking.patch")
+        self.assertIn("nvmtl_inflight_host_copies", added)
+        self.assertIn("nvmtl_host_buffers_overlap", added)
+        self.assertIn("nvmtl_host_copies_conflict_locked", added)
+        self.assertIn("nvmtl_release_inflight_host_copies", added)
+        self.assertIn("nvmtl_vk_submit_begin(&part->commands, f)", added)
+        self.assertIn("nvmtl_gsub_cap()", added)
+        # Verify host-buffer overlap model handles same pointer, disjoint ranges, partial overlap, and UINTPTR_MAX
+        src = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+typedef struct { uintptr_t hostPtr; size_t hostLen; } Buf;
+static bool overlap(const Buf *a, const Buf *b) {
+    if (a == b) return true;
+    if (!a->hostPtr || !b->hostPtr || !a->hostLen || !b->hostLen) return false;
+    uintptr_t a0 = a->hostPtr, b0 = b->hostPtr;
+    uintptr_t a1 = (a0 <= UINTPTR_MAX - a->hostLen) ? a0 + a->hostLen : UINTPTR_MAX;
+    uintptr_t b1 = (b0 <= UINTPTR_MAX - b->hostLen) ? b0 + b->hostLen : UINTPTR_MAX;
+    return a0 < b1 && b0 < a1;
+}
+int main(void) {
+    Buf a = { 0x1000, 4096 }, b = { 0x2000, 4096 }, c = { 0x1800, 256 }, hi = { UINTPTR_MAX - 16, 64 };
+    assert(overlap(&a, &a));
+    assert(!overlap(&a, &b));
+    assert(overlap(&a, &c));
+    assert(overlap(&c, &a));
+    assert(!overlap(&b, &c));
+    assert(overlap(&hi, &(Buf){ UINTPTR_MAX - 8, 8 }));
+    assert(!overlap(&a, &(Buf){ 0, 4096 }));
+    return 0;
+}
+"""
+        run_native("slice34_host_overlap_model", src, "c", ["-std=c11", "-Wall", "-Werror"])
+
+    def test_slice35_iosurface_intra_encoder_selfsnap(self):
+        added = additions("35-xemtl-iosurface-intra-encoder-selfsnap.patch")
+        self.assertIn("nvmtl_snap_surf_isolated", added)
+        self.assertIn("nvmtl_roots_others(root->_surf, root) == 0", added)
+        self.assertIn("_writeAliasBound", added)
+        self.assertIn("XEMTL_NO_SURF_SNAP_PARTIAL", added)
+        self.assertIn("__attribute__((weak))", added)
+        # Cross-encoder nvmtl_snap_tracked must remain closed to IOSurfaces
+        self.assertNotIn("return root->_surf", added)
+
     def test_order_and_routing(self):
         manifest = stack.load_manifest()
         files = sorted(p.relative_to(REPO) for p in (REPO / SLICES).glob("*.patch"))
-        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 34)))
+        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 36)))
         docs = (REPO / SLICES.parent / "README.md").read_text()
         targets = {t["groups"][0]: t for t in canary.TARGETS}
         for group, (includes, numbers) in ROUTES.items():

@@ -1,0 +1,210 @@
+diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
+index 68d7253..ae29f08 100644
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -24,6 +24,7 @@ @interface XeMTLSubmissionPart : NSObject {
+     BOOL aheadBusy, aheadFallback;
+     uint64_t aheadTicket;
+     NSArray<XeMTLBuffer *> *copyInputs;
++    NSArray<XeMTLBuffer *> *inflightHostCopies;
+     BOOL copyInputsPrepared, hasHostCopies;
+ }
+ @end
+@@ -106,6 +107,55 @@ static void nvmtl_ahead_barrier(uint64_t ticket) {
+ }
+ static _Atomic unsigned gsub_inflight;
+ static _Atomic unsigned long long gsub_ahead, gsub_peak;
++static _Atomic uint64_t g_ahead_fb_async, g_ahead_fb_sync;
++void nvmtl_ahead_fb_stats(uint64_t *async_n, uint64_t *sync_n) {
++    if (async_n) *async_n = atomic_load_explicit(&g_ahead_fb_async, memory_order_relaxed);
++    if (sync_n) *sync_n = atomic_load_explicit(&g_ahead_fb_sync, memory_order_relaxed);
++}
++// Mutable host-pointer copy backings currently in flight via async fallback.
++// Protected by @synchronized ([XeMTLCommandBuffer class]); held from submit_begin
++// through post-completion sync_out (or failure cleanup) so a second queue never
++// runs sync_in over a backing whose GPU writes have not yet been synced back.
++static NSMutableArray<XeMTLBuffer *> *nvmtl_inflight_host_copies;
++static BOOL nvmtl_host_buffers_overlap(XeMTLBuffer *a, XeMTLBuffer *b) {
++    if (a == b) return YES;
++    if (!a->_hostPtr || !b->_hostPtr || !a->_hostLen || !b->_hostLen) return NO;
++    const uintptr_t a0 = (uintptr_t)a->_hostPtr, b0 = (uintptr_t)b->_hostPtr;
++    const uintptr_t a1 = (a0 <= UINTPTR_MAX - a->_hostLen) ? a0 + a->_hostLen : UINTPTR_MAX;
++    const uintptr_t b1 = (b0 <= UINTPTR_MAX - b->_hostLen) ? b0 + b->_hostLen : UINTPTR_MAX;
++    return a0 < b1 && b0 < a1;
++}
++static void nvmtl_release_inflight_host_copies_locked(XeMTLSubmissionPart *part) {
++    if (!part || !part->inflightHostCopies) return;
++    for (XeMTLBuffer *b in part->inflightHostCopies) {
++        NSUInteger idx = [nvmtl_inflight_host_copies indexOfObjectIdenticalTo:b];
++        if (idx != NSNotFound) [nvmtl_inflight_host_copies removeObjectAtIndex:idx];
++    }
++    part->inflightHostCopies = nil;
++}
++static void nvmtl_release_inflight_host_copies(XeMTLSubmissionPart *part) {
++    if (!part || !part->inflightHostCopies) return;
++    @synchronized ([XeMTLCommandBuffer class]) { nvmtl_release_inflight_host_copies_locked(part); }
++}
++static NSArray<XeMTLBuffer *> *nvmtl_collect_mutable_host_copies(XeMTLSubmissionPart *part, BOOL skipRO) {
++    NSMutableArray<XeMTLBuffer *> *hostCopies = nil;
++    for (XeMTLBuffer *buffer in part->copyInputs) {
++        if (buffer->_hostPtr && !(skipRO && buffer->_hostReadOnly)) {
++            if (!hostCopies) hostCopies = [NSMutableArray new];
++            [hostCopies addObject:buffer];
++        }
++    }
++    return hostCopies;
++}
++static BOOL nvmtl_host_copies_conflict_locked(NSArray<XeMTLBuffer *> *hostCopies) {
++    if (!hostCopies.count || !nvmtl_inflight_host_copies.count) return NO;
++    for (XeMTLBuffer *b in hostCopies) {
++        for (XeMTLBuffer *active in nvmtl_inflight_host_copies) {
++            if (nvmtl_host_buffers_overlap(b, active)) return YES;
++        }
++    }
++    return NO;
++}
+ static NSMutableArray *nvmtl_quarantined_parts;
+ // Capacity waiters share one generation. Charge, observe and detach it
+ // under the class lock; wake all waiters, which recheck their queue prefix.
+@@ -535,11 +585,15 @@ @implementation XeMTLSubmissionPart
+ - (void)dealloc {
+     if (inflight) {
+         nvlog("commit: G-SUB BUG - a part submitted ahead reached dealloc unfinished; finishing it now");
+-        if (nvmtl_gsub_finish(self) != 0) {
++        const int r = nvmtl_gsub_finish(self);
++        nvmtl_release_inflight_host_copies(self);
++        if (r != 0) {
+             (void)CFBridgingRetain(resources); (void)CFBridgingRetain(surfaces); (void)CFBridgingRetain(scratch);
+             memset(&commands, 0, sizeof commands);
+             return;
+         }
++    } else {
++        nvmtl_release_inflight_host_copies(self);
+     }
+     if (commands.cb) nvmtl_vk_cmd_abandon(&commands);
+     nvmtl_finish_blit_mips(&blitMips, NO);
+@@ -713,8 +767,13 @@ - (BOOL)nvmtlFinishExecution:(NSError *)error {
+         if (![p isKindOfClass:[XeMTLSubmissionPart class]]) continue;
+         // A later begin may have failed while the worker was retiring an
+         // earlier error. Quarantine its uncertain resources here too.
+-        if (!p->inflight && !p->aheadFailed) { nvmtl_finish_blit_mips(&p->blitMips, NO); continue; }
++        if (!p->inflight && !p->aheadFailed) {
++            nvmtl_release_inflight_host_copies(p);
++            nvmtl_finish_blit_mips(&p->blitMips, NO);
++            continue;
++        }
+         int result = p->inflight ? nvmtl_gsub_finish(p) : p->aheadFailed;
++        nvmtl_release_inflight_host_copies(p);
+         nvmtl_finish_blit_mips(&p->blitMips, result == 0);
+         if (!result) [self nvmtlCollectDeviceTiming:&p->commands];
+         else {
+@@ -891,6 +950,7 @@ static void nvmtl_ahead_begin(XeMTLCommandBuffer *cb, XeMTLSubmissionPart *part,
+         --gsub_pending;
+         if (r) {
+             part->aheadFailed = r;
++            nvmtl_release_inflight_host_copies_locked(part);
+             nvmtl_space_changed_locked();
+         }
+         else {
+@@ -1010,6 +1070,22 @@ static uint64_t nvmtl_gsub_ahead_pass(XeMTLCommandBuffer *flush) {
+             if (capHit || !pickPart) break;
+             nvmtl_prepare_submission_copies(pickPart);
+             nvmtl_inflight *f = (hold && pickPart->hasHostCopies) ? NULL : nvmtl_vk_inflight_new();
++            if (f && pickPart->hasHostCopies) {
++                NSArray<XeMTLBuffer *> *hostCopies = nvmtl_collect_mutable_host_copies(pickPart, nvmtl_rohost_on());
++                BOOL conflict = NO;
++                if (hostCopies.count) {
++                    @synchronized ([XeMTLCommandBuffer class]) {
++                        if (nvmtl_host_copies_conflict_locked(hostCopies)) {
++                            conflict = YES;
++                        } else {
++                            if (!nvmtl_inflight_host_copies) nvmtl_inflight_host_copies = [NSMutableArray new];
++                            [nvmtl_inflight_host_copies addObjectsFromArray:hostCopies];
++                            pickPart->inflightHostCopies = hostCopies;
++                        }
++                    }
++                }
++                if (conflict) { nvmtl_vk_inflight_free(f); f = NULL; }
++            }
+             if (!f) {
+                 @synchronized ([XeMTLCommandBuffer class]) {
+                     --gsub_pending;
+@@ -1107,8 +1183,68 @@ - (BOOL)nvmtlAdvancePart {
+         else if (part->aheadFailed) result = part->aheadFailed;
+         else {
+             nvmtl_prepare_submission_copies(part);
+-            for (XeMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
+-            result = nvmtl_xres_declare(part) ? nvmtl_vk_submit_wait(&part->commands) : -2;
++            if (nvmtl_gsub_ahead_on()) {
++                // Collect mutable host-copied backings and defer if another in-flight
++                // fallback part still owns an overlapping backing (until its sync_out
++                // finishes) or if the global in-flight cap is full.
++                NSArray<XeMTLBuffer *> *hostCopies = nvmtl_collect_mutable_host_copies(part, nvmtl_rohost_on());
++                BOOL defer = NO;
++                @synchronized ([XeMTLCommandBuffer class]) {
++                    if (gsub_pending + atomic_load(&gsub_inflight) >= nvmtl_gsub_cap() ||
++                        nvmtl_host_copies_conflict_locked(hostCopies)) {
++                        defer = YES;
++                    }
++                    if (defer) {
++                        part->claimed = NO;
++                    } else {
++                        ++gsub_pending;
++                        if (hostCopies.count) {
++                            if (!nvmtl_inflight_host_copies) nvmtl_inflight_host_copies = [NSMutableArray new];
++                            [nvmtl_inflight_host_copies addObjectsFromArray:hostCopies];
++                            part->inflightHostCopies = hostCopies;
++                        }
++                    }
++                }
++                if (defer) return NO;
++                nvmtl_inflight *f = nvmtl_vk_inflight_new();
++                if (f) {
++                    for (XeMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
++                    const int r = nvmtl_xres_declare(part) ? nvmtl_vk_submit_begin(&part->commands, f) : -2;
++                    if (r == 0) {
++                        unsigned long long n = 0;
++                        @synchronized ([XeMTLCommandBuffer class]) {
++                            --gsub_pending;
++                            n = atomic_fetch_add(&gsub_inflight, 1) + 1;
++                            part->inflight = f;
++                            part->aheadFallback = NO;
++                            part->claimed = NO;
++                            if (_nextSubmit <= _nextPart) _nextSubmit = _nextPart + 1;
++                        }
++                        if (n > atomic_load(&gsub_peak)) atomic_store(&gsub_peak, n);
++                        atomic_fetch_add_explicit(&g_ahead_fb_async, 1, memory_order_relaxed);
++                        return YES;
++                    }
++                    @synchronized ([XeMTLCommandBuffer class]) {
++                        --gsub_pending;
++                        nvmtl_release_inflight_host_copies_locked(part);
++                        nvmtl_space_changed_locked();
++                    }
++                    nvmtl_vk_inflight_free(f);
++                    result = r;
++                } else {
++                    for (XeMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
++                    atomic_fetch_add_explicit(&g_ahead_fb_sync, 1, memory_order_relaxed);
++                    result = nvmtl_xres_declare(part) ? nvmtl_vk_submit_wait(&part->commands) : -2;
++                    @synchronized ([XeMTLCommandBuffer class]) {
++                        --gsub_pending;
++                        nvmtl_space_changed_locked();
++                    }
++                }
++            } else {
++                for (XeMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
++                atomic_fetch_add_explicit(&g_ahead_fb_sync, 1, memory_order_relaxed);
++                result = nvmtl_xres_declare(part) ? nvmtl_vk_submit_wait(&part->commands) : -2;
++            }
+         }
+         if (result == -2 && !part->aheadFailed) { // failed begins are handled in nvmtlFinishExecution
+             _uncertainSubmission = YES;
+@@ -1126,6 +1262,7 @@ - (BOOL)nvmtlAdvancePart {
+             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
+             for (XeMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
+         }
++        nvmtl_release_inflight_host_copies(part);
+         if (!published) {
+             return [self nvmtlFinishExecution:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
+                 userInfo:@{NSLocalizedDescriptionKey:result ? @"GPU event segment submission failed" : @"Could not publish event segment writes"}]];
