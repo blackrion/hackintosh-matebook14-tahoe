@@ -101,6 +101,14 @@ def package_videotoolbox(stage_dir: Path, destination: Path) -> str:
         candidate = Path(tmp) / destination.name
         digest = zip_and_sha256(stage_dir, candidate)
         with zipfile.ZipFile(candidate) as archive:
+            forbidden = (b"/" + b"Users/", os.fsencode(Path.home()))
+            for entry in archive.infolist():
+                name = entry.filename.encode()
+                if b".dSYM" in name or any(path in name for path in forbidden):
+                    raise ValueError("Private VideoToolbox ZIP member name")
+                data = archive.read(entry)
+                if any(path in data for path in forbidden):
+                    raise ValueError(f"Private path in VideoToolbox ZIP member {entry.filename}")
             member = f"{stage_dir.name}/{NOTICE_NAME}"
             if archive.namelist().count(member) != 1 or archive.read(member) != expected:
                 raise ValueError("Missing or invalid dav1d notice in VideoToolbox ZIP")
@@ -141,7 +149,6 @@ def retarget_dylib_install_names(stage_dir: Path) -> None:
             leaf = Path(dep).name
             if leaf in targets and dep != targets[leaf]:
                 run(["install_name_tool", "-change", dep, targets[leaf], str(dylib)])
-        codesign_bundle(dylib)
 
 def main() -> None:
     WORK.mkdir(parents=True, exist_ok=True)
@@ -169,8 +176,11 @@ def main() -> None:
     FFMPEG_BUILD.mkdir(parents=True)
     vk_inc = FFMPEG_BUILD / "vk-include"
     shutil.copytree(MESA_DIR / "include", vk_inc)
+    maps = " ".join(f"-f{kind}-prefix-map={directory}={target}"
+                    for directory, target in ((ROOT.parents[1], "."), (WORK, "build"))
+                    for kind in ("file", "debug"))
     ff_env = {
-        **os.environ, "SDKROOT": str(sdk), "MACOSX_DEPLOYMENT_TARGET": "15.0",
+        **os.environ, "CFLAGS": maps, "SDKROOT": str(sdk), "MACOSX_DEPLOYMENT_TARGET": "15.0",
         "FFMPEG_SRC": str(FFMPEG_SRC), "MESA_INCLUDE": "vk-include", "PREFIX": "install",
     }
     run(["sh", str(vt_dir / "ffmpeg" / "configure-shared.sh")], cwd=FFMPEG_BUILD, env=ff_env)
@@ -185,10 +195,15 @@ def main() -> None:
     stage_dir.mkdir(parents=True)
     vt_env = {
         **os.environ, "SDK": str(sdk), "FFMPEG_INSTALL": str(ff_install), "MESA_INCLUDE": str(vk_inc),
-        "ANV": ANV_PATH, "OUT": str(stage_dir),
+        "VT_MAP_FLAGS": maps, "ANV": ANV_PATH, "OUT": str(stage_dir),
     }
-    run(["sh", str(vt_dir / "build.sh")], env=vt_env)
-    run(["sh", str(vt_dir / "encoder" / "build.sh")], env=vt_env)
+    # The pinned scripts hard-code -g and ignore CFLAGS, including for the encoder tools.
+    for script in (vt_dir / "build.sh", vt_dir / "encoder/build.sh"):
+        source = script.read_text()
+        if source.count(" -g ") != 1:
+            raise ValueError(f"Unexpected debug flags in {script.name}")
+        script.write_text(source.replace(" -g ", " ").replace("clang -isysroot", "clang $VT_MAP_FLAGS -isysroot"))
+        run(["sh", str(script)], env=vt_env)
     # Retarget staged dylibs from upstream /Library/GPUBundles/nvmtl to @loader_path/ and re-sign
     # so the same bundle works in /Library/GPUBundles/xemtl (KMS) and /Library/GPUBundles/nvmtl.
     retarget_dylib_install_names(stage_dir)
@@ -200,7 +215,8 @@ def main() -> None:
     tools = [stage_dir / name for name in ("vtdec", "vtenctest", "vtencq")]
     for p in (libdec, libenc, libavcodec, libavutil, *tools):
         assert p.is_file() and not p.is_symlink(), f"Missing or symlinked staged binary: {p}"
-        run(["codesign", "--verify", "--strict", str(p)])
+        run(["strip", "-S", str(p)])
+        codesign_bundle(p)
     forbidden = ("/opt/homebrew", "/usr/local", "/Library/GPUBundles/nvmtl", str(WORK))
     raw_dec, exp_dec = verify_macho_dylib(
         libdec, LIBDEC_ID, REQUIRED_DEC_EXPORTS, REQUIRED_DEC_STRINGS,

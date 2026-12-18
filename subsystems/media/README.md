@@ -14,9 +14,33 @@
 
 ### AV1 胶片颗粒
 
-[解码补丁](patches/videotoolbox-gen12-av1-and-64-bindings.patch) 按流的 8/10 位探测硬件颗粒能力。Meteor Lake 仅支持无颗粒配置时仍由 GPU 解码，direct 将参数随帧保存，libavcodec 导出参数。仅需软件合成的帧在输出前下载，按 NV12 或 P010 写到独立显示缓冲。重显沿用参考帧参数，预测始终读取干净的参考图。继承颗粒时，槽位必须在当前参考列表内，且持有有效画面和颗粒参数。非法引用、参数损坏或无法核实隐藏帧归属时返回错误。无颗粒和硬件已合成的帧沿用原复制路径。
+[解码补丁](patches/videotoolbox-gen12-av1-and-64-bindings.patch) 按流的位深探测硬件颗粒能力。Meteor Lake 仅支持无颗粒配置时，direct 将颗粒参数随帧保存，libavcodec 导出参数。重显沿用参考帧参数，预测始终读取干净的参考图。继承颗粒的槽位必须在当前参考列表内，且持有有效画面和颗粒参数。非法引用、参数损坏或无法核实隐藏帧归属时返回错误。
 
-[离线测试](../../tests/test_av1_film_grain.py) 用 dav1d 参考像素核对合成结果。完整重编后仍需在实机分别验证 direct 和 libavcodec 的隐藏帧、重显、切换与延迟交付。构建脚本把 dav1d 的完整 BSD-2-Clause 声明写入 `THIRD-PARTY-NOTICES.txt`，从 ZIP 回读核对通过后才替换成品包。
+需要合成时，CPU 生成小块噪声模板、缩放表和每个 32×32 亮度块的随机数。复制队列等待解码信号，将 Y 和 UV 平面从参考图复制到设备缓冲区，随后执行[整数计算着色器](shaders/av1_grain.comp)，直接按 IOSurface 的平面偏移和行距写 NV12 或 P010。计算不采样参考图，也不回读整帧。每个槽位等上次提交完成后才更新描述符和上传区。无颗粒和硬件已合成的帧仍直接复制到 IOSurface。
+
+所有 GPU 复制都等待并推进参考图的时间线，包括无颗粒、未延迟的帧。GPU 和 CPU 路径都核对解码图像的实际格式、位深、尺寸，以及目标的两平面布局和可写范围。容器声明与解码结果不符时拒绝该帧。交付超时后先向客户端报错，最多保留八份未确认完成的画面和表面锁。后续交付、冲刷或销毁时检查完成状态。销毁时仍无法确认完成或设备丢失，会记录错误并保留相关资源至进程退出。
+
+复制队列不支持计算、存储缓冲能力不足或资源分配失败时，保留下载后 CPU 合成的回退。设置 `INTELXEAV1_FG_GPU=0` 可强制走这条路径。`vtdec --lib` 的统计行分别给出 `fg_gpu`、`fg_cpu`、平均模板准备时间 `fg_pack_us` 和延迟交付计数 `deferred`。`INTELXEDEC_COPY_DEFER=1` 可为 AV1 开启延迟复制。
+
+[离线测试](../../tests/test_av1_film_grain.py) 核对 dav1d 参考像素、所有种子的随机序列入口、上传布局和内嵌 SPIR-V。有 `spirv-as` 时逐字节比对[汇编](shaders/av1_grain.spvasm)，有 `spirv-val` 时验证内嵌模块。常规打包不编译着色器，打包后校验 dav1d 的完整 BSD-2-Clause 声明，并逐项解压检查，拒绝包含用户目录路径或调试符号包的 ZIP。修改 GLSL 后可在 `subsystems/media/shaders` 下重新生成，保留汇编文件开头的许可声明。
+
+```sh
+glslang -V --target-env vulkan1.1 -Os av1_grain.comp -o "$TMPDIR/av1_grain.spv"
+spirv-dis "$TMPDIR/av1_grain.spv" -o "$TMPDIR/av1_grain.spvasm"
+sed -n '/^; SPIR-V/,$!p' av1_grain.spvasm > "$TMPDIR/av1_grain.notice"
+cat "$TMPDIR/av1_grain.notice" "$TMPDIR/av1_grain.spvasm" > av1_grain.spvasm
+python3 -B av1_grain.py --emit
+```
+
+把输出的 C 数组替换到打过补丁的上游 `intelxeav1.c`，从固定上游重新导出补丁，并把打印的摘要更新到 `av1_grain.py`。从仓库根目录运行 `python3 -B tests/test_av1_film_grain.py`。
+
+专项测试会编译[超时和布局检查](../../tests/av1_copy_checks.c)。macOS 构建完成后再次运行，还会编译[原生回归](../../tests/av1_copy_native.c)，在真实的 IOSurface、AVFrame 和异步队列上注入超时及设备丢失，检查提交、错误交付、资源释放和越界拒绝。移走构建目录后可通过 `AV1_VT_BUILD` 指向完整的 `build_videotoolbox` 目录。
+
+[实机脚本](verify_av1_grain.py) 使用解压包内的 `vtdec` 在本进程注册，旁边需有指向 ANV 的 `libvulkan_intel.dylib` 链接。下例中 `KIT` 为解压目录，`VULKAN_SDK` 为 SDK 的 macOS 目录，`ANV_ICD` 为驱动 JSON，`CLIPS` 为新建的临时目录。需本机 FFmpeg 提供 libaom、libdav1d 和 trace_headers。校验时用临时转接库将解码器直接调用的 ICD 入口转给 Vulkan Loader，检查验证层和同步检查确已启用。验证覆盖带颗粒和无颗粒 AV1、H.264、HEVC、VP9，每种编码都跑 GPU 复制和强制 CPU 下载，逐帧比对像素，检查 GPU 复制时间戳只出现在 GPU 路径。生成后三类样本需 libx264、libx265 和 libvpx。性能测试不加载验证层、不算 MD5，取三次解码器报告的 fps 中位数。
+
+```sh
+python3 -B subsystems/media/verify_av1_grain.py "$KIT" "$CLIPS" --sdk "$VULKAN_SDK" --icd "$ANV_ICD"
+```
 
 ## QuickTime 全屏与视频层合成调查及安全诊断
 

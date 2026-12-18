@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// dav1d 1.5.1 (BSD-2-Clause)
+// AV1 film grain synthesis and Gaussian sequence
+//
+// Copyright © 2018-2021, VideoLAN and dav1d authors
+// Copyright © 2018, Niklas Haas
+// Copyright © 2018, Two Orioles, LLC
+// All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+//
+// 1. Redistributions of source code must retain the above copyright notice, this
+//    list of conditions and the following disclaimer.
+//
+// 2. Redistributions in binary form must reproduce the above copyright notice,
+//    this list of conditions and the following disclaimer in the documentation
+//    and/or other materials provided with the distribution.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+// ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+// WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+// ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+// (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+// LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+// ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+// SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+#version 450
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// One invocation owns one Y, Cb or Cr sample. Byte stores leave the last
+// partial word and all IOSurface padding untouched, even at odd widths.
+layout(local_size_x=32, local_size_y=4) in;
+layout(std430, binding=0) readonly buffer Source { uint8_t src[]; };
+layout(std430, binding=1) writeonly buffer Display { uint8_t dst[]; };
+layout(std430, binding=2) readonly buffer Templates {
+    int16_t tile[82*73 + 2*44*38];
+    uint8_t scale[3*1024];
+    uint8_t rnd[];
+};
+layout(push_constant, std430) uniform Params {
+    int width, height, ten, columns;
+    int offset[2], stride[2];
+    int overlap, fromY, shift, mid;
+    int lo, hi[2], activeMask;
+    int mult[2], lumaMult[2], bias[2];
+} p;
+
+int readPixel(int pos) {
+    int v = int(src[pos]);
+    if (p.ten != 0) v = (v >> 6) | (int(src[pos+1]) << 2);
+    return v;
+}
+
+int noise(int id, int base, int pitch, int stepSize, int x, int y) {
+    int r = int(rnd[id]);
+    int u = 3 + stepSize * (3 + (r >> 4)) + x;
+    int v = 3 + stepSize * (3 + (r & 15)) + y;
+    return int(tile[base + v*pitch + u]);
+}
+
+int blend(int prev, int cur, int pos, bool uv) {
+    int a = uv ? 23 : (pos == 0 ? 27 : 17);
+    int b = uv ? 22 : (pos == 0 ? 17 : 27);
+    return clamp((a*prev + b*cur + 16) >> 5, -p.mid, p.mid-1);
+}
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    int row = int(gl_GlobalInvocationID.y);
+    bool uv = row >= p.height;
+    int plane = int(uv);
+    int y = uv ? row-p.height : row;
+    if (i >= p.width + (plane & p.width) || row >= p.height + ((p.height+1)>>1)) return;
+
+    int k = uv ? 1+(i&1) : 0;
+    int bytes = 1 + p.ten;
+    int pos = p.offset[plane] + y*p.stride[plane] + i*bytes;
+    int value = readPixel(pos);
+    if ((p.activeMask & (1<<k)) != 0) {
+        int blockSize = 32 >> plane;
+        int stepSize = 2 >> plane;
+        int pitch = uv ? 44 : 82;
+        int base = uv ? 82*73 + (k-1)*44*38 : 0;
+        int id = ((y<<plane)>>5)*p.columns + (i>>5);
+        int x = (i & 31) >> plane;
+        int t = y & (blockSize-1);
+        bool left = p.overlap != 0 && i >= 32 && x < stepSize;
+        int g = noise(id,base,pitch,stepSize,x,t);
+        if (left)
+            g = blend(noise(id-1,base,pitch,stepSize,x+blockSize,t),g,x,uv);
+        if (p.overlap != 0 && y >= blockSize && t < stepSize) {
+            int above = id-p.columns;
+            int top = noise(above,base,pitch,stepSize,x,t+blockSize);
+            if (left)
+                top = blend(noise(above-1,base,pitch,stepSize,x+blockSize,t+blockSize),top,x,uv);
+            g = blend(top,g,t,uv);
+        }
+
+        int key = value;
+        if (uv) {
+            int luma = p.offset[0] + 2*y*p.stride[0] + (i & ~1)*bytes;
+            int a = readPixel(luma);
+            int b = (i|1) < p.width ? readPixel(luma+bytes) : a;
+            key = (a+b+1)>>1;
+            if (p.fromY == 0) {
+                int c = k-1;
+                key = clamp(((key*p.lumaMult[c]+value*p.mult[c])>>6)+p.bias[c], 0, 2*p.mid-1);
+            }
+        }
+        int gain = int(scale[(p.fromY != 0 ? 0 : k)*1024 + key]);
+        int delta = (g*gain + (1 << (p.shift-1))) >> p.shift;
+        value = clamp(value + delta, p.lo, p.hi[plane]);
+    }
+    if (p.ten != 0) {
+        dst[pos] = uint8_t(value<<6);
+        dst[pos+1] = uint8_t(value>>2);
+    } else dst[pos] = uint8_t(value);
+}
