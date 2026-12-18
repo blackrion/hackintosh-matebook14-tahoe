@@ -6,7 +6,17 @@
 
 本机 HEVC 强制硬解和硬编在复制候选列表后才经 Metal 枚举触发 Xe 注册，首轮未选到硬件。提前注册或预取设备可出帧，仅装载库无效。同进程重试不能覆盖 VP9，后者还有独立启用检查。本次 AVFoundation 读、抽帧和 HEVC 写入有硬件执行证据。ffmpeg 9.1-tessus 的 H.264 请求回退，HEVC 解码硬件未证实，HEVC 编码建会话失败。
 
-本版普通 `/Library/Video/Plug-Ins` 搜索路径受 CoreMedia 的 Apple 签名要求约束，当前临时签名样本未通过。未找到同时保持 SSV、签名校验和宿主隔离，且无需客户端配合即可覆盖编解码首调的全局方案。[MediaExtension](https://developer.apple.com/documentation/mediaextension) 需应用选择使用，未提供对应的通用 HEVC 编码器注册入口。
+对 25G342 的两种 Session 创建和两种 List 入口做静态复核后，普通 HEVC 请求的顺序可以解释首轮失败。VT 先取候选快照，再按已有项的依赖枚举 Metal，此时才注册的 Xe 工厂不会补入这份快照。特殊编码属性可能提前触发枚举。未找到同时保持 SSV、签名校验和宿主隔离，且无需客户端配合即可覆盖编解码首调的全局方案。[MediaExtension](https://developer.apple.com/documentation/mediaextension) 需应用选择使用，未提供对应的通用 HEVC 编码器注册入口。
+
+普通外置插件即使能被扫描，CoreMedia 的 `figRegistryAddResultItem` 仍会在加入候选前调用 `SecStaticCodeCheckValidity`，独立检查包的 Apple 证书链要求。临时签名样本未通过。NMTrust 的作用限于库验证和文件映射，不能满足这项静态验签。
+
+普通客户端的 VP9 许可检查早于取候选。Xe 注册流程执行到 `VTRegisterSupplementalVideoDecoderIfAvailable('vp09')` 才会打开进程开关。若首次请求提前返回，原样重试不会自行启用它。列表有 VP9 或单看错误码 `-12906` 都不足以判断会话是否获准。
+
+### AV1 胶片颗粒
+
+[解码补丁](patches/videotoolbox-gen12-av1-and-64-bindings.patch) 按流的 8/10 位探测硬件颗粒能力。Meteor Lake 仅支持无颗粒配置时仍由 GPU 解码，direct 将参数随帧保存，libavcodec 导出参数。仅需软件合成的帧在输出前下载，按 NV12 或 P010 写到独立显示缓冲。重显沿用参考帧参数，预测始终读取干净的参考图。继承颗粒时，槽位必须在当前参考列表内，且持有有效画面和颗粒参数。非法引用、参数损坏或无法核实隐藏帧归属时返回错误。无颗粒和硬件已合成的帧沿用原复制路径。
+
+[离线测试](../../tests/test_av1_film_grain.py) 用 dav1d 参考像素核对合成结果。完整重编后仍需在实机分别验证 direct 和 libavcodec 的隐藏帧、重显、切换与延迟交付。构建脚本把 dav1d 的完整 BSD-2-Clause 声明写入 `THIRD-PARTY-NOTICES.txt`，从 ZIP 回读核对通过后才替换成品包。
 
 ## QuickTime 全屏与视频层合成调查及安全诊断
 

@@ -1,20 +1,668 @@
-Subject: [PATCH 0032] videotoolbox: Gen12/Meteor Lake AV1 filmGrainSupport fallback and 64 session memory bindings
+Subject: [PATCH 0032] videotoolbox: AV1 display grain and 64 Gen12 session bindings
 
-Fixes two Gen12.7 / Meteor Lake issues in the MIT-licensed
-yusufklncc/intel-gpu-macos-driver VideoToolbox direct Vulkan Video decoder:
-1. Mesa ANV rejects AV1 filmGrainSupport=VK_TRUE on ver < 20 (returning
-   VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR / -1000023002).
-   vtdirect.c now retries with filmGrainSupport=VK_FALSE and clears
-   std_pic.flags.apply_grain when hardware film grain is unavailable;
-   intelxeav1.c sets AV_CODEC_EXPORT_DATA_FILM_GRAIN on the libavcodec
-   fallback path under the same condition.
-2. ANV on Gen12 requires 38 session memory bindings for AV1 decode, exceeding
-   vtdirect.c's fixed 32-entry arrays (causing fallback to libavcodec).
-   Expanding smem/req/bind to 64 enables full AV1 8/10-bit path=direct decode.
+Probe AV1 Main 4:2:0 at the stream depth. If ANV rejects the grain
+profile, keep reconstructed references clean and synthesize on display
+only. Gen12 also needs 38 bindings, more than the original 32.
+
+The scalar kernel uses the AV1 Gaussian sequence from dav1d 1.5.1.
+Retain the BSD-2-Clause notice below in binary distribution materials.
 ---
+diff --git a/videotoolbox/intelxeav1.c b/videotoolbox/intelxeav1.c
+index 5cf6e22..82a20dc 100644
+--- a/videotoolbox/intelxeav1.c
++++ b/videotoolbox/intelxeav1.c
+@@ -82,6 +82,7 @@
+ #include <mach-o/loader.h>
+ #include <vulkan/vulkan.h>
+ #include <libavcodec/avcodec.h>
++#include <libavutil/film_grain_params.h>
+ #include <libavutil/hwcontext.h>
+ #include <libavutil/hwcontext_vulkan.h>
+ #include <libavutil/pixdesc.h>
+@@ -327,7 +328,7 @@ static void release_device(void) {
+ // ---------------------------------------------------------------------------------------------------------------------
+ // Session
+ 
+-typedef struct { int64_t pts; VTVideoDecoderFrame frame; } Pending;
++typedef struct { int64_t pts; VTVideoDecoderFrame frame; int needs_grain; } Pending;
+ typedef struct { IOSurfaceID id; IOSurfaceRef surf; VkBuffer buf; VkDeviceMemory mem; uint64_t last_use; } Imported;
+ typedef struct {
+ 	pthread_mutex_t lock;
+@@ -337,6 +338,10 @@ typedef struct {
+ 	int full, range_known;            // full-range samples ('420f' / 'xf20' buffers); known from the format description
+ 	AVCodecContext *av; AVBufferRef *dev; AVFrame *hw, *sw; AVPacket *pkt;
+ 	AVFrame *last_alloc; uint64_t allocs;
++	Av1dState fg_state;
++	Av1dSample *fg_sample;
++	int fg_synced;
++	uint64_t fg_rendered, fg_invalid, fg_failed;
+ 	AVFrame *first_alloc; uint64_t allocs_mark;   // the first allocation since allocs_mark (HEVC: the current picture,
+ 	                                              // allocated before any missing reference it generates)
+ 	FourCharCode codec;                     // 'av01', 'avc1', 'hvc1' / 'hev1'   // the frame libavcodec allocated last for decoding into (get_buffer2), and a count
+@@ -546,6 +551,433 @@ static uint64_t gpu_copy(Dec *s, AVFrame *pic, CVPixelBufferRef pb) {
+ 	return v;
+ }
+ 
++// AV1 section 7.18, Main 4:2:0. Gaussian sequence and algorithm reference:
++// dav1d 1.5.1 (tables.c, filmgrain_tmpl.c, fg_apply_tmpl.c), BSD-2-Clause.
++/*
++ * Copyright © 2018-2021, VideoLAN and dav1d authors
++ * Copyright © 2018, Niklas Haas
++ * Copyright © 2018, Two Orioles, LLC
++ * All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions are met:
++ *
++ * 1. Redistributions of source code must retain the above copyright notice, this
++ *    list of conditions and the following disclaimer.
++ *
++ * 2. Redistributions in binary form must reproduce the above copyright notice,
++ *    this list of conditions and the following disclaimer in the documentation
++ *    and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
++ * ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++ * (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
++ * ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++ * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++static const int16_t fg_gaussian[2048] = {
++    56,    568,   -180,  172,   124,   -84,   172,   -64,   -900,  24,   820,
++    224,   1248,  996,   272,   -8,    -916,  -388,  -732,  -104,  -188, 800,
++    112,   -652,  -320,  -376,  140,   -252,  492,   -168,  44,    -788, 588,
++    -584,  500,   -228,  12,    680,   272,   -476,  972,   -100,  652,  368,
++    432,   -196,  -720,  -192,  1000,  -332,  652,   -136,  -552,  -604, -4,
++    192,   -220,  -136,  1000,  -52,   372,   -96,   -624,  124,   -24,  396,
++    540,   -12,   -104,  640,   464,   244,   -208,  -84,   368,   -528, -740,
++    248,   -968,  -848,  608,   376,   -60,   -292,  -40,   -156,  252,  -292,
++    248,   224,   -280,  400,   -244,  244,   -60,   76,    -80,   212,  532,
++    340,   128,   -36,   824,   -352,  -60,   -264,  -96,   -612,  416,  -704,
++    220,   -204,  640,   -160,  1220,  -408,  900,   336,   20,    -336, -96,
++    -792,  304,   48,    -28,   -1232, -1172, -448,  104,   -292,  -520, 244,
++    60,    -948,  0,     -708,  268,   108,   356,   -548,  488,   -344, -136,
++    488,   -196,  -224,  656,   -236,  -1128, 60,    4,     140,   276,  -676,
++    -376,  168,   -108,  464,   8,     564,   64,    240,   308,   -300, -400,
++    -456,  -136,  56,    120,   -408,  -116,  436,   504,   -232,  328,  844,
++    -164,  -84,   784,   -168,  232,   -224,  348,   -376,  128,   568,  96,
++    -1244, -288,  276,   848,   832,   -360,  656,   464,   -384,  -332, -356,
++    728,   -388,  160,   -192,  468,   296,   224,   140,   -776,  -100, 280,
++    4,     196,   44,    -36,   -648,  932,   16,    1428,  28,    528,  808,
++    772,   20,    268,   88,    -332,  -284,  124,   -384,  -448,  208,  -228,
++    -1044, -328,  660,   380,   -148,  -300,  588,   240,   540,   28,   136,
++    -88,   -436,  256,   296,   -1000, 1400,  0,     -48,   1056,  -136, 264,
++    -528,  -1108, 632,   -484,  -592,  -344,  796,   124,   -668,  -768, 388,
++    1296,  -232,  -188,  -200,  -288,  -4,    308,   100,   -168,  256,  -500,
++    204,   -508,  648,   -136,  372,   -272,  -120,  -1004, -552,  -548, -384,
++    548,   -296,  428,   -108,  -8,    -912,  -324,  -224,  -88,   -112, -220,
++    -100,  996,   -796,  548,   360,   -216,  180,   428,   -200,  -212, 148,
++    96,    148,   284,   216,   -412,  -320,  120,   -300,  -384,  -604, -572,
++    -332,  -8,    -180,  -176,  696,   116,   -88,   628,   76,    44,   -516,
++    240,   -208,  -40,   100,   -592,  344,   -308,  -452,  -228,  20,   916,
++    -1752, -136,  -340,  -804,  140,   40,    512,   340,   248,   184,  -492,
++    896,   -156,  932,   -628,  328,   -688,  -448,  -616,  -752,  -100, 560,
++    -1020, 180,   -800,  -64,   76,    576,   1068,  396,   660,   552,  -108,
++    -28,   320,   -628,  312,   -92,   -92,   -472,  268,   16,    560,  516,
++    -672,  -52,   492,   -100,  260,   384,   284,   292,   304,   -148, 88,
++    -152,  1012,  1064,  -228,  164,   -376,  -684,  592,   -392,  156,  196,
++    -524,  -64,   -884,  160,   -176,  636,   648,   404,   -396,  -436, 864,
++    424,   -728,  988,   -604,  904,   -592,  296,   -224,  536,   -176, -920,
++    436,   -48,   1176,  -884,  416,   -776,  -824,  -884,  524,   -548, -564,
++    -68,   -164,  -96,   692,   364,   -692,  -1012, -68,   260,   -480, 876,
++    -1116, 452,   -332,  -352,  892,   -1088, 1220,  -676,  12,    -292, 244,
++    496,   372,   -32,   280,   200,   112,   -440,  -96,   24,    -644, -184,
++    56,    -432,  224,   -980,  272,   -260,  144,   -436,  420,   356,  364,
++    -528,  76,    172,   -744,  -368,  404,   -752,  -416,  684,   -688, 72,
++    540,   416,   92,    444,   480,   -72,   -1416, 164,   -1172, -68,  24,
++    424,   264,   1040,  128,   -912,  -524,  -356,  64,    876,   -12,  4,
++    -88,   532,   272,   -524,  320,   276,   -508,  940,   24,    -400, -120,
++    756,   60,    236,   -412,  100,   376,   -484,  400,   -100,  -740, -108,
++    -260,  328,   -268,  224,   -200,  -416,  184,   -604,  -564,  -20,  296,
++    60,    892,   -888,  60,    164,   68,    -760,  216,   -296,  904,  -336,
++    -28,   404,   -356,  -568,  -208,  -1480, -512,  296,   328,   -360, -164,
++    -1560, -776,  1156,  -428,  164,   -504,  -112,  120,   -216,  -148, -264,
++    308,   32,    64,    -72,   72,    116,   176,   -64,   -272,  460,  -536,
++    -784,  -280,  348,   108,   -752,  -132,  524,   -540,  -776,  116,  -296,
++    -1196, -288,  -560,  1040,  -472,  116,   -848,  -1116, 116,   636,  696,
++    284,   -176,  1016,  204,   -864,  -648,  -248,  356,   972,   -584, -204,
++    264,   880,   528,   -24,   -184,  116,   448,   -144,  828,   524,  212,
++    -212,  52,    12,    200,   268,   -488,  -404,  -880,  824,   -672, -40,
++    908,   -248,  500,   716,   -576,  492,   -576,  16,    720,   -108, 384,
++    124,   344,   280,   576,   -500,  252,   104,   -308,  196,   -188, -8,
++    1268,  296,   1032,  -1196, 436,   316,   372,   -432,  -200,  -660, 704,
++    -224,  596,   -132,  268,   32,    -452,  884,   104,   -1008, 424,  -1348,
++    -280,  4,     -1168, 368,   476,   696,   300,   -8,    24,    180,  -592,
++    -196,  388,   304,   500,   724,   -160,  244,   -84,   272,   -256, -420,
++    320,   208,   -144,  -156,  156,   364,   452,   28,    540,   316,  220,
++    -644,  -248,  464,   72,    360,   32,    -388,  496,   -680,  -48,  208,
++    -116,  -408,  60,    -604,  -392,  548,   -840,  784,   -460,  656,  -544,
++    -388,  -264,  908,   -800,  -628,  -612,  -568,  572,   -220,  164,  288,
++    -16,   -308,  308,   -112,  -636,  -760,  280,   -668,  432,   364,  240,
++    -196,  604,   340,   384,   196,   592,   -44,   -500,  432,   -580, -132,
++    636,   -76,   392,   4,     -412,  540,   508,   328,   -356,  -36,  16,
++    -220,  -64,   -248,  -60,   24,    -192,  368,   1040,  92,    -24,  -1044,
++    -32,   40,    104,   148,   192,   -136,  -520,  56,    -816,  -224, 732,
++    392,   356,   212,   -80,   -424,  -1008, -324,  588,   -1496, 576,  460,
++    -816,  -848,  56,    -580,  -92,   -1372, -112,  -496,  200,   364,  52,
++    -140,  48,    -48,   -60,   84,    72,    40,    132,   -356,  -268, -104,
++    -284,  -404,  732,   -520,  164,   -304,  -540,  120,   328,   -76,  -460,
++    756,   388,   588,   236,   -436,  -72,   -176,  -404,  -316,  -148, 716,
++    -604,  404,   -72,   -88,   -888,  -68,   944,   88,    -220,  -344, 960,
++    472,   460,   -232,  704,   120,   832,   -228,  692,   -508,  132,  -476,
++    844,   -748,  -364,  -44,   1116,  -1104, -1056, 76,    428,   552,  -692,
++    60,    356,   96,    -384,  -188,  -612,  -576,  736,   508,   892,  352,
++    -1132, 504,   -24,   -352,  324,   332,   -600,  -312,  292,   508,  -144,
++    -8,    484,   48,    284,   -260,  -240,  256,   -100,  -292,  -204, -44,
++    472,   -204,  908,   -188,  -1000, -256,  92,    1164,  -392,  564,  356,
++    652,   -28,   -884,  256,   484,   -192,  760,   -176,  376,   -524, -452,
++    -436,  860,   -736,  212,   124,   504,   -476,  468,   76,    -472, 552,
++    -692,  -944,  -620,  740,   -240,  400,   132,   20,    192,   -196, 264,
++    -668,  -1012, -60,   296,   -316,  -828,  76,    -156,  284,   -768, -448,
++    -832,  148,   248,   652,   616,   1236,  288,   -328,  -400,  -124, 588,
++    220,   520,   -696,  1032,  768,   -740,  -92,   -272,  296,   448,  -464,
++    412,   -200,  392,   440,   -200,  264,   -152,  -260,  320,   1032, 216,
++    320,   -8,    -64,   156,   -1016, 1084,  1172,  536,   484,   -432, 132,
++    372,   -52,   -256,  84,    116,   -352,  48,    116,   304,   -384, 412,
++    924,   -300,  528,   628,   180,   648,   44,    -980,  -220,  1320, 48,
++    332,   748,   524,   -268,  -720,  540,   -276,  564,   -344,  -208, -196,
++    436,   896,   88,    -392,  132,   80,    -964,  -288,  568,   56,   -48,
++    -456,  888,   8,     552,   -156,  -292,  948,   288,   128,   -716, -292,
++    1192,  -152,  876,   352,   -600,  -260,  -812,  -468,  -28,   -120, -32,
++    -44,   1284,  496,   192,   464,   312,   -76,   -516,  -380,  -456, -1012,
++    -48,   308,   -156,  36,    492,   -156,  -808,  188,   1652,  68,   -120,
++    -116,  316,   160,   -140,  352,   808,   -416,  592,   316,   -480, 56,
++    528,   -204,  -568,  372,   -232,  752,   -344,  744,   -4,    324,  -416,
++    -600,  768,   268,   -248,  -88,   -132,  -420,  -432,  80,    -288, 404,
++    -316,  -1216, -588,  520,   -108,  92,    -320,  368,   -480,  -216, -92,
++    1688,  -300,  180,   1020,  -176,  820,   -68,   -228,  -260,  436,  -904,
++    20,    40,    -508,  440,   -736,  312,   332,   204,   760,   -372, 728,
++    96,    -20,   -632,  -520,  -560,  336,   1076,  -64,   -532,  776,  584,
++    192,   396,   -728,  -520,  276,   -188,  80,    -52,   -612,  -252, -48,
++    648,   212,   -688,  228,   -52,   -260,  428,   -412,  -272,  -404, 180,
++    816,   -796,  48,    152,   484,   -88,   -216,  988,   696,   188,  -528,
++    648,   -116,  -180,  316,   476,   12,    -564,  96,    476,   -252, -364,
++    -376,  -392,  556,   -256,  -576,  260,   -352,  120,   -16,   -136, -260,
++    -492,  72,    556,   660,   580,   616,   772,   436,   424,   -32,  -324,
++    -1268, 416,   -324,  -80,   920,   160,   228,   724,   32,    -516, 64,
++    384,   68,    -128,  136,   240,   248,   -204,  -68,   252,   -932, -120,
++    -480,  -628,  -84,   192,   852,   -404,  -288,  -132,  204,   100,  168,
++    -68,   -196,  -868,  460,   1080,  380,   -80,   244,   0,     484,  -888,
++    64,    184,   352,   600,   460,   164,   604,   -196,  320,   -64,  588,
++    -184,  228,   12,    372,   48,    -848,  -344,  224,   208,   -200, 484,
++    128,   -20,   272,   -468,  -840,  384,   256,   -720,  -520,  -464, -580,
++    112,   -120,  644,   -356,  -208,  -608,  -528,  704,   560,   -424, 392,
++    828,   40,    84,    200,   -152,  0,     -144,  584,   280,   -120, 80,
++    -556,  -972,  -196,  -472,  724,   80,    168,   -32,   88,    160,  -688,
++    0,     160,   356,   372,   -776,  740,   -128,  676,   -248,  -480, 4,
++    -364,  96,    544,   232,   -1032, 956,   236,   356,   20,    -40,  300,
++    24,    -676,  -596,  132,   1120,  -104,  532,   -1096, 568,   648,  444,
++    508,   380,   188,   -376,  -604,  1488,  424,   24,    756,   -220, -192,
++    716,   120,   920,   688,   168,   44,    -460,  568,   284,   1144, 1160,
++    600,   424,   888,   656,   -356,  -320,  220,   316,   -176,  -724, -188,
++    -816,  -628,  -348,  -228,  -380,  1012,  -452,  -660,  736,   928,  404,
++    -696,  -72,   -268,  -892,  128,   184,   -344,  -780,  360,   336,  400,
++    344,   428,   548,   -112,  136,   -228,  -216,  -820,  -516,  340,  92,
++    -136,  116,   -300,  376,   -244,  100,   -316,  -520,  -284,  -12,  824,
++    164,   -548,  -180,  -128,  116,   -924,  -828,  268,   -368,  -580, 620,
++    192,   160,   0,     -1676, 1068,  424,   -56,   -360,  468,   -156, 720,
++    288,   -528,  556,   -364,  548,   -148,  504,   316,   152,   -648, -620,
++    -684,  -24,   -376,  -384,  -108,  -920,  -1032, 768,   180,   -264, -508,
++    -1268, -260,  -60,   300,   -240,  988,   724,   -376,  -576,  -212, -736,
++    556,   192,   1092,  -620,  -880,  376,   -56,   -4,    -216,  -32,  836,
++    268,   396,   1332,  864,   -600,  100,   56,    -412,  -92,   356,  180,
++    884,   -468,  -436,  292,   -388,  -804,  -704,  -840,  368,   -348, 140,
++    -724,  1536,  940,   372,   112,   -372,  436,   -480,  1136,  296,  -32,
++    -228,  132,   -48,   -220,  868,   -1016, -60,   -1044, -464,  328,  916,
++    244,   12,    -736,  -296,  360,   468,   -376,  -108,  -92,   788,  368,
++    -56,   544,   400,   -672,  -420,  728,   16,    320,   44,    -284, -380,
++    -796,  488,   132,   204,   -596,  -372,  88,    -152,  -908,  -636, -572,
++    -624,  -116,  -692,  -200,  -56,   276,   -88,   484,   -324,  948,  864,
++    1000,  -456,  -184,  -276,  292,   -296,  156,   676,   320,   160,  908,
++    -84,   -1236, -288,  -116,  260,   -372,  -644,  732,   -756,  -96,  84,
++    344,   -520,  348,   -688,  240,   -84,   216,   -1044, -136,  -676, -396,
++    -1500, 960,   -40,   176,   168,   1516,  420,   -504,  -344,  -364, -360,
++    1216,  -940,  -380,  -212,  252,   -660,  -708,  484,   -444,  -152, 928,
++    -120,  1112,  476,   -260,  560,   -148,  -344,  108,   -196,  228,  -288,
++    504,   560,   -328,  -88,   288,   -1008, 460,   -228,  468,   -836, -196,
++    76,    388,   232,   412,   -1168, -716,  -644,  756,   -172,  -356, -504,
++    116,   432,   528,   48,    476,   -168,  -608,  448,   160,   -532, -272,
++    28,    -676,  -12,   828,   980,   456,   520,   104,   -104,  256,  -344,
++    -4,    -28,   -368,  -52,   -524,  -572,  -556,  -200,  768,   1124, -208,
++    -512,  176,   232,   248,   -148,  -888,  604,   -600,  -304,  804,  -156,
++    -212,  488,   -192,  -804,  -256,  368,   -360,  -916,  -328,  228,  -240,
++    -448,  -472,  856,   -556,  -364,  572,   -12,   -156,  -368,  -340, 432,
++    252,   -752,  -152,  288,   268,   -580,  -848,  -592,  108,   -76,  244,
++    312,   -716,  592,   -80,   436,   360,   4,     -248,  160,   516,  584,
++    732,   44,    -468,  -280,  -292,  -156,  -588,  28,    308,   912,  24,
++    124,   156,   180,   -252,  944,   -924,  -772,  -520,  -428,  -624, 300,
++    -212,  -1144, 32,    -724,  800,   -1128, -212,  -1288, -848,  180,  -416,
++    440,   192,   -576,  -792,  -76,   -1080, 80,    -532,  -352,  -132, 380,
++    -820,  148,   1112,  128,   164,   456,   700,   -924,  144,   -668, -384,
++    648,   -832,  508,   552,   -52,   -100,  -656,  208,   -568,  748,  -88,
++    680,   232,   300,   192,   -408,  -1012, -152,  -252,  -268,  272,  -876,
++    -664,  -648,  -332,  -136,  16,    12,    1152,  -28,   332,   -536, 320,
++    -672,  -460,  -316,  532,   -260,  228,   -40,   1052,  -816,  180,  88,
++    -496,  -556,  -672,  -368,  428,   92,    356,   404,   -408,  252,  196,
++    -176,  -556,  792,   268,   32,    372,   40,    96,    -332,  328,  120,
++    372,   -900,  -40,   472,   -264,  -592,  952,   128,   656,   112,  664,
++    -232,  420,   4,     -344,  -464,  556,   244,   -416,  -32,   252,  0,
++    -412,  188,   -696,  508,   -476,  324,   -1096, 656,   -312,  560,  264,
++    -136,  304,   160,   -64,   -580,  248,   336,   -720,  560,   -348, -288,
++    -276,  -196,  -500,  852,   -544,  -236,  -1128, -992,  -776,  116,  56,
++    52,    860,   884,   212,   -12,   168,   1020,  512,   -552,  924,  -148,
++    716,   188,   164,   -340,  -520,  -184,  880,   -152,  -680,  -208, -1156,
++    -300,  -528,  -472,  364,   100,   -744,  -1056, -32,   540,   280,  144,
++    -676,  -32,   -232,  -280,  -224,  96,    568,   -76,   172,   148,  148,
++    104,   32,    -296,  -32,   788,   -80,   32,    -16,   280,   288,  944,
++    428,   -484
++};
++
++static int fg_clip(int x, int lo, int hi) { return x < lo ? lo : x > hi ? hi : x; }
++static int fg_round(int x, int n) { return (x + (1 << (n - 1))) >> n; }
++
++static unsigned fg_random(unsigned *state, int bits) {
++	unsigned s = *state;
++	unsigned feedback = (s ^ (s >> 1) ^ (s >> 3) ^ (s >> 12)) & 1;
++	*state = (s >> 1) | (feedback << 15);
++	return *state >> (16 - bits);
++}
++
++// The direct parser and av1dec both store the biased syntax values for UV.
++static int fg_valid(const AVFilmGrainParams *p, int depth) {
++	if (!p || p->type != AV_FILM_GRAIN_PARAMS_AV1 || p->seed > 65535 ||
++	    (depth != 8 && depth != 10) ||
++	    (p->bit_depth_luma && p->bit_depth_luma != depth) ||
++	    (p->bit_depth_chroma && p->bit_depth_chroma != depth)) return 0;
++	const AVFilmGrainAOMParams *a = &p->codec.aom;
++	if ((unsigned)a->ar_coeff_lag > 3 || (unsigned)a->grain_scale_shift > 3 ||
++	    a->ar_coeff_shift < 6 || a->ar_coeff_shift > 9 || a->scaling_shift < 8 || a->scaling_shift > 11 ||
++	    (unsigned)a->overlap_flag > 1 || (unsigned)a->limit_output_range > 1 ||
++	    (unsigned)a->chroma_scaling_from_luma > 1) return 0;
++	for (int k = 0; k < 3; k++) {
++		int n = k ? a->num_uv_points[k-1] : a->num_y_points;
++		const uint8_t (*points)[2] = k ? a->uv_points[k-1] : a->y_points;
++		if (n < 0 || n > (k ? 10 : 14)) return 0;
++		for (int i = 1; i < n; i++) if (points[i-1][0] >= points[i][0]) return 0;
++		if (k && ((unsigned)a->uv_mult[k-1] > 255 || (unsigned)a->uv_mult_luma[k-1] > 255 ||
++		          (unsigned)a->uv_offset[k-1] > 511)) return 0;
++	}
++	if (!!a->num_uv_points[0] != !!a->num_uv_points[1]) return 0;
++	return !a->num_uv_points[0] || (a->num_y_points && !a->chroma_scaling_from_luma);
++}
++
++// Build the 8-bit curve first. The two extra P010 bits interpolate between
++// rounded samples, not directly between the bitstream control points.
++static void fg_curve(uint8_t *lut, const uint8_t (*pt)[2], int n, int unit) {
++	uint8_t base[257];
++	memset(base, n ? pt[0][1] : 0, sizeof base);
++	for (int i = 1; i < n; i++) {
++		int x = pt[i-1][0], span = pt[i][0] - x;
++		int slope = (pt[i][1] - pt[i-1][1]) * ((65536 + span / 2) / span);
++		for (int j = 0; j < span; j++) base[x+j] = pt[i-1][1] + fg_round(j * slope, 16);
++	}
++	if (n) memset(base + pt[n-1][0], pt[n-1][1], sizeof base - pt[n-1][0]);
++	for (int x = 0; x < 256; x++)
++		for (int j = 0; j < unit; j++)
++			lut[x*unit+j] = ((unit-j)*base[x] + j*base[x+1] + unit/2) / unit;
++}
++
++typedef int16_t FGTile[73][82];
++static void fg_texture(FGTile t, const FGTile luma, const AVFilmGrainParams *p, int k, int depth) {
++	const AVFilmGrainAOMParams *a = &p->codec.aom;
++	const int w = k ? 44 : 82, h = k ? 38 : 73, mid = 1 << (depth-1);
++	const int lag = a->ar_coeff_lag;
++	const int8_t *coeff = k ? a->ar_coeffs_uv[k-1] : a->ar_coeffs_y;
++	unsigned state = p->seed ^ (k == 1 ? 0xb524 : k == 2 ? 0x49d8 : 0);
++	for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
++		t[y][x] = fg_round(fg_gaussian[fg_random(&state, 11)], 12-depth+a->grain_scale_shift);
++	for (int y = 3; y < h; y++) for (int x = 3; x < w-3; x++) {
++		int sum = 0, i = 0;
++		for (int dy = -lag; dy <= 0; dy++)
++			for (int dx = -lag; dx <= (dy ? lag : -1); dx++)
++				sum += coeff[i++] * t[y+dy][x+dx];
++		if (k && a->num_y_points) {
++			int u = 2*x-3, v = 2*y-3;
++			int avg = fg_round(luma[v][u] + luma[v][u+1] + luma[v+1][u] + luma[v+1][u+1], 2);
++			sum += coeff[i] * avg;
++		}
++		t[y][x] = fg_clip(t[y][x] + fg_round(sum, a->ar_coeff_shift), -mid, mid-1);
++	}
++}
++
++static int fg_blend(int prev, int cur, int pos, int uv, int mid) {
++	int left = uv ? 23 : pos ? 17 : 27, right = uv ? 22 : pos ? 27 : 17;
++	return fg_clip(fg_round(left*prev + right*cur, 5), -mid, mid-1);
++}
++
++static int fg_load(const uint8_t *row, int i, int ten) {
++	if (!ten) return row[i];
++	return (row[2*i] | (row[2*i+1] << 8)) >> 6;
++}
++
++typedef struct {
++	const uint8_t *src;
++	uint8_t *dst;
++	size_t in_stride, out_stride;
++} FGPlane;
++
++static int fg_render(const AVFilmGrainParams *p, int depth, int w, int h, const FGPlane planes[2]) {
++	if (!fg_valid(p, depth) || w <= 0 || h <= 0 || w > 65536 || h > 65536) return -1;
++	const int ten = depth == 10, unit = 1 << (depth-8), mid = 128*unit;
++	for (int i = 0; i < 2; i++) {
++		size_t bytes = (w + (i && (w & 1))) * (1+ten);
++		if (!planes[i].src || !planes[i].dst || planes[i].in_stride < bytes || planes[i].out_stride < bytes) return -1;
++	}
++	const AVFilmGrainAOMParams *a = &p->codec.aom;
++	FGTile luma, chroma;
++	uint8_t lut[1024];
++	for (int k = 0; k < 3; k++) {
++		const int uv = k != 0, step = 2 >> uv, block = 32 >> uv;
++		const int pw = (w+uv) >> uv, ph = (h+uv) >> uv;
++		const int use_y = !uv || a->chroma_scaling_from_luma;
++		const int n = use_y ? a->num_y_points : a->num_uv_points[k-1];
++		const FGPlane *pl = &planes[uv];
++		if (!n) {
++			if (k < 2) for (int y = 0; y < ph; y++)
++				memcpy(pl->dst + y*pl->out_stride, pl->src + y*pl->in_stride, pw*(1+uv)*(1+ten));
++			continue;
++		}
++		fg_curve(lut, use_y ? a->y_points : a->uv_points[k-1], n, unit);
++		int16_t (*t)[82] = uv ? chroma : luma;
++		fg_texture(t, luma, p, k, depth);
++		int lo = a->limit_output_range ? 16*unit : 0;
++		int hi = a->limit_output_range ? (uv && p->color_space != AVCOL_SPC_RGB ? 240 : 235)*unit : 2*mid-1;
++		for (int by = 0; by < ph; by += block) {
++			int top = a->overlap_flag && by;
++			unsigned state[2];
++			int ox[2][2] = {{0}}, oy[2][2] = {{0}};
++			for (int r = 0; r <= top; r++) {
++				int row = by/block - r;
++				state[r] = p->seed ^ (((37*row+178)&255)<<8) ^ ((173*row+105)&255);
++			}
++			for (int bx = 0; bx < pw; bx += block) {
++				for (int r = 0; r <= top; r++) {
++					int rnd = fg_random(&state[r], 8);
++					ox[r][1] = ox[r][0] + block;
++					oy[r][1] = oy[r][0];
++					ox[r][0] = 3 + step*(3+(rnd>>4));
++					oy[r][0] = 3 + step*(3+(rnd&15)) + r*block;
++				}
++				for (int y = 0; y < block && by+y < ph; y++) {
++					const uint8_t *src = pl->src + (by+y)*pl->in_stride;
++					uint8_t *dst = pl->dst + (by+y)*pl->out_stride;
++					for (int x = 0; x < block && bx+x < pw; x++) {
++						// Blend horizontal neighbors first, including the top-left corner.
++						int g = 0;
++						for (int r = 0; r <= (top && y < step); r++) {
++							int v = t[oy[r][0]+y][ox[r][0]+x];
++							if (a->overlap_flag && bx && x < step)
++								v = fg_blend(t[oy[r][1]+y][ox[r][1]+x], v, x, uv, mid);
++							g = r ? fg_blend(v, g, y, uv, mid) : v;
++						}
++						int idx = ((bx+x)<<uv) + (k == 2);
++						int sample = fg_load(src, idx, ten), key = sample;
++						if (uv) {
++							const uint8_t *orig = planes[0].src + 2*(by+y)*planes[0].in_stride;
++							int i = 2*(bx+x);
++							key = (fg_load(orig, i, ten) + fg_load(orig, i+1 < w ? i+1 : i, ten) + 1)/2;
++							if (!use_y) {
++								int sum = key*(a->uv_mult_luma[k-1]-128) + sample*(a->uv_mult[k-1]-128);
++								key = fg_clip((sum>>6) + unit*(a->uv_offset[k-1]-256), 0, 2*mid-1);
++							}
++						}
++						int value = fg_clip(sample + fg_round(g*lut[key], a->scaling_shift), lo, hi);
++						if (ten) { dst[2*idx] = (uint8_t)(value<<6); dst[2*idx+1] = value>>2; }
++						else dst[idx] = value;
++					}
++				}
++			}
++		}
++	}
++	return 0;
++}
++// End AV1 grain kernel
++
++extern char vtd_sw_grain_tag;
++extern int vtd_attach_grain(AVFrame *, const Av1dFrame *);
++
++// A marker is independent of side data so loss of a required payload fails
++// closed. Untagged pictures (including hardware grain) never need a transfer.
++static int fg_route(const AVFrame *pic, int depth, const AVFilmGrainParams **params) {
++	*params = NULL;
++	if (pic->opaque != &vtd_sw_grain_tag) return 0;
++	const AVFrameSideData *sd = av_frame_get_side_data(pic, AV_FRAME_DATA_FILM_GRAIN_PARAMS);
++	if (!sd || !sd->data || sd->size < sizeof(AVFilmGrainParams)) return -1;
++	const AVFilmGrainParams *p = (const AVFilmGrainParams *)sd->data;
++	if (!fg_valid(p, depth)) return -1;
++	*params = p;
++	return 1;
++}
++
++static OSStatus grain_copy(Dec *s, AVFrame *pic, CVPixelBufferRef pb, const AVFilmGrainParams *p) {
++	OSStatus status = kVTVideoDecoderBadDataErr;
++	AVFrame *sw = s->sw;
++	int w = s->w, h = s->h;
++	if (!sw || p->width != w || p->height != h || CVPixelBufferGetPlaneCount(pb) != 2) return status;
++	av_frame_unref(sw);
++	if (av_hwframe_transfer_data(sw, pic, 0) < 0 ||
++	    sw->format != (s->ten ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12) || sw->width < w || sw->height < h ||
++	    CVPixelBufferLockBaseAddress(pb, 0) != kCVReturnSuccess) goto done;
++	FGPlane planes[2];
++	for (int i = 0; i < 2; i++) {
++		if (sw->linesize[i] <= 0 || CVPixelBufferGetWidthOfPlane(pb, i) < (size_t)((w+i)>>i) ||
++		    CVPixelBufferGetHeightOfPlane(pb, i) < (size_t)((h+i)>>i)) goto unlock;
++		planes[i] = (FGPlane){ sw->data[i], CVPixelBufferGetBaseAddressOfPlane(pb, i),
++		                       (size_t)sw->linesize[i], CVPixelBufferGetBytesPerRowOfPlane(pb, i) };
++	}
++	if (!fg_render(p, s->ten ? 10 : 8, w, h, planes)) {
++		s->copies_cpu++;
++		status = 0;
++	}
++unlock:
++	if (CVPixelBufferUnlockBaseAddress(pb, 0) != kCVReturnSuccess) status = kVTVideoDecoderBadDataErr;
++done:
++	av_frame_unref(sw);
++	return status;
++}
++
+ // the fallback: libavutil downloads the picture, the CPU copies it into the pixel buffer
+ static OSStatus cpu_copy(Dec *s, AVFrame *pic, CVPixelBufferRef pb) {
+ 	if (av_hwframe_transfer_data(s->sw, pic, 0) < 0) return kVTVideoDecoderBadDataErr;
+@@ -625,14 +1057,23 @@ static void copy_and_emit(Dec *s, VTVideoDecoderFrame frame, AVFrame *pic, int o
+ 	const uint64_t t1 = now_ns();
+ 	OSStatus r = 0;
+ 	uint64_t v = 0;
+-	if (s->zero_copy) {
++	const AVFilmGrainParams *params;
++	int route = fg_route(pic, s->ten ? 10 : 8, &params);
++	if (route < 0) {
++		s->fg_invalid++;
++		r = kVTVideoDecoderBadDataErr;
++	} else if (route > 0) {
++		r = grain_copy(s, pic, pb, params);
++		if (r) s->fg_failed++;
++		else s->fg_rendered++;
++	} else if (s->zero_copy) {
+ 		IOSurfaceRef surf = CVPixelBufferGetIOSurface(pb);
+ 		if (surf && IOSurfaceLock(surf, 0, NULL) == kIOReturnSuccess) {
+ 			v = gpu_copy(s, pic, pb);
+ 			if (!v) IOSurfaceUnlock(surf, 0, NULL);
+ 		}
+ 	}
+-	if (!v) r = cpu_copy(s, pic, pb);
++	if (!route && !v) r = cpu_copy(s, pic, pb);
+ 	const uint64_t t2 = now_ns();
+ 	s->t_sub_ns += t2 - t1;
+ 	tr.t_sub = t2 - s->t_start;
+@@ -762,6 +1203,11 @@ static void teardown(Dec *s) {
+ 	}
+ 	if (s->trace) { fclose(s->trace); s->trace = NULL; }
+ 	avcodec_free_context(&s->av);
++	if (s->fg_rendered || s->fg_invalid || s->fg_failed)
++		os_log(lg(), "intelxeav1: software grain %llu rendered, %llu missing/invalid, %llu copy failures",
++		       s->fg_rendered, s->fg_invalid, s->fg_failed);
++	s->fg_rendered = s->fg_invalid = s->fg_failed = 0;
++	free(s->fg_sample); s->fg_sample = NULL;
+ 	av_frame_free(&s->last_alloc); av_frame_free(&s->first_alloc);   // before the device can go (release_device)
+ 	s->allocs = 0;
+ 	copy_engine_fini(s);
+@@ -911,6 +1357,29 @@ static int open_avcodec(Dec *s) {
+ 	s->av->extradata_size = (int)s->cfgn;
+ 	s->av->width = dim.width; s->av->height = dim.height;
+ 	s->av->pkt_timebase = (AVRational){ 1, 1000000 };
++	if (s->cid == AV_CODEC_ID_AV1) {
++		PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR caps = (PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR)G.gipa(G.inst, "vkGetPhysicalDeviceVideoCapabilitiesKHR");
++		if (caps) {
++			VkVideoDecodeAV1ProfileInfoKHR pav1 = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR, NULL, STD_VIDEO_AV1_PROFILE_MAIN, VK_TRUE };
++			VkVideoComponentBitDepthFlagsKHR depth = s->ten ? VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR : VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR;
++			VkVideoDecodeUsageInfoKHR usage = { VK_STRUCTURE_TYPE_VIDEO_DECODE_USAGE_INFO_KHR, &pav1, VK_VIDEO_DECODE_USAGE_DEFAULT_KHR };
++			VkVideoProfileInfoKHR prof = { VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR, &usage, VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR,
++				VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, depth, depth };
++			VkVideoDecodeAV1CapabilitiesKHR cav1 = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR };
++			VkVideoDecodeCapabilitiesKHR dc = { VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR, &cav1 };
++			VkVideoCapabilitiesKHR vc = { VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR, &dc };
++			if (caps(G.pd, &prof, &vc) == VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR) {
++				pav1.filmGrainSupport = VK_FALSE;
++				if (caps(G.pd, &prof, &vc) != VK_SUCCESS) return AVERROR(ENOSYS);
++				s->av->export_side_data |= AV_CODEC_EXPORT_DATA_FILM_GRAIN;
++			}
++		}
++		// Validate references even when hardware synthesizes the grain.
++		s->fg_sample = calloc(1, sizeof *s->fg_sample);
++		if (!s->fg_sample || !s->last_alloc) return AVERROR(ENOMEM);
++		av1d_init(&s->fg_state);
++		s->fg_synced = av1d_parse_av1c(&s->fg_state, s->cfg, s->cfgn) >= 0;
++	}
+ 	return avcodec_open2(s->av, codec, NULL);
+ }
+ 
+@@ -1055,10 +1524,42 @@ static VTVideoDecoderFrame take(Dec *s, int64_t pts, int *no_output) {
+ 	return f;
+ }
+ #define NO_OUTPUT_BIT (1ll << 62)   // kVTDecodeFrame_DoNotOutputFrame, kept in the pending entry's pts
++// av1dec exports grain only on shown frames. Track the same access units,
++// including replay, to identify hidden last_alloc and missing shown payloads.
++// Reject damaged packets before enqueue/send. The parser rolls back on error.
++// Only a shown frame with exported grain needs a software display copy.
++enum { FG_INVALID = -1, FG_PLAIN = 0, FG_SOFTWARE = 1 };
++static int track_grain(Dec *s, const AVPacket *pkt) {
++	if (!s->fg_sample) return FG_PLAIN;
++	if (!s->fg_synced && !av1d_is_key_sample(pkt->data, pkt->size)) return FG_INVALID;
++	int result = av1d_parse_sample(&s->fg_state, pkt->data, pkt->size, s->fg_sample);
++	if (result < 0) return FG_INVALID;
++	s->fg_synced = 1;
++	int shown = s->fg_sample->shown;
++	if (result != AV1D_PICTURE || shown < 0 || !(s->av->export_side_data & AV_CODEC_EXPORT_DATA_FILM_GRAIN))
++		return FG_PLAIN;
++	return s->fg_sample->f[shown].apply_grain ? FG_SOFTWARE : FG_PLAIN;
++}
++
++static int hidden_grain(Dec *s, int64_t pts, uint64_t before) {
++	if (!s->fg_sample || !(s->av->export_side_data & AV_CODEC_EXPORT_DATA_FILM_GRAIN)) return 0;
++	const Av1dSample *sample = s->fg_sample;
++	// pts is the decoder's unique packet serial, not a timestamp estimate.
++	if (!s->fg_synced || sample->shown >= 0 || sample->nframes < 1 ||
++	    s->last_alloc->pts != pts || s->allocs - before != (uint64_t)sample->nframes) return -1;
++	const Av1dFrame *last = &sample->f[sample->nframes-1];
++	if (last->missing || last->show_existing) return -1;
++	return last->apply_grain ? vtd_attach_grain(s->last_alloc, last) : 0;
++}
++
+ static void drain(Dec *s) {
+ 	while (avcodec_receive_frame(s->av, s->hw) == 0) {
+ 		int no_output = 0;
+ 		unsigned i = 0; while (i < s->npend && (s->pend[i].pts & ~NO_OUTPUT_BIT) != s->hw->pts) i++;
++		if (s->fg_sample && (s->av->export_side_data & AV_CODEC_EXPORT_DATA_FILM_GRAIN) &&
++		    ((i < s->npend && s->pend[i].needs_grain) ||
++		    av_frame_get_side_data(s->hw, AV_FRAME_DATA_FILM_GRAIN_PARAMS)))
++			s->hw->opaque = &vtd_sw_grain_tag;
+ 		VTVideoDecoderFrame f = take(s, i < s->npend ? s->pend[i].pts : s->hw->pts, &no_output);
+ 		if (f) output(s, f, s->hw, no_output);
+ 		av_frame_unref(s->hw);
+@@ -1089,6 +1590,11 @@ static int fall_back(Dec *s) {
+ 				if (av_new_packet(p, (int)s->replay_len[i]) < 0) break;
+ 				memcpy(p->data, s->replay + off, s->replay_len[i]); off += s->replay_len[i];
+ 				p->pts = -1 - i;
++				if (track_grain(s, p) == FG_INVALID) {
++					av_packet_unref(p);
++					s->wait_key = 1;
++					break;
++				}
+ 				int e = avcodec_send_packet(s->av, p);
+ 				while (avcodec_receive_frame(s->av, s->hw) == 0) av_frame_unref(s->hw);
+ 				if (e == AVERROR(EAGAIN)) { avcodec_send_packet(s->av, p); while (avcodec_receive_frame(s->av, s->hw) == 0) av_frame_unref(s->hw); }
+@@ -1147,7 +1653,7 @@ static int decode_direct(Dec *s, VTVideoDecoderFrame frame, CMBlockBufferRef bb,
+ 		if (fall_back(s) < 0) { av_packet_unref(s->pkt); emit_later(s, frame, kVTVideoDecoderMalfunctionErr, 0, NULL, 0, 0); return 1; }
+ 		return 0;
+ 	}
+-	if (s->codec == 'av01' || s->codec == 'vp09') keep_for_replay(s, data, n);
++	if ((s->codec == 'av01' && r != VTD_ERROR) || s->codec == 'vp09') keep_for_replay(s, data, n);
+ 	if (data == s->pkt->data) av_packet_unref(s->pkt);
+ 	s->send_ns = now_ns() - t0;
+ 	if (r == VTD_PICTURE) { output(s, frame, pic, !!(flags & kVTDecodeFrame_DoNotOutputFrame)); av_frame_free(&pic); }
+@@ -1203,8 +1709,15 @@ static void decode_locked(Dec *s, VTVideoDecoderFrame frame, CMSampleBufferRef s
+ 	}
+ 	const int64_t pts = s->next_pts++;   // a private sequence number: one temporal unit, one shown picture
+ 	s->pkt->pts = pts;
++	const int needs_grain = track_grain(s, s->pkt);
++	if (needs_grain == FG_INVALID) {
++		s->fg_invalid++;
++		av_packet_unref(s->pkt);
++		emit_later(s, frame, kVTVideoDecoderBadDataErr, 0, NULL, 0, 0);
++		return;
++	}
+ 	if (s->npend == 64) { VTVideoDecoderFrame old = take(s, s->pend[0].pts, NULL); emit_later(s, old, 0, kVTDecodeInfo_FrameDropped, NULL, 0, 0); }
+-	s->pend[s->npend++] = (Pending){ pts | ((flags & kVTDecodeFrame_DoNotOutputFrame) ? NO_OUTPUT_BIT : 0), frame };
++	s->pend[s->npend++] = (Pending){ pts | ((flags & kVTDecodeFrame_DoNotOutputFrame) ? NO_OUTPUT_BIT : 0), frame, needs_grain };
+ 	const uint64_t t0 = now_ns(), allocs0 = s->allocs;
+ 	int err = avcodec_send_packet(s->av, s->pkt);
+ 	if (err == AVERROR(EAGAIN)) { drain(s); err = avcodec_send_packet(s->av, s->pkt); }
+@@ -1212,6 +1725,7 @@ static void decode_locked(Dec *s, VTVideoDecoderFrame frame, CMSampleBufferRef s
+ 	av_packet_unref(s->pkt);
+ 	unsigned i = 0; while (i < s->npend && (s->pend[i].pts & ~NO_OUTPUT_BIT) != pts) i++;
+ 	if (err < 0) {
++		s->fg_synced = 0;
+ 		if (i < s->npend) { VTVideoDecoderFrame f = take(s, s->pend[i].pts, NULL); emit_later(s, f, kVTVideoDecoderBadDataErr, 0, NULL, 0, 0); }
+ 	} else {
+ 		drain(s);
+@@ -1220,7 +1734,10 @@ static void decode_locked(Dec *s, VTVideoDecoderFrame frame, CMSampleBufferRef s
+ 		if (i < s->npend && s->allocs != allocs0 && s->last_alloc->buf[0]) {
+ 			int no_output = 0;
+ 			VTVideoDecoderFrame f = take(s, s->pend[i].pts, &no_output);
+-			output(s, f, s->last_alloc, no_output);
++			if (!no_output && hidden_grain(s, pts, allocs0)) {
++				s->fg_invalid++;
++				emit_later(s, f, kVTVideoDecoderBadDataErr, 0, NULL, 0, 0);
++			} else output(s, f, s->last_alloc, no_output);
+ 			s->hidden++;
+ 		}
+ 	}
+@@ -1252,6 +1769,7 @@ static OSStatus FinishDelayedFrames(VTVideoDecoderRef d) {
+ 		while (avcodec_receive_frame(s->av, s->hw) == 0) av_frame_unref(s->hw);
+ 		avcodec_flush_buffers(s->av);
+ 	} else if (s->av) { avcodec_send_packet(s->av, NULL); drain(s); avcodec_flush_buffers(s->av); }
++	if (s->fg_sample) av1d_flush(&s->fg_state);
+ 	flush_deferred(s, 'f');
+ 	while (s->npend) { VTVideoDecoderFrame f = take(s, s->pend[0].pts, NULL); emit_later(s, f, 0, kVTDecodeInfo_FrameDropped, NULL, 0, 0); }
+ 	dispatch_queue_t q = s->emitq;
+diff --git a/videotoolbox/vtdirect.c b/videotoolbox/vtdirect.c
+index cf2b39f..fa03d99 100644
 --- a/videotoolbox/vtdirect.c
 +++ b/videotoolbox/vtdirect.c
-@@ -63,7 +63,7 @@ struct Vtd {
+@@ -31,6 +31,7 @@
+ #include "vtdirect_hevc.h"
+ #include "vtdirect_av1.h"
+ #include "vtdirect_vp9.h"
++#include <libavutil/film_grain_params.h>
+ #include <libavutil/hwcontext.h>
+ #include <libavutil/hwcontext_vulkan.h>
+ #include <stdatomic.h>
+@@ -63,7 +64,7 @@ struct Vtd {
  	VkVideoDecodeH265CapabilitiesKHR h265caps; VkVideoDecodeAV1CapabilitiesKHR av1caps; VkVideoDecodeVP9CapabilitiesKHR vp9caps;
  	VkFormat fmt; uint32_t cw, ch;                 // the pictures' coded size (H.264: whole macroblocks; HEVC: the SPS's)
  	int ten;                                       // 10-bit pictures (P010)
@@ -23,7 +671,7 @@ yusufklncc/intel-gpu-macos-driver VideoToolbox direct Vulkan Video decoder:
  	AVBufferRef *frames;
  	AVBufferRef *dpb_frames;                       // AV1 film grain: reference pictures apart from the output (made on first use)
  	VkQueue q; uint32_t qidx;
-@@ -266,6 +266,10 @@ static Vtd *open_session(Vtd *v, char *whyp, size_t whyn) {
+@@ -266,6 +267,10 @@ static Vtd *open_session(Vtd *v, char *whyp, size_t whyn) {
  	v->dcaps = (VkVideoDecodeCapabilitiesKHR){ VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR, v->dcaps.pNext };
  	v->caps = (VkVideoCapabilitiesKHR){ VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR, &v->dcaps };
  	VkResult r = ((PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR)dev->gipa(dev->inst, "vkGetPhysicalDeviceVideoCapabilitiesKHR"))(dev->pd, &v->profile, &v->caps);
@@ -34,8 +682,8 @@ yusufklncc/intel-gpu-macos-driver VideoToolbox direct Vulkan Video decoder:
  	if (r) FAIL("vkGetPhysicalDeviceVideoCapabilitiesKHR -> %d", r);
  	if (!(v->dcaps.flags & VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_COINCIDE_BIT_KHR)) FAIL("the device does not decode in place (DPB_AND_OUTPUT_COINCIDE)");
  	if (v->cw > v->caps.maxCodedExtent.width || v->ch > v->caps.maxCodedExtent.height) FAIL("%ux%u is larger than the device decodes", v->cw, v->ch);
-@@ -300,13 +304,13 @@ static Vtd *open_session(Vtd *v, char *whyp, size_t whyn) {
- 		FAIL("vkCreateVideoSessionKHR -> %d", r);
+@@ -300,13 +305,13 @@ static Vtd *open_session(Vtd *v, char *whyp, size_t whyn) {
+ 	if ((r = v->vk.CreateSession(dev->d, &sci, NULL, &v->session))) FAIL("vkCreateVideoSessionKHR -> %d", r);
  	uint32_t nreq = 0;
  	v->vk.SessionReqs(dev->d, v->session, &nreq, NULL);
 -	VkVideoSessionMemoryRequirementsKHR req[32];
@@ -51,45 +699,222 @@ yusufklncc/intel-gpu-macos-driver VideoToolbox direct Vulkan Video decoder:
  	for (uint32_t i = 0; i < nreq; i++) {
  		int t = -1;
  		for (uint32_t k = 0; k < mp.memoryTypeCount && t < 0; k++)   // device-local first, as libavutil's allocator
-@@ -717,7 +721,7 @@ static int decode_av1_frame(Vtd *v, const uint8_t *data, const Av1dFrame *F, AVF
+@@ -699,6 +704,66 @@ static int dpb_pool(Vtd *v) {
+ 	return 0;
+ }
+ 
++// Only the display copy needs grain. av_frame_clone retains both the side
++// data and this static tag across slot reuse, show_existing and deferral.
++char vtd_sw_grain_tag;
++int vtd_attach_grain(AVFrame *f, const Av1dFrame *F) {
++	const StdVideoAV1FilmGrain *g = &F->grain;
++	const StdVideoAV1ColorConfig *c = &F->seq.color;
++	if (!F->apply_grain || F->std.pFilmGrain != g || g->num_y_points > 14 ||
++	    g->num_cb_points > 10 || g->num_cr_points > 10) return -1;
++	AVFilmGrainParams *p = av_film_grain_params_create_side_data(f);
++	if (!p) return -1;
++	p->type = AV_FILM_GRAIN_PARAMS_AV1;
++	p->seed = g->grain_seed;
++	p->width = F->width;
++	p->height = F->height;
++	p->bit_depth_luma = p->bit_depth_chroma = F->seq.bit_depth;
++	p->subsampling_x = c->subsampling_x;
++	p->subsampling_y = c->subsampling_y;
++	p->color_range = c->flags.color_range ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
++	p->color_space = (enum AVColorSpace)c->matrix_coefficients;
++	p->color_primaries = (enum AVColorPrimaries)c->color_primaries;
++	p->color_trc = (enum AVColorTransferCharacteristic)c->transfer_characteristics;
++	AVFilmGrainAOMParams *a = &p->codec.aom;
++	a->scaling_shift = 8 + g->grain_scaling_minus_8;
++	a->ar_coeff_lag = g->ar_coeff_lag;
++	a->ar_coeff_shift = 6 + g->ar_coeff_shift_minus_6;
++	a->grain_scale_shift = g->grain_scale_shift;
++	a->chroma_scaling_from_luma = g->flags.chroma_scaling_from_luma;
++	a->overlap_flag = g->flags.overlap_flag;
++	a->limit_output_range = g->flags.clip_to_restricted_range;
++	a->num_y_points = g->num_y_points;
++	a->num_uv_points[0] = g->num_cb_points;
++	a->num_uv_points[1] = g->num_cr_points;
++	for (int i = 0; i < a->num_y_points; i++) {
++		a->y_points[i][0] = g->point_y_value[i];
++		a->y_points[i][1] = g->point_y_scaling[i];
++	}
++	for (int i = 0; i < a->num_uv_points[0]; i++) {
++		a->uv_points[0][i][0] = g->point_cb_value[i];
++		a->uv_points[0][i][1] = g->point_cb_scaling[i];
++	}
++	for (int i = 0; i < a->num_uv_points[1]; i++) {
++		a->uv_points[1][i][0] = g->point_cr_value[i];
++		a->uv_points[1][i][1] = g->point_cr_scaling[i];
++	}
++	// StdVideo names these plus_128 but declares the storage signed.
++	for (int i = 0; i < 24; i++) a->ar_coeffs_y[i] = (uint8_t)g->ar_coeffs_y_plus_128[i] - 128;
++	for (int i = 0; i < 25; i++) {
++		a->ar_coeffs_uv[0][i] = (uint8_t)g->ar_coeffs_cb_plus_128[i] - 128;
++		a->ar_coeffs_uv[1][i] = (uint8_t)g->ar_coeffs_cr_plus_128[i] - 128;
++	}
++	a->uv_mult[0] = g->cb_mult;
++	a->uv_mult[1] = g->cr_mult;
++	a->uv_mult_luma[0] = g->cb_luma_mult;
++	a->uv_mult_luma[1] = g->cr_luma_mult;
++	a->uv_offset[0] = g->cb_offset;
++	a->uv_offset[1] = g->cr_offset;
++	f->opaque = &vtd_sw_grain_tag;
++	return 0;
++}
++
+ // one frame: its tiles into a bitstream buffer, the decode recorded and submitted. 0 and *outp (the output picture,
+ // a new reference), or VTD_ERROR (not decoded: the slots that would hold it lose it)
+ static int decode_av1_frame(Vtd *v, const uint8_t *data, const Av1dFrame *F, AVFrame **outp) {
+@@ -717,7 +782,8 @@ static int decode_av1_frame(Vtd *v, const uint8_t *data, const Av1dFrame *F, AVF
  	const VkDeviceSize align = v->caps.minBitstreamBufferSizeAlignment ? v->caps.minBitstreamBufferSizeAlignment : 1;
  	const VkDeviceSize range = (F->size + align - 1) / align * align;
  	AVFrame *f = av_frame_alloc(), *d = NULL;
 -	const int grain = F->apply_grain;
++	const int need_sw = F->apply_grain && !v->av1prof.filmGrainSupport;
 +	const int grain = F->apply_grain && v->av1prof.filmGrainSupport;
  	if (ring_reserve(v, rg, range ? range : align) || !f || av_hwframe_get_buffer(v->frames, f, 0) < 0 ||
  	    (grain && (dpb_pool(v) || !(d = av_frame_alloc()) || av_hwframe_get_buffer(v->dpb_frames, d, 0) < 0))) {
  		av_frame_free(&f); av_frame_free(&d);
-@@ -770,8 +774,10 @@ static int decode_av1_frame(Vtd *v, const uint8_t *data, const Av1dFrame *F, AVF
+@@ -725,6 +791,12 @@ static int decode_av1_frame(Vtd *v, const uint8_t *data, const Av1dFrame *F, AVF
+ 		av1d_lost(&v->av, F->gen);
+ 		return VTD_ERROR;
+ 	}
++	if (need_sw && vtd_attach_grain(f, F)) {
++		av_frame_free(&f);
++		why(v, "missing AV1 grain parameters"); v->st.errors++;
++		av1d_lost(&v->av, F->gen);
++		return VTD_ERROR;
++	}
+ 	if (!grain) d = f;
+ 	// the tiles, one after the other, as libavcodec's ff_vk_decode_add_slice lays them out
+ 	uint32_t offs[AV1D_MAX_TILES];
+@@ -770,8 +842,13 @@ static int decode_av1_frame(Vtd *v, const uint8_t *data, const Av1dFrame *F, AVF
  	for (int i = 0; i < F->nrefs; i++) bslots[i] = slots[i];
  	bslots[F->nrefs] = slots[F->nrefs]; bslots[F->nrefs].slotIndex = -1;   // the current picture, bound inactive
  	Av1dSeq seq = F->seq; av1d_seq_fix(&seq);
 +	StdVideoDecodeAV1PictureInfo std_pic = F->std;
-+	if (!v->av1prof.filmGrainSupport) std_pic.flags.apply_grain = 0;
++	if (!v->av1prof.filmGrainSupport) {
++		std_pic.flags.apply_grain = 0;
++		std_pic.pFilmGrain = NULL;
++	}
  	VkVideoDecodeAV1InlineSessionParametersInfoKHR inl = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_INLINE_SESSION_PARAMETERS_INFO_KHR, NULL, &seq.std };
 -	VkVideoDecodeAV1PictureInfoKHR pi = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PICTURE_INFO_KHR, &inl, &F->std, { 0 }, 0, F->ntiles, offs, F->tile_size };
 +	VkVideoDecodeAV1PictureInfoKHR pi = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PICTURE_INFO_KHR, &inl, &std_pic, { 0 }, 0, F->ntiles, offs, F->tile_size };
  	for (int i = 0; i < 7; i++) pi.referenceNameSlotIndices[i] = F->name_dpb[i];
  	VkVideoDecodeInfoKHR di = { VK_STRUCTURE_TYPE_VIDEO_DECODE_INFO_KHR, &pi, 0, rg->buf, 0, range, dst, &slots[F->nrefs], (uint32_t)F->nrefs, slots };
  	VkVideoBeginCodingInfoKHR begin = { VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR, NULL, 0, v->session, VK_NULL_HANDLE, (uint32_t)F->nrefs + 1, bslots };
---- a/videotoolbox/intelxeav1.c
-+++ b/videotoolbox/intelxeav1.c
-@@ -911,5 +911,18 @@ static int open_avcodec(Dec *s) {
- 	s->av->extradata_size = (int)s->cfgn;
- 	s->av->width = dim.width; s->av->height = dim.height;
- 	s->av->pkt_timebase = (AVRational){ 1, 1000000 };
-+	if (s->cid == AV_CODEC_ID_AV1) {
-+		PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR caps = (PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR)G.gipa(G.inst, "vkGetPhysicalDeviceVideoCapabilitiesKHR");
-+		if (caps) {
-+			VkVideoDecodeAV1ProfileInfoKHR pav1 = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR, NULL, STD_VIDEO_AV1_PROFILE_MAIN, VK_TRUE };
-+			VkVideoProfileInfoKHR prof = { VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR, &pav1, VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR,
-+				VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR, VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR };
-+			VkVideoDecodeAV1CapabilitiesKHR cav1 = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR };
-+			VkVideoDecodeCapabilitiesKHR dc = { VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR, &cav1 };
-+			VkVideoCapabilitiesKHR vc = { VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR, &dc };
-+			if (caps(G.pd, &prof, &vc) == VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR)
-+				s->av->export_side_data |= AV_CODEC_EXPORT_DATA_FILM_GRAIN;
+@@ -874,13 +951,18 @@ static int vtd_decode_av1(Vtd *v, const uint8_t *data, size_t n, AVFrame **out)
+ 		if (F->show_existing) {
+ 			AVFrame *src = F->missing || F->dpb < 0 ? NULL : v->slot_out[F->dpb] ? v->slot_out[F->dpb] : v->slot_frame[F->dpb];
+ 			if (k == S->shown) {
++				if (src && F->apply_grain && (v->av1prof.filmGrainSupport ?
++				    !v->slot_out[F->dpb] : src->opaque != &vtd_sw_grain_tag)) src = NULL;
+ 				if (src && !shown) shown = av_frame_clone(src);
+ 				else if (!src) { snprintf(v->why, sizeof v->why, "show_existing_frame of a frame that was not decoded"); failed = 1; }
+ 			}
+ 			continue;
+ 		}
+ 		AVFrame *f = NULL;
+-		if (decode_av1_frame(v, data, F, &f)) { failed = 1; continue; }
++		if (decode_av1_frame(v, data, F, &f)) {
++			// Never substitute an older hidden picture for a failed final one.
++			av_frame_free(&last); failed = 1; continue;
 +		}
-+	}
- 	return avcodec_open2(s->av, codec, NULL);
+ 		if (k == S->shown && !shown) shown = f;
+ 		else { av_frame_free(&last); last = f; }
+ 	}
+diff --git a/videotoolbox/vtdirect_av1.c b/videotoolbox/vtdirect_av1.c
+index 006f2ae..967eabd 100644
+--- a/videotoolbox/vtdirect_av1.c
++++ b/videotoolbox/vtdirect_av1.c
+@@ -535,32 +535,60 @@ static void global_motion_params(BR *b, const Av1dState *s, Hdr *h, int intra) {
+ 	}
  }
+ 
+-static void film_grain_params(BR *b, const Av1dState *s, const Av1dSeq *q, Hdr *h) {   // 5.9.30
++// Validate before refresh() can cache a grain set, including hardware output.
++static int grain_points_valid(const uint8_t *x, int n, int limit) {
++	if (n > limit) return 0;
++	for (int i = 1; i < n; i++) if (x[i] <= x[i-1]) return 0;
++	return 1;
++}
++
++static int grain_params_valid(const StdVideoAV1FilmGrain *g) {
++	return grain_points_valid(g->point_y_value, g->num_y_points, 14) &&
++	       grain_points_valid(g->point_cb_value, g->num_cb_points, 10) &&
++	       grain_points_valid(g->point_cr_value, g->num_cr_points, 10) &&
++	       !!g->num_cb_points == !!g->num_cr_points &&
++	       (!g->num_cb_points || (g->num_y_points && !g->flags.chroma_scaling_from_luma));
++}
++
++// AV1 6.8.20 names a reference index, not a DPB image. Aliased slots
++// must still appear by their own index in the current frame's list.
++static int inherit_grain(const Av1dState *s, Hdr *h, unsigned idx, uint16_t seed) {
++	if (idx >= NUM_REF_FRAMES) return -1;
++	int listed = 0;
++	for (int i = 0; i < REFS_PER_FRAME; i++)
++		if (h->ref_frame_idx[i] == (int)idx) listed = 1;
++	const Av1dRef *r = &s->ref[idx];
++	if (!listed || !r->valid || !r->pic || r->dpb < 0 || r->dpb >= AV1D_SLOTS ||
++	    !r->grain_apply || !grain_params_valid(&r->grain)) return -1;
++	h->grain = r->grain;
++	h->grain.grain_seed = seed;
++	h->grain_apply = 1;
++	return 0;
++}
++
++static int film_grain_params(BR *b, const Av1dState *s, const Av1dSeq *q, Hdr *h) {   // 5.9.30
+ 	memset(&h->grain, 0, sizeof h->grain); h->grain_apply = 0;
+-	if (!q->std.flags.film_grain_params_present || (!h->show_frame && !h->showable_frame)) return;
+-	if (!f(b, 1)) return;   // apply_grain
++	if (!q->std.flags.film_grain_params_present || (!h->show_frame && !h->showable_frame)) return 0;
++	if (!f(b, 1)) return 0;   // apply_grain
+ 	const uint16_t seed = (uint16_t)f(b, 16);
+ 	const int update = h->frame_type == INTER_FRAME ? (int)f(b, 1) : 1;
+ 	StdVideoAV1FilmGrain *g = &h->grain;
+ 	if (!update) {   // load_grain_params: the referenced frame's, with the new seed
+-		const Av1dRef *r = &s->ref[f(b, 3)];
+-		h->grain_apply = r->grain_apply;
+-		*g = r->grain;
+-		g->grain_seed = seed;
+-		return;
++		const unsigned idx = f(b, 3);  // film_grain_params_ref_idx
++		return b->err ? -1 : inherit_grain(s, h, idx, seed);
+ 	}
+ 	h->grain_apply = 1;
+ 	g->grain_seed = seed;
+ 	g->num_y_points = (uint8_t)f(b, 4);
+-	if (g->num_y_points > 14) { b->err = 1; return; }
++	if (g->num_y_points > 14) return -1;
+ 	for (int i = 0; i < g->num_y_points; i++) { g->point_y_value[i] = (uint8_t)f(b, 8); g->point_y_scaling[i] = (uint8_t)f(b, 8); }
+ 	g->flags.chroma_scaling_from_luma = q->color.flags.mono_chrome ? 0 : f(b, 1);
+ 	if (!(q->color.flags.mono_chrome || g->flags.chroma_scaling_from_luma || (q->color.subsampling_x && q->color.subsampling_y && !g->num_y_points))) {
+ 		g->num_cb_points = (uint8_t)f(b, 4);
+-		if (g->num_cb_points > 10) { b->err = 1; return; }
++		if (g->num_cb_points > 10) return -1;
+ 		for (int i = 0; i < g->num_cb_points; i++) { g->point_cb_value[i] = (uint8_t)f(b, 8); g->point_cb_scaling[i] = (uint8_t)f(b, 8); }
+ 		g->num_cr_points = (uint8_t)f(b, 4);
+-		if (g->num_cr_points > 10) { b->err = 1; return; }
++		if (g->num_cr_points > 10) return -1;
+ 		for (int i = 0; i < g->num_cr_points; i++) { g->point_cr_value[i] = (uint8_t)f(b, 8); g->point_cr_scaling[i] = (uint8_t)f(b, 8); }
+ 	}
+ 	g->grain_scaling_minus_8 = (uint8_t)f(b, 2);
+@@ -576,6 +604,7 @@ static void film_grain_params(BR *b, const Av1dState *s, const Av1dSeq *q, Hdr *
+ 	if (g->num_cr_points) { g->cr_mult = (uint8_t)f(b, 8); g->cr_luma_mult = (uint8_t)f(b, 8); g->cr_offset = (uint16_t)f(b, 9); }
+ 	g->flags.overlap_flag = f(b, 1);
+ 	g->flags.clip_to_restricted_range = f(b, 1);
++	return !b->err && grain_params_valid(g) ? 0 : -1;
+ }
+ 
+ // libavcodec's skip_mode_params (av1dec.c): the two frames of skip mode, from the references' pictures
+@@ -746,7 +775,8 @@ static int uncompressed_header(Av1dState *s, BR *b, const Av1dSeq *q, Hdr *h, in
+ 	h->allow_warped_motion = intra || h->error_resilient_mode || !d->flags.enable_warped_motion ? 0 : (int)f(b, 1);
+ 	h->reduced_tx_set = (int)f(b, 1);
+ 	global_motion_params(b, s, h, intra);
+-	film_grain_params(b, s, q, h);
++	if (film_grain_params(b, s, q, h) < 0)
++		return fail(s, AV1D_ERROR, "invalid AV1 film grain parameters or reference");
+ 	skip_mode_frames(s, q, h);
+ 	if (b->err) return fail(s, AV1D_ERROR, "frame header: truncated");
+ 	return 0;

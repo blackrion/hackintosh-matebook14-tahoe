@@ -8,7 +8,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.request
+import zipfile
 _TOOLS_DIR = str(Path(__file__).resolve().parents[2] / "platform" / "tools")
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
@@ -54,6 +56,57 @@ REQUIRED_ENC_STRINGS = [
     ANV_PATH.encode("utf-8"), b"io.github.yusufklncc.intelxe.videoencoder.hevc",
     b"io.github.yusufklncc.intelxe.videoencoder.h264", b"io.github.yusufklncc.intelxe.videoencoder.av1",
 ]
+
+NOTICE_NAME = "THIRD-PARTY-NOTICES.txt"
+DAV1D_NOTICE = """dav1d 1.5.1 (BSD-2-Clause)
+AV1 film grain synthesis and Gaussian sequence
+
+Copyright © 2018-2021, VideoLAN and dav1d authors
+Copyright © 2018, Niklas Haas
+Copyright © 2018, Two Orioles, LLC
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+"""
+
+
+def package_videotoolbox(stage_dir: Path, destination: Path) -> str:
+    """Publish only an archive containing the complete binary redistribution notice."""
+    notice = stage_dir / NOTICE_NAME
+    expected = DAV1D_NOTICE.encode("utf-8")
+    notice.write_bytes(expected)
+    if notice.read_bytes() != expected:
+        raise ValueError("Incomplete staged dav1d notice")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+        candidate = Path(tmp) / destination.name
+        digest = zip_and_sha256(stage_dir, candidate)
+        with zipfile.ZipFile(candidate) as archive:
+            member = f"{stage_dir.name}/{NOTICE_NAME}"
+            if archive.namelist().count(member) != 1 or archive.read(member) != expected:
+                raise ValueError("Missing or invalid dav1d notice in VideoToolbox ZIP")
+        candidate.replace(destination)
+    return digest
+
 
 def download_verified_ffmpeg(dest: Path) -> str:
     """Download FFmpeg 9.0.2 tarball if missing and verify its pinned SHA-256."""
@@ -174,7 +227,7 @@ def main() -> None:
             result["exported_symbol_count"] = len(exports)
         return result
 
-    zip_sha = zip_and_sha256(stage_dir, DIST / "IntelXe-VideoToolbox-FLMH.zip")
+    zip_sha = package_videotoolbox(stage_dir, DIST / "IntelXe-VideoToolbox-FLMH.zip")
     write_report(
         DIST / "VIDEOTOOLBOX-REPORT.json",
         {
