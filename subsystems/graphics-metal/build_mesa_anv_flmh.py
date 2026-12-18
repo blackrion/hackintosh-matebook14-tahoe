@@ -16,17 +16,21 @@ from _ci_lib import (
     write_x86_64_cross_ini, zip_and_sha256,
 )
 ROOT = Path(__file__).resolve().parent
-WORK = ROOT / "build_mesa_anv"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+import build_libdrm_flmh as libdrm
+CACHE = Path(os.environ.get("FLMH_GRAPHICS_CACHE", ROOT)).resolve()
+WORK = CACHE / "build_mesa_anv"
 WTL_DIR, DRM_DIR, MESA_DIR, SPIRV_DIR = WORK / "WTLIntelGfx", WORK / "drm", WORK / "mesa", WORK / "SPIRV-LLVM-Translator"
 HOST_PREFIX, SPIRV_PREFIX, TARGET_PREFIX, SDK_PC = WORK / "host", WORK / "spirv-llvm", WORK / "prefix", WORK / "sdk-pc"
-DIST = ROOT / "dist"
+DIST = CACHE / "dist"
 
 WTL_REPO, WTL_XENEXT_REV = manifest_upstream("wtl_intel_gfx_xenext")
 DRM_REPO, DRM_REV = manifest_upstream("libdrm")
 MESA_REPO, MESA_REV = manifest_upstream("mesa")
 SPIRV_LLVM_REPO, SPIRV_LLVM_TAG = manifest_upstream("spirv_llvm_translator")
 MESA_PATCHES = manifest_patches("mesa_anv")
-AW0033_PATCH, FN0025_PATCH, PERF_PATCH, HOSTPTR_PATCH, VIDEO_PATCH, BO_POOL_CAP_PATCH = MESA_PATCHES
+VIDEO_PATCH = next(p for p in MESA_PATCHES if p.name == "mesa-anv-video-decode.patch")
 VIDEO_CODECS = ("h264dec", "h265dec", "av1dec", "vp9dec", "h264enc", "h265enc", "av1enc")
 INSTALL_ID = "@loader_path/libvulkan_intel.dylib"
 LIBDRM_INSTALL_ID = "@loader_path/libdrm.2.dylib"
@@ -90,6 +94,8 @@ def strip_darwin_b_lundef_override(meson_file: Path) -> None:
     meson_file.write_text(new_txt, encoding="utf-8")
 
 def find_brew_llvm20() -> Path:
+    if os.environ.get("LLVM_CONFIG"):
+        return Path(os.environ["LLVM_CONFIG"]).resolve(strict=True)
     for cand in (Path("/opt/homebrew/opt/llvm@20/bin/llvm-config"), Path("/usr/local/opt/llvm@20/bin/llvm-config")):
         if cand.is_file():
             return cand
@@ -116,7 +122,7 @@ def build_spirv_llvm_translator(llvm_config: Path, sdk: Path, jobs: int) -> None
 
 def build_target_libdrm(wtl_patches: Path, sdk: Path, jobs: int) -> None:
     git_shallow_clone(DRM_DIR, DRM_REPO, rev=DRM_REV)
-    apply_patch_series(DRM_DIR, [wtl_patches / "libdrm-macos.patch", wtl_patches / "libdrm-xegfx.patch"], use_git=True)
+    libdrm.apply_libdrm_patches(DRM_DIR, wtl_patches)
     cross_ini = write_x86_64_cross_ini(WORK / "x86_64-darwin-drm.ini", min_ver="13.0")
     build_libdrm_meson(DRM_DIR, TARGET_PREFIX, cross_ini, sdk, jobs=jobs)
     assert (TARGET_PREFIX / "lib" / "pkgconfig" / "libdrm.pc").is_file()
@@ -130,7 +136,7 @@ def build_host_mesa_clc(llvm_config: Path, sdk: Path, jobs: int) -> None:
     native_ini.write_text(f"[binaries]\nllvm-config = '{llvm_config}'\ncmake = 'false'\n", encoding="utf-8")
     brew_prefix = subprocess.check_output(["brew", "--prefix"], text=True).strip()
     env = {**os.environ, "SDKROOT": str(sdk), "PKG_CONFIG_PATH": ":".join([
-        str(SPIRV_PREFIX / "lib" / "pkgconfig"), f"{brew_prefix}/opt/spirv-tools/lib/pkgconfig",
+        str(SPIRV_PREFIX / "lib" / "pkgconfig"), os.environ.get("SPIRV_TOOLS_PC", f"{brew_prefix}/opt/spirv-tools/lib/pkgconfig"),
         f"{brew_prefix}/lib/pkgconfig",
     ])}
     env.pop("MACOSX_DEPLOYMENT_TARGET", None)
@@ -181,8 +187,10 @@ def main() -> None:
     env.pop("PKG_CONFIG_PATH", None)
     bdir = MESA_DIR / "build-x86_64"
     shutil.rmtree(bdir, ignore_errors=True)
+    # XML config embeds the installation prefix. This target is linked only,
+    # never installed by Meson. Keep the private build directory out of drirc.
     run(["meson", "setup", str(bdir), str(MESA_DIR), "--cross-file", str(cross_ini),
-         f"--prefix={TARGET_PREFIX}", "--libdir=lib", "-Dbuildtype=release", "-Db_ndebug=true",
+         "--prefix=/usr", "--libdir=lib", "-Dbuildtype=release", "-Db_ndebug=true",
          "-Dvulkan-drivers=intel", "-Dllvm=disabled", "-Dmesa-clc=system", "-Dprecomp-compiler=auto",
          "-Dgbm=disabled", "-Dexpat=enabled", f"-Dvideo-codecs={','.join(VIDEO_CODECS)}", *MESA_COMMON_OFF], env=env)
     # Pass 1: discover every undefined weak entrypoint
@@ -210,11 +218,18 @@ def main() -> None:
         dep = line.strip().split(" ", 1)[0]
         if dep.endswith("libdrm.2.dylib") and dep != LIBDRM_INSTALL_ID:
             run(["install_name_tool", "-change", dep, LIBDRM_INSTALL_ID, str(dylib)])
+    # Meson also emits an absolute LC_RPATH for the target prefix. All
+    # non-system dependencies above now resolve directly via @loader_path.
+    commands = subprocess.check_output(["otool", "-l", str(dylib)], text=True)
+    for path in re.findall(r"cmd LC_RPATH\s+cmdsize \d+\s+path (.+?) \(offset \d+\)", commands):
+        if Path(path) == TARGET_PREFIX / "lib":
+            run(["install_name_tool", "-delete_rpath", path, str(dylib)])
     codesign_bundle(dylib)
     raw, exports = verify_macho_dylib(
         dylib, INSTALL_ID, REQUIRED_EXPORTS, REQUIRED_STRINGS, required_deps=(LIBDRM_INSTALL_ID,),
         forbidden_substrings=("/opt/homebrew", "/usr/local", str(WORK)),
     )
+    assert str(WORK).encode() not in raw, "Private build path in ANV image"
     assert "LC_DYLD_CHAINED_FIXUPS" in subprocess.check_output(["otool", "-l", str(dylib)], text=True)
     pass2_fixups = subprocess.check_output(["dyld_info", "-fixups", str(dylib)], text=True)
     rem_flat = parse_flat_weak_imports(pass2_fixups)
@@ -233,7 +248,7 @@ def main() -> None:
             "sdk_used": str(sdk), "toolchain": toolchain_info(sdk),
             "binary_size": len(raw), "binary_sha256": hashlib.sha256(raw).hexdigest(), "zip_sha256": zip_sha,
             "pass1_flat_weak_imports": len(undef_syms), "pass2_entrypoint_slots_zeroed": replacements,
-            "pass2_files_rewritten": files_touched, "pass2_flat_weak_imports": 0,
+            "pass2_files_rewritten": files_touched, "pass2_flat_weak_imports": len(rem_flat), "weak_lines": len(weak_lines),
             "pass2_non_weak_binds": len(non_weak_binds), "has_chained_fixups": True,
             "exported_symbol_count": len(exports), "video_codecs": list(VIDEO_CODECS),
             "required_strings_verified": [s.decode("utf-8") for s in REQUIRED_STRINGS],

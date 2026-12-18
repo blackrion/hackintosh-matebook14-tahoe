@@ -1,0 +1,102 @@
+diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
+index c2e184d..a4061a2 100644
+--- a/src/intel/vulkan/anv_allocator.c
++++ b/src/intel/vulkan/anv_allocator.c
+@@ -116,6 +116,67 @@ struct anv_state_table_cleanup {
+ #define ANV_STATE_TABLE_CLEANUP_INIT ((struct anv_state_table_cleanup){0})
+ #define ANV_STATE_ENTRY_SIZE (sizeof(struct anv_free_entry))
+ 
++#ifdef __APPLE__
++/* A single lazy reservation. size is the mapping length and state.end is
++ * the logical capacity in entries. No table reader ever needs a new base.
++ */
++VkResult
++anv_state_table_init(struct anv_state_table *table,
++                     struct anv_device *device, uint32_t initial_entries)
++{
++   *table = (struct anv_state_table){ .device = device, .fd = -1 };
++   if (!initial_entries ||
++       initial_entries > BLOCK_POOL_MEMFD_SIZE / ANV_STATE_ENTRY_SIZE)
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   void *map = mmap(NULL, BLOCK_POOL_MEMFD_SIZE, PROT_READ | PROT_WRITE,
++                    MAP_PRIVATE | MAP_ANON, -1, 0);
++   if (map == MAP_FAILED)
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   table->map = map;
++   table->size = BLOCK_POOL_MEMFD_SIZE;
++   table->state.end = initial_entries;
++   return VK_SUCCESS;
++}
++
++void
++anv_state_table_finish(struct anv_state_table *table)
++{
++   if (table->size)
++      munmap(table->map, table->size);
++   *table = (struct anv_state_table){ .fd = -1 };
++}
++
++VkResult
++anv_state_table_add(struct anv_state_table *table, uint32_t *idx,
++                    uint32_t count)
++{
++   const uint32_t capacity = table->size / ANV_STATE_ENTRY_SIZE;
++   struct anv_block_state old, next;
++   assert(idx);
++   old.u64 = __atomic_load_n(&table->state.u64, __ATOMIC_ACQUIRE);
++   do {
++      if (old.next > capacity || count > capacity - old.next || !old.end)
++         return vk_error(table->device, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++      /* Reserve and grow in one CAS. Even a failing grow leaves no waiter
++       * and no outstanding reservation beyond the logical end.
++       */
++      next = old;
++      next.next += count;
++      while (next.end < next.next)
++         next.end = next.end > capacity / 2 ? capacity : next.end * 2;
++   } while (!__atomic_compare_exchange_n(&table->state.u64, &old.u64,
++                                          next.u64, false, __ATOMIC_ACQ_REL,
++                                          __ATOMIC_ACQUIRE));
++
++   for (uint32_t i = old.next; i < next.next; i++)
++      table->map[i].state.idx = i;
++   *idx = old.next;
++   return VK_SUCCESS;
++}
++#else
+ static VkResult
+ anv_state_table_expand_range(struct anv_state_table *table, uint32_t size);
+ 
+@@ -294,6 +355,7 @@ anv_state_table_add(struct anv_state_table *table, uint32_t *idx,
+       }
+    }
+ }
++#endif
+ 
+ void
+ anv_free_list_push(union anv_free_list *list,
+@@ -787,6 +849,10 @@ anv_state_pool_return_blocks(struct anv_state_pool *pool,
+ 
+    uint32_t st_idx;
+    UNUSED VkResult result = anv_state_table_add(&pool->table, &st_idx, count);
++#ifdef __APPLE__
++   if (result != VK_SUCCESS)
++      return;
++#endif
+    assert(result == VK_SUCCESS);
+    for (int i = 0; i < count; i++) {
+       /* update states that were added back to the state table */
+@@ -946,6 +1012,10 @@ anv_state_pool_alloc_no_vg(struct anv_state_pool *pool,
+    /* Every time we allocate a new state, add it to the state pool */
+    uint32_t idx = 0;
+    result = anv_state_table_add(&pool->table, &idx, 1);
++#ifdef __APPLE__
++   if (result != VK_SUCCESS)
++      return ANV_STATE_NULL;
++#endif
+    assert(result == VK_SUCCESS);
+ 
+    state = anv_state_table_get(&pool->table, idx);

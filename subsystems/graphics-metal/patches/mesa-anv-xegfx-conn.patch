@@ -1,0 +1,295 @@
+diff --git a/src/intel/common/intel_gem.h b/src/intel/common/intel_gem.h
+index 7b0d88d..f83c73a 100644
+--- a/src/intel/common/intel_gem.h
++++ b/src/intel/common/intel_gem.h
+@@ -79,9 +79,19 @@ extern int intel_virtio_ioctl(int fd, unsigned long request, void *arg);
+ /* libdrm makes the dma-buf and sync_file descriptors an XeGfx kext cannot (xf86drm_xegfx.c) */
+ extern int drmIoctl(int fd, unsigned long request, void *arg);
+ /* open(2) with a read-only fallback for sandboxes without device writes (WindowServer); ioctls then go via IOKit */
+-extern int drmXeGfxOpen(const char *path, int flags);
++#include <xf86drm_xegfx.h>
+ #endif
+ 
++static inline int
++intel_gem_close_fd(int fd)
++{
++#ifdef __APPLE__
++   return drmXeGfxClose(fd);
++#else
++   return close(fd);
++#endif
++}
++
+ /**
+  * Call ioctl, restarting if it is interrupted
+  */
+@@ -91,7 +101,10 @@ intel_ioctl(int fd, unsigned long request, void *arg)
+     int ret;
+ 
+     do {
+-#ifdef HAVE_INTEL_VIRTIO
++#if defined(__APPLE__) && defined(HAVE_INTEL_VIRTIO)
++      ret = drmXeGfxIsVirtualHandle(fd) ? drmIoctl(fd, request, arg) :
++                                         intel_virtio_ioctl(fd, request, arg);
++#elif defined(HAVE_INTEL_VIRTIO)
+       ret = intel_virtio_ioctl(fd, request, arg);
+ #elif defined(__APPLE__)
+       ret = drmIoctl(fd, request, arg);
+diff --git a/src/intel/dev/virtio/intel_virtio_device.c b/src/intel/dev/virtio/intel_virtio_device.c
+index 07dda2a..2635b4a 100644
+--- a/src/intel/dev/virtio/intel_virtio_device.c
++++ b/src/intel/dev/virtio/intel_virtio_device.c
+@@ -5,6 +5,9 @@
+ 
+ #include "intel_device_info.h"
+ #include "intel_virtio_priv.h"
++#ifdef __APPLE__
++#include <xf86drm_xegfx.h>
++#endif
+ 
+ static simple_mtx_t dev_list_lock = SIMPLE_MTX_INITIALIZER;
+ static struct list_head dev_list = {
+@@ -26,7 +29,11 @@ fd_to_intel_virtio_device(int fd)
+ 
+    list_for_each_entry(struct intel_virtio_device, itr,
+                        &dev_list, list_item) {
++#ifdef __APPLE__
++      int err = !drmXeGfxSameDevice(itr->fd, fd);
++#else
+       int err = os_same_file_description(itr->fd, fd);
++#endif
+       if (!err) {
+          dev = itr;
+          break;
+@@ -92,6 +99,10 @@ virtgpu_ioctl_getparam(int fd, uint64_t param)
+ 
+ int intel_virtio_init_fd(int fd)
+ {
++#ifdef __APPLE__
++   if (drmXeGfxIsVirtualHandle(fd))
++      return 0;
++#endif
+    if (!is_virtio_fd(fd))
+       return 0;
+ 
+@@ -122,7 +133,11 @@ int intel_virtio_init_fd(int fd)
+       return -EINVAL;
+    }
+ 
++#ifdef __APPLE__
++   dev->fd = drmXeGfxDup(fd);
++#else
+    dev->fd = os_dupfd_cloexec(fd);
++#endif
+ 
+    p_atomic_set(&dev->refcnt, 1);
+ 
+@@ -152,7 +167,11 @@ void intel_virtio_unref_fd(int fd)
+ 
+       dev->sync->finalize(dev->sync);
+       vdrm_device_close(dev->vdrm);
++#ifdef __APPLE__
++      drmXeGfxClose(dev->fd);
++#else
+       close(dev->fd);
++#endif
+       free(dev);
+    }
+ }
+diff --git a/src/intel/perf/intel_perf.c b/src/intel/perf/intel_perf.c
+index 5a5de02..f46f024 100644
+--- a/src/intel/perf/intel_perf.c
++++ b/src/intel/perf/intel_perf.c
+@@ -156,6 +156,10 @@ get_sysfs_dev_dir(struct intel_perf_config *perf, int fd)
+    if (INTEL_DEBUG(DEBUG_NO_OACONFIG))
+       return true;
+ 
++#ifdef __APPLE__
++   if (drmXeGfxIsVirtualHandle(fd))
++      return false;
++#endif
+    if (fstat(fd, &sb)) {
+       DBG("Failed to stat DRM fd\n");
+       return false;
+diff --git a/src/intel/vulkan/anv_device.c b/src/intel/vulkan/anv_device.c
+index 183817a..87cae8d 100644
+--- a/src/intel/vulkan/anv_device.c
++++ b/src/intel/vulkan/anv_device.c
+@@ -1473,7 +1473,7 @@ VkResult anv_CreateDevice(
+    anv_device_destroy_context_or_vm(device);
+  fail_fd:
+    intel_virtio_unref_fd(device->fd);
+-   close(device->fd);
++   intel_gem_close_fd(device->fd);
+  fail_device:
+    vk_device_finish(&device->vk);
+  fail_alloc:
+@@ -1624,7 +1624,7 @@ void anv_DestroyDevice(
+       }
+    }
+ 
+-   close(device->fd);
++   intel_gem_close_fd(device->fd);
+ 
+    vk_device_finish(&device->vk);
+    vk_free(&device->vk.alloc, device);
+diff --git a/src/intel/vulkan/anv_physical_device.c b/src/intel/vulkan/anv_physical_device.c
+index d2fbb5b..4fc6fea 100644
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -3312,7 +3312,11 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
+    /* Gather major/minor before WSI. */
+    struct stat st;
+ 
++#ifdef __APPLE__
++   if (primary_path && stat(primary_path, &st) == 0) {
++#else
+    if (stat(primary_path, &st) == 0) {
++#endif
+       device->has_master = true;
+       device->master_major = major(st.st_rdev);
+       device->master_minor = minor(st.st_rdev);
+@@ -3336,6 +3340,19 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
+                            device->vram_non_mappable.size != 0;
+ 
+    get_device_extensions(device, &device->vk.supported_extensions);
++#ifdef __APPLE__
++   if (drmXeGfxIsVirtualHandle(fd)) {
++      /* Common fence and semaphore queries derive features from these hooks. */
++      device->sync_syncobj_type.import_opaque_fd = NULL;
++      device->sync_syncobj_type.export_opaque_fd = NULL;
++      device->sync_syncobj_type.import_sync_file = NULL;
++      device->sync_syncobj_type.export_sync_file = NULL;
++      device->vk.supported_extensions.KHR_external_fence_fd = false;
++      device->vk.supported_extensions.KHR_external_memory_fd = false;
++      device->vk.supported_extensions.KHR_external_semaphore_fd = false;
++      device->vk.supported_extensions.EXT_external_memory_dma_buf = false;
++   }
++#endif
+    get_features(device, &device->vk.supported_features);
+    get_properties(device, &device->vk.properties);
+ 
+@@ -3370,7 +3387,7 @@ fail_alloc:
+    vk_free(&instance->vk.alloc, device);
+ fail_fd:
+    intel_virtio_unref_fd(fd);
+-   close(fd);
++   intel_gem_close_fd(fd);
+    if (master_fd != -1)
+       close(master_fd);
+    return result;
+@@ -3391,7 +3408,7 @@ anv_physical_device_destroy(struct vk_physical_device *vk_device)
+    intel_perf_free(device->perf);
+    anv_physical_device_finish_drirc(device);
+    intel_virtio_unref_fd(device->local_fd);
+-   close(device->local_fd);
++   intel_gem_close_fd(device->local_fd);
+    if (device->master_fd >= 0)
+       close(device->master_fd);
+    vk_physical_device_finish(&device->vk);
+diff --git a/src/intel/vulkan/i915/anv_device.c b/src/intel/vulkan/i915/anv_device.c
+index 75f2e33..03e959c 100644
+--- a/src/intel/vulkan/i915/anv_device.c
++++ b/src/intel/vulkan/i915/anv_device.c
+@@ -28,6 +28,9 @@
+ #include "common/i915/intel_gem.h"
+ 
+ #include "drm-uapi/i915_drm.h"
++#ifdef __APPLE__
++#include <xf86drm.h>
++#endif
+ 
+ static int
+ vk_priority_to_i915(VkQueueGlobalPriority priority)
+@@ -121,6 +124,17 @@ anv_i915_physical_device_get_parameters(struct anv_physical_device *device)
+       return result;
+    }
+ 
++#ifdef __APPLE__
++   /* XGDR deliberately has no external fd extensions. Test the native
++    * syncobj path directly, without exporting a temporary dma-buf.
++    */
++   if (drmXeGfxIsVirtualHandle(fd)) {
++      uint32_t sync;
++      if (drmSyncobjCreate(fd, 0, &sync) || drmSyncobjDestroy(fd, sync))
++         return vk_errorf(device, VK_ERROR_INCOMPATIBLE_DRIVER,
++                          "XGDR syncobj probe failed");
++   } else
++#endif
+    if (!i915_gem_supports_dma_buf_sync_file(fd)) {
+       result = vk_errorf(device, VK_ERROR_INCOMPATIBLE_DRIVER,
+                          "kernel missing dma-buf sync file import/export");
+@@ -412,9 +426,17 @@ VkResult
+ anv_i915_device_setup_vm(struct anv_device *device)
+ {
+    struct drm_i915_gem_vm_control create = {};
+-   if (intel_ioctl(device->fd, DRM_IOCTL_I915_GEM_VM_CREATE, &create))
++   if (intel_ioctl(device->fd, DRM_IOCTL_I915_GEM_VM_CREATE, &create)) {
++#ifdef __APPLE__
++      const int err = errno;
++      return vk_errorf(device, VK_ERROR_INITIALIZATION_FAILED,
++                       "vm creation failed (fd=%d minor=%d errno=%d)",
++                       device->fd, drmXeGfxVirtualMinor(device->fd), err);
++#else
+       return vk_errorf(device, VK_ERROR_INITIALIZATION_FAILED,
+                        "vm creation failed");
++#endif
++   }
+ 
+    device->vm_id = create.vm_id;
+    return VK_SUCCESS;
+diff --git a/src/intel/vulkan/i915/anv_kmd_backend.c b/src/intel/vulkan/i915/anv_kmd_backend.c
+index ccf78e4..e531696 100644
+--- a/src/intel/vulkan/i915/anv_kmd_backend.c
++++ b/src/intel/vulkan/i915/anv_kmd_backend.c
+@@ -201,7 +201,7 @@ i915_gem_mmap_offset(struct anv_device *device, struct anv_bo *bo,
+    if (placed_addr != NULL)
+       return MAP_FAILED;
+    ptr = drmNmxMmap(align64(size, 4096), PROT_READ | PROT_WRITE, MAP_SHARED, device->fd, gem_mmap.offset + offset);
+-   if (ptr == MAP_FAILED)   /* a node that maps with mmap(2), such as drm-shim */
++   if (ptr == MAP_FAILED && !drmXeGfxIsVirtualHandle(device->fd)) /* a node that maps with mmap(2), such as drm-shim */
+       ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, device->fd, gem_mmap.offset + offset);
+    return ptr;
+ #endif
+diff --git a/src/intel/vulkan/xe/anv_kmd_backend.c b/src/intel/vulkan/xe/anv_kmd_backend.c
+index 0825247..d05a95e 100644
+--- a/src/intel/vulkan/xe/anv_kmd_backend.c
++++ b/src/intel/vulkan/xe/anv_kmd_backend.c
+@@ -171,6 +171,10 @@ xe_gem_mmap(struct anv_device *device, struct anv_bo *bo, uint64_t offset,
+    /* The Kernel uAPI doesn't allow us to map with an offset. To work around,
+     * overallocate and then unmap the unneeded region
+     */
++#ifdef __APPLE__
++   if (drmXeGfxIsVirtualHandle(device->fd))
++      return MAP_FAILED;
++#endif
+    void *ptr = mmap(placed_addr, offset + size, PROT_READ | PROT_WRITE,
+                     (placed_addr != NULL ? MAP_FIXED : 0) | MAP_SHARED,
+                     device->fd, args.offset);
+diff --git a/src/intel/vulkan/anv_formats.c b/src/intel/vulkan/anv_formats.c
+--- a/src/intel/vulkan/anv_formats.c
++++ b/src/intel/vulkan/anv_formats.c
+@@ -2051,6 +2051,12 @@
+        * (For restrictions on driverUUID and deviceUUID, see the Vulkan 1.2.149
+        * spec, Table 73 "External memory handle types").
+        */
++#ifdef __APPLE__
++      if ((external_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
++           external_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) &&
++          !physical_device->vk.supported_extensions.KHR_external_memory_fd)
++         goto unsupported;
++#endif
+       switch (external_info->handleType) {
+       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
+          if (external_props) {
+@@ -2359,6 +2365,10 @@
+    switch (pExternalBufferInfo->handleType) {
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
++#ifdef __APPLE__
++      if (!physical_device->vk.supported_extensions.KHR_external_memory_fd)
++         goto unsupported;
++#endif
+       pExternalBufferProperties->externalMemoryProperties = opaque_fd_dma_buf_props;
+       return;
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:

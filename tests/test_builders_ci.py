@@ -148,17 +148,23 @@ def test_libdrm_xgdr() -> str:
         (drm / "xf86drm_xegfx.h").write_text("int drmXeGfxOpen(const char *path, int flags);\n", encoding="utf-8")
         (drm / "xf86drm_xegfx.c").write_text(
             "#include <stdint.h>\n#include <stdlib.h>\n"
-            "static int remote_minor(int fd)\n{\n    struct stat st;\n    int fl = fcntl(fd, F_GETFL);\n\n"
-            "    if (fl == -1 || (fl & O_ACCMODE) != O_RDONLY || fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode))\n        return -1;\n"
-            "    if ((st.st_rdev & XG_FD_INST_FLAG) == 0)\n        return -1;\n    return (int)(st.st_rdev & 0xffffff);\n}\n"
+            "static struct xg_efd *xg_tab;\nstatic int xg_n, xg_cap;\nstatic pthread_mutex_t xg_lock = PTHREAD_MUTEX_INITIALIZER;\n"
+            "static void conn_open(void) {}\n"
+            "drm_public int drmXeGfxRawIoctl(int fd, unsigned long request, void *arg)\n{\n"
+            "    int ret, minor = remote_minor_slow(fd);\n\n"
+            "    if (minor >= 0)\n        return remote_ioctl(minor, request, arg);\n    do {\n"
+            "        ret = ioctl(fd, request, arg);\n"
+            "    } while (ret == -1 && (errno == EINTR || errno == EAGAIN));\n    return ret;\n}\n"
             "/* open(2), falling back to read-only where a sandbox refuses write access (WindowServer) */\n"
             "drm_public int drmXeGfxOpen(const char *path, int flags)\n{\n    int fd = open(path, flags);\n\n"
             "    if (fd < 0 && (errno == EPERM || errno == EACCES) && (flags & O_ACCMODE) == O_RDWR)\n        fd = open(path, (flags & ~O_ACCMODE) | O_RDONLY);\n    return fd;\n}\n"
+            "#define raw_ioctl drmXeGfxRawIoctl\n"
             "static int same_file(int a, int b)\n{\n    struct stat sa, sb;\n\n    return a == b || (fstat(a, &sa) == 0 && fstat(b, &sb) == 0 && sa.st_rdev == sb.st_rdev);\n}\n"
             "struct xg_efd { int kind, drm_fd, fd; uint32_t handle; dev_t dev; ino_t ino; };\n"
-            "static struct xg_efd *xg_tab;\nstatic int xg_n, xg_cap;\nstatic pthread_mutex_t xg_lock = PTHREAD_MUTEX_INITIALIZER;\n"
             "static int still_ours(const struct xg_efd *e) { return e->ino != 0; }\n"
             "static void drop(int i) { xg_tab[i] = xg_tab[--xg_n]; }\n"
+            "static int lookup(int fd, struct xg_efd *out)\n{\n    int i, found = 0;\n\n    pthread_mutex_lock(&xg_lock);\n    (void)i; (void)fd; (void)out;\n    pthread_mutex_unlock(&xg_lock);\n    return found;\n}\n"
+            "static int mock_xegfx_ioctl(int fd)\n{\n    struct xg_efd e;\n    if (lookup(fd, &e)) {\n        return 1;\n    }\n    return 0;\n}\n"
             "static int test_new_efd_sweep(struct xg_efd e)\n{\n    int i;\n    pthread_mutex_lock(&xg_lock);\n"
             "    /* stand-ins the caller has closed since: their numbers now name something else, or nothing */\n"
             "    for (i = xg_n - 1; i >= 0; i--)\n        if (!still_ours(&xg_tab[i]))\n            drop(i);\n"
@@ -174,24 +180,38 @@ def test_libdrm_xgdr() -> str:
         xgc = (drm / "xf86drm_xegfx.c").read_text(encoding="utf-8")
         drm_c = (drm / "xf86drm.c").read_text(encoding="utf-8")
         assert "xg_tab[i].fd == e.fd || !still_ours(&xg_tab[i])" in xgc
+        assert "drmXeGfxIsVirtualHandle(fd)" in xgc and "pipe(" not in xgc
         assert "drmXeGfxBuildVirtualDevice" in drm_c and "drmXeGfxProbeRenderPciInfo" in drm_c
-        assert drm_c.count("drmXeGfxVirtualMinor(fd) >= 0") == 2
+        assert drm_c.count("drmXeGfxIsVirtualHandle(fd)") == 2
         assert drm_c.index("drmXeGfxProbeRenderPciInfo") > drm_c.index("drmGetDevices2(")
-    c_src = headers("assert.h errno.h fcntl.h pthread.h stdio.h sys/stat.h unistd.h") + """
+    c_src = headers("assert.h errno.h fcntl.h pthread.h stdio.h sys/ioctl.h sys/stat.h unistd.h") + """
 #define drm_public
 #define XG_FD_INST_FLAG 0x800000
 #define KERN_SUCCESS 0
-typedef int kern_return_t; typedef int io_connect_t;
+#define kIOMainPortDefault 0
+typedef int kern_return_t; typedef int io_connect_t; typedef int io_service_t;
 static io_connect_t xg_conn = 0; static pthread_once_t xg_conn_once = PTHREAD_ONCE_INIT;
-static void conn_open(void) { xg_conn = 42; }
-static int g_next_minor = 0x800405, g_opened = 0, g_closed = 0, g_last_closed = -1, g_ioctl_minor = -1, g_open_errno = EPERM;
+static int g_next_client = 100, g_next_minor = 0x800405, g_opened = 0, g_closed = 0, g_svc_closed = 0, g_last_closed = -1, g_ioctl_minor = -1, g_open_errno = EPERM;
+static const char *IOServiceMatching(const char *name) { return name; }
+static io_service_t IOServiceGetMatchingService(int port, const char *match) { (void)port; (void)match; return 1; }
+static int mach_task_self(void) { return 0; }
+static kern_return_t IOServiceOpen(io_service_t svc, int task, uint32_t type, io_connect_t *c) {
+    (void)svc; (void)task; assert(type == 0x58474452u); *c = g_next_client++; return KERN_SUCCESS;
+}
+static kern_return_t IOObjectRelease(io_service_t svc) { (void)svc; return KERN_SUCCESS; }
+static kern_return_t IOServiceClose(io_connect_t c) { (void)c; g_svc_closed++; return KERN_SUCCESS; }
 static kern_return_t IOConnectCallScalarMethod(io_connect_t c, uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out, uint32_t *nout) {
     (void)c;
+    if (sel == 0 && nin == 3 && in && out && nout && *nout >= 1) {
+        g_ioctl_minor = (int)in[0];
+        if (in[2]) *(int *)(uintptr_t)in[2] = 0x7d55;
+        out[0] = 0;
+        return KERN_SUCCESS;
+    }
     if (sel == 20 && !nin && nout && *nout >= 2) { out[0] = 0; out[1] = (uint64_t)(g_next_minor++); g_opened++; return KERN_SUCCESS; }
     if (sel == 21 && nin == 1 && in && out && nout && *nout >= 1) { g_last_closed = (int)in[0]; g_closed++; out[0] = 0; return KERN_SUCCESS; }
     return -1;
 }
-static int remote_ioctl(int m, unsigned long r, void *a) { (void)r; g_ioctl_minor = m; if (a) *(int *)a = 0x7d55; return 0; }
 static int mock_open(const char *p, int f) { (void)p;(void)f; errno = g_open_errno; return -1; }
 #define open mock_open
 #include "xg_libdrm.inc"
@@ -203,16 +223,18 @@ int main(void) {
     int dev_id = 0; assert(drmXeGfxProbeRenderPciInfo(&dev_id, 0x1234) == 0 && dev_id == 0x7d55 && g_opened == 1 && g_closed == 1 && g_ioctl_minor == 0x800405);
     setenv("NVMTL_SANDBOX_XGDR", "0", 1); assert(drmXeGfxOpen("/dev/dri/renderD128", O_RDWR) == -1 && g_opened == 1);
     setenv("NVMTL_SANDBOX_XGDR", "1", 1); assert(drmXeGfxOpen("/dev/dri/card0", O_RDWR) == -1 && g_opened == 1);
-    int vfd1 = drmXeGfxOpen("/dev/dri/renderD128", O_RDWR); assert(vfd1 >= 0);
-    int m1 = drmXeGfxVirtualMinor(vfd1); assert(m1 == 0x800406 && remote_minor(vfd1) == m1 && same_file(vfd1, vfd1) == 1);
+    int vfd1 = drmXeGfxOpen("/dev/dri/renderD128", O_RDWR); assert(vfd1 >= 0 && drmXeGfxIsVirtualHandle(vfd1));
+    int m1 = drmXeGfxVirtualMinor(vfd1); assert(m1 == 0x800406 && same_file(vfd1, vfd1) == 1 && mock_xegfx_ioctl(vfd1) == 0);
     int vfd2 = drmXeGfxOpen("/dev/dri/renderD128", O_RDWR); assert(vfd2 >= 0 && vfd2 != vfd1 && drmXeGfxVirtualMinor(vfd2) == 0x800407 && !same_file(vfd1, vfd2));
-    int p[2]; assert(!pipe(p) && drmXeGfxVirtualMinor(p[0]) == -1 && remote_minor(p[0]) == -1); close(p[0]); close(p[1]);
-    close(vfd1); int vfd3 = drmXeGfxOpen("/dev/dri/renderD128", O_RDWR); assert(vfd3 >= 0 && g_closed == 2 && g_last_closed == m1);
+    int p[2]; assert(!pipe(p) && !drmXeGfxIsVirtualHandle(p[0]) && drmXeGfxVirtualMinor(p[0]) == -1 && remote_minor_slow(p[0]) == -1); close(p[0]); close(p[1]);
+    assert(drmXeGfxClose(vfd1) == 0 && g_closed == 2 && g_last_closed == m1);
+    int vfd3 = drmXeGfxOpen("/dev/dri/renderD128", O_RDWR); assert(vfd3 >= 0 && vfd3 != vfd1 && drmXeGfxIsVirtualHandle(vfd3));
     struct xg_efd oe = {1, 3, 42, 0x1111, 7, 9999}, ne = {1, 3, 42, 0x2222, 7, 9999};
     assert(test_new_efd_sweep(oe) == 42 && xg_n == 1 && xg_tab[0].handle == 0x1111);
     assert(test_new_efd_sweep(ne) == 42 && xg_n == 1 && xg_tab[0].handle == 0x2222);
-    close(vfd2); close(vfd3); free(xg_tab); free(xg_vfd_tab);
-    puts("PASS: libdrm sandbox XGDR + 0032 fd reuse eviction (8 groups)"); return 0;
+    assert(drmXeGfxClose(vfd2) == 0 && drmXeGfxClose(vfd3) == 0 && g_closed == 4 && g_svc_closed == 4);
+    free(xg_tab);
+    puts("PASS: libdrm pipe-free sandbox XGDR + 0032 fd reuse eviction (8 groups)"); return 0;
 }"""
     return run_native("libdrm", c_src, "c", ["-std=c11", "-O1", "-g", "-fsanitize=address,undefined", "-Wall", "-Wextra", "-Wno-unused-function"], {"xg_libdrm.inc": xgc})
 
