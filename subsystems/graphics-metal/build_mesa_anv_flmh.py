@@ -37,12 +37,12 @@ LIBDRM_INSTALL_ID = "@loader_path/libdrm.2.dylib"
 REQUIRED_EXPORTS = {
     "_vk_icdGetInstanceProcAddr", "_vk_icdGetPhysicalDeviceProcAddr",
     "_vk_icdNegotiateLoaderICDInterfaceVersion", "_anv_xemtl_cmd_exclusive", "_anv_xemtl_cmd_use_memory",
-    "_anv_xemtl_memory_explicit", "_anv_xemtl_stats",
+    "_anv_xemtl_memory_explicit", "_anv_xemtl_stats", "_anv_xemtl_trim_bo_cache",
 }
 REQUIRED_STRINGS = [
     b"Mesa 26.3.0-devel", b"a blank object takes its place", b"cannot be wired, import refused",
     b"ANV_NO_VIDEO", b"VK_KHR_video_encode_h265", b"VK_KHR_video_encode_h264",
-    b"a DPB slot index at or above", b"ANV_BO_POOL_BUCKET_MAX",
+    b"a DPB slot index at or above", b"ANV_BO_POOL_BUCKET_MAX", b"ANV_DARWIN_SMALL_INIT",
 ]
 MESA_COMMON_OFF = [
     "-Dgallium-drivers=", "-Dplatforms=", "-Dtools=", "-Dvulkan-layers=",

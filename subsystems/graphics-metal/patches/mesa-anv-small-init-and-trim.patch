@@ -1,0 +1,146 @@
+diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
+--- a/src/intel/vulkan/anv_allocator.c
++++ b/src/intel/vulkan/anv_allocator.c
+@@ -729,6 +729,27 @@
+ {
+    uint32_t initial_size = MAX2(params->block_size * 16,
+                                 device->info->mem_alignment);
++#ifdef __APPLE__
++   const char *small = getenv("ANV_DARWIN_SMALL_INIT");
++   if (device->info->kmd_type == INTEL_KMD_TYPE_I915 &&
++       (!small || strcmp(small, "0") != 0) &&
++       util_is_power_of_two_nonzero(params->block_size)) {
++      /* The first dynamic allocation is a single contiguous array. Default
++       * colors follow via normal growth, still within the 24-bit window.
++       * Both the block and KMD alignment are powers of two.
++       */
++      if (pool == &device->dynamic_state_pool)
++         initial_size = MAX2(initial_size, MAX_CUSTOM_BORDER_COLORS *
++                             align(sizeof(struct gfx8_border_color), 64));
++      /* intel_aux_map::add_buffer requests size == alignment == 1 MiB.
++       * Growing from a smaller BO would start that allocation at the
++       * unaligned old end and immediately grow the pool to 2 MiB.
++       */
++      if (pool == &device->aux_tt_pool)
++         initial_size = MAX2(initial_size, 1024 * 1024);
++      initial_size = align(initial_size, device->info->mem_alignment);
++   } else
++#endif
+    if (anv_device_has_perf_improvement_with_2mb_pages(device))
+       initial_size = MAX2(initial_size, 2 * 1024 * 1024);
+ 
+@@ -1359,6 +1380,9 @@
+    pool->name = name;
+    pool->device = device;
+    pool->bo_alloc_flags = alloc_flags;
++#ifdef __APPLE__
++   simple_mtx_init(&pool->pop_mutex, mtx_plain);
++#endif
+ 
+    for (unsigned i = 0; i < ARRAY_SIZE(pool->free_list); i++) {
+       util_sparse_array_free_list_init(&pool->free_list[i],
+@@ -1387,8 +1411,69 @@
+       pool->free_count[i] = 0;
+    }
+ 
++#ifdef __APPLE__
++   simple_mtx_destroy(&pool->pop_mutex);
++#endif
+    VG(VALGRIND_DESTROY_MEMPOOL(pool));
+ }
++
++#ifdef __APPLE__
++/* The versioned head protects the CAS, but a losing pop can still read
++ * free_index as release clears the sparse slot. Serialize readers only,
++ * leaving push lock-free and GEM teardown outside the critical section.
++ */
++static struct anv_bo *
++anv_darwin_bo_pool_pop(struct anv_bo_pool *pool, unsigned bucket)
++{
++   simple_mtx_lock(&pool->pop_mutex);
++   struct anv_bo *bo =
++      util_sparse_array_free_list_pop_elem(&pool->free_list[bucket]);
++   if (bo) {
++      /* A cached private BO normally has just the pool reference. Keep
++       * the original reservation if we cannot take exclusive ownership.
++       */
++      if (unlikely(p_atomic_read(&bo->refcount) != 1)) {
++         util_sparse_array_free_list_push(&pool->free_list[bucket],
++                                          &bo->gem_handle, 1);
++         bo = NULL;
++      } else {
++         __atomic_fetch_sub(&pool->free_count[bucket], 1, __ATOMIC_RELAXED);
++      }
++   }
++   simple_mtx_unlock(&pool->pop_mutex);
++   return bo;
++}
++
++static uint64_t
++anv_darwin_trim_bo_pool(struct anv_bo_pool *pool)
++{
++   uint64_t bytes = 0;
++   for (unsigned i = 0; i < ARRAY_SIZE(pool->free_list); i++) {
++      struct anv_bo *bo;
++      while ((bo = anv_darwin_bo_pool_pop(pool, i)) != NULL) {
++         bytes += bo->size;
++         VG(VALGRIND_MALLOCLIKE_BLOCK(bo->map, bo->size, 0, 1));
++         anv_device_release_bo(pool->device, bo);
++      }
++   }
++   return bytes;
++}
++
++/* Caller keeps the device alive. Only returned BOs are eligible. */
++__attribute__((visibility("default"))) uint64_t
++anv_xemtl_trim_bo_cache(VkDevice _device)
++{
++   if (_device == VK_NULL_HANDLE)
++      return 0;
++
++   ANV_FROM_HANDLE(anv_device, device, _device);
++   uint64_t bytes = anv_darwin_trim_bo_pool(&device->batch_bo_pool);
++   bytes += anv_darwin_trim_bo_pool(&device->utrace_bo_pool);
++   if (device->vk.enabled_extensions.KHR_acceleration_structure)
++      bytes += anv_darwin_trim_bo_pool(&device->bvh_bo_pool);
++   return bytes;
++}
++#endif
+ 
+ VkResult
+ anv_bo_pool_alloc(struct anv_bo_pool *pool, uint32_t size,
+@@ -1399,10 +1484,15 @@
+    const unsigned bucket = size_log2 - 12;
+    assert(bucket < ARRAY_SIZE(pool->free_list));
+ 
++#ifdef __APPLE__
++   struct anv_bo *bo = anv_darwin_bo_pool_pop(pool, bucket);
++   if (bo != NULL) {
++#else
+    struct anv_bo *bo =
+       util_sparse_array_free_list_pop_elem(&pool->free_list[bucket]);
+    if (bo != NULL) {
+       __atomic_fetch_sub(&pool->free_count[bucket], 1, __ATOMIC_RELAXED);
++#endif
+       VG(VALGRIND_MEMPOOL_ALLOC(pool, bo->map, bo->size));
+       *bo_out = bo;
+       return VK_SUCCESS;
+diff --git a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -920,7 +920,14 @@
+ 
+    struct util_sparse_array_free_list free_list[16];
+    uint32_t free_count[16];
+-};
++#ifdef __APPLE__
++   simple_mtx_t pop_mutex;
++#endif
++};
++
++#ifdef __APPLE__
++uint64_t anv_xemtl_trim_bo_cache(VkDevice _device);
++#endif
+ 
+ void anv_bo_pool_init(struct anv_bo_pool *pool, struct anv_device *device,
+                       const char *name, enum anv_bo_alloc_flags alloc_flags);

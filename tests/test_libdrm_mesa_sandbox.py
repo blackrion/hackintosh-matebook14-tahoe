@@ -163,8 +163,7 @@ int main(void) {
 
 
 def test_state_table():
-    patch = mesa.MESA_PATCHES[-1]
-    assert patch.name == "mesa-anv-darwin-state-table.patch"
+    patch = next(p for p in mesa.MESA_PATCHES if p.name == "mesa-anv-darwin-state-table.patch")
     code = postimage(patch.read_text(), "src/intel/vulkan/anv_allocator.c", "+")
     apple = code.split("#ifdef __APPLE__\n", 1)[1].split("#else", 1)[0]
     assert apple.count("mmap(") == 1 and apple.count("munmap(") == 1

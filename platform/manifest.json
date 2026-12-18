@@ -226,7 +226,8 @@
       "subsystems/graphics-metal/patches/mesa-anv-video-decode.patch",
       "subsystems/graphics-metal/patches/mesa-anv-bo-pool-cap.patch",
       "subsystems/graphics-metal/patches/mesa-anv-xegfx-conn.patch",
-      "subsystems/graphics-metal/patches/mesa-anv-darwin-state-table.patch"
+      "subsystems/graphics-metal/patches/mesa-anv-darwin-state-table.patch",
+      "subsystems/graphics-metal/patches/mesa-anv-small-init-and-trim.patch"
     ],
     "videotoolbox": [
       "subsystems/media/patches/videotoolbox-gen12-av1-and-64-bindings.patch",
