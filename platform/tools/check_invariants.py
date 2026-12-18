@@ -65,8 +65,13 @@ NVMTL_FORBIDDEN_RES = (re.compile("_optShadow"), re.compile("opt_resolve"),
                        re.compile(r"Image\s*Arena", re.I), re.compile("image_arena"))
 REQUIRED_BOOT_ARGS_PRESENT = ("xegfx.nvram_trace=0", "xegfx.irqoff_check=0", "itlwm_mtl_internal_aux=1",
                               "itlwm_he=1", "-xedisp=1")
-NVMTL_REQ_DENY = ("-com.apple.WebKit.GPU", "-com.apple.WebKit.WebContent", "-Safari", "-VTDecoderXPCService",
-                  "-VTEncoderXPCService", "-iconservicesagent", "-iconservicesd", "-Dock")
+NVMTL_BROWSER_DENY = ("-com.apple.WebKit.GPU", "-com.apple.WebKit.WebContent", "-Safari")
+NVMTL_CORE_DENY = ("-VTDecoderXPCService", "-VTEncoderXPCService", "-iconservicesagent", "-iconservicesd", "-Dock")
+NVMTL_REQ_DENY = NVMTL_BROWSER_DENY + NVMTL_CORE_DENY
+# Bound phase2 by the final eight so renamed or new denies cannot replace retired B entries.
+NVMTL_PHASE2_DENY = NVMTL_CORE_DENY + ("-SecurityAgent", "-alma-ocr", "-photoanalysisd")
+NVMTL_STAGE_REQUIRED = {"legacy": NVMTL_REQ_DENY, "phase1": NVMTL_CORE_DENY,
+                        "phase2": NVMTL_CORE_DENY, "phase3": ()}
 NVMTL_REQ_ALLOW = ("!WindowServer", "!loginwindow", "!Terminal", "!WallpaperAgent",
                    "!WallpaperImageExtension", "!WallpaperVideoExtension")
 AUXKC_EXPECTED_WTL = {f"org.watchthelight.XeGfx{name}" for name in ("Accel", "AGDC", "Display", "IntelFB")}
@@ -386,7 +391,9 @@ def check_nvmtl_allow(allow_path: pathlib.Path, live_path: pathlib.Path | None =
     raw = allow_path.read_bytes()
     if b"\r" in raw:
         errors.append(f"CR byte in {allow_path}")
-    raw_lines = raw.decode("utf-8", errors="replace").splitlines()
+    stage = "legacy"
+    declared = False
+    raw_lines = raw.decode("utf-8", errors="replace").split("\n")
     lines: list[str] = []
     seen_targets: dict[str, str] = {}
     wild_idx: int | None = None
@@ -394,10 +401,25 @@ def check_nvmtl_allow(allow_path: pathlib.Path, live_path: pathlib.Path | None =
         if len(raw_ln.encode("utf-8")) > 250:
             errors.append(f"{allow_path}:{lno}: line exceeds 250 B (C fgets(256) splits tail into active rule)")
         stripped = raw_ln.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if raw_ln != raw_ln.rstrip(" \t"):
+        if raw_ln != raw_ln.rstrip():
             errors.append(f"{allow_path}:{lno}: trailing whitespace breaks C strcmp() exact match on {stripped!r}")
+        if not raw_ln.isprintable() or "\ufffd" in raw_ln:
+            errors.append(f"{allow_path}:{lno}: invalid or non-printable policy text")
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            if re.match(r"#\s*policy-stage\b", stripped):
+                match = re.fullmatch(r"#\s*policy-stage:\s*(\S+)", stripped)
+                if declared or lines:
+                    errors.append(f"{allow_path}:{lno}: duplicate or misplaced policy-stage header")
+                elif not match or match[1] not in NVMTL_STAGE_REQUIRED:
+                    errors.append(f"{allow_path}:{lno}: unknown policy-stage in {stripped!r}")
+                else:
+                    stage = match[1]
+                declared = True
+            continue
+        if raw_ln != raw_ln.lstrip():
+            errors.append(f"{allow_path}:{lno}: leading whitespace before rule")
         if "#" in stripped:
             errors.append(f"{allow_path}:{lno}: inline '#' comment breaks C strcmp() exact match on {stripped!r}")
         idx = len(lines)
@@ -411,16 +433,28 @@ def check_nvmtl_allow(allow_path: pathlib.Path, live_path: pathlib.Path | None =
             else:
                 wild_idx = idx
             continue
-        if "*" in stripped:
+        if any(ch in stripped for ch in "*?[]"):
             errors.append(f"Wildcard entry forbidden in {allow_path}: {stripped!r}")
         if wild_idx is not None:
             errors.append(f"Rule {stripped!r} appears after catch-all wildcard {lines[wild_idx]!r} in {allow_path} and is unreachable")
         target = stripped[1:] if stripped[0] in "-!" else stripped
-        if target in seen_targets and seen_targets[target] != stripped:
+        if not target or target.startswith(("-", "!", " ")):
+            errors.append(f"{allow_path}:{lno}: malformed rule {stripped!r}")
+        if stage == "phase1" and stripped in NVMTL_BROWSER_DENY:
+            errors.append(f"{allow_path}:{lno}: phase1 retired browser rule {stripped!r}")
+        if stage == "phase2" and stripped.startswith("-") and stripped not in NVMTL_PHASE2_DENY:
+            errors.append(f"{allow_path}:{lno}: phase2 unexpected deny {stripped!r}")
+        if stage == "phase3" and stripped not in NVMTL_REQ_ALLOW:
+            errors.append(f"{allow_path}:{lno}: phase3 unexpected rule {stripped!r}")
+        if target in seen_targets and seen_targets[target] == stripped:
+            errors.append(f"{allow_path}:{lno}: duplicate rule {stripped!r}")
+        elif target in seen_targets:
             errors.append(f"Conflicting rules for {target!r} in {allow_path}: {seen_targets[target]!r} vs {stripped!r}")
         else:
             seen_targets[target] = stripped
-    for kind, required in (("deny", NVMTL_REQ_DENY), ("allow", NVMTL_REQ_ALLOW)):
+    if wild_idx is None:
+        errors.append(f"Missing catch-all wildcard '*' in {allow_path}")
+    for kind, required in (("deny", NVMTL_STAGE_REQUIRED[stage]), ("allow", NVMTL_REQ_ALLOW)):
         for req in required:
             if req not in lines:
                 errors.append(f"Missing required {kind} rule in {allow_path}: {req}")

@@ -22,6 +22,64 @@ def _expect_fail(errors: list[str], substr: str, case: str) -> None:
     assert errors, f"{case}: expected failure containing {substr!r}, got PASS"
     assert any(substr in e for e in errors), f"{case}: expected {substr!r} in {errors}"
 
+def _check_policy_stages(path: pathlib.Path) -> None:
+    browser = ["-Safari", "-com.apple.WebKit.GPU", "-com.apple.WebKit.WebContent"]
+    core = ["-VTDecoderXPCService", "-VTEncoderXPCService", "-iconservicesagent", "-iconservicesd", "-Dock"]
+    last = core + ["-SecurityAgent", "-alma-ocr", "-photoanalysisd"]
+    armed = ["!WindowServer", "!loginwindow", "!Terminal", "!WallpaperAgent",
+             "!WallpaperImageExtension", "!WallpaperVideoExtension"]
+    # Freeze the original cohort so later production retirements do not shrink test coverage.
+    group_b = [
+        "-com.apple.SafariPlatformSupport.Helper", "-mediaanalysisd", "-avconferenced", "-wpscloudsvr",
+        "-ThemeWidgetControlViewService", "-TextInputMenuAgent", "-TextInputSwitcher",
+        "-CursorUIViewService", "-AccessibilityUIServer", "-UserNotificationCenter",
+        "-CoreServicesUIAgent", "-universalAccessAuthWarn", "-LinkedNotesUIService",
+        "-com.apple.weather.menu", "-com.apple.appkit.xpc.openAndSavePanelService",
+        "-WallpaperAerialsExtension", "-WallpaperLegacyExtension", "-WallpaperMacintoshExtension",
+        "-WallpaperSequoiaExtension", "-NeptuneOneWallpaper", "-Maccy", "-Bob", "-Mole", "-Mos", "-iBar",
+        "-bowel", "-PixPin", "-Squirrel", "-Input Source Pro", "-magpie", "-cua-driver",
+    ]
+    assert len(group_b) == 31
+
+    def check(stage, rules, error=None):
+        header = [f"# policy-stage: {stage}"] if stage else []
+        path.write_text("\n".join(header + rules) + "\n", encoding="utf-8")
+        errors, summary = ci.check_nvmtl_allow(path)
+        if error:
+            _expect_fail(errors, error, f"{stage}: {rules}")
+        else:
+            assert not errors, errors
+            assert summary == f"{len(rules)} rules"
+
+    for stage, denies in [("legacy", browser + group_b + last), ("phase1", group_b + last),
+                          ("phase2", last), ("phase3", [])]:
+        rules = denies + armed + ["*"]
+        check(stage, rules)
+        check(stage, rules[:-1], "Missing catch-all")
+        check(stage, rules + ["*"], "Duplicate catch-all")
+        for rule in armed + (core if stage != "phase3" else []):
+            check(stage, [r for r in rules if r != rule], rule)
+        for bad, error in [("!*", "Wildcard"), ("-Foo?", "Wildcard"), ("-WindowServer", "Conflicting"),
+                           ("-Test ", "trailing whitespace"), ("-Test#x", "inline"),
+                           ("#" + "界" * 84, "250 B")]:
+            check(stage, [bad] + rules, error)
+
+    tail = armed + ["*"]
+    for rule in browser:
+        check(None, [r for r in browser if r != rule] + last + tail, rule)
+        check("phase1", [rule] + last + tail, "retired browser")
+    for rule in browser + group_b:
+        check("phase2", [rule] + last + tail, "unexpected deny")
+    for rule in ["-Dock", "Dock", "!Dock", "+Dock", " -Dock"]:
+        check("phase3", [rule] + tail, "unexpected rule")
+    check("phase3", ["!Terminal"] + tail, "duplicate rule")
+    check("phase3", ["#x\x00-Dock"] + tail, "non-printable")
+    legacy = browser + last + tail
+    check("future", legacy, "unknown policy-stage")
+    check("legacy", ["# policy-stage: phase3"] + tail, "duplicate")
+    check("phase3", ["# policy-stage: phase3"] + tail, "duplicate")
+    check(None, [armed[0], "# policy-stage: phase3"] + tail[1:], "misplaced")
+
 def _build_full_kext_tree(cfg: dict, kext_dir: pathlib.Path) -> None:
     for e in cfg["Kernel"]["Add"]:
         if not e.get("Enabled"):
@@ -190,6 +248,7 @@ def main() -> int:
         _expect_fail(errs, "BSP apic_id=16 != 32", "MADT bad BSP")
 
         # nvmtl-allow.txt unsafe wildcards, rules-after-wildcard, missing required entry, and live drift rejected
+        _check_policy_stages(tmp / "policy.txt")
         good_allow = tmp / "good-allow.txt"
         good_allow.write_bytes((REPO / "subsystems/security/nvmtl-allow.txt").read_bytes())
         assert not ci.check_nvmtl_allow(good_allow, live_path=good_allow)[0]
@@ -355,7 +414,7 @@ def main() -> int:
             else:
                 assert not errors, errors
 
-    print("PASS: check_invariants.py positive + negative regression tests (19 groups)")
+    print("PASS: check_invariants.py positive + negative regression tests (20 groups)")
     return 0
 
 if __name__ == "__main__":
