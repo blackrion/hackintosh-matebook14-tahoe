@@ -1,0 +1,29 @@
+--- a/libavcodec/vulkan_encode_h265.c
++++ b/libavcodec/vulkan_encode_h265.c
+@@ -85,6 +85,7 @@
+ 
+     enum UnitElems unit_elems;
+ 
++    int issue_qp;
+     uint8_t fixed_qp_idr;
+     uint8_t fixed_qp_p;
+     uint8_t fixed_qp_b;
+@@ -363,6 +364,8 @@
+ 
+     if (enc->common.opts.rc_mode != VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR)
+         hp->vkslice.constantQp = 0;
++    else if (enc->issue_qp > 0)
++        hp->vkslice.constantQp = av_clip(enc->issue_qp, enc->caps.minQp, enc->caps.maxQp);
+ 
+     hp->slice_hdr.slice_qp_delta = hp->vkslice.constantQp -
+                                    (enc->units.raw_pps.init_qp_minus26 + 26);
+@@ -1729,6 +1732,9 @@
+ static const AVOption vulkan_encode_h265_options[] = {
+     HW_BASE_ENCODE_COMMON_OPTIONS,
+     VULKAN_ENCODE_COMMON_OPTIONS,
++    /* Read at submission in coding order, including pictures queued for reordering. */
++    { "issue_qp", "Override the next slice QP in CQP mode (zero uses stream defaults)",
++      OFFSET(issue_qp), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 51, FLAGS | AV_OPT_FLAG_RUNTIME_PARAM },
+ 
+     { "profile", "Set profile (profile_idc and constraint_set*_flag)",
+       OFFSET(common.opts.profile), AV_OPT_TYPE_INT,

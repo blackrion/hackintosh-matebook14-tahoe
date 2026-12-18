@@ -258,8 +258,8 @@ def _publish_xemtl(stage: pathlib.Path, out: pathlib.Path) -> None:
 def cmd_build_xemtl(args) -> int:
     import os
     src, out = args.src.resolve(), args.out.resolve()
-    if args.fcwarm and not args.spvcache_corpus:
-        raise SystemExit("--fcwarm requires --spvcache-corpus")
+    if (args.fcwarm or args.spvcache_compare) and not args.spvcache_corpus:
+        raise SystemExit("--fcwarm or --spvcache-compare requires --spvcache-corpus")
     if (out / "spvcache").exists() or (out / "spvcache").is_symlink():
         raise SystemExit("existing spvcache companion: choose a fresh --out")
     plugin = src / "plugin"
@@ -281,6 +281,10 @@ def cmd_build_xemtl(args) -> int:
                    "--cache", str(stage / "spvcache"), "--corpus", str(args.spvcache_corpus)]
             if args.fcwarm:
                 cmd.extend(["--fcwarm", str(args.fcwarm)])
+            else:
+                print("WARNING: base cache only, no --fcwarm supplied", file=sys.stderr)
+            if args.spvcache_compare:
+                cmd.extend(["--compare", str(args.spvcache_compare)])
             subprocess.run(cmd, check=True)
             if not (stage / "spvcache/spvcache.sha256.json").is_file():
                 raise SystemExit("missing spvcache companion")
@@ -323,6 +327,7 @@ def main(argv: list[str]) -> int:
                            help="drm-kmod tree for kms_drm patches (default: SRC/deps/xe-src/drm-kmod)")
         if name == "build-xemtl":
             p.add_argument("--spvcache-corpus", type=pathlib.Path, help="rebake trusted aircache after signing")
+            p.add_argument("--spvcache-compare", type=pathlib.Path, help="same-translator reference cache")
             p.add_argument("--fcwarm", type=pathlib.Path, help="optional captured .fcwarm.v1")
             p.add_argument("--vulkan-headers", help="Vulkan-Headers include directory")
     p_v = sub.add_parser("verify-kext")

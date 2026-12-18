@@ -108,6 +108,22 @@ class Vectors(unittest.TestCase):
             with self.assertRaises(ValueError):
                 spv.warm_records(warm)
 
+    def test_reference_namespace(self):
+        folder = self.root / "reference"
+        digest = "1" * 64
+        companion_fixture(folder, digest, SHADER)
+        doc = spv.verify(folder, digest)
+        key, = doc["files"]
+        for other in (spv.tag("2" * 64, True), spv.tag(digest, False)):
+            (folder / key.replace(doc["tag"], other)).write_bytes(b"stale")
+        self.assertEqual(spv.compare(folder, doc), {"kernel_equal": 1})
+        (folder / key).write_bytes(b"different")
+        with self.assertRaisesRegex(ValueError, "reference mismatch"):
+            spv.coverage(doc, reference=folder)
+        (folder / key).unlink()
+        with self.assertRaisesRegex(ValueError, "no matching"):
+            spv.coverage(doc, reference=folder)
+
     def test_normalization(self):
         raw = ('%struct.ANGLE_x = type {}\ndefine void @main0() {\n'
                '  tail call void asm sideeffect "", ""() #7, !srcloc !3\n}\n'
@@ -185,6 +201,32 @@ class Vectors(unittest.TestCase):
         self.assertEqual(len(list(cache.glob("*.refl1.*"))), 3)
         self.assertEqual(len(list(cache.glob("*.kernel.*"))), 1)
         self.assertEqual(spv.compare(cache, doc), {"kernel_equal": 1, "fc1_equal": 2, "refl1_equal": 3})
+        verify = cmd[:3] + ["verify"] + cmd[4:-2] + ["--compare", str(cache)]
+        report = subprocess.check_output(verify, text=True)
+        self.assertIn('"fc1_equal": 2', report)
+        self.assertIn('"spirv_val": 3', report)
+        warm = self.root / ".fcwarm.v1"
+        saved = warm.read_bytes()
+        warm.write_bytes(saved.splitlines()[0] + b"\n")
+        result = subprocess.run(verify, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("coverage differs", result.stderr)
+        warm.write_bytes(saved)
+        original = (cache / spv.MANIFEST).read_bytes()
+        bad = json.loads(original)
+        shader = files[0].name
+        bad["pairs"][shader] = shader
+        (cache / spv.MANIFEST).write_text(json.dumps(bad))
+        with self.assertRaisesRegex(ValueError, "inconsistent FC reflection"):
+            spv.verify(cache, digest)
+        other = files[1].name
+        bad["pairs"][shader] = doc["pairs"][other]
+        bad["pairs"][other] = doc["pairs"][shader]
+        (cache / spv.MANIFEST).write_text(json.dumps(bad))
+        result = subprocess.run(verify, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("reflection key mismatch", result.stderr)
+        (cache / spv.MANIFEST).write_bytes(original)
         extra = cache / "unknown"
         extra.touch()
         with self.assertRaisesRegex(ValueError, "extra"):

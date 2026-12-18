@@ -4,7 +4,7 @@
 # The new CDHash is only trusted after NMTrustList.kext is rebuilt into the AuxKC AND the Mac restarts: until then any
 # process that newly loads Metal would be refused the plugin.  So swap right before you restart, then restart at once.
 #
-#   sudo bash subsystems/graphics-metal/xemtl-swap.sh install <XeMTLDriver Mach-O>   back up and install the set, sync NMTrust
+#   sudo bash subsystems/graphics-metal/xemtl-swap.sh install <XeMTLDriver Mach-O> [--corpus AIR --fcwarm RECORDS] [--compare CACHE]
 #   sudo bash subsystems/graphics-metal/xemtl-swap.sh rollback                       put the newest backup back, sync NMTrust
 #   bash subsystems/graphics-metal/xemtl-swap.sh status                              live file SHA-256 and the backups kept
 #
@@ -55,21 +55,27 @@ ensure_snapshot() {
 }
 
 # The loader prefers MacOS/libxemtl_translate.dylib over the external fallback.
-# Exchange MacOS as one unit. Keep the displaced directory outside NMTrust's scan.
+# Exchange the entire sealed bundle as one unit. Keep the displaced directory outside NMTrust's scan.
 transaction() {
   need_root
   [ -f "$LIVE" ] || die "no live plugin at $LIVE"
   if [ "$1" = install ]; then check_binary "$2"; fi
   ensure_snapshot
   /usr/bin/python3 -I -B - "$GB" "$KEEP" "$(dirname "${BASH_SOURCE[0]}")" "$@" <<'PY'
-import ctypes, fcntl, hashlib, json, os, re, runpy, shutil, subprocess, sys, tempfile
+import argparse, ctypes, fcntl, hashlib, json, os, re, runpy, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 gb = Path(sys.argv[1]).resolve()
 keep, tools, action = int(sys.argv[2]), Path(sys.argv[3]).resolve(), sys.argv[4]
+parser = argparse.ArgumentParser()
+parser.add_argument("--corpus", type=Path)
+parser.add_argument("--fcwarm", type=Path)
+parser.add_argument("--compare", type=Path)
+inputs = parser.parse_args(sys.argv[6:])
 sync = tools / "../security/nmtrust-sync.sh"
 cache_manifest = "spvcache/spvcache.sha256.json"
-live = gb / "XeMTLDriver.bundle/Contents/MacOS"
+bundle = gb / "XeMTLDriver.bundle"
+live = bundle / "Contents/MacOS"
 bk = gb / ".xemtl-backup"
 driver = "XeMTLDriver"
 xe, nv = "libxemtl_translate.dylib", "libnvmtl_translate.dylib"
@@ -78,6 +84,11 @@ receipt = "XeMTLDriver.sha256.json"
 external = ("xemtl/" + xe, "xemtl/" + nv)
 paths = {driver: live / driver, xe: live / xe, nv: live / nv,
          **{key: gb / key for key in external}}
+
+# Bind the envelope and executable to the same backup checksum.
+legacy_keys = set(paths)
+metadata = ("Info.plist", "_CodeSignature/CodeResources")
+paths.update({key: bundle / "Contents" / key for key in metadata})
 
 def require(ok, message):
     if not ok:
@@ -90,7 +101,7 @@ def digest(path):
     require(path.is_file(), f"not a regular file: {path}")
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
-def verify(path, is_driver=False):
+def verify(path, is_driver=False, *, signed=True):
     kind = subprocess.check_output(["/usr/bin/file", "-b", path], text=True)
     expected = "bundle" if is_driver else "dynamically linked shared library"
     require("Mach-O 64-bit " + expected + " x86_64" in kind, f"wrong Mach-O: {path}")
@@ -99,7 +110,30 @@ def verify(path, is_driver=False):
     else:
         exports = subprocess.check_output(["/usr/bin/nm", "-gUj", path], text=True)
         require("_nvmtl_translate" in exports.splitlines(), f"wrong translator: {path}")
-    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", path], check=True)
+    if signed:
+        subprocess.run(["/usr/bin/codesign", "--verify", "--strict", path], check=True)
+
+def verify_bundle(path):
+    subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", path], check=True)
+
+def seal(staged, restore_envelope):
+    # A sealed main executable cannot be verified out of context (Info.plist).
+    # Restore a valid signed set byte-for-byte. For legacy loose Mach-Os,
+    # check the detached input first, then bind it to the staged resources.
+    exe = staged / "Contents/MacOS" / driver
+    if restore_envelope and not subprocess.run(
+            ["/usr/bin/codesign", "--verify", "--deep", "--strict", staged],
+            capture_output=True).returncode:
+        verify(exe, True, signed=False)
+        return
+    detached = staged.parent / "input"
+    shutil.copyfile(exe, detached)
+    info = subprocess.run(["/usr/bin/codesign", "-d", detached], capture_output=True)
+    verify(detached, True, signed=b"not signed at all" not in info.stderr)
+    # No --deep on signing: translator bytes are the cache namespace and the
+    # runtime libraries already have their own signatures.
+    subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", staged], check=True)
+    verify_bundle(staged)
 
 def copy_checked(src, dst, expected):
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -153,8 +187,8 @@ def sources(backups, before):
         require(src.name.endswith("-set-" + hashlib.sha256(data).hexdigest() + ".XeMTLDriver"),
                 "corrupt backup manifest")
         hashes = json.loads(data)
-        require(hashes.keys() == paths.keys() and hashes[driver], "incomplete backup")
-        return {k: src if k == driver else side / k for k in paths}, hashes, None
+        require(hashes.keys() in (legacy_keys, paths.keys()) and hashes[driver], "incomplete backup")
+        return {k: src if k == driver else side / k for k in hashes}, hashes, None
 
     src = Path(sys.argv[5]).absolute()
     folder = src.parent
@@ -201,19 +235,23 @@ def run(work):
     cache = gb / "xemtl/spvcache"
     merged = work / "spvcache"
     cache_files = {}
+    require(companion_spec or not any(vars(inputs).values()), "cache checks require a companion")
     if companion_spec:
         companion, cache_hash = companion_spec
         require(xe in hashes, "companion needs a packaged translator")
         # Use the operator's validator and our own helper, never load the candidate.
         helper = runpy.run_path(str(tools / "spvcache_rebake.py"))
-        cache_files = helper["prepare_install"](companion, hashes[xe], cache_hash, cache, merged)
+        cache_files = helper["prepare_install"](companion, hashes[xe], cache_hash, cache, merged,
+                                                corpus=inputs.corpus, fcwarm=inputs.fcwarm,
+                                                reference=inputs.compare)
         cache_before = {name: digest(cache / name) for name in cache_files}
     if action == "install" and xe in files:
         for key, path in paths.items():
-            if key != driver and before[key]:
+            if key in legacy_keys and key != driver and before[key]:
                 verify(path)  # refuse to publish a set without a usable rollback
-    stage = work / "MacOS"
-    subprocess.run(["/bin/cp", "-a", live, stage], check=True)
+    staged = work / bundle.name
+    subprocess.run(["/bin/cp", "-a", bundle, staged], check=True)
+    stage = staged / "Contents/MacOS"
     after = before.copy()
     for key, src in files.items():
         # A driver-only rollback must not re-sign or revalidate an untouched
@@ -221,30 +259,30 @@ def run(work):
         if action == "rollback" and key != driver and before[key] == hashes[key]:
             require(digest(src) == hashes[key], f"backup hash mismatch: {src}")
             continue
-        dst = work / key if key in external else stage / key
+        if key in metadata:
+            dst = staged / "Contents" / key
+        else:
+            dst = work / key if key in external else stage / key
         if dst.exists():
             dst.unlink()
         after[key] = hashes[key]
         if hashes[key] is None:
             continue
         copy_checked(src, dst, hashes[key])
-        dst.chmod(0o755)
-        if key == driver:
-            # Clang produces unsigned bundles. Reject broken signatures before re-signing.
-            info = subprocess.run(["/usr/bin/codesign", "-d", dst], capture_output=True)
-            if b"not signed at all" not in info.stderr:
-                verify(dst, True)
-            if action == "install" or info.returncode:
-                subprocess.run(["/usr/bin/codesign", "-f", "-s", "-", "-i",
-                                "org.watchthelight.XeMTLDriver", dst], check=True)
-                after[key] = digest(dst)
-        verify(dst, key == driver)
+        dst.chmod(0o644 if key in metadata else 0o755)
+        if key in legacy_keys and key != driver:
+            verify(dst)
 
+    seal(staged, action == "rollback" and metadata[1] in files)
+    after[driver] = digest(stage / driver)
+    after[metadata[1]] = digest(staged / "Contents" / metadata[1])
+    for key in (xe, nv):
+        require(digest(stage / key) == after[key], "signing changed translator")
     check_state(before)
     if action == "install":
         backup = save_backup(work, before, backups)
     # Restore fallback first if rollback will remove the bundled translator.
-    changes = [(stage, live)]
+    changes = [(staged, bundle)]
     for key in external:
         if before[key] != after[key]:
             require(before[key] and after[key], "external translator layout changed")
@@ -267,11 +305,13 @@ def run(work):
                 exchange(a, b)
             done.append((a, b))
         check_state(after)
+        verify_bundle(bundle)
         if cache_files:
             helper["check_installed"](cache, cache_files)
         syncing = True
         sync_trust()
         check_state(after)
+        verify_bundle(bundle)
         if cache_files:
             helper["check_installed"](cache, cache_files)
     except BaseException:
@@ -311,7 +351,7 @@ def run(work):
 try:
     lock = os.open(gb, os.O_RDONLY)
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    for path in (bk, live, gb / "xemtl"):
+    for path in (bk, live, bundle / "Contents/_CodeSignature", gb / "xemtl"):
         require(path.resolve() == path, f"unexpected symlink: {path}")
     bk.mkdir(mode=0o700, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=".swap-", dir=bk))
@@ -325,7 +365,11 @@ try:
 except Exception as exc:
     sys.exit(f"xemtl-swap: {exc}")
 PY
-  echo "DONE. Restart now so the new CDHash is trusted."
+  if [ "${XEMTL_SWAP_NO_SYNC:-0}" = 1 ]; then
+    echo "DONE. Trust sync skipped."
+  else
+    echo "DONE. Restart now so the new CDHash is trusted."
+  fi
 }
 
 shopt -s nullglob
@@ -345,7 +389,7 @@ cmd_status() {
 }
 
 case "${1:-}" in
-  install)  [ $# -eq 2 ] || die "usage: install <XeMTLDriver Mach-O>"; transaction install "$2" ;;
+  install)  [ $# -ge 2 ] || die "usage: install <XeMTLDriver Mach-O> [--corpus AIR --fcwarm RECORDS] [--compare CACHE]"; transaction "$@" ;;
   rollback) transaction rollback ;;
   status)   cmd_status ;;
   *)        sed -n '/^#   sudo/,/^#   bash/p' "$0" | sed 's/^#   //'; exit 2 ;;

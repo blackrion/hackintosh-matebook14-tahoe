@@ -1,0 +1,331 @@
+--- a/videotoolbox/encoder/intelxevenc.c
++++ b/videotoolbox/encoder/intelxevenc.c
+@@ -302,8 +302,20 @@
+ } Upload;
+ typedef struct { int64_t imported, fallback, imports, evictions, waits; } UpStats;
+ 
++// Session state survives CompleteFrames (which can reopen libavcodec).
++#define RATE_HISTORY 1024
++typedef struct { CMTime dts; size_t bytes; } RateSample;
++typedef struct {
++	double qp, bytes_per_frame, debt;
++	OSStatus failed;
++	unsigned count, next;
++	RateSample *history;
++} HEVCRate;
++
+ typedef struct {
+ 	pthread_mutex_t lock;
++	HEVCRate rate;
++	CFArrayRef limits;
+ 	FourCharCode codec;
+ 	VTEncoderSessionRef session;
+ 	CMVideoDimensions dim;
+@@ -397,6 +409,8 @@
+ 	Enc *s = CMBaseObjectGetDerivedStorage(o);
+ 	if (s->held.img) { CVBufferRelease(s->held.img); if (s->held.props) CFRelease(s->held.props); memset(&s->held, 0, sizeof s->held); }
+ 	close_codec(s); release_props(s);
++	free(s->rate.history);
++	if (s->limits) CFRelease(s->limits);
+ 	if (s->vk_held) { s->vk_held = 0; vk_release(); }
+ 	pthread_mutex_destroy(&s->lock);
+ }
+@@ -467,14 +481,46 @@
+ 	return AV_PROFILE_UNKNOWN;
+ }
+ 
++static OSStatus set_hevc_limits(Enc *s, CFTypeRef v) {
++	if (v && CFGetTypeID(v) != CFArrayGetTypeID()) return kVTParameterErr;
++	CFIndex n = v ? CFArrayGetCount(v) : 0;
++	if (n != 0 && n != 2 && n != 4) return kVTParameterErr;
++	if (n && s->cbr) return kVTPropertyNotSupportedErr;
++	int64_t bytes = 0;
++	double seconds = 0;
++	for (CFIndex k = 0; k < n; k += 2) {
++		int64_t b; double t;
++		if (!num_i64(CFArrayGetValueAtIndex(v, k), &b) || b <= 0 ||
++		    !num_dbl(CFArrayGetValueAtIndex(v, k + 1), &t) || !isfinite(t) || t <= 0)
++			return kVTParameterErr;
++		if (!k || b / t < bytes / seconds) { bytes = b; seconds = t; }
++	}
++	CFArrayRef copy = n ? CFArrayCreateCopy(NULL, v) : NULL;
++	if (n && !copy) return kVTAllocationFailedErr;
++	if (s->limits) CFRelease(s->limits);
++	s->limits = copy;
++	s->max_rate_bytes = bytes;
++	s->max_rate_secs = seconds;
++	return 0;
++}
++
+ static OSStatus SetProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef v) {
+ 	Enc *s = CMBaseObjectGetDerivedStorage(o);
+ 	OSStatus r = 0;
+ 	int64_t i; double d; int b;
+ 	pthread_mutex_lock(&s->lock);
+-	if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) { if (num_i64(v, &i) && i >= 0 && i <= INT32_MAX) s->avg_bitrate = (int32_t)i; else r = kVTPropertyNotSupportedErr; }
+-	else if (CFEqual(key, kVTCompressionPropertyKey_ConstantBitRate)) { if (num_i64(v, &i) && i >= 0 && i <= INT32_MAX) s->cbr = (int32_t)i; else r = kVTPropertyNotSupportedErr; }
+-	else if (CFEqual(key, kVTCompressionPropertyKey_DataRateLimits)) {
++	const int hevc = s->codec == 'hvc1';
++	const int avg = CFEqual(key, kVTCompressionPropertyKey_AverageBitRate);
++	const int cbr = CFEqual(key, kVTCompressionPropertyKey_ConstantBitRate);
++	const int limits = CFEqual(key, kVTCompressionPropertyKey_DataRateLimits);
++	if (hevc && (avg || cbr || limits) && (s->av || s->frames_in || s->held.frame || s->open_failed))
++		r = kVTPropertyNotSupportedErr;
++	else if (hevc && limits) r = set_hevc_limits(s, v);
++	else if (hevc && ((avg && s->cbr) || (cbr && (s->avg_bitrate || s->limits))) &&
++	         num_i64(v, &i) && i) r = kVTPropertyNotSupportedErr;
++	else if (avg) { if (num_i64(v, &i) && i >= 0 && i <= INT32_MAX) s->avg_bitrate = (int32_t)i; else r = kVTPropertyNotSupportedErr; }
++	else if (cbr) { if (num_i64(v, &i) && i >= 0 && i <= INT32_MAX) s->cbr = (int32_t)i; else r = kVTPropertyNotSupportedErr; }
++	else if (limits) {
+ 		// [bytes, seconds] pairs; the tightest one becomes the peak rate
+ 		s->max_rate_bytes = 0; s->max_rate_secs = 0;
+ 		if (v && CFGetTypeID(v) == CFArrayGetTypeID()) {
+@@ -522,6 +568,8 @@
+ 	if (CFEqual(key, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder)) *res = CFRetain(kCFBooleanTrue);
+ 	else if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) *res = i32(s->avg_bitrate);
+ 	else if (CFEqual(key, kVTCompressionPropertyKey_ConstantBitRate)) *res = i32(s->cbr);
++	else if (s->codec == 'hvc1' && CFEqual(key, kVTCompressionPropertyKey_DataRateLimits))
++		*res = s->limits ? CFRetain(s->limits) : NULL;
+ 	else if (CFEqual(key, kVTCompressionPropertyKey_Quality)) *res = s->quality >= 0 ? dbl(s->quality) : NULL;
+ 	else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) *res = i32(s->max_keyint);
+ 	else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration)) *res = dbl(s->max_keyint_secs);
+@@ -581,6 +629,8 @@
+ 	pthread_mutex_lock(&s->lock);
+ 	if (s->session) release_held(s, 0);
+ 	close_codec(s);
++	free(s->rate.history);
++	s->rate = (HEVCRate){0};
+ 	s->session = session; s->dim = dim; s->est_fps = 0;
+ 	pthread_mutex_unlock(&s->lock);
+ 	// NV12 (video and full range) and P010; VideoToolbox converts other sources to these
+@@ -656,7 +706,7 @@
+ 	if (w < caps.minCodedExtent.width || height < caps.minCodedExtent.height ||
+ 	    w > caps.maxCodedExtent.width || height > caps.maxCodedExtent.height) return AVERROR(ENOSYS);
+ 	VkVideoEncodeRateControlModeFlagBitsKHR mode = s->cbr ? VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR :
+-		s->avg_bitrate ? VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR : VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR;
++		c->bit_rate ? VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR : VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR;
+ 	// Only an implicit H.264 burst allowance may be reduced to device/level limits.
+ 	if (!hevc && !s->cbr && s->avg_bitrate && !s->max_rate_secs) {
+ 		int64_t limit = enc.maxBitrate;
+@@ -666,6 +716,8 @@
+ 	int64_t peak = c->rc_max_rate ? c->rc_max_rate : c->bit_rate;
+ 	if (!(enc.rateControlModes & mode) || (mode != VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR &&
+ 	    (uint64_t)peak > enc.maxBitrate)) return AVERROR(ENOSYS);
++	if (hevc && c->bit_rate && (!(enc.rateControlModes & VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR) ||
++	    h.minQp > 10 || h.maxQp < 51)) return AVERROR(ENOSYS);
+ 	if (level) {
+ 		int x = (w + 15) / 16, y = (height + 15) / 16;
+ 		if (level->vk > a.maxLevelIdc || x*y > level->max_fs || x*x > 8*level->max_fs ||
+@@ -742,12 +794,13 @@
+ 	// rate control: constant bit rate, average bit rate (VBR, optionally capped by the data rate limits), or quality
+ 	const char *rc = "cqp";
+ 	if (s->cbr > 0) { rc = "cbr"; c->bit_rate = s->cbr; c->rc_max_rate = s->cbr; }
+-	else if (s->avg_bitrate > 0) {
++	else if (s->avg_bitrate > 0 || s->limits) {
+ 		rc = "vbr"; c->bit_rate = s->avg_bitrate;
+ 		if (s->max_rate_secs > 0) {
+ 			double peak = s->max_rate_bytes * 8.0 / s->max_rate_secs;
+ 			if (peak > INT_MAX || peak < 1) return AVERROR(EINVAL);
+ 			c->rc_max_rate = (int64_t)peak;
++			if (s->limits && !c->bit_rate) c->bit_rate = FFMAX(1, c->rc_max_rate * 2 / 3);
+ 		}
+ 		if (c->rc_max_rate && c->rc_max_rate < c->bit_rate) return AVERROR(EINVAL);
+ 		{	/* H.264 with no data rate limit from the client: a peak of twice the average, as VAAPI encoders get by
+@@ -760,7 +813,32 @@
+ 			if (!c->rc_max_rate && f > 1.0) c->rc_max_rate = (int64_t)(f * c->bit_rate);
+ 		}
+ 	}
+-	if (av_opt_set(c->priv_data, "rc_mode", rc, 0) < 0) return AVERROR(EINVAL);
++	// ANV's HEVC HuC path on MTL does not track the requested rate.
++	// Keep VDEnc, but program the slice quantizer at each coding-order submission.
++	const int feedback = s->codec == 'hvc1' && c->bit_rate;
++	if (av_opt_set(c->priv_data, "rc_mode", feedback ? "cqp" : rc, 0) < 0) return AVERROR(ENOSYS);
++	if (feedback) {
++		HEVCRate *r = &s->rate;
++		if (!isfinite(fps) || fps < 1 || fps > 1000) return AVERROR(ENOSYS);
++		if (s->limits && !r->history) {
++			for (CFIndex i = 1; i < CFArrayGetCount(s->limits); i += 2) {
++				double t;
++				if (!num_dbl(CFArrayGetValueAtIndex(s->limits, i), &t) || t * fps > RATE_HISTORY)
++					return AVERROR(ENOSYS);
++			}
++			r->history = calloc(RATE_HISTORY, sizeof *r->history);
++			if (!r->history) return AVERROR(ENOMEM);
++		}
++		r->bytes_per_frame = c->bit_rate / (8.0 * fps);
++		if (!r->qp) {
++			// Start conservatively for the first intra picture. Subsequent QPs
++			// depend on actual sample sizes, not a fixed resolution table.
++			double density = (double)c->width * c->height / r->bytes_per_frame;
++			r->qp = fmin(51, fmax(10, (s->ten_bit ? 40 : 26) + 3.5 * log2(density / 192)));
++		}
++		if (av_opt_set_int(c->priv_data, "qp", lround(r->qp), 0) < 0 ||
++		    av_opt_set_int(c->priv_data, "issue_qp", lround(r->qp), 0) < 0) return AVERROR(ENOSYS);
++	}
+ 	if (b_depth > 1) av_opt_set_int(c->priv_data, "b_depth", b_depth, 0);
+ 	{ const char *re = getenv("INTELXEVENC_REFS"); if (re && *re) c->refs = atoi(re); }   // tests
+ 	if (!strcmp(rc, "cqp")) {
+@@ -800,6 +878,12 @@
+ 	s->async_depth = 2;
+ 	{ const char *ad = getenv("INTELXEVENC_ASYNC"); if (ad && atoi(ad) >= 1 && atoi(ad) <= 64) { s->async_depth = atoi(ad); av_opt_set_int(c->priv_data, "async_depth", s->async_depth, 0); } }
+ 
++	if (feedback) {
++		// Feed back the last completed packet before issuing the next picture.
++		s->async_depth = 1;
++		if (av_opt_set_int(c->priv_data, "async_depth", 1, 0) < 0) return AVERROR(ENOSYS);
++	}
++
+ 	const AVCLevel *level;
+ 	c->profile = parse_profile(s->codec, s->profile_level, &level);
+ 	if (s->codec == 'hvc1') {
+@@ -820,7 +904,7 @@
+ 	if (!s->sw || !s->hw || !s->pkt) return AVERROR(ENOMEM);
+ 	os_log(lg(), "intelxevenc: %{public}s open in %{public}s: %dx%d %{public}s %{public}s range, %.2f fps, gop %d, %d B-frames, rc %{public}s %lld/%lld bit/s%{public}s, upload %{public}s",
+ 	       codec_name(s->codec), proc(), c->width, c->height, s->ten_bit ? "10-bit" : "8-bit", isfull(cv_format) ? "full" : "video",
+-	       fps, c->gop_size, c->max_b_frames, rc, (long long)c->bit_rate, (long long)c->rc_max_rate, s->realtime ? ", real time" : "",
++	       fps, c->gop_size, c->max_b_frames, feedback ? (s->cbr ? "host-cbr" : "host-vbr") : rc, (long long)c->bit_rate, (long long)c->rc_max_rate, s->realtime ? ", real time" : "",
+ 	       s->up.mode ? "import (copy engine)" : "copy");
+ 	return 0;
+ }
+@@ -1186,6 +1270,73 @@
+ 	return r;
+ }
+ 
++// Only delivered length-prefixed sample bytes count. For monotonic decode
++// timestamps the maximum window ending at this sample is (now - T, now].
++// Keep all samples still needed by either limit, including across flushes.
++static int within_limits(Enc *s, CMTime now, size_t bytes) {
++	HEVCRate *r = &s->rate;
++	if (!CMTIME_IS_NUMERIC(now) || now.timescale <= 0) return 0;
++	unsigned keep = 0;
++	for (CFIndex k = 0; k < CFArrayGetCount(s->limits); k += 2) {
++		int64_t cap; double seconds;
++		if (!num_i64(CFArrayGetValueAtIndex(s->limits, k), &cap) ||
++		    !num_dbl(CFArrayGetValueAtIndex(s->limits, k + 1), &seconds) ||
++		    bytes > (uint64_t)cap) return 0;
++		uint64_t left = cap - bytes;
++		for (unsigned i = 0; i < r->count; i++) {
++			RateSample p = r->history[(r->next + RATE_HISTORY - 1 - i) % RATE_HISTORY];
++			if (now.epoch != p.dts.epoch) return 0;
++			__int128 dt = (__int128)now.value * p.dts.timescale - (__int128)p.dts.value * now.timescale;
++			if (dt <= 0) return 0;
++			if (dt >= (long double)seconds * now.timescale * p.dts.timescale) break;
++			if (p.bytes > left) return 0;
++			left -= p.bytes;
++			if (keep <= i) keep = i + 1;
++		}
++	}
++	if (keep == RATE_HISTORY) return 0;
++	r->history[r->next] = (RateSample){ now, bytes };
++	r->next = (r->next + 1) % RATE_HISTORY;
++	r->count = keep + 1;
++	return 1;
++}
++
++static OSStatus control_hevc(Enc *s, CMTime dts, int key, uint8_t **data, size_t *size) {
++	HEVCRate *r = &s->rate;
++	double target = r->bytes_per_frame;
++	double debt = r->debt + *size - target;
++	// Amortize the cost of the IDR. Limit controller gain to avoid alternating
++	// very large and very small pictures when the source complexity changes.
++	if (!key || s->av->gop_size == 1) {
++		double want = fmin(1.5 * target, fmax(0.4 * target, target * (s->cbr ? 0.95 : 1.0) - debt / 14));
++		double step = fmin(5, fmax(-2, 1.35 * (*size - want) / target));
++		r->qp = fmin(51, fmax(10, r->qp + step));
++	}
++	if (av_opt_set_int(s->av->priv_data, "issue_qp", lround(r->qp), 0) < 0)
++		return kVTCouldNotFindVideoEncoderErr;
++	if (s->cbr) {
++		// HEVC FD_NUT: pay back earlier intra bursts before padding undershoot.
++		if (debt > 0.5 * s->cbr / 8) return kVTCouldNotFindVideoEncoderErr;
++		if (debt <= -7) {
++			size_t pad = (size_t)-debt;
++			uint8_t *p = realloc(*data, *size + pad);
++			if (!p) return kVTAllocationFailedErr;
++			*data = p;
++			p += *size;
++			uint32_t len = (uint32_t)(pad - 4);
++			p[0] = len >> 24; p[1] = len >> 16; p[2] = len >> 8; p[3] = len;
++			p[4] = 38 << 1; p[5] = 1;
++			memset(p + 6, 0xff, pad - 7);
++			p[pad - 1] = 0x80;
++			*size += pad;
++			debt += pad;
++		}
++	}
++	r->debt = s->cbr ? debt : fmin(60 * target, fmax(-20 * target, debt));
++	if (s->limits && !within_limits(s, dts, *size)) return kVTCouldNotFindVideoEncoderErr;
++	return 0;
++}
++
+ // one packet out: rewrite, wrap, emit for its frame token
+ static void emit_packet(Enc *s, AVPacket *pkt) {
+ 	// the pending frame this packet belongs to (packet pts = the frame's key)
+@@ -1196,9 +1347,9 @@
+ 	memmove(&s->pend[idx], &s->pend[idx + 1], (s->npend - idx - 1) * sizeof s->pend[0]);
+ 	s->npend--;
+ 
+-	OSStatus r = 0;
++	OSStatus r = s->rate.failed;
+ 	const int key = !!(pkt->flags & AV_PKT_FLAG_KEY);
+-	if (!s->fd) r = make_format_description(s, pkt->data, pkt->size);
++	if (!r && !s->fd) r = make_format_description(s, pkt->data, pkt->size);
+ 
+ 	// payload: NAL units with 4-byte big endian lengths, parameter sets and AUDs dropped (they live in the format
+ 	// description); AV1 keeps its OBUs minus the temporal delimiter
+@@ -1224,6 +1375,10 @@
+ 			memcpy(buf + bn, nal[i].p, nal[i].n); bn += nal[i].n;
+ 		}
+ 	}
++	CMTime dts = pkt->dts == AV_NOPTS_VALUE || !s->av->max_b_frames ?
++	             kCMTimeInvalid : CMTimeMake(pkt->dts, s->timescale);
++	if (!r && buf && bn && s->rate.bytes_per_frame)
++		r = control_hevc(s, s->av->max_b_frames ? dts : pf.pts, key, &buf, &bn);
+ 	CMSampleBufferRef sb = NULL;
+ 	if (!r && buf && bn) {
+ 		CMBlockBufferRef bb = NULL;
+@@ -1231,8 +1386,7 @@
+ 		if (!r) {
+ 			buf = NULL;   // owned by the block buffer now
+ 			CMSampleTimingInfo ti = { .duration = pf.dur, .presentationTimeStamp = pf.pts,
+-			                          .decodeTimeStamp = pkt->dts == AV_NOPTS_VALUE ? kCMTimeInvalid : CMTimeMake(pkt->dts, s->timescale) };
+-			if (s->av->max_b_frames == 0) ti.decodeTimeStamp = kCMTimeInvalid;   // decode order = presentation order
++			                          .decodeTimeStamp = dts };
+ 			size_t sizes[1] = { bn };
+ 			r = CMSampleBufferCreateReady(NULL, bb, s->fd, 1, 1, &ti, 1, sizes, &sb);
+ 			CFRelease(bb);
+@@ -1247,6 +1401,8 @@
+ 		}
+ 	} else if (!r) r = kVTVideoEncoderMalfunctionErr;
+ 	free(buf);
++	// Never release pictures that may reference a rejected access unit.
++	if (r && s->rate.bytes_per_frame) s->rate.failed = r;
+ 	if (r) s->errors++; else { s->frames_out++; s->bytes_out += bn; }
+ 	VTEncoderSessionEmitEncodedFrame(s->session, pf.frame, r, 0, r ? NULL : sb);
+ 	if (sb) CFRelease(sb);
+@@ -1267,6 +1423,11 @@
+ 	pthread_mutex_lock(&s->lock);
+ 	OSStatus r = 0;
+ 	const int32_t f = CVPixelBufferGetPixelFormatType(img);
++	if (s->rate.failed) {
++		OSStatus failure = s->rate.failed;
++		pthread_mutex_unlock(&s->lock);
++		return failure;
++	}
+ 	if (!s->av && !s->open_failed) {
+ 		int err = open_codec(s, f, pts, dur);
+ 		if (err < 0) {
+--- a/videotoolbox/tests/vtencq.m
++++ b/videotoolbox/tests/vtencq.m
+@@ -506,6 +506,11 @@
+ 		const CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb), dts = CMSampleBufferGetDecodeTimeStamp(sb);
+ 		if (!o->reorder && (!CMTIME_IS_NUMERIC(pts) || CMTimeCompare(pts, CMTimeMake(k * 1000, ts))))
+ 			res->enc_err++;
++		if (o->dump && o->codec == 'hvc1') {
++			CMTime t = !o->reorder && CMTIME_IS_INVALID(dts) ? pts : dts;
++			if (!CMTIME_IS_NUMERIC(t)) res->enc_err++;
++			printf("sample %ld %lld %d %zu\n", (long)k, t.value, t.timescale, CMSampleBufferGetTotalSampleSize(sb));
++		}
+ 		const int64_t tv[2] = { pts.value, CMTIME_IS_NUMERIC(dts) ? dts.value : -1 };
+ 		res->stream = fnv(res->stream, (const uint8_t *)tv, sizeof tv);
+ 		CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sb);

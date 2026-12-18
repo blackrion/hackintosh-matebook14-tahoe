@@ -33,6 +33,10 @@ FFMPEG_VER = "9.0.2"
 FFMPEG_URL = f"https://ffmpeg.org/releases/ffmpeg-{FFMPEG_VER}.tar.xz"
 FFMPEG_SHA256 = "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e"
 VT_PATCHES = manifest_patches("videotoolbox")
+VT_PATCHES = (*VT_PATCHES, ROOT / "patches/videotoolbox-encoder-caps.patch",
+              ROOT / "patches/videotoolbox-hevc-rate.patch")
+FFMPEG_PATCHES = (ROOT / "patches/ffmpeg-vulkan-hevc-poc.patch",
+                  ROOT / "patches/ffmpeg-vulkan-hevc-qp.patch")
 VT_PATCH = VT_PATCHES[0]
 VT_ENC_PATCH = VT_PATCHES[1]
 INSTALL_DIR = "@loader_path"
@@ -169,6 +173,7 @@ def main() -> None:
     assert (FFMPEG_SRC / "configure").is_file()
     vt_dir = IGPU_DIR / "videotoolbox"
     run(["sh", str(vt_dir / "ffmpeg" / "apply-patches.sh"), str(FFMPEG_SRC)])
+    apply_patch_series(FFMPEG_SRC, FFMPEG_PATCHES)
     # Build FFmpeg from a clean dir using relative PREFIX=install and MESA_INCLUDE=vk-include
     # so avcodec_configuration() never records runner-local paths.
     if FFMPEG_BUILD.exists():
@@ -249,7 +254,7 @@ def main() -> None:
         {
             "intel_gpu_macos_driver_sha": igpu_sha, "mesa_headers_sha": mesa_sha,
             "ffmpeg_version": FFMPEG_VER, "ffmpeg_tarball_sha256": ff_sha,
-            "patches": [p.name for p in VT_PATCHES], "sdk_used": str(sdk),
+            "patches": [p.name for p in (*VT_PATCHES, *FFMPEG_PATCHES)], "sdk_used": str(sdk),
             "toolchain": toolchain_info(sdk), "anv_path": ANV_PATH, "install_dir": INSTALL_DIR,
             "binaries": {
                 libdec.name: library(raw_dec, exp_dec), libenc.name: library(raw_enc, exp_enc),

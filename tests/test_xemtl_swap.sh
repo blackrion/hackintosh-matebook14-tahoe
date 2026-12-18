@@ -3,11 +3,21 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 fail() { echo "FAIL: $*" >&2; exit 1; }
-s="$(mktemp -d)"; trap 'rm -rf "$s"' EXIT
-export XEMTL_GPUBUNDLES="$s/GPUBundles" XEMTL_SWAP_NO_SYNC=1
+s="$(mktemp -d "${TMPDIR:-/tmp}/xemtl-swap.XXXXXX")"; trap 'rm -rf "$s"' EXIT
+export XEMTL_GPUBUNDLES="$s/GPUBundles" XEMTL_SWAP_NO_SYNC=1 XEMTL_SWAP_NO_SNAPSHOT=0
 live="$XEMTL_GPUBUNDLES/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver"
 bk="$XEMTL_GPUBUNDLES/.xemtl-backup"
 mkdir -p "${live%/*}"
+bundle="$XEMTL_GPUBUNDLES/XeMTLDriver.bundle"
+seal="$bundle/Contents/_CodeSignature/CodeResources"
+cat > "$bundle/Contents/Info.plist" <<'PLIST'
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>XeMTLDriver</string>
+<key>CFBundleIdentifier</key><string>org.watchthelight.XeMTLDriver</string>
+<key>CFBundlePackageType</key><string>BNDL</string>
+</dict></plist>
+PLIST
+sealed() { codesign --verify --deep --strict "$bundle" || fail "broken bundle"; }
 # Freeze the backup timestamp even if the test straddles a second boundary.
 printf '#!/bin/bash\necho 20261214-120000\n' > "$s/date"
 chmod +x "$s/date"
@@ -63,10 +73,12 @@ wait "$build"
 build=$!
 cp "$s/p1" "$live"
 swap install "$s/p2"
+sealed
 grep -aq marker_p2 "$live" || fail "install did not put the new binary live"
 first=("$bk"/*.XeMTLDriver)
 [ "${#first[@]}" = 1 ] && cmp -s "${first[0]}" "$s/p1" || fail "original backup missing"
 swap rollback
+sealed
 grep -aq marker_p1 "$live" || fail "rollback did not restore the old binary"
 echo 'not a plugin' > "$s/bogus"
 swap install "$s/bogus" 2>/dev/null && fail "accepted a non-Mach-O file"
@@ -88,6 +100,19 @@ touch -t 200001010000 "$live"
 swap install "$s/big" || fail "large plugin binary refused"
 swap rollback
 grep -aq marker_p1 "$live" || fail "rollback did not select newest backup"
+
+# Reproduce a loose replacement under stale CodeResources, including
+# legacy rollback where the old driver must be bound to resources again.
+cp "$s/p1" "$s/loose"
+codesign -s - "$s/loose"
+cp "$s/loose" "$live"
+codesign --verify --deep --strict "$bundle" 2>/dev/null && fail "expected stale signature"
+swap install "$s/p2"
+sealed
+swap rollback
+sealed
+grep -aq marker_p1 "$live" || fail "lost stale backup driver"
+echo "PASS: stale envelope / legacy rollback reseal"
 
 # Pre-write APFS snapshot guard: refuse install/rollback before touching $live or $bk when snapshot fails or adds nothing.
 for bad_mode in fail_list fail_create no_delta; do
@@ -114,16 +139,27 @@ nv=libnvmtl_translate.dylib
 fallback="$XEMTL_GPUBUNDLES/xemtl"
 pkg="$s/package"
 mkdir -p "$pkg" "$fallback" "$mac/air-runtime"
-echo keep > "$mac/air-runtime/fixture"
-cp "$live" "$s/old-driver"
+mkdir -p "$bundle/Contents/Resources"
+echo keep > "$bundle/Contents/Resources/fixture"
+
 cp "$s/p1" "$pkg/XeMTLDriver"
 for n in 1 2; do
   echo "int nvmtl_translate(void) {return $n;}" | xcrun clang -arch x86_64 -dynamiclib -x c - -o "$s/lib$n"
   codesign -f -s - "$s/lib$n"
 done
+cp "$s/lib1" "$mac/air-runtime/runtime.dylib"
+remember_old() {
+  codesign -f -s - "$bundle"
+  sealed
+  cp "$live" "$s/old-driver"
+  cp "$seal" "$s/old-seal"
+}
+remember_old
 cp "$s/lib1" "$fallback/$xe"
 cp "$s/lib2" "$pkg/$nv"
 check_old() {
+  sealed
+  cmp "$seal" "$s/old-seal" || fail "original seal not restored"
   cmp "$s/old-driver" "$live" && cmp "$s/lib1" "$fallback/$xe" &&
     [ ! -e "$mac/$xe" ] && [ ! -e "$mac/$nv" ] || fail "original layout not restored"
 }
@@ -133,16 +169,20 @@ check_new() {
     cmp "$s/lib2" "$f" || fail "stale translator: $f"
     codesign --verify --strict "$f"
   done
-  # Verify the standalone Mach-O. Inside .bundle codesign also checks the enclosing resource seal.
-  cp "$live" "$s/installed-driver"
-  codesign --verify --strict "$s/installed-driver"
-  grep -q keep "$mac/air-runtime/fixture" || fail "lost AIR runtime"
+  sealed
+  cmp "$s/lib1" "$mac/air-runtime/runtime.dylib" || fail "runtime changed"
+  grep -q keep "$bundle/Contents/Resources/fixture" || fail "lost resource"
 }
 swap install "$pkg/XeMTLDriver"
 check_new
 backups=("$bk"/*.XeMTLDriver)
 side="${backups[${#backups[@]}-1]}.files"
 oldlib="$side/xemtl/$xe"
+cmp "$s/old-seal" "$side/_CodeSignature/CodeResources"
+mv "$side/_CodeSignature/CodeResources" "$s/missing-seal"
+swap rollback 2>/dev/null && fail "accepted missing backup seal"
+check_new
+mv "$s/missing-seal" "$side/_CodeSignature/CodeResources"
 cmp "$s/lib1" "$oldlib" || fail "missing translator backup"
 mv "$oldlib" "$s/missing"
 swap rollback 2>/dev/null && fail "accepted missing backup library"
@@ -226,6 +266,7 @@ check_old
 # Existing local aliases may have distinct preimages. Restore both exactly.
 cp "$s/lib1" "$mac/$nv"
 cp "$s/lib1" "$mac/$xe"
+remember_old
 swap install "$pkg/XeMTLDriver"
 check_new
 swap rollback
@@ -367,10 +408,25 @@ PY
   inject cache_mismatch install "$candidate"
   check_cache previous
   [ ! -e "$cache/${entry[0]##*/}" ] || fail "corrupt publication survived"
-  swap install "$candidate"
+  swap install "$candidate" --fcwarm "$next/.fcwarm.v1" 2>/dev/null && fail "ignored missing AIR"
+  swap install "$candidate" --corpus "$next/air" --fcwarm "$next/.fcwarm.v1" --compare "$cache" 2>/dev/null &&
+    fail "accepted wrong reference generation"
+  swap install "$candidate" --corpus "$next/air" --fcwarm "$next/.fcwarm.v1" --compare "$next/spvcache"
   check_cache previous
   check_cache next
+  sealed
+  bash ../subsystems/security/nmtrust-sync.sh --dry-run --bundles-dir "$XEMTL_GPUBUNDLES" --out "$s/trust"
+  python3 -B - "$s/trust" "$live" "$mac/$xe" "$mac/$nv" "$fallback/$xe" "$fallback/$nv" "$mac/air-runtime/runtime.dylib" <<'PYHASH'
+import pathlib, plistlib, re, subprocess, sys
+info = pathlib.Path(sys.argv[1]) / "NMTrustList.kext/Contents/Info.plist"
+hashes = plistlib.loads(info.read_bytes())["IOKitPersonalities"]["NMTrustList"]["NMTrustCDHashes"]
+for path in sys.argv[2:]:
+    out = subprocess.check_output(["codesign", "-dvvv", path], stderr=subprocess.STDOUT)
+    digest = re.search(rb"^CDHash=([0-9a-f]{40})$", out, re.M)[1]
+    assert bytes.fromhex(digest.decode()) in hashes, "missing CDHash"
+PYHASH
   swap rollback
+  sealed
   cmp "$s/previous/$xe" "$mac/$xe"
   check_cache previous
   check_cache next
@@ -392,7 +448,7 @@ grep -Fq "compensating sync failed" "$s/error" || fail "second sync not attempte
 grep -Fq "DO NOT REBOOT until trust is restored" "$s/error" || fail "missing fatal warning"
 staging=("$bk/".swap-*)
 [ "${#staging[@]}" = 1 ] && [ -f "${staging[0]}/exchange-in-progress" ] &&
-  [ -f "${staging[0]}/MacOS/XeMTLDriver" ] || fail "lost recovery staging"
+  [ -f "${staging[0]}/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver" ] || fail "lost recovery staging"
 saved=("$bk/"*.XeMTLDriver)
 [ "${#saved[@]}" -eq "$((${#prior[@]} + 1))" ] || fail "lost transaction backup"
 last=${saved[${#prior[@]}]}

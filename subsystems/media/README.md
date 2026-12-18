@@ -12,6 +12,31 @@
 
 普通客户端的 VP9 许可检查早于取候选。Xe 注册流程执行到 `VTRegisterSupplementalVideoDecoderIfAvailable('vp09')` 才会打开进程开关。若首次请求提前返回，原样重试不会自行启用它。列表有 VP9 或单看错误码 `-12906` 都不足以判断会话是否获准。
 
+### 首次硬解和长 GOP 硬编验收
+
+在 Xe macOS 上准备 clang、ffmpeg 和 ffprobe，需 libx264、libx265、libaom、libvpx 及 trace_headers。将 `KIT` 指向解压后的目录，旁边放匹配的 `libvulkan_intel.dylib` 或其软链。以下命令从仓库根目录执行。
+
+```sh
+python3 -B subsystems/media/verify_vt_cold.py cold direct metal --kit "$KIT"
+python3 -B subsystems/media/verify_uu_hevc.py "$KIT"
+```
+
+[首次硬解](verify_vt_cold.py) 可单独指定任一组。每种编解码器和每组都启动独立进程，只建一次强制硬件会话，覆盖 H.264、HEVC Main、Main 10、AV1、VP9。宿主直接用 MP4 配置和压缩包建会话，不先查能力或重试。
+
+- `cold` 原样观察，首次找不到硬解（-12906）单独记录，计入失败会话数，允许脚本继续并正常退出。
+- `direct` 禁用 XeMTL 自动注册，宿主只注册包内目标解码工厂，VP9 另启用 supplemental，不主动创建 Metal 设备。
+- `metal` 先取默认 Metal 设备，检验现有系统插件。后两组要求首尾硬解标志为真、60 张非空图像、60 个不同时间戳、零回调错误。
+
+[长 GOP 验收](verify_uu_hevc.py) 按 UU 编码路径中的属性常量和同批 H.264 成功日志重建 60 fps、实时、禁止重排、关键帧间隔上限 1000 万帧的请求。旧库可用 `python3 -B subsystems/media/verify_uu_hevc.py --baseline "$OLD_KIT"`，只有六组均命中特定 SPS 越界、H.264 对照和 65535/65536 边界符合预期才通过。
+
+[FFmpeg 补丁](patches/ffmpeg-vulkan-hevc-poc.patch) 将 HEVC 帧序号低位宽度限制为 4–16 位，保留 GOP。[编码器补丁](patches/videotoolbox-encoder-caps.patch) 在打开前检查实际 Vulkan 能力、格式和指定级别。更新时须使用配套的 libavcodec。验收检查硬编、Apple 软解、PSNR、位深和参考顺序。ANV 可将 P 写成仅引用过去图像的低延迟 B 切片，禁止重排时要求输出时间戳、帧序号递增，重排深度和未来引用均为零。
+
+本机 ANV 接收 HEVC 的 VBR / CBR 参数后仍严重超限。[媒体层码控](patches/videotoolbox-hevc-rate.patch) 按实际样本字节更新量化参数（QP），通过 [FFmpeg 的 issue_qp](patches/ffmpeg-vulkan-hevc-qp.patch) 在编码顺序下逐帧交给 VDEnc，硬件继续负责编码。只设置 Quality 时沿用固定 QP。需要同步更新编码器和 libavcodec，缺少逐帧选项时返回能力错误。
+
+- AverageBitRate 是软目标。DataRateLimits 支持一到两组字节数和秒数。只给限额时以最紧速率的 2/3 起步。每次输出前按解码时间核对每个窗口，禁重排时以 PTS 为准。每个会话最多记 1024 个样本。超限或无法可靠计时时返回 -12908，停止交付后续参考链，客户端须重建会话或回退。高噪声输入和大尺寸 Main 10 可能触发此路径。
+- ConstantBitRate 与上述两项互斥，欠量用 HEVC 填充 NAL 补足。首帧提交后不支持在线更改这三项。H.264 和 AV1 不使用这套 HEVC 控制器。
+- 验收用 120 帧检查跨秒窗口，逐样本核对时间和字节、编码器统计及码率，再检查软解与码流。滚动图案的实测均值相对目标容差为 VBR 15%、CBR 5%，硬限额不留容差。另测只设限额、第二个窗口过紧和互斥属性。输入 60 fps 不代表编码吞吐能持续达到 60 fps。
+
 ### H.264 首调、硬编与播放（25G342）
 
 在全新进程中，先查 `avc1` 或 `hvc1` 都可能首次返回 NO。实测第一次查询返回时 Xe 库已经载入，交换查询顺序后失败跟着首项走。客户端可在查询前创建 Metal 设备。预热只解决这次解码能力查询，不能启用未注册的编码器。
@@ -20,7 +45,7 @@
 
 启用此默认值前须配套使用已修复 H.264 单层 B 帧的编码库。旧库即使成功编码，分层 B 帧也可能产生损坏的参考列表。仍用旧库时请保留 HEVC 单编码器配置。
 
-[编码补丁](patches/videotoolbox-encoder-anv-relocatable.patch) 保留 H.264 的三张连续 B 帧，默认不让 B 帧相互引用。实时和禁止重排的会话仍不用 B 帧。仅用于实验的 `INTELXEVENC_BDEPTH=2` 在本机可重现坏流。HEVC 和 AV1 的默认层级不变。
+[编码补丁](patches/videotoolbox-encoder-anv-relocatable.patch) 保留 H.264 的三张连续 B 帧，默认不让 B 帧相互引用。H.264 实时和禁止重排的会话仍不用 B 帧。仅用于实验的 `INTELXEVENC_BDEPTH=2` 在本机可重现坏流。HEVC 和 AV1 的默认层级不变。
 
 在搭载 Xe 的 macOS 上，将 `KIT` 指向解压后含 `vtencq` 的目录，旁边放指向匹配 ANV 的 `libvulkan_intel.dylib` 链接。运行[硬编回归](verify_h264.py) 需要 `ffprobe`。脚本只在子进程内注册候选编码器，用苹果软件解码核对每一帧，再独立检查码流和 B 帧。
 

@@ -1,0 +1,342 @@
+--- a/videotoolbox/encoder/intelxevenc.c
++++ b/videotoolbox/encoder/intelxevenc.c
+@@ -329,7 +329,7 @@
+ 	uint64_t t_upload_ns, t_encode_ns, t_start_ns;
+ 	Upload up; UpStats ust;
+ 	int async_depth;                 // libavcodec's async_depth this open (INTELXEVENC_ASYNC)
+-	int open_failed;
++	OSStatus open_failed;
+ 	int vk_held;                     // this encoder holds a device reference
+ 	// the frame rate when the client gives neither ExpectedFrameRate nor frame durations (FFmpeg's *_videotoolbox
+ 	// encoders): the first frame waits for the second, whose timestamp gives the rate the codec is opened with
+@@ -420,13 +420,60 @@
+ 	*dst = v && CFGetTypeID(v) == CFStringGetTypeID() ? CFRetain(v) : NULL;
+ }
+ 
++// H.264 Annex A, VT's explicit level suffixes. AutoLevel stays with libavcodec.
++typedef struct {
++	int id, max_fs, max_mbps, max_br;
++	StdVideoH264LevelIdc vk;
++} AVCLevel;
++static const AVCLevel levels[] = {
++	{13,   396,   11880,    768, STD_VIDEO_H264_LEVEL_IDC_1_3},
++	{30,  1620,   40500,  10000, STD_VIDEO_H264_LEVEL_IDC_3_0},
++	{31,  3600,  108000,  14000, STD_VIDEO_H264_LEVEL_IDC_3_1},
++	{32,  5120,  216000,  20000, STD_VIDEO_H264_LEVEL_IDC_3_2},
++	{40,  8192,  245760,  20000, STD_VIDEO_H264_LEVEL_IDC_4_0},
++	{41,  8192,  245760,  50000, STD_VIDEO_H264_LEVEL_IDC_4_1},
++	{42,  8704,  522240,  50000, STD_VIDEO_H264_LEVEL_IDC_4_2},
++	{50, 22080,  589824, 135000, STD_VIDEO_H264_LEVEL_IDC_5_0},
++	{51, 36864,  983040, 240000, STD_VIDEO_H264_LEVEL_IDC_5_1},
++	{52, 36864, 2073600, 240000, STD_VIDEO_H264_LEVEL_IDC_5_2},
++};
++
++static int parse_profile(FourCharCode codec, CFTypeRef value, const AVCLevel **level) {
++	*level = NULL;
++	if (codec == 'av01') return AV_PROFILE_AV1_MAIN;
++	if (!value) return codec == 'avc1' ? AV_PROFILE_H264_HIGH : AV_PROFILE_HEVC_MAIN;
++	if (CFGetTypeID(value) != CFStringGetTypeID()) return AV_PROFILE_UNKNOWN;
++	if (codec == 'hvc1') {
++		if (CFEqual(value, kVTProfileLevel_HEVC_Main_AutoLevel)) return AV_PROFILE_HEVC_MAIN;
++		if (CFEqual(value, kVTProfileLevel_HEVC_Main10_AutoLevel)) return AV_PROFILE_HEVC_MAIN_10;
++		return AV_PROFILE_UNKNOWN;
++	}
++	char text[64];
++	if (!CFStringGetCString(value, text, sizeof text, kCFStringEncodingASCII)) return AV_PROFILE_UNKNOWN;
++	int profile;
++	if (!strncmp(text, "H264_Main_", 10)) profile = AV_PROFILE_H264_MAIN;
++	else if (!strncmp(text, "H264_High_", 10)) profile = AV_PROFILE_H264_HIGH;
++	else if (!strncmp(text, "H264_Baseline_", 14)) profile = AV_PROFILE_H264_CONSTRAINED_BASELINE;
++	else if (CFEqual(value, kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel)) return AV_PROFILE_H264_CONSTRAINED_BASELINE;
++	else if (CFEqual(value, kVTProfileLevel_H264_ConstrainedHigh_AutoLevel)) return AV_PROFILE_H264_HIGH;
++	else return AV_PROFILE_UNKNOWN;
++	const char *suffix = text + (profile == AV_PROFILE_H264_CONSTRAINED_BASELINE ? 14 : 10);
++	if (!strcmp(suffix, "AutoLevel")) return profile;
++	if (strlen(suffix) != 3 || suffix[1] != '_' || suffix[0] < '1' || suffix[0] > '5' ||
++	    suffix[2] < '0' || suffix[2] > '9') return AV_PROFILE_UNKNOWN;
++	int id = 10 * (suffix[0] - '0') + suffix[2] - '0';
++	for (unsigned i = 0; i < sizeof levels / sizeof *levels; i++)
++		if (levels[i].id == id) { *level = &levels[i]; return profile; }
++	return AV_PROFILE_UNKNOWN;
++}
++
+ static OSStatus SetProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef v) {
+ 	Enc *s = CMBaseObjectGetDerivedStorage(o);
+ 	OSStatus r = 0;
+ 	int64_t i; double d; int b;
+ 	pthread_mutex_lock(&s->lock);
+-	if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) { if (num_i64(v, &i) && i >= 0) s->avg_bitrate = (int32_t)i; else r = kVTPropertyNotSupportedErr; }
+-	else if (CFEqual(key, kVTCompressionPropertyKey_ConstantBitRate)) { if (num_i64(v, &i) && i >= 0) s->cbr = (int32_t)i; else r = kVTPropertyNotSupportedErr; }
++	if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) { if (num_i64(v, &i) && i >= 0 && i <= INT32_MAX) s->avg_bitrate = (int32_t)i; else r = kVTPropertyNotSupportedErr; }
++	else if (CFEqual(key, kVTCompressionPropertyKey_ConstantBitRate)) { if (num_i64(v, &i) && i >= 0 && i <= INT32_MAX) s->cbr = (int32_t)i; else r = kVTPropertyNotSupportedErr; }
+ 	else if (CFEqual(key, kVTCompressionPropertyKey_DataRateLimits)) {
+ 		// [bytes, seconds] pairs; the tightest one becomes the peak rate
+ 		s->max_rate_bytes = 0; s->max_rate_secs = 0;
+@@ -440,14 +487,18 @@
+ 		} else if (v) r = kVTPropertyNotSupportedErr;
+ 	}
+ 	else if (CFEqual(key, kVTCompressionPropertyKey_Quality)) { if (num_dbl(v, &d)) s->quality = d < 0 ? 0 : d > 1 ? 1 : d; else if (!v) s->quality = -1; else r = kVTPropertyNotSupportedErr; }
+-	else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) { if (num_i64(v, &i)) s->max_keyint = (int32_t)i; else r = kVTPropertyNotSupportedErr; }
+-	else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration)) { if (num_dbl(v, &d)) s->max_keyint_secs = d; else r = kVTPropertyNotSupportedErr; }
++	else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) { if (num_i64(v, &i) && i >= 0 && i <= INT32_MAX) s->max_keyint = (int32_t)i; else r = kVTPropertyNotSupportedErr; }
++	else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration)) { if (num_dbl(v, &d) && isfinite(d) && d >= 0) s->max_keyint_secs = d; else r = kVTPropertyNotSupportedErr; }
+ 	else if (CFEqual(key, kVTCompressionPropertyKey_RealTime)) { if (boolean(v, &b)) s->realtime = b; else if (!v) s->realtime = 0; else r = kVTPropertyNotSupportedErr; }
+ 	else if (CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering)) { if (boolean(v, &b)) s->allow_reorder = b; else r = kVTPropertyNotSupportedErr; }
+ 	else if (CFEqual(key, kVTCompressionPropertyKey_AllowTemporalCompression)) { if (boolean(v, &b)) s->allow_temporal = b; else r = kVTPropertyNotSupportedErr; }
+ 	else if (CFEqual(key, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality)) { if (boolean(v, &b)) s->prio_speed = b; else r = kVTPropertyNotSupportedErr; }
+-	else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate)) { if (num_dbl(v, &d) && d > 0) s->expected_fps = d; else r = kVTPropertyNotSupportedErr; }
+-	else if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) set_str(&s->profile_level, v);
++	else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate)) { if (num_dbl(v, &d) && isfinite(d) && d > 0) s->expected_fps = d; else r = kVTPropertyNotSupportedErr; }
++	else if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) {
++		const AVCLevel *level;
++		if (parse_profile(s->codec, v, &level) == AV_PROFILE_UNKNOWN) r = kVTParameterErr;
++		else set_str(&s->profile_level, v);
++	}
+ 	else if (CFEqual(key, kVTCompressionPropertyKey_ColorPrimaries)) set_str(&s->primaries, v);
+ 	else if (CFEqual(key, kVTCompressionPropertyKey_TransferFunction)) set_str(&s->transfer, v);
+ 	else if (CFEqual(key, kVTCompressionPropertyKey_YCbCrMatrix)) set_str(&s->matrix, v);
+@@ -523,7 +574,9 @@
+ 
+ static OSStatus StartSession(VTVideoEncoderRef e, VTEncoderSessionRef session, CMVideoDimensions dim, CFDictionaryRef spec) {
+ 	Enc *s = enc_of(e);
+-	if (dim.width < 64 || dim.height < 64 || dim.width > 8192 || dim.height > 8192) return kVTCouldNotFindVideoEncoderErr;
++	if ((dim.width | dim.height) & 1) return kVTParameterErr;
++	int minimum = s->codec == 'avc1' ? 16 : 64;
++	if (dim.width < minimum || dim.height < minimum || dim.width > 8192 || dim.height > 8192) return kVTCouldNotFindVideoEncoderErr;
+ 	if (!anv_gipa()) return kVTCouldNotFindVideoEncoderErr;
+ 	pthread_mutex_lock(&s->lock);
+ 	if (s->session) release_held(s, 0);
+@@ -579,6 +632,50 @@
+ 	return AVCOL_SPC_UNSPECIFIED;
+ }
+ 
++// Query the same profile, bit depth and rate mode that FFmpeg will open.
++// Called with a live vk_acquire reference, before allocating the frame pool.
++static int check_caps(Enc *s, AVCodecContext *c, const AVCLevel *level, double fps) {
++	const int hevc = s->codec == 'hvc1';
++	VKF(g_vk.inst, vkGetPhysicalDeviceVideoCapabilitiesKHR);
++	if (!vkGetPhysicalDeviceVideoCapabilitiesKHR) return AVERROR(ENOSYS);
++	VkVideoEncodeH264ProfileInfoKHR avc = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_PROFILE_INFO_KHR,
++		.stdProfileIdc = (StdVideoH264ProfileIdc)(c->profile & 255) };
++	VkVideoEncodeH265ProfileInfoKHR h265 = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_PROFILE_INFO_KHR,
++		.stdProfileIdc = s->ten_bit ? STD_VIDEO_H265_PROFILE_IDC_MAIN_10 : STD_VIDEO_H265_PROFILE_IDC_MAIN };
++	VkVideoComponentBitDepthFlagsKHR depth = s->ten_bit ? VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR : VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR;
++	VkVideoProfileInfoKHR profile = { .sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR,
++		.pNext = hevc ? (void *)&h265 : (void *)&avc,
++		.videoCodecOperation = hevc ? VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR : VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR,
++		.chromaSubsampling = VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, .lumaBitDepth = depth, .chromaBitDepth = depth };
++	VkVideoEncodeH264CapabilitiesKHR a = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_CAPABILITIES_KHR };
++	VkVideoEncodeH265CapabilitiesKHR h = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_CAPABILITIES_KHR };
++	VkVideoEncodeCapabilitiesKHR enc = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR, .pNext = hevc ? (void *)&h : (void *)&a };
++	VkVideoCapabilitiesKHR caps = { .sType = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR, .pNext = &enc };
++	if (vkGetPhysicalDeviceVideoCapabilitiesKHR(g_vk.phys, &profile, &caps) != VK_SUCCESS) return AVERROR(ENOSYS);
++	uint32_t w = c->width, height = c->height;
++	if (w < caps.minCodedExtent.width || height < caps.minCodedExtent.height ||
++	    w > caps.maxCodedExtent.width || height > caps.maxCodedExtent.height) return AVERROR(ENOSYS);
++	VkVideoEncodeRateControlModeFlagBitsKHR mode = s->cbr ? VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR :
++		s->avg_bitrate ? VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR : VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR;
++	// Only an implicit H.264 burst allowance may be reduced to device/level limits.
++	if (!hevc && !s->cbr && s->avg_bitrate && !s->max_rate_secs) {
++		int64_t limit = enc.maxBitrate;
++		if (level) limit = FFMIN(limit, level->max_br * (c->profile == AV_PROFILE_H264_HIGH ? 1500 : 1200));
++		c->rc_max_rate = FFMAX(c->bit_rate, FFMIN(c->rc_max_rate, limit));
++	}
++	int64_t peak = c->rc_max_rate ? c->rc_max_rate : c->bit_rate;
++	if (!(enc.rateControlModes & mode) || (mode != VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR &&
++	    (uint64_t)peak > enc.maxBitrate)) return AVERROR(ENOSYS);
++	if (level) {
++		int x = (w + 15) / 16, y = (height + 15) / 16;
++		if (level->vk > a.maxLevelIdc || x*y > level->max_fs || x*x > 8*level->max_fs ||
++		    y*y > 8*level->max_fs || x*y*fps > level->max_mbps ||
++		    peak > level->max_br * (c->profile == AV_PROFILE_H264_HIGH ? 1500 : 1200)) return AVERROR(EINVAL);
++		c->level = level->id;
++	}
++	return 0;
++}
++
+ static int open_codec(Enc *s, int32_t cv_format, CMTime pts, CMTime dur) {
+ 	s->cv_format = cv_format;
+ 	s->ten_bit = is10(cv_format);
+@@ -601,8 +698,7 @@
+ 	fc->format = AV_PIX_FMT_VULKAN;
+ 	fc->sw_format = s->ten_bit ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12;
+ 	fc->width = s->dim.width; fc->height = s->dim.height;
+-	int err = av_hwframe_ctx_init(s->frames);
+-	if (err < 0) return err;
++	int err;
+ 
+ 	const char *name = s->codec == 'hvc1' ? "hevc_vulkan" : s->codec == 'avc1' ? "h264_vulkan" : "av1_vulkan";
+ 	const AVCodec *codec = avcodec_find_encoder_by_name(name);
+@@ -611,7 +707,6 @@
+ 	c->width = s->dim.width; c->height = s->dim.height;
+ 	c->pix_fmt = AV_PIX_FMT_VULKAN;
+ 	c->sw_pix_fmt = fc->sw_format;
+-	c->hw_frames_ctx = av_buffer_ref(s->frames);
+ 	c->time_base = (AVRational){ 1, s->timescale };
+ 	double fps = s->expected_fps > 0 ? s->expected_fps : CMTIME_IS_NUMERIC(dur) && dur.value > 0 ? (double)dur.timescale / dur.value :
+ 	             s->est_fps > 0 ? s->est_fps : 30.0;
+@@ -624,7 +719,7 @@
+ 
+ 	// GOP: a key frame at least every max_keyint frames / max_keyint_secs seconds (VideoToolbox's default is none)
+ 	int gop = s->max_keyint > 0 ? s->max_keyint : 0;
+-	if (s->max_keyint_secs > 0) { int g = (int)floor(s->max_keyint_secs * fps); if (g > 0 && (!gop || g < gop)) gop = g; }
++	if (s->max_keyint_secs > 0) { int g = (int)fmin(INT_MAX, fmax(1, floor(s->max_keyint_secs * fps))); if (g > 0 && (!gop || g < gop)) gop = g; }
+ 	if (!s->allow_temporal) gop = 1;
+ 	c->gop_size = gop > 0 ? gop : 300;
+ 	// B-frames only when reordering is allowed and latency does not matter, in Intel's default GOPs for VDEnc at TU4
+@@ -649,8 +744,12 @@
+ 	if (s->cbr > 0) { rc = "cbr"; c->bit_rate = s->cbr; c->rc_max_rate = s->cbr; }
+ 	else if (s->avg_bitrate > 0) {
+ 		rc = "vbr"; c->bit_rate = s->avg_bitrate;
+-		if (s->max_rate_secs > 0) c->rc_max_rate = (int64_t)(s->max_rate_bytes * 8 / s->max_rate_secs);
+-		if (c->rc_max_rate < c->bit_rate) c->rc_max_rate = 0;
++		if (s->max_rate_secs > 0) {
++			double peak = s->max_rate_bytes * 8.0 / s->max_rate_secs;
++			if (peak > INT_MAX || peak < 1) return AVERROR(EINVAL);
++			c->rc_max_rate = (int64_t)peak;
++		}
++		if (c->rc_max_rate && c->rc_max_rate < c->bit_rate) return AVERROR(EINVAL);
+ 		{	/* H.264 with no data rate limit from the client: a peak of twice the average, as VAAPI encoders get by
+ 			 * default (FFmpeg vaapi_encode: rc_max_rate unset -> 2 x bit_rate). Without it the Vulkan encoder runs
+ 			 * VBR with the peak at the average, which squeezes I frames (BD-rate against x264 +10.5% -> +9.5% on
+@@ -661,7 +760,7 @@
+ 			if (!c->rc_max_rate && f > 1.0) c->rc_max_rate = (int64_t)(f * c->bit_rate);
+ 		}
+ 	}
+-	av_opt_set(c->priv_data, "rc_mode", rc, 0);
++	if (av_opt_set(c->priv_data, "rc_mode", rc, 0) < 0) return AVERROR(EINVAL);
+ 	if (b_depth > 1) av_opt_set_int(c->priv_data, "b_depth", b_depth, 0);
+ 	{ const char *re = getenv("INTELXEVENC_REFS"); if (re && *re) c->refs = atoi(re); }   // tests
+ 	if (!strcmp(rc, "cqp")) {
+@@ -670,6 +769,7 @@
+ 		int qp = s->codec == 'av01' ? (int)lround(240 - q * 192) : (int)lround(48 - q * 36);
+ 		av_opt_set_int(c->priv_data, "qp", qp, 0);
+ 	}
++	if (c->rc_max_rate > INT_MAX) return AVERROR(EINVAL);
+ 	if (c->bit_rate) c->rc_buffer_size = (int)(c->rc_max_rate ? c->rc_max_rate : c->bit_rate);   // one second
+ 	{	/* AV1: the buffer starts half full, oneVPL's default (av1ehw_base_general.cpp: InitialDelayInKB =
+ 		 * BufferSizeInKB / 2) instead of FFmpeg's 3/4. With 3/4 the HuC BRC spends the extra quarter second up
+@@ -679,7 +779,7 @@
+ 		const double f = ib && *ib ? atof(ib) : s->codec == 'av01' ? 0.5 : 0.0;
+ 		if (f > 0 && c->rc_buffer_size) c->rc_initial_buffer_occupancy = (int)(f * c->rc_buffer_size);
+ 	}
+-	if (s->realtime) av_opt_set(c->priv_data, "tune", "ll", 0);
++	if (s->realtime && av_opt_set(c->priv_data, "tune", "ll", 0) < 0) return AVERROR(EINVAL);
+ 	// VDEnc target usage (ANV maps the HEVC and H.264 quality levels 0/1/2 onto TU 7/4/1, AV1 onto TU 7/4/2 with
+ 	// Mesa 0049; H.264 had one level, TU 4, before Mesa 0084). AV1 used to get no level (always 0 = TU 7). Level 2
+ 	// (TU 2) measured -1.1..-1.8% PSNR-Y BD-rate better than TU 4 on 4 of 5 cells but at half the 2160p speed, so
+@@ -700,17 +800,20 @@
+ 	s->async_depth = 2;
+ 	{ const char *ad = getenv("INTELXEVENC_ASYNC"); if (ad && atoi(ad) >= 1 && atoi(ad) <= 64) { s->async_depth = atoi(ad); av_opt_set_int(c->priv_data, "async_depth", s->async_depth, 0); } }
+ 
+-	// profile
+-	if (s->codec == 'hvc1') c->profile = s->ten_bit ? AV_PROFILE_HEVC_MAIN_10 : AV_PROFILE_HEVC_MAIN;
+-	else if (s->codec == 'avc1') {
+-		c->profile = AV_PROFILE_H264_HIGH;
+-		if (s->profile_level && (CFStringHasPrefix(s->profile_level, CFSTR("H264_Main")))) c->profile = AV_PROFILE_H264_MAIN;
+-		if (s->profile_level && (CFStringHasPrefix(s->profile_level, CFSTR("H264_ConstrainedBaseline")) ||
+-		                         CFStringHasPrefix(s->profile_level, CFSTR("H264_Baseline")))) {
+-			c->profile = AV_PROFILE_H264_CONSTRAINED_BASELINE; c->max_b_frames = 0;
+-		}
+-	} else c->profile = AV_PROFILE_AV1_MAIN;
+-
++	const AVCLevel *level;
++	c->profile = parse_profile(s->codec, s->profile_level, &level);
++	if (s->codec == 'hvc1') {
++		int actual = s->ten_bit ? AV_PROFILE_HEVC_MAIN_10 : AV_PROFILE_HEVC_MAIN;
++		if (s->profile_level && c->profile != actual) return AVERROR(EINVAL);
++		c->profile = actual;
++	} else if (s->codec == 'avc1' && (c->profile == AV_PROFILE_H264_CONSTRAINED_BASELINE ||
++	           (s->profile_level && CFEqual(s->profile_level, kVTProfileLevel_H264_ConstrainedHigh_AutoLevel)))) {
++		c->max_b_frames = 0;
++	}
++	if (s->codec != 'av01' && (err = check_caps(s, c, level, fps)) < 0) return err;
++	if (s->codec == 'avc1' && c->rc_max_rate) c->rc_buffer_size = (int)c->rc_max_rate;
++	if ((err = av_hwframe_ctx_init(s->frames)) < 0) return err;
++	if (!(c->hw_frames_ctx = av_buffer_ref(s->frames))) return AVERROR(ENOMEM);
+ 	err = avcodec_open2(c, codec, NULL);
+ 	if (err < 0) return err;
+ 	s->sw = av_frame_alloc(); s->hw = av_frame_alloc(); s->pkt = av_packet_alloc();
+@@ -1169,11 +1272,13 @@
+ 		if (err < 0) {
+ 			char m[128]; av_strerror(err, m, sizeof m);
+ 			os_log_error(lg(), "intelxevenc: %{public}s encoder in %{public}s did not open: %{public}s", codec_name(s->codec), proc(), m);
+-			close_codec(s); s->open_failed = 1;
++			close_codec(s);
++			s->open_failed = err == AVERROR(ENOSYS) ? kVTCouldNotFindVideoEncoderErr :
++			                 err == AVERROR(EINVAL) ? kVTParameterErr : kVTVideoEncoderNotAvailableNowErr;
+ 		}
+ 		s->t_start_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+ 	}
+-	if (!s->av) r = kVTVideoEncoderNotAvailableNowErr;
++	if (!s->av) r = s->open_failed;
+ 	else if (f != s->cv_format || (int)CVPixelBufferGetWidth(img) != s->dim.width || (int)CVPixelBufferGetHeight(img) != s->dim.height)
+ 		r = kVTPixelTransferNotSupportedErr;
+ 	else if (s->npend == MAX_PENDING) r = kVTVideoEncoderMalfunctionErr;
+--- a/videotoolbox/tests/vtencq.m
++++ b/videotoolbox/tests/vtencq.m
+@@ -4,7 +4,7 @@
+ // is) and compares every decoded picture with its source: PSNR Y/U/V per pattern, bit rate against the target, encode
+ // speed, key frames, decode errors.
+ //
+-//   vtencq [--codec h264|hevc|av1] [--bitrate N] [--cbr] [--10bit] [--frames N] [--size WxH] [--fps F]
++//   vtencq [--codec h264|hevc|av1] [--bitrate N] [--peak bits/s] [--cbr] [--10bit] [--frames N] [--size WxH] [--fps F]
+ //          [--decoder hw|sw|any] [--encoder intelxe|system|<EncoderID>] [--lib libintelxevenc.dylib] [--metal]
+ //          [--declib libintelxeav1dec.dylib] [--patterns gradient,noise,text,scroll] [--keyint N] [--noreorder]
+ //          [--realtime] [--dump DIR] [--dump-source] [--list] [--upload copy,import] [--ring K] [--nodecode]
+@@ -366,7 +366,7 @@
+ }
+ 
+ typedef struct {
+-	FourCharCode codec; long bitrate; int cbr, nframes, keyint, reorder, realtime, dec_mode;   // dec_mode 0 any, 1 hw, 2 sw
++	FourCharCode codec; long bitrate, peak; int cbr, nframes, keyint, reorder, realtime, dec_mode;   // dec_mode 0 any, 1 hw, 2 sw
+ 	const char *encoder, *dump; int dump_source;
+ 	int ring, nodecode;            // --ring K, --nodecode
+ 	const char *upload;            // --upload: this run's INTELXEVENC_UPLOAD (printed with its row), NULL without
+@@ -431,6 +431,7 @@
+ 	if (o->keyint) SET(kVTCompressionPropertyKey_MaxKeyFrameInterval, @(o->keyint));
+ 	if (o->cbr) SET(kVTCompressionPropertyKey_ConstantBitRate, @(o->bitrate));
+ 	else SET(kVTCompressionPropertyKey_AverageBitRate, @(o->bitrate));
++	if (o->peak) SET(kVTCompressionPropertyKey_DataRateLimits, (@[ @(o->peak / 8), @1 ]));
+ 	if (o->codec == 'hvc1') SET(kVTCompressionPropertyKey_ProfileLevel, TEN ? (__bridge id)kVTProfileLevel_HEVC_Main10_AutoLevel : (__bridge id)kVTProfileLevel_HEVC_Main_AutoLevel);
+ 	if (o->codec == 'avc1') SET(kVTCompressionPropertyKey_ProfileLevel, (__bridge id)kVTProfileLevel_H264_High_AutoLevel);
+ 	SET(kVTCompressionPropertyKey_ColorPrimaries, (__bridge id)kCVImageBufferColorPrimaries_ITU_R_709_2);
+@@ -503,6 +504,8 @@
+ 	for (CFIndex k = 0; k < ns; k++) {
+ 		CMSampleBufferRef sb = (CMSampleBufferRef)CFArrayGetValueAtIndex(eo.samples, k);
+ 		const CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb), dts = CMSampleBufferGetDecodeTimeStamp(sb);
++		if (!o->reorder && (!CMTIME_IS_NUMERIC(pts) || CMTimeCompare(pts, CMTimeMake(k * 1000, ts))))
++			res->enc_err++;
+ 		const int64_t tv[2] = { pts.value, CMTIME_IS_NUMERIC(dts) ? dts.value : -1 };
+ 		res->stream = fnv(res->stream, (const uint8_t *)tv, sizeof tv);
+ 		CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sb);
+@@ -551,8 +554,10 @@
+ 				dec_failed = 1; ds = NULL; break;
+ 			}
+ 			CFBooleanRef hw = NULL;
+-			VTSessionCopyProperty(ds, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, NULL, &hw);
+-			res->dec_hw = hw == kCFBooleanTrue ? 1 : 0;
++			OSStatus hw_status = VTSessionCopyProperty(ds, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, NULL, &hw);
++			// The SDK specifies false by default. Apple software decoders may omit this property.
++			res->dec_hw = !hw_status && hw ? (hw == kCFBooleanTrue) :
++			              o->dec_mode == 2 && hw_status == kVTPropertyNotSupportedErr ? 0 : -1;
+ 			if (hw) CFRelease(hw);
+ 			cur = fd;
+ 		}
+@@ -597,7 +602,7 @@
+ }
+ 
+ static void usage(void) {
+-	fprintf(stderr, "usage: vtencq [--codec h264|hevc|av1] [--bitrate N] [--cbr] [--10bit] [--frames N] [--size WxH] [--fps F]\n"
++	fprintf(stderr, "usage: vtencq [--codec h264|hevc|av1] [--bitrate N] [--peak bits/s] [--cbr] [--10bit] [--frames N] [--size WxH] [--fps F]\n"
+ 	                "              [--decoder hw|sw|any] [--encoder intelxe|system|<EncoderID>] [--lib libintelxevenc.dylib] [--metal]\n"
+ 	                "              [--declib libintelxeav1dec.dylib] [--patterns gradient,noise,text,scroll] [--keyint N] [--noreorder]\n"
+ 	                "              [--realtime] [--dump DIR] [--dump-source] [--list] [--upload copy,import] [--ring K] [--nodecode]\n");
+@@ -616,6 +621,7 @@
+ 				else { usage(); return 2; }
+ 			}
+ 			else if (!strcmp(a, "--bitrate") && more) o.bitrate = atol(argv[++i]);
++			else if (!strcmp(a, "--peak") && more) o.peak = atol(argv[++i]);
+ 			else if (!strcmp(a, "--cbr")) o.cbr = 1;
+ 			else if (!strcmp(a, "--10bit")) TEN = 1;
+ 			else if (!strcmp(a, "--frames") && more) o.nframes = atoi(argv[++i]);

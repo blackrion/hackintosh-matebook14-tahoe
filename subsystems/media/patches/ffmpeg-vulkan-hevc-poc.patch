@@ -1,0 +1,17 @@
+--- a/libavcodec/vulkan_encode_h265.c
++++ b/libavcodec/vulkan_encode_h265.c
+@@ -830,10 +830,10 @@
+ 
+     units->raw_sps.sps_temporal_mvp_enabled_flag = 0;
+ 
+-    if (base_ctx->gop_size & base_ctx->gop_size - 1 == 0)
+-        units->raw_sps.log2_max_pic_order_cnt_lsb_minus4 = FFMAX(av_log2(base_ctx->gop_size) - 4, 0);
+-    else
+-        units->raw_sps.log2_max_pic_order_cnt_lsb_minus4 = FFMAX(av_log2(base_ctx->gop_size) - 3, 0);
++    /* H.265 7.4.3.2.1: only the low 4..16 bits are signalled.
++     * Full PicOrderCntVal continues across LSB wrap. Don't shorten the GOP. */
++    units->raw_sps.log2_max_pic_order_cnt_lsb_minus4 =
++        av_clip(av_ceil_log2(base_ctx->gop_size) - 4, 0, 12);
+ 
+     return 0;
+ }

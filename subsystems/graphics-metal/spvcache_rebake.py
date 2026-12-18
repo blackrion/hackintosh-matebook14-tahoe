@@ -123,7 +123,7 @@ def warm_records(path):
     return records
 
 
-def tasks(corpus, records, identity, unroll, stats):
+def tasks(corpus, records, identity, unroll, stats, pairs=None):
     jobs = {}
     used = set()
     for path in sorted(corpus.glob("*.ll")):
@@ -155,6 +155,7 @@ def tasks(corpus, records, identity, unroll, stats):
             filename = digest + "." + kind + suffix
             task = (ll, stage, kind, constants)
             require(jobs.setdefault(filename, task) == task, "ambiguous AIR inputs")
+            return filename
 
         # The base digest is of bitcode, preserved in the aircache filename.
         add(match[1], stage, {})
@@ -162,10 +163,15 @@ def tasks(corpus, records, identity, unroll, stats):
         for item, tail in records.get(prefix.hexdigest(), []):
             require((item["stage"], item["entry"]) == entry, "FC stage/entry mismatch")
             fc = item["constants"]
-            add(with_tail(tail), "fc1", fc)
-            add(with_tail(config(dict(fc=fc, fcx=1, stage=stage))), "refl1", fc)
+            shader = add(with_tail(tail), "fc1", fc)
+            reflection = add(with_tail(config(dict(fc=fc, fcx=1, stage=stage))), "refl1", fc)
+            if pairs is not None:
+                pairs[shader] = reflection
             used.add((prefix.hexdigest(), tail))
-    stats["unmatched_fc"] = sum(len(v) for v in records.values()) - len(used)
+    stats["warm_records"] = sum(len(v) for v in records.values())
+    unique = {(key, tail) for key, items in records.items() for _, tail in items}
+    stats["duplicate_fc"] = stats["warm_records"] - len(unique)
+    stats["unmatched_fc"] = len(unique - used)
     return jobs
 
 
@@ -242,8 +248,10 @@ def verify(folder, digest, validator=None, receipt=None):
     data = regular(folder / MANIFEST)
     require(receipt is None or sha(data) == receipt, "companion receipt mismatch")
     doc = strict_json(data)
-    require(isinstance(doc, dict) and set(doc) == {"format", "tag", "files"}
-            and doc["format"] == "spvcache-v1" and doc["tag"] in (tag(digest, True), tag(digest, False)),
+    require(isinstance(doc, dict) and doc.get("tag") in (tag(digest, True), tag(digest, False))
+            and ((doc.get("format") == "spvcache-v1" and set(doc) == {"format", "tag", "files"})
+                 or (doc.get("format") == "spvcache-v2" and
+                     set(doc) == {"format", "tag", "files", "pairs", "refused"})),
             "invalid manifest or translator tag")
     files = doc["files"]
     require(isinstance(files, dict) and files and
@@ -257,7 +265,53 @@ def verify(folder, digest, validator=None, receipt=None):
         blob = regular(folder / name)
         require(sha(blob) == row["sha256"], "cache hash mismatch: " + name)
         validate(name, blob, validator)
+    if "pairs" in doc:
+        check_pairs(doc)
     return doc
+
+
+def check_pairs(doc):
+    files, pairs, refused = doc["files"], doc["pairs"], doc["refused"]
+    require(isinstance(refused, list) and all(isinstance(n, str) and ENTRY.fullmatch(n)
+            and ENTRY.fullmatch(n)[4] == doc["tag"] and n not in files for n in refused)
+            and len(set(refused)) == len(refused), "invalid refusal list")
+    require(isinstance(pairs, dict) and set(pairs) == {n for n in files if ".fc1" in n},
+            "incomplete FC map")
+    for shader, reflection in pairs.items():
+        require(isinstance(reflection, str) and reflection in files and ".refl1" in reflection
+                and ENTRY.fullmatch(shader)[3] == ENTRY.fullmatch(reflection)[3]
+                and files[shader]["ll_sha256"] == files[reflection]["ll_sha256"],
+                "missing or inconsistent FC reflection")
+    require(len(set(pairs.values())) == len(pairs), "duplicate FC reflection")
+
+
+def coverage(doc, corpus=None, fcwarm=None, reference=None):
+    """Optionally replay the input keys without ever loading the translator."""
+    files = doc["files"]
+    stats = Counter(ENTRY.fullmatch(name)[2] for name in files)
+    stats.setdefault("fc1", 0)
+    stats["spirv_val"] = len(files) - stats["refl1"]
+    refused = set(doc.get("refused", []))
+    stats["translator_refused"] = len(refused)
+    require(not fcwarm or corpus, "--fcwarm requires --corpus")
+    if corpus:
+        directory(corpus)
+        pairs = {}
+        jobs = tasks(corpus, warm_records(fcwarm), doc["tag"], doc["tag"].endswith("-u2-is1"), stats, pairs)
+        require(jobs and jobs.keys() == files.keys() | refused, "cache coverage differs from AIR/FC inputs")
+        require(all(row["ll_sha256"] == sha(jobs[n][0]) for n, row in files.items()), "AIR hash mismatch")
+        require(doc.get("pairs", {}) == {n: r for n, r in pairs.items() if n in files},
+                "FC reflection key mismatch")
+        stats["fc_candidates"] = len(pairs)
+        require(not fcwarm or stats["fc1"], "no usable FC variants")
+    print(json.dumps(dict(stats), sort_keys=True))
+    if reference:
+        counts = compare(reference, doc)
+        print(json.dumps(counts, sort_keys=True))
+        require(not any(k.endswith("_different") for k in counts), "reference mismatch")
+        require(any(k.endswith("_equal") for k in counts), "no matching translator keys")
+        require(not any((reference / n).is_file() for n in refused), "reference key refused")
+        require(not fcwarm or counts.get("fc1_equal"), "no matching FC reference")
 
 
 def permissions(path, mode):
@@ -278,10 +332,12 @@ def check_installed(cache, files):
             require(sha(regular(path)) == files[name]["sha256"], "published cache hash mismatch")
 
 
-def prepare_install(folder, digest, receipt, cache, merged):
+def prepare_install(folder, digest, receipt, cache, merged, *, corpus=None, fcwarm=None, reference=None):
     validator = find_validator()
     require(validator, "spirv-val unavailable, refusing companion cache")
-    files = verify(folder, digest, validator, receipt)["files"]
+    doc = verify(folder, digest, validator, receipt)
+    coverage(doc, corpus, fcwarm, reference)
+    files = doc["files"]
     merged.mkdir()
     permissions(merged, 0o755)
     if cache.exists() or cache.is_symlink():
@@ -319,7 +375,8 @@ def bake(args, digest, validator):
     identity = tag(digest, unroll)
     stats = Counter()
     records = warm_records(args.fcwarm)
-    jobs = tasks(args.corpus, records, identity, unroll, stats)
+    pairs = {}
+    jobs = tasks(args.corpus, records, identity, unroll, stats, pairs)
     require(jobs, "no usable AIR inputs")
     folder = args.cache
     require(not folder.is_symlink(), "symlink output")
@@ -334,6 +391,7 @@ def bake(args, digest, validator):
         for name, row in files.items():
             require(row["ll_sha256"] == sha(jobs[name][0]), "changed AIR, use fresh output")
         stats["reused"] = len(files)
+    require(not args.fcwarm or pairs, "no matching FC inputs")
     translator = Translator(args.translator)
 
     def translate(name):
@@ -359,10 +417,15 @@ def bake(args, digest, validator):
             stats["fresh_" + jobs[name][2]] += 1
         require(sha(regular(args.translator)) == digest, "translator changed during bake")
         require(files or pending, "no successful translations")
+        files.update(pending)
+        doc = dict(format="spvcache-v2", tag=identity, files=files,
+                   pairs={n: r for n, r in pairs.items() if n in files},
+                   refused=sorted(jobs.keys() - files.keys()))
+        check_pairs(doc)
+        # Do not publish a receipt for an input or reference mismatch.
+        coverage(doc, args.corpus, args.fcwarm, args.compare)
         for name in pending:
             (Path(tmp) / name).replace(folder / name)
-        files.update(pending)
-        doc = dict(format="spvcache-v1", tag=identity, files=files)
         atomic(folder / MANIFEST, (json.dumps(doc, sort_keys=True, indent=2) + "\n").encode())
     verify(folder, digest)
     print(json.dumps(dict(stats), sort_keys=True))
@@ -372,15 +435,16 @@ def bake(args, digest, validator):
 def compare(folder, doc):
     """Read reference outputs only after verification. Keep option and stage namespaces separate."""
     directory(folder)
-    expected = {ENTRY.fullmatch(name).groups()[:3]: row["sha256"] for name, row in doc["files"].items()}
     counts = Counter()
     for path in folder.iterdir():
         m = ENTRY.fullmatch(path.name)
-        if not m or m[4].endswith("-u2-is1") != doc["tag"].endswith("-u2-is1"):
+        if not m or m[4] != doc["tag"]:
             continue
-        key = m.groups()[:3]
-        if key in expected:
-            equal = sha(regular(path)) == expected[key]
+        row = doc["files"].get(path.name)
+        if row is None:
+            counts[m[2] + "_missing"] += 1
+        else:
+            equal = sha(regular(path)) == row["sha256"]
             counts[m[2] + ("_equal" if equal else "_different")] += 1
     return dict(counts)
 
@@ -400,15 +464,15 @@ def main():
     if sys.platform == "darwin":
         subprocess.run(["/usr/bin/codesign", "--verify", "--strict", args.translator], check=True)
     validator = find_validator()
+    require(validator, "spirv-val unavailable")
     if args.mode == "bake":
         require(args.corpus and args.jobs > 0, "bake requires --corpus and positive --jobs")
         doc = bake(args, digest, validator)
     else:
         doc = verify(args.cache, digest, validator)
+        coverage(doc, args.corpus, args.fcwarm, args.compare)
     print(f"verified {len(doc['files'])} entries, {doc['tag']}, spirv-val={bool(validator)}, "
           f"{time.monotonic() - start:.3f}s")
-    if args.compare:
-        print(json.dumps(compare(args.compare, doc), sort_keys=True))
 
 
 if __name__ == "__main__":

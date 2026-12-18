@@ -230,7 +230,7 @@ def test_build_spvcache_after_signing() -> None:
         argv = ["build-xemtl", "--src", str(src), "--out", str(out), "--fcwarm", "records"]
         with TestCase().assertRaisesRegex(SystemExit, "requires"):
             stack_build.main(argv)
-        argv.extend(["--spvcache-corpus", "air"])
+        argv.extend(["--spvcache-corpus", "air", "--spvcache-compare", "reference"])
 
         def build(cmd, cwd=None, check=False):
             assert check
@@ -245,7 +245,7 @@ def test_build_spvcache_after_signing() -> None:
             elif "bake" in cmd:
                 lib = pathlib.Path(cmd[cmd.index("--translator") + 1])
                 assert lib.name == "libxemtl_translate.dylib" and lib.read_bytes() == b"signed"
-                assert cmd[-4:] == ["--corpus", "air", "--fcwarm", "records"]
+                assert cmd[-6:] == ["--corpus", "air", "--fcwarm", "records", "--compare", "reference"]
                 cache = pathlib.Path(cmd[cmd.index("--cache") + 1])
                 assert cache.parent == lib.parent != out
                 cache.mkdir()
