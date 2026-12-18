@@ -2,7 +2,7 @@
 
 # Usage:
 #   bash platform/tools/smooth.sh [report]            live desktop snapshot (mixed/idle): enqueue gap, pop->mark, latch est., GPU clock, display mode
-#   bash platform/tools/smooth.sh bench [seconds]     continuous animation (steady + Genie; builds upstream genie-fps once, opens a window)
+#   bash platform/tools/smooth.sh bench [seconds]     continuous animation (steady + Genie; builds genie-fps once, opens a window)
 #   bash platform/tools/smooth.sh display             list HiDPI modes and the current one
 #   bash platform/tools/smooth.sh display <points-w> [--session]
 #                                            switch to the HiDPI mode that is <points-w> points wide (1440 = native 2x);
@@ -12,7 +12,7 @@ export LC_ALL=C
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CACHE_DIR="${FLMH_SMOOTH_CACHE:-$HOME/Library/Caches/flmh-smooth}"
-GENIE_SRC="${FLMH_GENIE_SRC:-$SCRIPT_DIR/../../../build/xegfx/src-xemtl/ArrowWhatever/scripts/tools/genie-fps.m}"
+GENIE_SRC="${FLMH_GENIE_SRC:-$SCRIPT_DIR/genie_fps.m}"
 PANEL_HZ="${FLMH_PANEL_HZ:-120}"
 
 usage() { sed -n '/^# Usage:/,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
@@ -268,6 +268,31 @@ cmd_report() {
   fi
 }
 
+bench_summary() {
+  local output
+  output="$(cat)"
+  if [[ "$output" == "{"* ]]; then
+    python3 -B "$SCRIPT_DIR/frame_timeline.py" --bench "$PANEL_HZ" 3 <<< "$output"
+  else
+    # Upstream text-only overrides cannot expose individual poll or timeline boundaries.
+    echo "# legacy override: merged gaps only, segmented timing and driver deltas unavailable"
+    printf '%s\n' "$output" | grep -E '^(steady|gpu clock|genie )'
+    grep -Eq '^steady:?[[:space:]]+[0-9]' <<< "$output" &&
+      grep -Eq '^genie +[0-9]' <<< "$output"
+  fi
+}
+
+build_genie() (
+  local src="$1" dest="$2"
+  case "$dest" in /*) ;; *) dest="$PWD/$dest" ;; esac
+  cd -- "$(dirname -- "$src")" || return 1
+  # The optional override may live outside the repository. Keep linker and
+  # include diagnostics private as well. pipefail propagates clang failures.
+  clang -O2 -fobjc-arc -Wno-deprecated-declarations -framework Cocoa -framework QuartzCore \
+    -framework CoreVideo "./${src##*/}" -o "$dest" 2>&1 |
+    sed -E 's@/Users/[^/[:space:]]+@~@g' >&2
+)
+
 cmd_bench() {
   local secs="${1:-6}" bin="$CACHE_DIR/genie-fps"
   if ! is_nonneg_int "$secs" || [ $(( 10#$secs )) -le 0 ]; then
@@ -275,28 +300,18 @@ cmd_bench() {
   fi
   secs=$(( 10#$secs ))
   [ -f "$GENIE_SRC" ] || { echo "ERROR: genie-fps source not found: $GENIE_SRC (set FLMH_GENIE_SRC)" >&2; exit 1; }
-  if [ ! -x "$bin" ] || [ "$GENIE_SRC" -nt "$bin" ]; then
+  # Switching FLMH_GENIE_SRC must never reuse a newer binary from another source.
+  local digest
+  digest="$(shasum -a 256 < "$GENIE_SRC")"
+  bin="$bin-${digest%% *}"
+  if [ ! -x "$bin" ]; then
     mkdir -p "$CACHE_DIR"
-    clang -O2 -fobjc-arc -framework Cocoa -framework QuartzCore -framework CoreVideo "$GENIE_SRC" -o "$bin" 2>/dev/null \
-      || { echo "ERROR: could not build genie-fps" >&2; exit 1; }
+    build_genie "$GENIE_SRC" "$bin" || return $?
   fi
   echo "=== Continuous animation benchmark (${secs}s steady + Genie, panel ${PANEL_HZ} Hz) ==="
-  local steady_out
-  steady_out="$("$bin" "$secs" 0 2>/dev/null | grep -E '^(steady|gpu clock)')"
-  if ! grep -Eq '^steady([[:space:]]+|:)[[:space:]]*[0-9]' <<< "$steady_out"; then
-    echo "ERROR: genie-fps steady produced no valid steady output" >&2
-    exit 1
-  fi
-  printf '%s\n' "$steady_out"
-  local tl; tl="$(sysctl_n debug.nvaccel_iop_xe_tl)"
-  if [ -n "$tl" ]; then
-    local summary; summary="$(printf '%s\n' "$tl" | tl_summary)"
-    printf '%s\n' "$summary" | grep -E '^(frames|gap_(valid|p50_us|p90_us|p95_us)|over_budget_pct|composite_(valid|p50_us|p90_us|p95_us|over_budget_pct)|latch_interval_p95_us|latch_pairs|turn_pairs|turn_p50_us|latch_over_50ms|failed_rows|failed_unpaired|failure_gaps|failure_gap_max_us)='
-    echo "# note: gap is enqueue interval, latch_interval_p95_us is driver latch est. (not panel frame/drops), turn_p50_us < 0 means overlap; composite pop->mark is host/queue span, not GPU time"
-  else
-    echo "# note: accel flip timeline unavailable (debug.nvaccel_iop_xe_tl)"
-  fi
-  "$bin" 1 3 2>/dev/null | grep -E '^genie +[0-9]'
+  echo "# Desktop flip polls, not scanout. Motion excludes pairs touching multi-flip polls."
+  echo "# Driver budget: enqueue_gap and latch_proxy >1.5 frames, composite >1 frame (host span, not GPU time)."
+  "$bin" "$secs" 3 | bench_summary
 }
 
 cmd_display() {
