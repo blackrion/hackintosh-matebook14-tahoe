@@ -167,7 +167,9 @@
       "subsystems/display-kms/patches/slices/25-kernel-boost-cadence.patch",
       "subsystems/display-kms/patches/slices/28-kernel-irq-boost-restore.patch",
       "subsystems/display-kms/patches/slices/32-kernel-ccs-ggtt-cache.patch",
-      "subsystems/display-kms/patches/slices/37-kernel-boot-handoff-seamless.patch"
+      "subsystems/display-kms/patches/slices/37-kernel-boot-handoff-seamless.patch",
+      "subsystems/display-kms/patches/slices/42-kernel-irq-latency.patch",
+      "subsystems/display-kms/patches/slices/43-kernel-tc2-probe.patch"
     ],
     "kms_drm": [
       "subsystems/display-kms/patches/kernel/xegfx-drm-shmem-multipage.patch",

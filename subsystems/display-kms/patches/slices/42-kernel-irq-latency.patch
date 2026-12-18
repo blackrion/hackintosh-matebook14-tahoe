@@ -1,0 +1,1324 @@
+diff --git a/gpu/xegfx/shim/include/xg_irq.h b/gpu/xegfx/shim/include/xg_irq.h
+new file mode 100644
+index 0000000..431d6ae
+--- /dev/null
++++ b/gpu/xegfx/shim/include/xg_irq.h
+@@ -0,0 +1,24 @@
++/* Short interrupt-safe sections shared by the BSD shim and IOKit. */
++#ifndef XG_IRQ_H
++#define XG_IRQ_H
++#ifdef __cplusplus
++extern "C" {
++#endif
++struct xg_irq_lock {
++	void *native;
++	unsigned users;
++};
++struct xg_irq_state {
++	unsigned long long start;
++	int enabled;
++};
++int xg_irq_init(struct xg_irq_lock *);
++void xg_irq_destroy(struct xg_irq_lock *);
++struct xg_irq_state xg_irq_enter(struct xg_irq_lock *);
++void xg_irq_leave(struct xg_irq_lock *, struct xg_irq_state);
++void xg_irq_sample(unsigned long long start);
++unsigned long long xg_irq_max_us(void);
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/gpu/xegfx/shim/include/xg_sched_xnu.h b/gpu/xegfx/shim/include/xg_sched_xnu.h
+index 21975df..9cb3ffb 100644
+--- a/gpu/xegfx/shim/include/xg_sched_xnu.h
++++ b/gpu/xegfx/shim/include/xg_sched_xnu.h
+@@ -7,6 +7,18 @@
+ #ifndef _XG_SCHED_XNU_H_
+ #define _XG_SCHED_XNU_H_
+ #include "xg_xnu.h"
++#include "xg_irq.h"
++
++/* td is first. The private suffix lives as long as its XNU key. */
++struct xg_shadow {
++	struct thread td;
++	xg_lck_spin_t *crit;
++	void *key;
++	struct xg_shadow *child[16];
++	struct xg_sched_start *start;
++};
++int xg_sched_prepare(void);
++int xg_lock_group_prepare(void);
+ 
+ typedef struct xg_xnu_processor *xg_processor_t;	/* processor_t */
+ #define XG_PROCESSOR_NULL	((xg_processor_t)0)
+diff --git a/gpu/xegfx/shim/src/fbsd/xg_kern.c b/gpu/xegfx/shim/src/fbsd/xg_kern.c
+index a6143e6..920334a 100644
+--- a/gpu/xegfx/shim/src/fbsd/xg_kern.c
++++ b/gpu/xegfx/shim/src/fbsd/xg_kern.c
+@@ -12,7 +12,7 @@
+ #include <sys/time.h>
+ #include <sys/malloc.h>
+ #include <machine/atomic.h>
+-#include "xg_xnu.h"
++#include "xg_sched_xnu.h"
+ 
+ int hz = 1000;
+ sbintime_t tick_sbt = SBT_1S / 1000;
+@@ -28,112 +28,117 @@ void xg_sched_td_register(struct thread *td);
+ static struct ucred xg_cred0;
+ static unsigned long long xg_boot_abs;
+ 
+-/* each shadow is followed by its thread's own lck_spin, held for the length of a critical section */
+-#define XG_TD_CRIT(td)	(*(xg_lck_spin_t **)((char *)(td) + sizeof(struct thread)))
+-static xg_lck_grp_t *xg_lck_grp;
++/* With IF clear each CPU is the sole writer of its own cache line.
++ * Fold and convert only on read. No timer, global CAS loop or reset. */
++static struct __attribute__((aligned(64))) xg_peak { unsigned long long peak_abs; }
++    xg_irq_peak[XG_MAXCPU];
+ 
+-/* thread shadows: open addressing on the XNU thread pointer, entries are never removed (see xg_thread_reap) */
+-#define XG_TD_SLOTS 4096
+-static struct { void *key; struct thread *td; } xg_td[XG_TD_SLOTS];
+-static volatile u_int xg_td_lock;
+-static lwpid_t xg_next_tid = 100000;
+-
+-static void
+-xg_spin_lock(volatile u_int *l)
++void
++xg_irq_sample(unsigned long long start)
+ {
+-	while (!atomic_cmpset_acq_int(l, 0, 1))
+-		cpu_spinwait();
++	unsigned cpu = cpu_number();
++	unsigned long long elapsed = mach_absolute_time() - start;
++
++	if (cpu < XG_MAXCPU &&
++	    elapsed > __atomic_load_n(&xg_irq_peak[cpu].peak_abs, __ATOMIC_RELAXED))
++		__atomic_store_n(&xg_irq_peak[cpu].peak_abs, elapsed, __ATOMIC_RELAXED);
+ }
+ 
+-static void
+-xg_spin_unlock(volatile u_int *l)
++unsigned long long
++xg_irq_max_us(void)
+ {
+-	atomic_store_rel_int(l, 0);
++	unsigned long long peak = 0, ns;
++	for (unsigned i = 0; i < XG_MAXCPU; i++) {
++		unsigned long long v = __atomic_load_n(&xg_irq_peak[i].peak_abs, __ATOMIC_RELAXED);
++		if (v > peak)
++			peak = v;
++	}
++	absolutetime_to_nanoseconds(peak, &ns);
++	return (ns / 1000);
+ }
+ 
++#define XG_TD_CRIT(td)	(((struct xg_shadow *)(td))->crit)
++#define XG_TD_SLOTS 4096
++static struct xg_shadow *xg_td[256];
++static xg_lck_grp_t *xg_lck_grp;
++static u_int xg_td_count;
++static lwpid_t xg_next_tid = 100000;
++
+ int
+ xg_curcpu(void)
+ {
+ 	return (cpu_number());
+ }
+ 
+-static inline u_int
+-xg_td_hash(void *k)
+-{
+-	return ((u_int)(((uintptr_t)k >> 4) * 2654435761u) % XG_TD_SLOTS);
++/* Append-only hash trie. Odd multiplication permutes the full pointer.
++ * Eight root bits then fourteen nibbles distinguish every 64-bit key in
++ * at most 15 probes. A failed strong CAS supplies the winning node, so
++ * even a same-key interrupt never waits for an interrupted publisher. */
++static struct xg_shadow *
++xg_td_find(void *key, struct xg_shadow *candidate)
++{
++	uint64_t bits = (uintptr_t)key * 0x9e3779b97f4a7c15ULL;
++	struct xg_shadow **link = &xg_td[bits >> 56];
++
++	for (int shift = 52; shift >= -4; shift -= 4) {
++		struct xg_shadow *node = __atomic_load_n(link, __ATOMIC_ACQUIRE);
++		if (node == NULL) {
++			if (!candidate)
++				return (NULL);
++			if (__atomic_compare_exchange_n(link, &node, candidate, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++				if (atomic_fetchadd_int(&xg_td_count, 1) >= XG_TD_SLOTS)
++					panic("xegfx: thread shadow table full");
++				return (candidate);
++			}
++		}
++		if (node->key == key)
++			return (node);
++		if (shift >= 0)
++			link = &node->child[(bits >> shift) & 15];
++	}
++	panic("xegfx: inconsistent shadow key");
+ }
+ 
+-/* Safe in the interrupt filter: never allocate a missing shadow. */
++/* Filter path: no allocation, no registration. kthread_exit unregisters
++ * only the TID/list entry. XNU address reuse keeps the permanent shadow. */
+ static struct thread *
+ xg_curthread_lookup(void)
+ {
+-	void *k = current_thread();
+-	u_int h = xg_td_hash(k);
+-
+-	/* lock-free lookup: slots are only ever filled, never cleared */
+-	for (u_int i = 0; i < XG_TD_SLOTS; i++) {
+-		u_int s = (h + i) % XG_TD_SLOTS;
+-		void *sk = (void *)atomic_load_acq_ptr((volatile uintptr_t *)&xg_td[s].key);
+-		if (sk == k)
+-			return (xg_td[s].td);
+-		if (sk == NULL)
+-			break;
+-	}
+-	return (NULL);
++	struct xg_shadow *s = xg_td_find(current_thread(), NULL);
++	return (s ? &s->td : NULL);
+ }
+ 
+ struct thread *
+ xg_curthread(void)
+ {
+-	struct thread *td = xg_curthread_lookup(), *dup = NULL;
+-	void *k;
+-	u_int h;
+-	int en;
+-
+-	if (td != NULL)
+-		return (td);
+-	/* first FreeBSD-side call on this XNU thread: make its shadow */
+-	k = current_thread();
+-	h = xg_td_hash(k);
+-	td = IOMallocZero(sizeof(*td) + sizeof(xg_lck_spin_t *));
+-	if (td == NULL)
++	void *key = current_thread();
++	struct xg_shadow *s = xg_td_find(key, NULL), *winner;
++	struct thread *td;
++
++	if (s)
++		return (&s->td);
++	s = IOMallocZero(sizeof(*s));
++	if (!s)
+ 		panic("xegfx: no memory for a thread shadow");
+-	if (xg_lck_grp == NULL)
+-		xg_lck_grp = lck_grp_alloc_init("xegfx", NULL);
+-	if ((XG_TD_CRIT(td) = lck_spin_alloc_init(xg_lck_grp, NULL)) == NULL)
++	s->key = key;
++	s->crit = lck_spin_alloc_init(xg_lck_grp, NULL);
++	if (!s->crit)
+ 		panic("xegfx: no spin lock for a thread shadow");
++	td = &s->td;
+ 	td->td_proc = &proc0;
+ 	td->td_ucred = &xg_cred0;
+ 	td->td_lock = &xg_thread_lock_mtx;
+ 	td->td_tid = atomic_fetchadd_int((volatile u_int *)&xg_next_tid, 1);
+ 	td->td_priority = PUSER;
+ 	strlcpy(td->td_name, "xnu", sizeof(td->td_name));
+-	en = ml_set_interrupts_enabled(0);
+-	xg_spin_lock(&xg_td_lock);
+-	for (u_int i = 0; i < XG_TD_SLOTS; i++) {
+-		u_int s = (h + i) % XG_TD_SLOTS;
+-		if (xg_td[s].key == k) {	/* raced with ourselves through an interrupt: keep the first */
+-			dup = td;
+-			td = xg_td[s].td;
+-			break;
+-		}
+-		if (xg_td[s].key == NULL) {
+-			xg_td[s].td = td;
+-			atomic_store_rel_ptr((volatile uintptr_t *)&xg_td[s].key, (uintptr_t)k);
+-			break;
+-		}
+-		if (i == XG_TD_SLOTS - 1)
+-			panic("xegfx: thread shadow table full");
+-	}
+-	xg_spin_unlock(&xg_td_lock);
+-	ml_set_interrupts_enabled(en);
+-	if (dup != NULL) {
+-		lck_spin_free(XG_TD_CRIT(dup), xg_lck_grp);
+-		IOFree(dup, sizeof(*dup) + sizeof(xg_lck_spin_t *));
++	winner = xg_td_find(key, s);
++	if (winner != s) {
++		lck_spin_free(s->crit, xg_lck_grp);
++		IOFree(s, sizeof(*s));
+ 	} else {
+-		xg_sched_td_register(td);	/* tid lookup (tdfind) and proc0's thread list */
++		xg_sched_td_register(td);
+ 	}
+-	return (td);
++	return (&winner->td);
+ }
+ 
+ void
+@@ -141,48 +146,42 @@ thread_reap_barrier(void)
+ {
+ }
+ 
+-/* per-CPU copies of a DPCPU variable, made on first use from the variable's initial value */
++/* DPCPU templates are permanent too. Publish the descriptor only after
++ * all copies are ready. No raw lock for an interrupt to re-enter. */
+ #define XG_DPCPU_MAX 128
+-static struct { const void *tmpl; void *blk; } xg_dpcpu[XG_DPCPU_MAX];
+-static volatile u_int xg_dpcpu_lock;
++static struct xg_block {
++	const void *tmpl;
++	void *blk;
++} *xg_dpcpu[XG_DPCPU_MAX];
+ 
+ void *
+ xg_dpcpu_block(const void *tmpl, unsigned long size)
+ {
+-	void *blk = NULL, *dup = NULL;
+-	int i;
+-
+-	xg_spin_lock(&xg_dpcpu_lock);
+-	for (i = 0; i < XG_DPCPU_MAX && xg_dpcpu[i].tmpl != NULL; i++)
+-		if (xg_dpcpu[i].tmpl == tmpl) {
+-			blk = xg_dpcpu[i].blk;
+-			break;
++	struct xg_block *fresh = NULL;
++
++	for (int i = 0; i < XG_DPCPU_MAX; i++) {
++		struct xg_block *b = __atomic_load_n(&xg_dpcpu[i], __ATOMIC_ACQUIRE);
++		if (b == NULL) {
++			if (!fresh) {
++				fresh = IOMallocZero(sizeof(*fresh));
++				if (!fresh || !(fresh->blk = IOMallocZero(size * XG_MAXCPU)))
++					panic("xegfx: no memory for per-CPU data");
++				fresh->tmpl = tmpl;
++				for (int c = 0; c < XG_MAXCPU; c++)
++					memcpy((char *)fresh->blk + c * size, tmpl, size);
++			}
++			if (__atomic_compare_exchange_n(&xg_dpcpu[i], &b, fresh, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
++				return (fresh->blk);
++		}
++		if (b->tmpl == tmpl) {
++			if (fresh) {
++				IOFree(fresh->blk, size * XG_MAXCPU);
++				IOFree(fresh, sizeof(*fresh));
++			}
++			return (b->blk);
+ 		}
+-	xg_spin_unlock(&xg_dpcpu_lock);
+-	if (blk != NULL)
+-		return (blk);
+-	blk = IOMallocZero(size * XG_MAXCPU);
+-	if (blk == NULL)
+-		panic("xegfx: no memory for per-CPU data");
+-	for (int c = 0; c < XG_MAXCPU; c++)
+-		memcpy((char *)blk + c * size, tmpl, size);
+-	xg_spin_lock(&xg_dpcpu_lock);
+-	for (i = 0; i < XG_DPCPU_MAX && xg_dpcpu[i].tmpl != NULL; i++)
+-		if (xg_dpcpu[i].tmpl == tmpl)
+-			break;
+-	if (i == XG_DPCPU_MAX)
+-		panic("xegfx: too many DPCPU variables");
+-	if (xg_dpcpu[i].tmpl == tmpl) {
+-		dup = blk;
+-		blk = xg_dpcpu[i].blk;
+-	} else {
+-		xg_dpcpu[i].blk = blk;
+-		xg_dpcpu[i].tmpl = tmpl;
+ 	}
+-	xg_spin_unlock(&xg_dpcpu_lock);
+-	if (dup != NULL)
+-		IOFree(dup, size * XG_MAXCPU);
+-	return (blk);
++	panic("xegfx: too many DPCPU variables");
+ }
+ 
+ /* critical sections: no preemption, so the current CPU (and its DPCPU data) stays put. Holding the thread's own,
+@@ -208,17 +207,19 @@ critical_exit_KBI(void)
+ /* per CPU: since when and from where interrupts are off in a spin section or the interrupt filter (I-116 watchdog) */
+ struct xg_irqoff xg_irqoff[XG_IRQOFF_CPUS];
+ 
++static unsigned xg_irq_depth[XG_IRQOFF_CPUS];
++
+ void
+ xg_irqoff_mark(int what, const void *pc)
+ {
+ 	int c = cpu_number();
+ 
+-	if (c < XG_IRQOFF_CPUS) {
++	if ((unsigned)c < XG_IRQOFF_CPUS && xg_irq_depth[c]++ == 0) {
++		xg_irqoff[c].t0 = mach_absolute_time();
+ 		xg_irqoff[c].pc = (uintptr_t)pc;
+ 		xg_irqoff[c].what = what;
+ 		xg_irqoff[c].td = xg_curthread_lookup();
+ 		xg_irqoff[c].lock = NULL;
+-		xg_irqoff[c].t0 = mach_absolute_time();
+ 	}
+ }
+ 
+@@ -255,8 +256,10 @@ xg_irqoff_clear(void)
+ {
+ 	int c = cpu_number();
+ 
+-	if (c < XG_IRQOFF_CPUS)
++	if ((unsigned)c < XG_IRQOFF_CPUS && xg_irq_depth[c] && --xg_irq_depth[c] == 0) {
++		xg_irq_sample(xg_irqoff[c].t0);
+ 		xg_irqoff[c].t0 = 0;
++	}
+ }
+ 
+ void
+@@ -457,6 +460,15 @@ arc4random_uniform(uint32_t bound)
+ 	return (r % bound);
+ }
+ 
++/* Single cold caller: kext _start, before publishing any entry points. */
++int
++xg_lock_group_prepare(void)
++{
++	if (!xg_lck_grp)
++		xg_lck_grp = lck_grp_alloc_init("xegfx", NULL);
++	return (xg_lck_grp != NULL);
++}
++
+ /* the shim's start: clock base and CPU counts, before any SYSINIT runs */
+ void
+ xg_kern_init(void)
+diff --git a/gpu/xegfx/shim/src/fbsd/xg_sched.c b/gpu/xegfx/shim/src/fbsd/xg_sched.c
+index 1344ded..ce8f312 100644
+--- a/gpu/xegfx/shim/src/fbsd/xg_sched.c
++++ b/gpu/xegfx/shim/src/fbsd/xg_sched.c
+@@ -79,7 +79,7 @@ linux_alloc_current_noop(struct thread *td __unused, int flags __unused)
+ }
+ int (*lkpi_alloc_current)(struct thread *, int) = linux_alloc_current_noop;
+ 
+-/* CPUID globals (x86_var.h, clock.h); filled by xg_sched_init() */
++/* CPUID globals (x86_var.h, clock.h); filled by xg_sched_prepare() */
+ u_int cpu_feature;
+ u_int cpu_feature2;
+ u_int cpu_stdext_feature;
+@@ -88,24 +88,6 @@ u_int cpu_id;
+ u_int cpu_vendor_id;
+ uint64_t tsc_freq;
+ 
+-/* raw spin locks with interrupts off: usable from interrupt context and without a curthread shadow */
+-static int
+-xg_sched_spin_lock(volatile u_int *l)
+-{
+-	int en = ml_set_interrupts_enabled(0);
+-
+-	while (!atomic_cmpset_acq_int(l, 0, 1))
+-		cpu_spinwait();
+-	return (en);
+-}
+-
+-static void
+-xg_sched_spin_unlock(volatile u_int *l, int en)
+-{
+-	atomic_store_rel_int(l, 0);
+-	ml_set_interrupts_enabled(en);
+-}
+-
+ /* ---- CPUID ---- */
+ static void
+ xg_sched_identify(void)
+@@ -173,8 +155,34 @@ xg_sched_identify(void)
+ #define XG_TID_BUCKETS 256
+ /* LinuxKPI's list.h takes the LIST_HEAD name, so the bucket type is spelled out */
+ static struct { struct thread *lh_first; } xg_sched_tidhash[XG_TID_BUCKETS];
+-static volatile u_int xg_sched_reg_lock;
+-static volatile u_int xg_sched_state;		/* 0 cold, 1 initialising, 2 up */
++static struct xg_irq_lock xg_sched_reg_lock, xg_sched_start_lock;
++
++/* _start is serialized by the loader. Finish all allocation and CPUID
++ * before publishing sysctls. Never replace either lock on stage retry. */
++int
++xg_sched_prepare(void)
++{
++	static u_int prepared;
++
++	if (atomic_load_acq_int(&prepared))
++		return (1);
++	if (!xg_irq_init(&xg_sched_reg_lock))
++		return (0);
++	if (!xg_irq_init(&xg_sched_start_lock)) {
++		xg_irq_destroy(&xg_sched_reg_lock);
++		return (0);
++	}
++	if (!xg_lock_group_prepare()) {
++		xg_irq_destroy(&xg_sched_start_lock);
++		xg_irq_destroy(&xg_sched_reg_lock);
++		return (0);
++	}
++	xg_sched_identify();
++	atomic_store_rel_int(&prepared, 1);
++	return (1);
++}
++
++static volatile u_int xg_sched_state;		/* 0 cold, 2 up */
+ /* not SV_ABI_FREEBSD: linux_file_ioctl then uses the kernel copy XNU made instead of FreeBSD syscall args (N-229 read
+  * a NULL p_sysent there) */
+ static struct sysentvec xg_sched_sysvec = { .sv_name = "xnu", .sv_flags = SV_LP64 };
+@@ -191,12 +199,11 @@ xg_sched_init(void)
+ {
+ 	if (atomic_load_acq_int(&xg_sched_state) == 2)
+ 		return;
+-	if (!atomic_cmpset_int(&xg_sched_state, 0, 1)) {
+-		while (atomic_load_acq_int(&xg_sched_state) != 2)
+-			cpu_spinwait();
++	struct xg_irq_state en = xg_irq_enter(&xg_sched_reg_lock);
++	if (atomic_load_acq_int(&xg_sched_state) == 2) {
++		xg_irq_leave(&xg_sched_reg_lock, en);
+ 		return;
+ 	}
+-	xg_sched_identify();
+ 	/* xg_kern.c and xg_lock.c leave these zeroed; a zeroed lock word reads as owned and would hang */
+ 	xg_sched_mtx_init(&xg_thread_lock_mtx, "thread lock", MTX_SPIN | MTX_RECURSE);
+ 	xg_sched_mtx_init(&proc0.p_mtx, "process lock", MTX_DEF | MTX_DUPOK);
+@@ -210,6 +217,7 @@ xg_sched_init(void)
+ 	proc0.p_sysent = &xg_sched_sysvec;
+ 	LIST_INSERT_HEAD(&allproc, &proc0, p_list);
+ 	atomic_store_rel_int(&xg_sched_state, 2);
++	xg_irq_leave(&xg_sched_reg_lock, en);
+ }
+ 
+ static void
+@@ -229,17 +237,15 @@ void
+ xg_sched_td_register(struct thread *td)
+ {
+ 	struct proc *p;
+-	int en;
++	struct xg_irq_state en;
+ 
+-	if (td->td_hash.le_prev != NULL)
+-		return;
+ 	xg_sched_init();
++	en = xg_irq_enter(&xg_sched_reg_lock);
+ 	if (td->td_lock == NULL)
+ 		td->td_lock = &xg_thread_lock_mtx;
+ 	if (td->td_proc == NULL)
+ 		td->td_proc = &proc0;
+ 	p = td->td_proc;
+-	en = xg_sched_spin_lock(&xg_sched_reg_lock);
+ 	if (td->td_hash.le_prev == NULL) {
+ 		LIST_INSERT_HEAD(&xg_sched_tidhash[xg_sched_tid_bucket(td->td_tid)], td, td_hash);
+ 		/* readers walk p_threads under PROC_LOCK only, so the new tail is published last */
+@@ -249,7 +255,7 @@ xg_sched_td_register(struct thread *td)
+ 		p->p_threads.tqh_last = &td->td_plist.tqe_next;
+ 		p->p_numthreads++;
+ 	}
+-	xg_sched_spin_unlock(&xg_sched_reg_lock, en);
++	xg_irq_leave(&xg_sched_reg_lock, en);
+ }
+ 
+ /* the caller holds PROC_LOCK(td->td_proc), so no p_threads walker is inside the list */
+@@ -257,16 +263,16 @@ static void
+ xg_sched_td_unregister_locked(struct thread *td)
+ {
+ 	struct proc *p = td->td_proc;
+-	int en;
++	struct xg_irq_state en;
+ 
+-	en = xg_sched_spin_lock(&xg_sched_reg_lock);
++	en = xg_irq_enter(&xg_sched_reg_lock);
+ 	if (td->td_hash.le_prev != NULL) {
+ 		LIST_REMOVE(td, td_hash);
+ 		td->td_hash.le_prev = NULL;
+ 		TAILQ_REMOVE(&p->p_threads, td, td_plist);
+ 		p->p_numthreads--;
+ 	}
+-	xg_sched_spin_unlock(&xg_sched_reg_lock, en);
++	xg_irq_leave(&xg_sched_reg_lock, en);
+ }
+ 
+ struct proc *
+@@ -284,15 +290,15 @@ tdfind(lwpid_t tid, pid_t pid)
+ {
+ 	struct thread *td;
+ 	struct proc *p;
+-	int en;
++	struct xg_irq_state en;
+ 
+ 	xg_sched_init();
+ 	xg_sched_td_register(curthread);
+-	en = xg_sched_spin_lock(&xg_sched_reg_lock);
++	en = xg_irq_enter(&xg_sched_reg_lock);
+ 	LIST_FOREACH(td, &xg_sched_tidhash[xg_sched_tid_bucket(tid)], td_hash)
+ 		if (td->td_tid == tid)
+ 			break;
+-	xg_sched_spin_unlock(&xg_sched_reg_lock, en);
++	xg_irq_leave(&xg_sched_reg_lock, en);
+ 	if (td == NULL)
+ 		return (NULL);
+ 	/* shadows are never freed; kthread_exit unregisters under PROC_LOCK, so recheck once it is held */
+@@ -420,41 +426,35 @@ sched_bind(struct thread *td, int cpu)
+ 
+ /* ---- kthreads ---- */
+ struct xg_sched_start {
+-	struct xg_sched_start *next;
+ 	void (*func)(void *);
+ 	void *arg;
+ 	struct thread *td;		/* set by the new thread */
+ 	volatile int go;		/* set by sched_add (or kthread_add without RFSTOPPED) */
+ };
+-static struct xg_sched_start *xg_sched_starts;
+-static volatile u_int xg_sched_start_lock;
+ 
+ static void
+ xg_sched_kthread_start(void *arg, int wr __unused)
+ {
+-	struct xg_sched_start *r = arg, **pp;
++	struct xg_sched_start *r = arg;
+ 	struct thread *td = curthread;
+ 	void (*func)(void *);
+ 	void *farg;
+-	int en;
++	struct xg_irq_state en;
+ 
+ 	td->td_pflags |= TDP_KTHREAD;
+ 	xg_sched_td_register(td);
+-	en = xg_sched_spin_lock(&xg_sched_start_lock);
++	en = xg_irq_enter(&xg_sched_start_lock);
++	((struct xg_shadow *)td)->start = r;
+ 	r->td = td;
+ 	thread_wakeup_prim(&r->td, 0, XG_THREAD_AWAKENED);
+ 	while (!r->go) {
+ 		assert_wait((void *)&r->go, XG_THREAD_UNINT);
+-		xg_sched_spin_unlock(&xg_sched_start_lock, en);
++		xg_irq_leave(&xg_sched_start_lock, en);
+ 		thread_block(NULL);
+-		en = xg_sched_spin_lock(&xg_sched_start_lock);
++		en = xg_irq_enter(&xg_sched_start_lock);
+ 	}
+-	for (pp = &xg_sched_starts; *pp != NULL; pp = &(*pp)->next)
+-		if (*pp == r) {
+-			*pp = r->next;
+-			break;
+-		}
+-	xg_sched_spin_unlock(&xg_sched_start_lock, en);
++	((struct xg_shadow *)td)->start = NULL;
++	xg_irq_leave(&xg_sched_start_lock, en);
+ 	func = r->func;
+ 	farg = r->arg;
+ 	free(r, M_XGSCHED);
+@@ -468,58 +468,46 @@ static void
+ xg_sched_release(struct thread *td)
+ {
+ 	struct xg_sched_start *r;
+-	int en;
++	struct xg_irq_state en;
+ 
+-	en = xg_sched_spin_lock(&xg_sched_start_lock);
+-	for (r = xg_sched_starts; r != NULL; r = r->next)
+-		if (r->td == td && !r->go) {
+-			r->go = 1;
+-			thread_wakeup_prim((void *)&r->go, 0, XG_THREAD_AWAKENED);
+-			break;
+-		}
+-	xg_sched_spin_unlock(&xg_sched_start_lock, en);
++	en = xg_irq_enter(&xg_sched_start_lock);
++	r = ((struct xg_shadow *)td)->start;
++	if (r && !r->go) {
++		r->go = 1;
++		thread_wakeup_prim((void *)&r->go, 0, XG_THREAD_AWAKENED);
++	}
++	xg_irq_leave(&xg_sched_start_lock, en);
+ }
+ 
+ int
+ kthread_add(void (*func)(void *), void *arg, struct proc *p __unused, struct thread **newtdp, int flags,
+     int pages __unused, const char *fmt, ...)
+ {
+-	struct xg_sched_start *r, **pp;
++	struct xg_sched_start *r;
+ 	struct thread *td;
+ 	xg_thread_t th;
+ 	va_list ap;
+-	int en;
++	struct xg_irq_state en;
+ 
+ 	r = malloc(sizeof(*r), M_XGSCHED, M_WAITOK | M_ZERO);
+ 	if (r == NULL)
+ 		return (ENOMEM);
+ 	r->func = func;
+ 	r->arg = arg;
+-	en = xg_sched_spin_lock(&xg_sched_start_lock);
+-	r->next = xg_sched_starts;
+-	xg_sched_starts = r;
+-	xg_sched_spin_unlock(&xg_sched_start_lock, en);
+ 	if (kernel_thread_start(xg_sched_kthread_start, r, &th) != 0) {
+-		en = xg_sched_spin_lock(&xg_sched_start_lock);
+-		for (pp = &xg_sched_starts; *pp != NULL; pp = &(*pp)->next)
+-			if (*pp == r) {
+-				*pp = r->next;
+-				break;
+-			}
+-		xg_sched_spin_unlock(&xg_sched_start_lock, en);
+ 		free(r, M_XGSCHED);
+ 		return (ENOMEM);
+ 	}
+ 	/* the shadow is made by the new thread itself (xg_curthread is keyed on the running XNU thread) */
+-	en = xg_sched_spin_lock(&xg_sched_start_lock);
++	en = xg_irq_enter(&xg_sched_start_lock);
+ 	while (r->td == NULL) {
+ 		assert_wait((void *)&r->td, XG_THREAD_UNINT);
+-		xg_sched_spin_unlock(&xg_sched_start_lock, en);
++		xg_irq_leave(&xg_sched_start_lock, en);
+ 		thread_block(NULL);
+-		en = xg_sched_spin_lock(&xg_sched_start_lock);
++		en = xg_irq_enter(&xg_sched_start_lock);
+ 	}
+ 	td = r->td;
+-	xg_sched_spin_unlock(&xg_sched_start_lock, en);
++	xg_irq_leave(&xg_sched_start_lock, en);
+ 
+ 	va_start(ap, fmt);
+ 	vsnprintf(td->td_name, sizeof(td->td_name), fmt, ap);
+@@ -719,7 +707,7 @@ struct gtaskqueue {
+ 	STAILQ_HEAD(, gtask) tq_queue;
+ 	struct gtask *tq_running;
+ 	const char *tq_name;
+-	volatile u_int tq_lock;
++	struct xg_irq_lock tq_lock;
+ 	int tq_exit;
+ 	int tq_alive;
+ };
+@@ -729,15 +717,15 @@ xg_sched_gtq_worker(void *arg, int wr __unused)
+ {
+ 	struct gtaskqueue *q = arg;
+ 	struct gtask *t;
+-	int en;
++	struct xg_irq_state en;
+ 
+-	en = xg_sched_spin_lock(&q->tq_lock);
++	en = xg_irq_enter(&q->tq_lock);
+ 	for (;;) {
+ 		while (STAILQ_EMPTY(&q->tq_queue) && !q->tq_exit) {
+ 			assert_wait(&q->tq_queue, XG_THREAD_UNINT);
+-			xg_sched_spin_unlock(&q->tq_lock, en);
++			xg_irq_leave(&q->tq_lock, en);
+ 			thread_block(NULL);
+-			en = xg_sched_spin_lock(&q->tq_lock);
++			en = xg_irq_enter(&q->tq_lock);
+ 		}
+ 		if (q->tq_exit)
+ 			break;
+@@ -745,15 +733,15 @@ xg_sched_gtq_worker(void *arg, int wr __unused)
+ 		STAILQ_REMOVE_HEAD(&q->tq_queue, ta_link);
+ 		t->ta_flags &= ~TASK_ENQUEUED;
+ 		q->tq_running = t;
+-		xg_sched_spin_unlock(&q->tq_lock, en);
++		xg_irq_leave(&q->tq_lock, en);
+ 		t->ta_func(t->ta_context);
+-		en = xg_sched_spin_lock(&q->tq_lock);
++		en = xg_irq_enter(&q->tq_lock);
+ 		q->tq_running = NULL;
+ 		thread_wakeup_prim(&q->tq_running, 0, XG_THREAD_AWAKENED);
+ 	}
+ 	q->tq_alive = 0;
+ 	thread_wakeup_prim(&q->tq_alive, 0, XG_THREAD_AWAKENED);
+-	xg_sched_spin_unlock(&q->tq_lock, en);
++	xg_irq_leave(&q->tq_lock, en);
+ 	thread_terminate(current_thread());
+ }
+ 
+@@ -766,10 +754,15 @@ xg_sched_gtq_create(const char *name)
+ 	q = malloc(sizeof(*q), M_XGSCHED, M_WAITOK | M_ZERO);
+ 	if (q == NULL)
+ 		return (NULL);
++	if (!xg_irq_init(&q->tq_lock)) {
++		free(q, M_XGSCHED);
++		return (NULL);
++	}
+ 	STAILQ_INIT(&q->tq_queue);
+ 	q->tq_name = name;
+ 	q->tq_alive = 1;
+ 	if (kernel_thread_start(xg_sched_gtq_worker, q, &th) != 0) {
++		xg_irq_destroy(&q->tq_lock);
+ 		free(q, M_XGSCHED);
+ 		return (NULL);
+ 	}
+@@ -782,16 +775,16 @@ xg_sched_gtq_create(const char *name)
+ static void
+ xg_sched_gtq_wait(struct gtaskqueue *q, struct gtask *t, int (*cond)(struct gtaskqueue *, struct gtask *))
+ {
+-	int en;
++	struct xg_irq_state en;
+ 
+-	en = xg_sched_spin_lock(&q->tq_lock);
++	en = xg_irq_enter(&q->tq_lock);
+ 	while (cond(q, t)) {
+ 		assert_wait(&q->tq_running, XG_THREAD_UNINT);
+-		xg_sched_spin_unlock(&q->tq_lock, en);
++		xg_irq_leave(&q->tq_lock, en);
+ 		thread_block(NULL);
+-		en = xg_sched_spin_lock(&q->tq_lock);
++		en = xg_irq_enter(&q->tq_lock);
+ 	}
+-	xg_sched_spin_unlock(&q->tq_lock, en);
++	xg_irq_leave(&q->tq_lock, en);
+ }
+ 
+ static int
+@@ -809,32 +802,33 @@ xg_sched_gtq_busy(struct gtaskqueue *q, struct gtask *t __unused)
+ int
+ grouptaskqueue_enqueue(struct gtaskqueue *q, struct gtask *t)
+ {
+-	int en;
++	struct xg_irq_state en;
+ 
+ 	if (q == NULL)
+ 		panic("grouptaskqueue_enqueue: task %p has no queue", t);
+-	en = xg_sched_spin_lock(&q->tq_lock);
++	en = xg_irq_enter(&q->tq_lock);
+ 	if (t->ta_flags & TASK_ENQUEUED) {
+-		xg_sched_spin_unlock(&q->tq_lock, en);
++		xg_irq_leave(&q->tq_lock, en);
+ 		return (0);
+ 	}
+ 	if (t->ta_flags & TASK_NOENQUEUE) {
+-		xg_sched_spin_unlock(&q->tq_lock, en);
++		xg_irq_leave(&q->tq_lock, en);
+ 		return (EAGAIN);
+ 	}
+ 	STAILQ_INSERT_TAIL(&q->tq_queue, t, ta_link);
+ 	t->ta_flags |= TASK_ENQUEUED;
+ 	thread_wakeup_prim(&q->tq_queue, 0, XG_THREAD_AWAKENED);
+-	xg_sched_spin_unlock(&q->tq_lock, en);
++	xg_irq_leave(&q->tq_lock, en);
+ 	return (0);
+ }
+ 
+ int
+ xg_sched_gtq_cancel(struct gtaskqueue *q, struct gtask *t)
+ {
+-	int en, error;
++	struct xg_irq_state en;
++	int error;
+ 
+-	en = xg_sched_spin_lock(&q->tq_lock);
++	en = xg_irq_enter(&q->tq_lock);
+ 	if (t->ta_flags & TASK_ENQUEUED) {
+ 		STAILQ_REMOVE(&q->tq_queue, t, gtask, ta_link);
+ 		t->ta_flags &= ~TASK_ENQUEUED;
+@@ -842,7 +836,7 @@ xg_sched_gtq_cancel(struct gtaskqueue *q, struct gtask *t)
+ 		thread_wakeup_prim(&q->tq_running, 0, XG_THREAD_AWAKENED);
+ 	}
+ 	error = q->tq_running == t ? EBUSY : 0;
+-	xg_sched_spin_unlock(&q->tq_lock, en);
++	xg_irq_leave(&q->tq_lock, en);
+ 	return (error);
+ }
+ 
+@@ -861,19 +855,20 @@ xg_sched_gtq_drain_all(struct gtaskqueue *q)
+ void
+ xg_sched_gtq_free(struct gtaskqueue *q)
+ {
+-	int en;
++	struct xg_irq_state en;
+ 
+ 	xg_sched_gtq_drain_all(q);
+-	en = xg_sched_spin_lock(&q->tq_lock);
++	en = xg_irq_enter(&q->tq_lock);
+ 	q->tq_exit = 1;
+ 	thread_wakeup_prim(&q->tq_queue, 0, XG_THREAD_AWAKENED);
+ 	while (q->tq_alive) {
+ 		assert_wait(&q->tq_alive, XG_THREAD_UNINT);
+-		xg_sched_spin_unlock(&q->tq_lock, en);
++		xg_irq_leave(&q->tq_lock, en);
+ 		thread_block(NULL);
+-		en = xg_sched_spin_lock(&q->tq_lock);
++		en = xg_irq_enter(&q->tq_lock);
+ 	}
+-	xg_sched_spin_unlock(&q->tq_lock, en);
++	xg_irq_leave(&q->tq_lock, en);
++	xg_irq_destroy(&q->tq_lock);
+ 	free(q, M_XGSCHED);
+ }
+ 
+diff --git a/gpu/xegfx/shim/src/xnu/xg_kext.cpp b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+index 94388ce..43ac913 100644
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+@@ -31,10 +31,12 @@
+ #include <string.h>
+ #include "xg_i915.h"
+ #include "xg_fd.h"
++#include "xg_irq.h"
+ #include "xg_vmap.h"
+ #include "xg_fbreloc.h"
+ 
+ extern "C" {
++int xg_sched_prepare(void);
+ void xg_start_stage(int stage);
+ int xg_drm_attached(void);
+ int xg_pci_xnu_start(void *iopcidevice);
+@@ -316,12 +318,117 @@ xg_env_has(const char *kv)
+ 	return false;
+ }
+ static IOLock *gStageLock;
+-static uint64_t gSurfPte;
++static uint64_t gSurfPte;	/* GGTT entry behind PLANE_SURF_1_A at probe time, 0 if unknown */
+ static bool gPipeLit;	/* pipe A was scanning out at probe time (Hybrid); in Discrete mode the NVIDIA GPU has the panel */
+-static char gLog[256 * 1024];	/* last 256 KiB of the shim's console output, for sysctl debug.xegfx_log */
+-static size_t gLogLen;
+-static IOSimpleLock *gLogLock;
+-static IOLock *gSnapLock;	/* GGTT entry behind PLANE_SURF_1_A at probe time, 0 if unknown */
++/* Interrupt-safe locks for scheduler and console. */
++int
++xg_irq_init(struct xg_irq_lock *l)
++{
++	l->native = IOSimpleLockAlloc();
++	return (l->native != NULL);
++}
++
++void
++xg_irq_destroy(struct xg_irq_lock *l)
++{
++	IOSimpleLockFree((IOSimpleLock *)l->native);
++	l->native = NULL;
++}
++
++/* users gates admission only. Thread callers restore IF before polling.
++ * A filter or outer spin section cannot do that: go directly to the
++ * native XNU lock, never sleep or enable interrupts. All owners have
++ * IF clear, including across changes to their preemption level. */
++struct xg_irq_state
++xg_irq_enter(struct xg_irq_lock *l)
++{
++	struct xg_irq_state s;
++
++	for (;;) {
++		s.enabled = ml_set_interrupts_enabled(0);
++		s.start = mach_absolute_time();
++		if (!s.enabled) {
++			__atomic_fetch_add(&l->users, 1, __ATOMIC_RELAXED);
++			break;
++		}
++		unsigned idle = 0;
++		if (__atomic_compare_exchange_n(&l->users, &idle, 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++			break;
++		xg_irq_sample(s.start);
++		ml_set_interrupts_enabled(1);
++		while (__atomic_load_n(&l->users, __ATOMIC_RELAXED))
++			__builtin_ia32_pause();
++	}
++	IOSimpleLockLock((IOSimpleLock *)l->native);
++	return (s);
++}
++
++void
++xg_irq_leave(struct xg_irq_lock *l, struct xg_irq_state s)
++{
++	__atomic_fetch_sub(&l->users, 1, __ATOMIC_RELAXED);
++	IOSimpleLockUnlock((IOSimpleLock *)l->native);
++	xg_irq_sample(s.start);
++	ml_set_interrupts_enabled(s.enabled);
++}
++
++/* Monotonic byte positions. gSnapLock serializes readers through copyout.
++ * gLogLock protects the ring and the one snapshot under construction. */
++static struct xg_irq_lock gLogLock;
++static char gLog[256 * 1024], gSnap[sizeof(gLog)];
++static uint64_t gLogEnd, gSnapBegin;
++static size_t gSnapSize, gSnapDone;
++static constexpr size_t kLogChunk = 512;
++
++static void
++xg_log_read(char *dst, uint64_t pos, size_t len)
++{
++	size_t off = pos % sizeof(gLog), first = MIN(len, sizeof(gLog) - off);
++	memcpy(dst, gLog + off, first);
++	memcpy(dst + first, gLog, len - first);
++}
++
++static void
++xg_log_save(size_t len)
++{
++	xg_log_read(gSnap + gSnapDone, gSnapBegin + gSnapDone, len);
++	gSnapDone += len;
++}
++
++/* xg_vprintf supplies at most 511 bytes. If a writer overtakes a paused
++ * reader, save only the unread bytes this write would overwrite. Even a
++ * full lap during preemption preserves the exact snapshot, without retries. */
++static void
++xg_log_append(const char *buf, size_t len)
++{
++	uint64_t pos = __atomic_load_n(&gLogEnd, __ATOMIC_RELAXED);
++	uint64_t limit = gSnapBegin + gSnapDone + sizeof(gLog);
++	if (gSnapDone < gSnapSize && pos + len > limit)
++		xg_log_save(MIN((size_t)(pos + len - limit), gSnapSize - gSnapDone));
++	size_t off = pos % sizeof(gLog), first = MIN(len, sizeof(gLog) - off);
++	memcpy(gLog + off, buf, first);
++	memcpy(gLog, buf + first, len - first);
++	__atomic_store_n(&gLogEnd, pos + len, __ATOMIC_RELEASE);
++}
++
++static size_t
++xg_log_snapshot(void)
++{
++	xg_irq_state state = xg_irq_enter(&gLogLock);
++	uint64_t end = __atomic_load_n(&gLogEnd, __ATOMIC_RELAXED);
++	gSnapSize = MIN(end, sizeof(gLog));
++	gSnapBegin = end - gSnapSize;
++	gSnapDone = 0;
++	while (gSnapDone < gSnapSize) {
++		xg_log_save(MIN(kLogChunk, gSnapSize - gSnapDone));
++		xg_irq_leave(&gLogLock, state);
++		state = xg_irq_enter(&gLogLock);
++	}
++	xg_irq_leave(&gLogLock, state);
++	return gSnapSize;
++}
++
++static IOLock *gSnapLock;
+ static IOPCIDevice *xg_find_pci(uint16_t vendor, uint8_t cls, uint8_t sub);
+ 
+ /*
+@@ -694,11 +801,13 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
+ 		return kIOReturnSuccess;
+ 	}
+ 	/* "xgTrace" (const char *line): XeGfxAccel's state, stored with the console trace (thread context only) */
+-	if (name && name->isEqualTo("xgTrace") && p1 && gLogLock) {
+-		IOInterruptState is = IOSimpleLockLockDisableInterrupt(gLogLock);
+-		strlcpy(gAccel, (const char *)p1, sizeof(gAccel));
++	if (name && name->isEqualTo("xgTrace") && p1 && gLogLock.native) {
++		xg_irq_state is = xg_irq_enter(&gLogLock);
++		size_t n = strnlen((const char *)p1, sizeof(gAccel) - 1);
++		memcpy(gAccel, p1, n);
++		gAccel[n] = 0;
+ 		gAccelSeq++;
+-		IOSimpleLockUnlockEnableInterrupt(gLogLock, is);
++		xg_irq_leave(&gLogLock, is);
+ 		return kIOReturnSuccess;
+ 	}
+ 	return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
+@@ -738,11 +847,12 @@ xg_wdog_fire(thread_call_param_t, thread_call_param_t)
+ {
+ 	/* the panic report is the only record a stall leaves, so it carries the end of the driver's log (N-224) */
+ 	static char tail[3072];
+-	size_t n = MIN(gLogLen, sizeof(tail) - 1);
++	uint64_t end = __atomic_load_n(&gLogEnd, __ATOMIC_ACQUIRE);
++	size_t n = MIN(end, sizeof(tail) - 1);
+ 
+ 	if (!gRunning)
+ 		return;
+-	memcpy(tail, gLog + gLogLen - n, n);	/* no lock: the stalled thread may hold it; a torn line is fine here */
++	xg_log_read(tail, end - n, n);	/* no lock: the stalled thread may hold it; a torn line is fine here */
+ 	tail[n] = 0;
+ 	panic("XeGfx: stage %d stalled for %d s at progress %d\n--- last driver log ---\n%s", gRunning, gWdog,
+ 	    xg_progress, tail);
+@@ -1916,6 +2026,20 @@ xg_media_gate(void)
+ 	IOLog("XeGfx M1: media GT gate %u -> %s\n", g, gMediaOn ? "on" : "off");
+ }
+ 
++/* gStageLock serializes both boot and manual requests. A failed vmap
++ * check leaves workers live even though gStage still reads zero. */
++static _Atomic(int) gShimStarted;
++
++static int
++xg_stage_one(void)
++{
++	if (!gShimStarted) {
++		gShimStarted = 1;
++		xg_start_stage(1);
++	}
++	return xg_vm_vmap_selftest() == 0 ? 1 : -12;
++}
++
+ static int
+ xg_run_stage(int s, bool boot = false)
+ {
+@@ -1939,7 +2063,9 @@ xg_run_stage(int s, bool boot = false)
+ 		clock_interval_to_deadline(gWdog, NSEC_PER_SEC, &dl);
+ 		thread_call_enter_delayed(gWdogCall, dl);
+ 	}
+-	if (s == 2) {
++	if (s == 1) {
++		rc = xg_stage_one();
++	} else if (s == 2) {
+ 		rc = xg_probe();
+ 	} else if (s == 4 && (rc = xg_fbmove_stage4()) < 0) {
+ 		/* the framebuffer is in the GuC area and was not moved: i915 does not start (see xg_fbmove_stage4) */
+@@ -1947,8 +2073,6 @@ xg_run_stage(int s, bool boot = false)
+ 		if (s == 4)
+ 			xg_media_gate();
+ 		xg_start_stage(s);
+-		if (s == 1 && xg_vm_vmap_selftest() != 0)
+-			rc = -12;	/* the vmap path i915 needs from its first GGTT setup on (N-221) */
+ 		if (s == 3) {
+ 			/* every IOPCIDevice into newbus (config reads only), then vgapci on the Intel display function so
+ 			 * stage 4's drm drivers have a device to probe; the old PCI personality used to trigger this */
+@@ -2031,17 +2155,17 @@ xg_trace_write(void)
+ 	static bool kept;
+ 	char b[sizeof(gLast) + 40], line[sizeof(gLast)], accel[sizeof(gAccel)];
+ 	IORegistryEntry *o;
+-	IOInterruptState is;
++	xg_irq_state is;
+ 	bool accelNew;
+ 
+-	is = IOSimpleLockLockDisableInterrupt(gLogLock);
++	is = xg_irq_enter(&gLogLock);
+ 	memcpy(line, gLast, sizeof(line));
+ 	memcpy(accel, gAccel, sizeof(accel));
+ 	accelNew = gAccelSeq != gAccelTraceSeq;
+ 	gAccelTraceSeq = gAccelSeq;
+ 	gTraceSeq = gLastSeq;
+ 	gTraceProgress = xg_progress;
+-	IOSimpleLockUnlockEnableInterrupt(gLogLock, is);
++	xg_irq_leave(&gLogLock, is);
+ 	for (char *p = line; *p; p++)
+ 		if (*p == '\n' || *p == '\r')
+ 			*p = '|';
+@@ -2129,6 +2253,15 @@ xegfx_trace_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ 	}
+ 	return 0;
+ }
++static int
++xegfx_irq_max_us_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++	uint64_t us = xg_irq_max_us();
++	return SYSCTL_OUT(req, &us, sizeof(us));
++}
++SYSCTL_PROC(_debug, OID_AUTO, xegfx_irq_max_us, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED,
++    nullptr, 0, xegfx_irq_max_us_sysctl, "QU", "Max completed spin/filter, scheduler or log IRQ-off interval (us)");
++
+ static int
+ xegfx_spin_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
+@@ -2149,6 +2282,8 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_results, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFL
+ static int
+ xegfx_fd_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
++	if (gStage < 1)
++		return ENXIO;
+ 	char b[192];
+ 
+ 	xg_fd_diag(b, sizeof(b));
+@@ -2158,6 +2293,8 @@ extern "C" void xg_mem_diag(char *buf, unsigned long len);
+ static int
+ xegfx_mem_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
++	if (gStage < 1)
++		return ENXIO;
+ 	char b[192];
+ 
+ 	xg_mem_diag(b, sizeof(b));
+@@ -2185,6 +2322,8 @@ extern "C" int xg_display_dump_text(char *out, int max);
+ static int
+ xegfx_display_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
++	if (gStage < 1)
++		return ENXIO;
+ 	if (req->newptr)
+ 		(void)xg_display_probe();
+ 	return SYSCTL_OUT(req, gDisp, strlen(gDisp) + 1);
+@@ -2196,6 +2335,8 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_display, CTLTYPE_STRING | CTLFLAG_RW | CTLFL
+ static int
+ xegfx_disp_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
++	if (gStage < 4)
++		return ENXIO;
+ 	/* K2a.3 filled 4 KB; the K2 commit lines come last, so the text gets a heap buffer of the dump's own size */
+ 	const int max = 16384;
+ 	char *buf = (char *)IOMalloc(max);
+@@ -2215,6 +2356,8 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_disp, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_
+ static int
+ xegfx_gt_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
++	if (gStage < 4)
++		return ENXIO;
+ 	if (xg_sleep_gate_closed()) {
+ 		static const char susp[] = "suspended";
+ 		return SYSCTL_OUT(req, susp, sizeof(susp));
+@@ -2233,7 +2376,7 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LO
+ static int
+ xegfx_gt_act_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
+-	int v = xg_sleep_gate_closed() ? 0 : xg_i915_gt_act_mhz();
++	int v = (gStage < 4 || xg_sleep_gate_closed()) ? 0 : xg_i915_gt_act_mhz();
+ 
+ 	return SYSCTL_OUT(req, &v, sizeof(v));
+ }
+@@ -2242,6 +2385,8 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt_act, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_L
+ static int
+ xegfx_gt_min_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
++	if (gStage < 4)
++		return ENXIO;
+ 	if (xg_sleep_gate_closed())
+ 		return EBUSY;
+ 	int v = xg_i915_gt_min_mhz(0), err;
+@@ -2287,6 +2432,8 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_pm_state, CTLTYPE_STRING | CTLFLAG_RD | CTLF
+ static int
+ xegfx_pm_diag_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
++	if (gStage < 4)
++		return ENXIO;
+ 	if (xg_sleep_gate_closed())
+ 		return EBUSY;
+ 	char *b = (char *)IOMalloc(1024);
+@@ -2303,6 +2450,8 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_pm_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFL
+ static int
+ xegfx_dyn_psr_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
++	if (gStage < 4)
++		return ENXIO;
+ 	if (xg_sleep_gate_closed())
+ 		return EBUSY;
+ 	int v = xg_dyn_psr_get();
+@@ -2320,6 +2469,8 @@ extern "C" int xg_eb_stats_text(char *out, int max);
+ static int
+ xegfx_eb_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
++	if (gStage < 4)
++		return ENXIO;
+ 	const int max = 2048;
+ 	char *buf = (char *)IOMalloc(max);
+ 	int n, err;
+@@ -2348,6 +2499,8 @@ SYSCTL_INT(_debug, OID_AUTO, xegfx_surf_sync, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_s
+ static int
+ xegfx_uhold_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
++	if (gStage < 4)
++		return ENXIO;
+ 	char buf[1536];
+ 	uint64_t tot = 0, runs = 0, prep = 0, phys = 0, mx = 0, unw = 0;
+ 	absolutetime_to_nanoseconds(xg_uhold_t_total, &tot); absolutetime_to_nanoseconds(xg_uhold_t_runs, &runs);
+@@ -2426,6 +2579,8 @@ extern "C" int xg_rq_totals_text(char *out, int max);
+ static int
+ xegfx_rq_totals_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
++	if (gStage < 4)
++		return ENXIO;
+ 	const int max = 8192;
+ 	char *buf = (char *)IOMalloc(max);
+ 	if (!buf)
+@@ -2443,6 +2598,8 @@ extern "C" int xg_rq_stats_text(char *out, int max);
+ static int
+ xegfx_rq_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
++	if (gStage < 4)
++		return ENXIO;
+ 	const int max = 4096;
+ 	char *buf = (char *)IOMalloc(max);
+ 	int n, err;
+@@ -2464,6 +2621,8 @@ static char gScanoutTest[512];
+ static int
+ xegfx_kms_scanout_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
++	if (gStage < 4)
++		return ENXIO;
+ 	if (req->newptr)
+ 		(void)xg_display_kms_scanout_selftest(gScanoutTest, (int)sizeof(gScanoutTest));
+ 	return SYSCTL_OUT(req, gScanoutTest, strlen(gScanoutTest) + 1);
+@@ -2522,7 +2681,7 @@ static struct sysctl_oid *const gOids[] = {
+ 	&sysctl__debug_xegfx_progress, &sysctl__debug_xegfx_wdog, &sysctl__debug_xegfx_env, &sysctl__debug_xegfx_log,
+ 	&sysctl__debug_xegfx_hold,
+ 	&sysctl__debug_xegfx_trace,
+-	&sysctl__debug_xegfx_spin,
++	&sysctl__debug_xegfx_spin, &sysctl__debug_xegfx_irq_max_us,
+ 	&sysctl__debug_xegfx_display,
+ 	&sysctl__debug_xegfx_disp,
+ 	&sysctl__debug_xegfx_kms_scanout,
+@@ -2671,23 +2830,17 @@ xg_snprintf(char *out, size_t len, const char *fmt, ...)
+ extern "C" int
+ xg_vprintf(const char *fmt, va_list ap)
+ {
+-	char buf[512];
++	char buf[kLogChunk];
+ 	va_list aq;
+ 	int n;
+ 
+ 	va_copy(aq, ap);
+ 	n = xg_fmt(buf, sizeof(buf), fmt, &aq);
+ 	va_end(aq);
+-	if (gLogLock && n > 0) {
++	if (gLogLock.native && n > 0) {
+ 		size_t l = MIN((size_t)n, sizeof(buf) - 1);
+-		IOInterruptState is = IOSimpleLockLockDisableInterrupt(gLogLock);
+-		if (gLogLen + l > sizeof(gLog)) {
+-			size_t drop = gLogLen + l - sizeof(gLog) + sizeof(gLog) / 4;
+-			memmove(gLog, gLog + drop, gLogLen - drop);
+-			gLogLen -= drop;
+-		}
+-		memcpy(gLog + gLogLen, buf, l);
+-		gLogLen += l;
++		xg_irq_state is = xg_irq_enter(&gLogLock);
++		xg_log_append(buf, l);
+ 		if (l > 1) {
+ 			size_t have = strlen(gLast), c = MIN(l, sizeof(gLast) - 1);
+ 			if (have + c >= sizeof(gLast)) {
+@@ -2699,7 +2852,7 @@ xg_vprintf(const char *fmt, va_list ap)
+ 			gLast[have + c] = 0;
+ 			gLastSeq++;
+ 		}
+-		IOSimpleLockUnlockEnableInterrupt(gLogLock, is);
++		xg_irq_leave(&gLogLock, is);
+ 	}
+ 	return printf("%s", buf);
+ }
+@@ -2719,15 +2872,9 @@ xg_printf(const char *fmt, ...)
+ static int
+ xegfx_log_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
+-	static char snap[sizeof(gLog)];
+-	size_t n;
+-
+-	IOLockLock(gSnapLock);	/* one reader at a time owns the snapshot; not the stage lock, a stage holds that */
+-	IOInterruptState is = IOSimpleLockLockDisableInterrupt(gLogLock);
+-	n = gLogLen;
+-	memcpy(snap, gLog, n);
+-	IOSimpleLockUnlockEnableInterrupt(gLogLock, is);
+-	int err = SYSCTL_OUT(req, snap, n);
++	IOLockLock(gSnapLock);
++	size_t n = xg_log_snapshot();
++	int err = SYSCTL_OUT(req, gSnap, n);
+ 	IOLockUnlock(gSnapLock);
+ 	return err;
+ }
+@@ -3206,7 +3353,7 @@ _start(kmod_info_t *ki, void *)
+ 	gKextBase = ki ? ki->address : 0;
+ 	gIrqoffCall = thread_call_allocate(xg_irqoff_check, nullptr);
+ 	gStageLock = IOLockAlloc();
+-	gLogLock = IOSimpleLockAlloc();
++	(void)xg_irq_init(&gLogLock);
+ 	gSnapLock = IOLockAlloc();
+ 	/* Keep enter/exit accounting paired even across the stage-4 PM join. */
+ 	int en = 0;
+@@ -3216,7 +3363,7 @@ _start(kmod_info_t *ki, void *)
+ 	gHoldCall = thread_call_allocate(xg_hold_fire, nullptr);
+ 	gTraceCall = thread_call_allocate(xg_trace_fire, nullptr);
+ 	gLowmemCall = thread_call_allocate(xg_lowmem_fire, nullptr);
+-	if (!gStageLock || !gWdogCall || !gHoldCall || !gTraceCall || !gLowmemCall || !gLogLock || !gSnapLock || !gSleepGateLock)
++	if (!gStageLock || !gWdogCall || !gHoldCall || !gTraceCall || !gLowmemCall || !gLogLock.native || !gSnapLock || !gSleepGateLock)
+ 		return KERN_FAILURE;
+ 	/*
+ 	 * i915 stays off the display until XeGfx owns it, and gets the GuC explicitly: drm-kmod leaves enable_guc at -1 on
+@@ -3224,6 +3371,8 @@ _start(kmod_info_t *ki, void *)
+ 	 * (Legion N-225 to N-227). The guard can override both per experiment.
+ 	 */
+ 	strlcpy(xg_env, "compat.linuxkpi.i915_disable_display=1 compat.linuxkpi.i915_enable_guc=3", sizeof(xg_env));
++	if (!xg_sched_prepare())
++		return KERN_FAILURE;
+ 	for (auto *o : gOids)
+ 		sysctl_register_oid(o);
+ 	IOService::publishResource("XeGfxArm");
+@@ -3327,7 +3476,7 @@ _start(kmod_info_t *ki, void *)
+ extern "C" kern_return_t
+ _stop(kmod_info_t *, void *)
+ {
+-	if (gStage > 0 || gBootArmed)
++	if (gShimStarted || gStage > 0 || gBootArmed)
+ 		return KERN_FAILURE;	/* no teardown yet / the boot thread still owns the stages */
+ 	for (auto *o : gOids)
+ 		sysctl_unregister_oid(o);
+@@ -3339,7 +3488,7 @@ _stop(kmod_info_t *, void *)
+ 	thread_call_cancel(gLowmemCall);
+ 	thread_call_free(gLowmemCall);
+ 	IOLockFree(gStageLock);
+-	IOSimpleLockFree(gLogLock);
++	xg_irq_destroy(&gLogLock);
+ 	IOLockFree(gSnapLock);
+ 	IOLockFree(gSleepGateLock);
+ 	return KERN_SUCCESS;

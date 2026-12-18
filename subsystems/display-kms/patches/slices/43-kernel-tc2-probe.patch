@@ -1,0 +1,327 @@
+diff --git a/gpu/xkpi/src/i915/xg_display_hook.c b/gpu/xkpi/src/i915/xg_display_hook.c
+index 7ed0054..f5e1ef7 100644
+--- a/gpu/xkpi/src/i915/xg_display_hook.c
++++ b/gpu/xkpi/src/i915/xg_display_hook.c
+@@ -3544,6 +3544,312 @@ out2:
+ 	return (ret);
+ }
+ 
++#ifndef XG_OMIT_TC2_PROBE
++#include "i915_reg.h"
++#include "intel_cx0_phy_regs.h"
++#include "intel_hti.h"
++
++/*
++ * One diagnostic consumer of the pre-filter VBT snapshot. Never publish a
++ * DRM encoder: intel_tc_port_init_mode() can change PHY ownership at readout.
++ * Use PE directly: getenv_int also accepts a writable debug.xegfx_env.
++ */
++extern int PE_parse_boot_argn(const char *, void *, int);
++
++struct xg_tc2 {
++	struct intel_display *display;
++	bool mot, started;
++	u64 deadline;
++	u32 pica, sde, hot, iom, buf;
++};
++
++static const char *
++xg_tc2_live(struct xg_tc2 *tc, const char **mode)
++{
++	struct intel_display *d = tc->display;
++	bool dp, tbt;
++
++	*mode = "unknown";
++	tc->pica = intel_de_read(d, PICAINTERRUPT_ISR);
++	tc->sde = intel_de_read(d, SDEISR);
++	tc->hot = intel_de_read(d, XELPDP_PORT_HOTPLUG_CTL(HPD_PORT_TC2));
++	tc->iom = intel_de_read(d, TCSS_DDI_STATUS(TC_PORT_2));
++	tc->buf = intel_de_read(d, XELPDP_PORT_BUF_CTL1(d, PORT_TC2));
++	if (tc->pica == ~0U || tc->sde == ~0U || tc->hot == ~0U ||
++	    tc->iom == ~0U || tc->buf == ~0U)
++		return "invalid-mmio";
++	dp = tc->pica & XELPDP_DP_ALT_HOTPLUG(HPD_PORT_TC2);
++	tbt = tc->pica & XELPDP_TBT_HOTPLUG(HPD_PORT_TC2);
++	if (dp && tbt)
++		return "ambiguous-hpd";
++	if (tbt) {
++		*mode = "tbt-alt";
++		return "tunnel";
++	}
++	if (!dp) {
++		*mode = "disconnected";
++		return "no-live-hpd";
++	}
++	*mode = "dp-alt";
++	if (tc->buf & XELPDP_PORT_BUF_IO_SELECT_TBT)
++		return "tunnel";
++	if (!(tc->iom & TCSS_DDI_STATUS_READY))
++		return "not-ready";
++	if (!(tc->buf & XELPDP_TCSS_POWER_STATE))
++		return "tcss-off";
++	if (!(tc->buf & XELPDP_TC_PHY_OWNERSHIP))
++		return "not-owned";
++	return NULL;
++}
++
++/* Never issue a power transition or drive a tunnel. Repeat before each
++ * request, including STOP. No IIR acknowledge, retry loop or PHY reset. */
++static const char *
++xg_tc2_idle(struct xg_tc2 *tc, u32 *ctl)
++{
++	struct intel_display *d = tc->display;
++	const char *mode, *why = xg_tc2_live(tc, &mode);
++	u32 v;
++
++	if (why)
++		return why;
++	v = intel_de_read(d, XELPDP_DP_AUX_CH_CTL(d, AUX_CH_USBC2));
++	if (v == ~0U || (v & (DP_AUX_CH_CTL_SEND_BUSY | DP_AUX_CH_CTL_TBT_IO |
++	    DP_AUX_CH_CTL_PSR_DATA_AUX_REG_SKL | DP_AUX_CH_CTL_AUX_AKSV_SELECT)))
++		return "aux-unsafe";
++	if (!(v & XELPDP_DP_AUX_CH_CTL_POWER_REQUEST))
++		return "aux-off";
++	*ctl = v;
++	return NULL;
++}
++
++/* Allow a full software poll window (4 ms hardware timeout + margin)
++ * before the 25 ms data cutoff. STOP has its own window, with the last
++ * 100 us reserved for a guarded restore of the original control word. */
++#define XG_TC2_POLL_NS 5000000ULL
++#define XG_TC2_CLEAR (DP_AUX_CH_CTL_DONE | DP_AUX_CH_CTL_TIME_OUT_ERROR | \
++    DP_AUX_CH_CTL_RECEIVE_ERROR)
++
++static const char *
++xg_tc2_write(struct xg_tc2 *tc, i915_reg_t reg, u32 value, u64 latest)
++{
++	u32 ctl;
++	const char *why = xg_tc2_idle(tc, &ctl);
++
++	if (why)
++		return why;
++	if (ktime_get_ns() >= latest)
++		return "budget";
++	intel_de_write(tc->display, reg, value);
++	return NULL;
++}
++
++static const char *
++xg_tc2_msg(struct xg_tc2 *tc, u8 op, u8 *data, unsigned int len)
++{
++	struct intel_display *d = tc->display;
++	i915_reg_t ctl = XELPDP_DP_AUX_CH_CTL(d, AUX_CH_USBC2);
++	u32 v, word, size;
++	unsigned int i, n;
++	u64 start, now, latest = tc->deadline;
++	const char *why;
++
++	if (op & XG_AUX_I2C_MOT)
++		latest -= XG_TC2_POLL_NS;
++	else if (!len)
++		latest -= 4000000ULL; /* STOP needs a full hardware window. */
++	if (ktime_get_ns() >= latest)
++		return "budget";
++	if (len > 16 || (!data && len > 1))
++		return "length";
++	word = (u32)op << 28;
++	if (op != XG_AUX_NATIVE_READ)
++		word |= XG_DDC_ADDR << 8;
++	if (len)
++		word |= len - 1;
++	size = !len ? 3 : data ? 4 : 5;
++	why = xg_tc2_write(tc, XELPDP_DP_AUX_CH_DATA(d, AUX_CH_USBC2, 0), word, latest);
++	if (!why && size == 5)
++		why = xg_tc2_write(tc, XELPDP_DP_AUX_CH_DATA(d, AUX_CH_USBC2, 1), 0, latest);
++	if (why)
++		return why;
++	why = xg_tc2_write(tc, ctl, DP_AUX_CH_CTL_SEND_BUSY | XG_TC2_CLEAR |
++	    XELPDP_DP_AUX_CH_CTL_POWER_REQUEST | DP_AUX_CH_CTL_TIME_OUT_MAX |
++	    DP_AUX_CH_CTL_MESSAGE_SIZE(size) | DP_AUX_CH_CTL_FW_SYNC_PULSE_SKL(18) |
++	    DP_AUX_CH_CTL_SYNC_PULSE_SKL(32), latest);
++	if (why)
++		return why;
++	tc->started = true;
++	if (op & XG_AUX_I2C_MOT)
++		tc->mot = true;
++	start = ktime_get_ns();
++	for (i = 0; i < 500; i++) {
++		v = intel_de_read(d, ctl);
++		if (v == ~0U || !(v & XELPDP_DP_AUX_CH_CTL_POWER_REQUEST))
++			return "aux-lost";
++		now = ktime_get_ns();
++		if (now >= tc->deadline || now - start >= XG_TC2_POLL_NS)
++			return "timeout";
++		if (!(v & DP_AUX_CH_CTL_SEND_BUSY))
++			break;
++		if (tc->deadline - now < 10000ULL)
++			return "timeout";
++		udelay(10);
++	}
++	if (v & DP_AUX_CH_CTL_SEND_BUSY)
++		return "timeout";
++	if (v & DP_AUX_CH_CTL_TIME_OUT_ERROR)
++		return "hw-timeout";
++	if (!(v & DP_AUX_CH_CTL_DONE) || (v & DP_AUX_CH_CTL_RECEIVE_ERROR))
++		return "rx-error";
++	n = REG_FIELD_GET(DP_AUX_CH_CTL_MESSAGE_SIZE_MASK, v);
++	/* A NACK or DEFER may consist of just the reply byte. */
++	if (!n || n > 17)
++		return "length";
++	for (i = 0; i < n; i++) {
++		if (!(i & 3))
++			word = intel_de_read(d, XELPDP_DP_AUX_CH_DATA(d, AUX_CH_USBC2, i >> 2));
++		if (!i && (word >> 28))
++			return "nack-or-defer";
++		if (!i && n != 1 + (data ? len : 0))
++			return "length";
++		if (i && data)
++			data[i - 1] = word >> (24 - (i & 3) * 8);
++	}
++	return NULL;
++}
++
++static const char *
++xg_tc2_read(struct xg_tc2 *tc, u8 *rev, u8 *edid)
++{
++	const char *why, *cleanup;
++	u32 saved;
++	int i;
++
++	why = xg_tc2_idle(tc, &saved);
++	if (why)
++		return why;
++	/* Display 14 requires a fixed settle time, POWER_STATUS isn't enough. */
++	if (ktime_get_ns() + 600000ULL >= tc->deadline)
++		return "budget";
++	udelay(600);
++	why = xg_tc2_msg(tc, XG_AUX_NATIVE_READ, rev, 1);
++	if (!tc->started)
++		return why;
++	if (!why && (*rev == 0 || *rev == 0xff))
++		why = "bad-dpcd";
++	if (!why)
++		why = xg_tc2_msg(tc, XG_AUX_I2C_WRITE | XG_AUX_I2C_MOT, NULL, 1);
++	for (i = 0; !why && i < 128; i += 16)
++		why = xg_tc2_msg(tc, XG_AUX_I2C_READ | XG_AUX_I2C_MOT, edid + i, 16);
++
++	/* Never snapshot a reply as the inherited AUX configuration. */
++	tc->deadline += 4900000ULL;
++	if (tc->mot) {
++		/* A timed-out MOT may still drain. Leave 4 ms for STOP even
++		 * when the last busy poll straddles the data cutoff. */
++		if (why && !strcmp(why, "timeout")) {
++			for (i = 0; i < 500 && ktime_get_ns() + 4010000ULL < tc->deadline; i++) {
++				u32 v = intel_de_read(tc->display,
++				    XELPDP_DP_AUX_CH_CTL(tc->display, AUX_CH_USBC2));
++				if (v == ~0U || !(v & XELPDP_DP_AUX_CH_CTL_POWER_REQUEST) ||
++				    !(v & DP_AUX_CH_CTL_SEND_BUSY))
++					break;
++				udelay(10);
++			}
++		}
++		cleanup = xg_tc2_msg(tc, XG_AUX_I2C_READ, NULL, 0);
++		if (!why)
++			why = cleanup;
++	}
++	cleanup = xg_tc2_write(tc, XELPDP_DP_AUX_CH_CTL(tc->display, AUX_CH_USBC2),
++	    saved | XG_TC2_CLEAR, tc->deadline + 100000ULL);
++	if (why || cleanup)
++		return why ? why : cleanup;
++	return xg_edid_block_ok(edid, 1) ? NULL : "bad-edid";
++}
++
++static noinline void
++xg_tc2_probe_enabled(struct intel_display *display)
++{
++	struct xg_tc2 tc = { .display = display };
++	struct xg_kms_connector_info c = { .size = sizeof(c) };
++	struct drm_i915_private *i915 = to_i915(display->drm);
++	const char *mode, *why;
++	u8 rev = 0, edid[128] = {};
++	char line[212];
++	int i;
++	bool found = false, panel = false, hdmi = false;
++
++	if (!IS_METEORLAKE(i915) || DISPLAY_VER(display) != 14 ||
++	    !(DISPLAY_RUNTIME_INFO(display)->port_mask & BIT(PORT_TC2)) ||
++	    intel_hti_uses_phy(display, PHY_G) || !preemption_enabled() ||
++	    !ml_get_interrupts_enabled() || gXgAuxDisplay != display ||
++	    gXgChildCount != 3 || gXgChildSize != XG_KMS_CHILD_BYTES)
++		goto reject;
++
++	/* Match this board, reject aliases (including a shared eDP AUX).
++	 * VBT 253 reports dp_support=0 even for DP-G; use device_type. */
++	for (i = 0; i < gXgChildCount; i++) {
++		if (xg_kms_get_connector_info(NULL, i, &c) != XG_KMS_OK)
++			goto reject;
++		if (!panel && c.handle == 0x08 && c.port == 10 && c.device_type == 0x1806 && c.aux_channel == 0x40) {
++			panel = true;
++			continue;
++		}
++		if (!hdmi && c.handle == 0x10 && c.port == 18 && c.device_type == 0x60d2 && c.aux_channel == 0x80) {
++			hdmi = true;
++			continue;
++		}
++		if (found || c.port != 15 || c.handle != 0x20 || c.device_type != 0x68c6 ||
++		    c.aux_channel != 0x70 || c.type != XG_KMS_CONN_DP ||
++		    !c.dp_usb_type_c || c.tbt)
++			goto reject;
++		found = true;
++	}
++	if (!found || !panel || !hdmi)
++		goto reject;
++
++	tc.deadline = ktime_get_ns() + 25000000ULL;
++	why = xg_tc2_live(&tc, &mode);
++	if (why && !strcmp(why, "invalid-mmio")) {
++		xg_display_note(display, "tc2: live=unknown hpd=unknown aux=invalid-mmio edid=none");
++		return;
++	}
++	snprintf(line, sizeof(line),
++	    "tc2: C20 live=%s width_code=%u hpd(dp/tbt/sde)=%d/%d/%d detect=%d ready=%d power=%d owned=%d iom=%08x buf=%08x",
++	    mode, (unsigned int)REG_FIELD_GET(XELPDP_PORT_WIDTH_MASK, tc.buf), !!(tc.pica & XELPDP_DP_ALT_HOTPLUG(HPD_PORT_TC2)),
++	    !!(tc.pica & XELPDP_TBT_HOTPLUG(HPD_PORT_TC2)),
++	    !!(tc.sde & SDE_TC_HOTPLUG_ICP(HPD_PORT_TC2)),
++	    !!(tc.hot & XELPDP_DP_ALT_HOTPLUG_ENABLE), !!(tc.iom & TCSS_DDI_STATUS_READY),
++	    !!(tc.buf & XELPDP_TCSS_POWER_STATE), !!(tc.buf & XELPDP_TC_PHY_OWNERSHIP),
++	    tc.iom, tc.buf);
++	xg_display_note(display, line);
++	if (!why)
++		why = xg_tc2_read(&tc, &rev, edid);
++	if (why)
++		snprintf(line, sizeof(line), "tc2: aux=%s dpcd=%02x edid=none", why, rev);
++	else
++		snprintf(line, sizeof(line),
++		    "tc2: aux=ok dpcd=%02x edid=base-ok mfg=%02x%02x product=%02x%02x ext=%u checksum=%02x",
++		    rev, edid[8], edid[9], edid[11], edid[10], edid[126], edid[127]);
++	xg_display_note(display, line);
++	return;
++reject:
++	xg_display_note(display, "tc2: live=unknown hpd=unknown aux=platform-or-vbt-skip edid=none");
++}
++
++/* Keep the AUX frame and all VBT parsing out of the disabled path. */
++static noinline void
++xg_tc2_probe(struct intel_display *display)
++{
++	int arg = 0;
++
++	if (PE_parse_boot_argn("xegfx_ext_tc2", &arg, sizeof(arg)) && arg == 1)
++		xg_tc2_probe_enabled(display);
++}
++#endif
++
+ void
+ xg_display_kms_check(struct intel_display *display)
+ {
+@@ -3834,4 +4140,9 @@ xg_display_kms_check(struct intel_display *display)
+ 		drm_framebuffer_put(fb);	/* a committed plane state holds its own reference */
+ 	if (xg_display_kms_level() >= 3)
+ 		xg_display_kms_dump(display);	/* the crtc as i915 now knows it, after the commit */
++#ifndef XG_OMIT_TC2_PROBE
++	/* Probe thread, after the eDP commit/dump and outside modeset locks. */
++	if (gXgKmsCommitted == 1 && !gXgKmsLastCommitRet && gXgKmsDisplay == display)
++		xg_tc2_probe(display);
++#endif
+ }

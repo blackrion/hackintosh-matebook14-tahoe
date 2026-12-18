@@ -45,6 +45,17 @@
 | `39-xemtl-attachment-feedback-loop` | plugin |
 | `40-xemtl-scheduled-after-submit` | plugin |
 | `41-xemtl-protected-ccs-scanout` | plugin |
+| `42-kernel-irq-latency` | core |
+| `43-kernel-tc2-probe` | core |
+
+Slice 43 is off by default. Only the boot argument `xegfx_ext_tc2=1` enables
+a one-shot TC2 diagnostic after successful eDP handoff. Look for `tc2:` in
+`debug.xegfx_disp`. It samples HPD, IOM and C20 ownership without acquiring
+power or a PHY. Only a live, owned port with idle, powered USBC2 AUX can
+issue DPCD and base EDID reads (AUX DATA/CTL and DDC index writes only).
+The transfer budget is 25 ms plus 5 ms for STOP. No link training, external
+framebuffer or hotplug worker is added. Run `python3 -B tests/test_tc2_probe.py`
+with `FLMH_CANARY_PINS` set for the compiled offline tests.
 
 The separate `kms_translator` group applies `translator/01-air-inline-splat.patch` and
 `translator/02-air-singleton-sampler.patch` to metal2vulkan in the plugin checkout. `build-xemtl` needs Cargo,
@@ -101,6 +112,14 @@ See [recovery](../../../docs/runbooks/recovery.md) for backup, deployment and ro
   `shutdown=clean` and does not trip the IntelFB fallback.
 
 ## Gates
+
+Slice 42 exposes `sysctl -n debug.xegfx_irq_max_us` (read-only). It reports the
+longest completed interval in whole microseconds across marked outer spin/filter
+sections and scheduler/log lock attempts, including native lock acquisition.
+Each CPU maintains a peak in clock ticks. Only reads aggregate and convert the
+values. Reads never reset the peak. This excludes waits with interrupts enabled
+and cannot diagnose an interval that never returns. The pinned offline test is
+`python3 -B tests/test_xegfx_irq_latency.py`.
 
 For strict offline replay, set `FLMH_CANARY_PINS` to a directory of local Git repositories (symlinks
 are fine) named `wtl_nvidia_gfx_core`, `wtl_nvidia_gfx_plugin`, `arrow_whatever`, `drm_kmod` and
