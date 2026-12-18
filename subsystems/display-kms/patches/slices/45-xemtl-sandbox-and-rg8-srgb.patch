@@ -1,0 +1,1513 @@
+diff --git a/plugin/NVMTLForward.m b/plugin/NVMTLForward.m
+index f8031c6..6cfc9ec 100644
+--- a/plugin/NVMTLForward.m
++++ b/plugin/NVMTLForward.m
+@@ -278,8 +278,7 @@ static void nvfwd_forward(id self, SEL _cmd, NSInvocation *inv)
+         CFRelease(k);
+     }
+     if (count <= 3 || (count % 1000) == 0) {
+-        extern const char *nvmtl_log_path(void);
+-        FILE *lf = fopen(nvmtl_log_path(), "a");
++        FILE *lf = nvmtl_log_open();
+         const char *rt_ = [[inv methodSignature] methodReturnType];
+         static const char *const kApple_[] = { "_MTLFunctionInternal", "_MTLFunction", "_MTLLibrary",
+                                                "_MTLDevice", "_MTLCommandQueue", "_MTLCommandBuffer", NULL };
+diff --git a/plugin/NVMTLLibraryLoad.m b/plugin/NVMTLLibraryLoad.m
+index d0bcaf7..062b22d 100644
+--- a/plugin/NVMTLLibraryLoad.m
++++ b/plugin/NVMTLLibraryLoad.m
+@@ -146,39 +146,50 @@ static int nvmtl_xlate_ready(void) {
+ 
+ static _Atomic unsigned long gAirHit, gAirMiss, gAirStored;
+ 
+-static BOOL nvmtl_cache_probe_dir(NSString *d) {
+-    if (!d.length) return NO;
+-    const char *ds = d.fileSystemRepresentation;
+-    if (!ds) return NO;
++#define NVMTL_SHARED_RO_ROOT "/Library/GPUBundles/xemtl"
++// The RO tree follows the loaded bundle, never HOME, cwd or a search path.
++// A staged copy must have a private, same-owner sibling. Installed bundles
++// always use the fixed system tree.
++static NSString *nvmtl_shared_root(void) {
++    static NSString *root;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        root = @NVMTL_SHARED_RO_ROOT;
++        Dl_info di;
++        if (!dladdr((const void *)nvmtl_shared_root, &di) || !di.dli_fname) return;
++        NSString *exe = [@(di.dli_fname) stringByResolvingSymlinksInPath];
++        if (![exe hasSuffix:@"/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver"] ||
++            [exe hasPrefix:@"/Library/"] || issetugid()) return;
++        NSString *parent = exe;
++        for (int i = 0; i < 4; ++i) parent = parent.stringByDeletingLastPathComponent;
++        NSString *sibling = [parent stringByAppendingPathComponent:@"xemtl"];
++        for (NSString *p in @[parent, sibling]) {
++            struct stat st;
++            if (lstat(p.fileSystemRepresentation, &st) || !S_ISDIR(st.st_mode) ||
++                st.st_uid != geteuid() || (st.st_mode & 0022)) return;
++        }
++        root = sibling;
++    });
++    return root;
++}
++static BOOL nvmtl_is_shared_ro_path(NSString *path) {
++    if (!path.length) return NO;
++    for (NSString *root in @[@NVMTL_SHARED_RO_ROOT, nvmtl_shared_root()])
++        if ([path hasPrefix:[root stringByAppendingString:@"/"]] || [path isEqualToString:root]) return YES;
++    return NO;
++}
++static BOOL nvmtl_cache_prepare_dir(NSString *d) {
++    if (!d.isAbsolutePath || nvmtl_is_shared_ro_path(d.stringByResolvingSymlinksInPath) ||
++        !nvmtl_writable_dir(d)) return NO;
+     struct stat st;
+-    if (stat(ds, &st) == 0 && S_ISDIR(st.st_mode)) {
+-        /* Skip write-create probe when directory already exists but is not writable (avoids sandbox deny noise). */
+-        if (access(ds, W_OK) != 0) return NO;
+-    } else {
+-        [[NSFileManager defaultManager] createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
+-    }
+-    char p1[PATH_MAX], p2[PATH_MAX];
+-    if (snprintf(p1, sizeof p1, "%s/.xemtl-wprobe-%d.tmp", ds, getpid()) >= (int)sizeof p1 ||
+-        snprintf(p2, sizeof p2, "%s/.xemtl-wprobe-%d", ds, getpid()) >= (int)sizeof p2)
+-        return NO;
+-    int fd = open(p1, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+-    if (fd < 0) return NO;
+-    char z = 0;
+-    ssize_t wr = write(fd, &z, 1);
+-    close(fd);
+-    if (wr != 1) { unlink(p1); return NO; }
+-    if (rename(p1, p2) != 0) { unlink(p1); return NO; }
+-    unlink(p2);
+-    return YES;
++    if (lstat(d.fileSystemRepresentation, &st) &&
++        ![[NSFileManager defaultManager] createDirectoryAtPath:d withIntermediateDirectories:YES
++                       attributes:@{NSFilePosixPermissions:@0700} error:nil]) return NO;
++    return !lstat(d.fileSystemRepresentation, &st) && S_ISDIR(st.st_mode) &&
++           st.st_uid == geteuid() && !(st.st_mode & 0022) && !access(d.fileSystemRepresentation, W_OK | X_OK);
+ }
+ static NSArray<NSString *> *nvmtl_sandbox_cache_fallbacks(NSString *leaf) {
+     NSMutableArray<NSString *> *list = [NSMutableArray new];
+-    NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
+-    const char *home = getenv("HOME");
+-    if (bid.length && home && *home) {
+-        NSString *e5 = [NSString stringWithFormat:@"%s/Library/Caches/%@/com.apple.e5rt.e5bundlecache/xemtl/%@", home, bid, leaf];
+-        [list addObject:e5];
+-    }
+     char utd[PATH_MAX];
+     const size_t tn = confstr(_CS_DARWIN_USER_TEMP_DIR, utd, sizeof utd);
+     if (tn > 0 && tn <= sizeof utd) {
+@@ -192,11 +203,6 @@ static BOOL nvmtl_cache_probe_dir(NSString *d) {
+     }
+     return list;
+ }
+-#define NVMTL_SHARED_RO_ROOT "/Library/GPUBundles/xemtl"
+-static BOOL nvmtl_is_shared_ro_path(NSString *path) {
+-    if (!path.length) return NO;
+-    return [path hasPrefix:@NVMTL_SHARED_RO_ROOT "/"] || [path isEqualToString:@NVMTL_SHARED_RO_ROOT];
+-}
+ static void nvmtl_safe_utimes(NSString *path) {
+     if (!path.length || nvmtl_is_shared_ro_path(path)) return;
+     utimes(path.fileSystemRepresentation, NULL);
+@@ -205,24 +211,70 @@ static void nvmtl_safe_utimes(NSString *path) {
+     if (!path.length || nvmtl_is_shared_ro_path(path)) return nil;
+     NSString *leaf = path.lastPathComponent;
+     if (!leaf.length) return nil;
+-    return [[@NVMTL_SHARED_RO_ROOT stringByAppendingPathComponent:sub] stringByAppendingPathComponent:leaf];
++    return [[nvmtl_shared_root() stringByAppendingPathComponent:sub] stringByAppendingPathComponent:leaf];
+ }
+-static NSString *nvmtl_aircache_read(NSString *path) {
+-    if (!path.length) return nil;
+-    NSString *hit = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
++static NSString *nvmtl_aircache_read(NSString *leaf, NSString *path) {
++    NSString *hit = path ? [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] : nil;
+     if (hit.length) return hit;
+-    NSString *ro = nvmtl_shared_ro_sibling(path, @"aircache");
++    NSString *ro = nvmtl_shared_ro_sibling(leaf, @"aircache");
+     return ro ? [NSString stringWithContentsOfFile:ro encoding:NSUTF8StringEncoding error:nil] : nil;
+ }
+-static NSData *nvmtl_spvcache_read(NSString *path, BOOL *fromShared) {
+-    if (fromShared) *fromShared = NO;
++static _Atomic unsigned long gSpvRoHits;
++unsigned long nvmtl_spvcache_ro_hits(void) { return atomic_load(&gSpvRoHits); }
++
++static BOOL nvmtl_cache_valid(NSData *data, NSString *leaf) {
++    if (!data.length) return NO;
++    if ([leaf containsString:@".refl1."]) {
++        id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
++        return [obj isKindOfClass:NSDictionary.class] && [obj count];
++    }
++    if (data.length < 20 || data.length % 4) return NO;
++    const uint32_t *words = data.bytes;
++    if (words[0] != 0x07230203u || !words[3] || words[4]) return NO;
++    BOOL entry = NO, end = NO;
++    for (size_t i = 5, n = data.length / 4; i < n; ) {
++        uint32_t len = words[i] >> 16, op = words[i] & 65535;
++        if (!len || len > n - i) return NO;
++        if (op == 15 && len >= 4) entry = YES; // OpEntryPoint
++        if (op == 56 && len == 1) end = YES;   // OpFunctionEnd
++        i += len;
++    }
++    return entry && end;
++}
++static NSData *nvmtl_spvcache_file(NSString *path, BOOL shared) {
+     if (!path.length) return nil;
+-    NSData *hit = [NSData dataWithContentsOfFile:path];
+-    if (hit.length) return hit;
+-    NSString *ro = nvmtl_shared_ro_sibling(path, @"spvcache");
+-    if (!ro) return nil;
+-    hit = [NSData dataWithContentsOfFile:ro];
+-    if (hit.length && fromShared) *fromShared = YES;
++    // O_NONBLOCK also prevents a substituted FIFO from hanging the compiler before fstat.
++    int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
++    if (fd < 0) return nil;
++    struct stat st;
++    NSMutableData *data = nil;
++    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= (96u << 20) &&
++        (!shared || (!(st.st_mode & 0022) && (!st.st_uid || st.st_uid == geteuid())))) {
++        data = [NSMutableData dataWithLength:(NSUInteger)st.st_size];
++        uint8_t *buf = data.mutableBytes;
++        for (size_t off = 0, len = data.length; off < len; ) {
++            ssize_t n = read(fd, buf + off, len - off);
++            if (n < 0 && errno == EINTR) continue;
++            if (n <= 0) { data = nil; break; }
++            off += (size_t)n;
++        }
++    }
++    close(fd);
++    return data;
++}
++static NSData *nvmtl_spvcache_read(NSString *leaf, NSString *path, BOOL *fromShared) {
++    if (fromShared) *fromShared = NO;
++    if (!leaf.length || ![leaf isEqualToString:leaf.lastPathComponent]) return nil;
++    NSData *hit = nvmtl_spvcache_file(path, NO);
++    if (nvmtl_cache_valid(hit, leaf)) return hit;
++    NSString *ro = nvmtl_shared_ro_sibling(leaf, @"spvcache");
++    struct stat st;
++    if (!ro || lstat(ro.stringByDeletingLastPathComponent.fileSystemRepresentation, &st) ||
++        !S_ISDIR(st.st_mode) || (st.st_mode & 0022) || (st.st_uid && st.st_uid != geteuid())) return nil;
++    hit = nvmtl_spvcache_file(ro, YES);
++    if (!nvmtl_cache_valid(hit, leaf)) return nil;
++    if (fromShared) *fromShared = YES;
++    if (![leaf containsString:@".refl1."]) atomic_fetch_add(&gSpvRoHits, 1);
+     return hit;
+ }
+ static BOOL nvmtl_spvcache_exists(NSString *path) {
+@@ -250,28 +302,25 @@ static BOOL nvmtl_disk_cache_disallowed(void) {
+     static NSString *dir; static dispatch_once_t once;
+     dispatch_once(&once, ^{
+         const char *e = getenv("XEMTL_AIRCACHE");
+-        if (e) { dir = @(e); return; }
+-        if (nvmtl_cache_probe_dir(@NVMTL_AIRCACHE_DIR)) { dir = @NVMTL_AIRCACHE_DIR; return; }
++        if (e) { if (nvmtl_cache_prepare_dir(@(e))) dir = @(e); return; }
+         NSArray *c = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+         NSString *base = c.count ? c[0] : NSTemporaryDirectory();
+         NSString *cand = [base stringByAppendingPathComponent:@"xemtl/aircache"];
+-        if (nvmtl_cache_probe_dir(cand)) { dir = cand; return; }
++        if (nvmtl_cache_prepare_dir(cand)) { dir = cand; return; }
+         char ucd[PATH_MAX];
+         const size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, ucd, sizeof ucd);
+         if (n > 0 && n <= sizeof ucd) {
+             const char *prog = getprogname();
+             if (prog && *prog) {
+                 NSString *own = [[@(ucd) stringByAppendingPathComponent:@(prog)] stringByAppendingPathComponent:@"xemtl/aircache"];
+-                if (nvmtl_cache_probe_dir(own)) { dir = own; return; }
++                if (nvmtl_cache_prepare_dir(own)) { dir = own; return; }
+             }
+             NSString *alt = [@(ucd) stringByAppendingPathComponent:@"xemtl/aircache"];
+-            if (nvmtl_cache_probe_dir(alt)) { dir = alt; return; }
++            if (nvmtl_cache_prepare_dir(alt)) { dir = alt; return; }
+         }
+         for (NSString *fb in nvmtl_sandbox_cache_fallbacks(@"aircache")) {
+-            if (nvmtl_cache_probe_dir(fb)) { dir = fb; return; }
++            if (nvmtl_cache_prepare_dir(fb)) { dir = fb; return; }
+         }
+-        dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"xemtl/aircache"];
+-        if (dir) [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+     });
+     return dir;
+ }
+@@ -392,16 +441,6 @@ static void nvmtl_spvcache_trim_async(NSString *dir) {
+     });
+ }
+ 
+-// The SPIR-V cache folder is chosen once, by creating it and writing to it. Sandboxed agents (iconservicesagent) could
+-// not create the folder beside their AIR cache; every store failed with "folder doesn't exist" and every launch
+-// translated its shaders again. The process's own temporary folder is always writable inside its sandbox.
+-static BOOL nvmtl_dir_writable(NSString *d) {
+-    if (!d || ![[NSFileManager defaultManager] createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil]) return NO;
+-    NSString *probe = [d stringByAppendingPathComponent:[NSString stringWithFormat:@".probe-%d", getpid()]];
+-    const BOOL ok = [[NSData data] writeToFile:probe options:0 error:nil];
+-    if (ok) unlink(probe.fileSystemRepresentation);
+-    return ok;
+-}
+ // A cache entry's name carries the build of the translator that made it, so after a driver update none of the older
+ // entries can ever be found again: they are dead weight, and the first login after an update pays to translate
+ // everything from scratch while they sit there. The folder is swept once per process, on a background queue, so no
+@@ -458,24 +497,29 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
+         { char ucd[PATH_MAX]; const size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, ucd, sizeof ucd);
+           const char *prog = getprogname();
+           if (n > 0 && n <= sizeof ucd && prog && *prog) own = [[@(ucd) stringByAppendingPathComponent:@(prog)] stringByAppendingPathComponent:@"xemtl/spvcache"]; }
+-        if (nvmtl_cache_probe_dir(beside)) dir = beside;
+-        else if (nvmtl_cache_probe_dir(own)) { dir = own; nvlog("spvcache: %s is not writable here - caching in %s", beside.UTF8String, own.UTF8String); }
++        if (nvmtl_cache_prepare_dir(beside)) dir = beside;
++        else if (nvmtl_cache_prepare_dir(own)) { dir = own; nvlog("spvcache: %s is not writable here - caching in %s", beside.UTF8String, own.UTF8String); }
+         // </wtl>
+-        else if (nvmtl_cache_probe_dir(tmp)) { dir = tmp; nvlog("spvcache: %s is not writable here - caching in %s", beside.UTF8String, tmp.UTF8String); }
++        else if (nvmtl_cache_prepare_dir(tmp)) { dir = tmp; nvlog("spvcache: %s is not writable here - caching in %s", beside.UTF8String, tmp.UTF8String); }
+         else {
+             for (NSString *fb in nvmtl_sandbox_cache_fallbacks(@"spvcache")) {
+-                if (nvmtl_cache_probe_dir(fb)) {
++                if (nvmtl_cache_prepare_dir(fb)) {
+                     dir = fb;
+                     nvlog("spvcache: sandbox fallback -> %s", fb.UTF8String);
+                     break;
+                 }
+             }
+-            if (!dir) nvlog("spvcache: no writable folder in this process (%s, %s) - translated shaders are not cached", beside.UTF8String, tmp ? tmp.UTF8String : "(disabled)");
+         }
+     });
+     return dir;
+ }
+ static NSString *nvmtl_spvcache_path_digest(const unsigned char h[CC_SHA256_DIGEST_LENGTH], NSString *stage) {
++    char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
++    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
++    return [NSString stringWithFormat:@"%s.%@.%s.c3.spv", hex, stage, gXlateTag];
++}
++static NSString *nvmtl_spvcache_rw(NSString *leaf) {
++    if (!leaf.length || ![leaf isEqualToString:leaf.lastPathComponent]) return nil;
+     NSString *d = nvmtl_spvcache_dir();
+     if (!d) return nil;
+     // Sweep the folder clear of other builds' entries once, here rather than where the folder is chosen: a process
+@@ -490,10 +534,8 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
+             if ([chosen getFileSystemRepresentation:dirc maxLength:sizeof dirc]) nvmtl_spvcache_drop_stale(dirc);
+         });
+     });
+-    char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
+-    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
+     nvmtl_spvcache_trim_async(d);
+-    return [d stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.%@.%s.c3.spv", hex, stage, gXlateTag]];
++    return [d stringByAppendingPathComponent:leaf];
+ }
+ static NSString *nvmtl_spvcache_path(NSData *air, NSString *stage) {
+     unsigned char h[CC_SHA256_DIGEST_LENGTH];
+@@ -677,18 +719,6 @@ uint32_t nvmtl_air_text_flags(NSString *ll) {
+     return nvmtl_spvcache_path_digest(h, stage);
+ }
+ // <wtl>
+-// The memo's name for an entry when this process has no cache folder (a sandbox that allows none): the same digest
+-// without a directory, so a process that cannot store files still keeps what it translated.
+-static NSString *nvmtl_spvcache_memo_key_air(XeMTLAirDigest *ad, NSData *tail, NSString *stage) {
+-    stage = nvmtl_call_cache_stage(stage, ad->_callsNormalized);
+-    CC_SHA256_CTX c = ad->_ctx;
+-    unsigned char h[CC_SHA256_DIGEST_LENGTH];
+-    CC_SHA256_Update(&c, tail.bytes, (CC_LONG)tail.length);
+-    CC_SHA256_Final(h, &c);
+-    char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
+-    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
+-    return [NSString stringWithFormat:@"memo:%s.%@.%s", hex, stage, gXlateTag];
+-}
+ // </wtl>
+ /* Cache-file contents kept in memory, by file name. The name is the content digest plus the translator tag, so an entry is the
+  * answer for that exact input and translator; it is dropped by NSCache under memory pressure. */
+@@ -698,21 +728,69 @@ static BOOL nvmtl_is_spirv(NSData *d) {
+     memcpy(&magic, d.bytes, 4);
+     return magic == 0x07230203;
+ }
+-static NSCache *nvmtl_memo(void) {
+-    static NSCache *c; static dispatch_once_t once;
+-    dispatch_once(&once, ^{ c = [NSCache new]; c.totalCostLimit = 96u << 20; c.countLimit = 256; });
++// NSCache may release values under memory pressure. Track recency explicitly
++// because its eviction order and cost limit are otherwise advisory.
++@interface XeMTLShaderMemo : NSObject {
++    NSCache<NSString *, NSData *> *_values;
++    NSMutableOrderedSet<NSString *> *_recent;
++    NSMutableDictionary<NSString *, NSNumber *> *_costs;
++    NSUInteger _bytes;
++}
++@end
++@implementation XeMTLShaderMemo
++- (instancetype)init {
++    if ((self = [super init])) {
++        _values = [NSCache new];
++        _recent = [NSMutableOrderedSet new];
++        _costs = [NSMutableDictionary new];
++    }
++    return self;
++}
++- (void)forget:(NSString *)key {
++    _bytes -= _costs[key].unsignedIntegerValue;
++    [_costs removeObjectForKey:key];
++    [_recent removeObject:key];
++    [_values removeObjectForKey:key];
++}
++- (NSData *)objectForKey:(NSString *)key {
++    @synchronized (self) {
++        NSData *value = [_values objectForKey:key];
++        if (value) {
++            if (![_recent.lastObject isEqualToString:key]) {
++                [_recent removeObject:key];
++                [_recent addObject:key];
++            }
++        } else if (_costs[key]) [self forget:key];
++        return value;
++    }
++}
++- (void)setObject:(NSData *)value forKey:(NSString *)key cost:(NSUInteger)cost {
++    const NSUInteger budget = 96u << 20;
++    if (!value || !key || cost != value.length || cost > budget) return;
++    @synchronized (self) {
++        if (_costs[key]) [self forget:key];
++        while (_recent.count && (_recent.count >= 256 || _bytes > budget - cost))
++            [self forget:_recent.firstObject];
++        [_values setObject:value forKey:key cost:cost];
++        [_recent addObject:key];
++        _costs[key] = @(cost);
++        _bytes += cost;
++    }
++}
++@end
++static XeMTLShaderMemo *nvmtl_memo(void) {
++    static XeMTLShaderMemo *c; static dispatch_once_t once;
++    dispatch_once(&once, ^{ c = [XeMTLShaderMemo new]; });
+     return c;
+ }
+ 
+ static BOOL nvmtl_air_unroll_wanted(NSData *air);
+-static NSString *nvmtl_aircache_path(NSData *air) {
+-    NSString *ad = nvmtl_aircache_dir();
+-    if (!ad) return nil;
++static NSString *nvmtl_aircache_leaf(NSData *air) {
+     unsigned char h[CC_SHA256_DIGEST_LENGTH];
+     CC_SHA256(air.bytes, (CC_LONG)air.length, h);
+     char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
+     for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
+-    return [[ad stringByAppendingPathComponent:@(hex)] stringByAppendingPathExtension:
++    return [@(hex) stringByAppendingPathExtension:
+             nvmtl_air_unroll_wanted(air) ? @"u2.ll" : @"ll"];
+ }
+ 
+@@ -923,8 +1001,9 @@ static BOOL nvmtl_air_unroll_wanted(NSData *air) {
+ }
+ 
+ static NSString *nvmtl_air_to_text(NSData *air) {
+-    NSString *cache = nvmtl_aircache_path(air);
+-    NSString *hit = nvmtl_aircache_read(cache);
++    NSString *leaf = nvmtl_aircache_leaf(air);
++    NSString *cache = [nvmtl_aircache_dir() stringByAppendingPathComponent:leaf];
++    NSString *hit = nvmtl_aircache_read(leaf, cache);
+     if (hit.length) { gAirHit++; return nvmtl_air_text_made(hit); }   // <wtl>
+     gAirMiss++;
+     NSString *memoryIR = nvmtl_air_in_memory(air);
+@@ -934,6 +1013,7 @@ static BOOL nvmtl_air_unroll_wanted(NSData *air) {
+     }
+ 
+     NSString *dir = NSTemporaryDirectory();
++    if (!cache || !nvmtl_writable_dir(dir)) return nil;
+     NSString *inp = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"nvmtl-%d-%p.air", getpid(), air]];
+     NSString *outp = [inp stringByAppendingPathExtension:@"ll"];
+     if (![air writeToFile:inp atomically:NO]) { nvlog("library: cannot write %s", inp.UTF8String); return nil; }
+@@ -1148,12 +1228,15 @@ static BOOL nvmtl_entry_of(NSString *ll, NSString **name, NSString **stage) {
+         // The base key hashes bitcode, not the rewritten text. Keep the
+         // translator tag stable so the stale-file sweep preserves W3 entries.
+         NSString *keyStage = nvmtl_call_cache_stage(stage, objc_getAssociatedObject(ll, NVMTL_CALLS_KEY) != nil);
+-        NSString *spvp = nvmtl_spvcache_path(air, keyStage);
+-        BOOL spvFromShared = NO;
+-        NSData *spvData = getenv("XEMTL_SPVCACHE_OFF") ? nil : nvmtl_spvcache_read(spvp, &spvFromShared);
+-        int hit = spvData.length >= 20 && *(const uint32_t *)spvData.bytes == 0x07230203u;
++        NSString *leaf = nvmtl_spvcache_path(air, keyStage);
++        BOOL enabled = !getenv("XEMTL_SPVCACHE_OFF"), spvFromShared = NO;
++        NSData *memo = enabled ? [nvmtl_memo() objectForKey:leaf] : nil;
++        NSData *spvData = memo;
++        NSString *spvp = enabled && !spvData ? nvmtl_spvcache_rw(leaf) : nil;
++        if (enabled && !spvData) spvData = nvmtl_spvcache_read(leaf, spvp, &spvFromShared);
++        int hit = spvData != nil;
+         uint8_t *spv = NULL; size_t spvn = 0; char err[512] = { 0 };
+-        if (hit) { gSpvHit++; if (!spvFromShared) nvmtl_safe_utimes(spvp); }
++        if (hit) { gSpvHit++; if (spvp && !spvFromShared) nvmtl_safe_utimes(spvp); }
+         else {
+             gSpvMiss++;
+             if (xlate(ll.UTF8String, stage.UTF8String, &spv, &spvn, err, sizeof err) != 0) {
+@@ -1170,6 +1253,7 @@ static BOOL nvmtl_entry_of(NSString *ll, NSString **name, NSString **stage) {
+                         (size_t)spvData.length, werr.localizedDescription.UTF8String ?: "?");
+               } }
+         }
++        if (enabled && !memo && nvmtl_is_spirv(spvData)) [nvmtl_memo() setObject:spvData forKey:leaf cost:spvData.length];
+         if (spv && xlate_free) xlate_free(spv, spvn);
+         { double ms = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6;
+           nvtrace("XLATE %s %s %zu B %.1f ms %s", name.UTF8String, stage.UTF8String, (size_t)spvData.length, ms, hit ? "hit" : "miss"); }
+@@ -1243,12 +1327,10 @@ static BOOL nvmtl_entry_of(NSString *ll, NSString **name, NSString **stage) {
+     return (out.count || visible) ? [out copy] : nil;
+ }
+ 
+-static NSString *nvmtl_idx_path(NSData *key) {
+-    NSString *ad = nvmtl_aircache_dir();
+-    if (!ad) return nil;
++static NSString *nvmtl_idx_leaf(NSData *key) {
+     NSMutableString *h = [NSMutableString stringWithString:@"idx2-"]; const uint8_t *d = key.bytes;
+     for (NSUInteger i = 0; i < key.length; i++) [h appendFormat:@"%02x", d[i]];
+-    return [ad stringByAppendingPathComponent:[h stringByAppendingString:@".plist"]];
++    return [h stringByAppendingString:@".plist"];
+ }
+ static _Atomic unsigned long gLazyLibs, gLazyNames, gLazyForced, gLazyFail;
+ @interface XeMTLLazyAirs : NSDictionary { NSDictionary *_slot; NSArray *_blob; NSMutableArray *_text; os_unfair_lock _lk; }
+@@ -1325,10 +1407,11 @@ - (id)objectForKey:(id)key {
+     return [out copy];
+ }
+ static NSDictionary *nvmtl_index_metallib_disk(NSData *lib, NSData *key, NSDictionary **stageOut, NSDictionary **airOut) {
+-    NSString *p = getenv("XEMTL_IDXCACHE_OFF") ? nil : nvmtl_idx_path(key);
++    NSString *leaf = getenv("XEMTL_IDXCACHE_OFF") ? nil : nvmtl_idx_leaf(key);
++    NSString *p = leaf ? [nvmtl_aircache_dir() stringByAppendingPathComponent:leaf] : nil;
+     NSData *d = p ? [NSData dataWithContentsOfFile:p] : nil;
+-    if (!d && p) {
+-        NSString *ro = nvmtl_shared_ro_sibling(p, @"aircache");
++    if (!d && leaf) {
++        NSString *ro = nvmtl_shared_ro_sibling(leaf, @"aircache");
+         if (ro) d = [NSData dataWithContentsOfFile:ro];
+     }
+     if (d) {
+@@ -1341,7 +1424,7 @@ - (id)objectForKey:(id)key {
+             if (stageOut) *stageOut = st; if (airOut) *airOut = ai;
+             return fns;
+         }
+-        nvlog("library index: disk record %s does not validate against this library - rebuilding it", p.lastPathComponent.UTF8String);
++        if (p) nvlog("library index: disk record does not validate against this library - rebuilding it");
+     }
+     NSMutableArray *rec = [NSMutableArray new]; NSDictionary *st = nil, *ai = nil;
+     NSDictionary *fns = nvmtl_index_metallib_uncached(lib, &st, &ai, rec);
+@@ -1495,7 +1578,7 @@ int nvmtl_stat_same(const struct stat *a, const struct stat *b) {
+     const char *v = getenv("XEMTL_LINK_DUMP");
+     if (!v || !*v) return nil;
+     NSString *root = (v[0] == '/') ? [NSString stringWithUTF8String:v] : @"/tmp";
+-    return root ? [root stringByAppendingFormat:@"/nvmtl-link-%d", getpid()] : nil;
++    return nvmtl_writable_dir(root) ? [root stringByAppendingFormat:@"/nvmtl-link-%d", getpid()] : nil;
+ }
+ // Set by a caller that defers a function needing linked visible functions to pipeline creation. On that path a
+ // first specialization that stops at an unlinked call is expected, and logging it as a failure put a false
+@@ -1934,7 +2017,7 @@ static void nvmtl_fcwarm_kick(NSString *ll, XeMTLAirDigest *ad, NSString *mine)
+     NSString *llCopy = [ll copy];
+     unsigned queued = 0;
+     for (NSData *key in keys) {
+-        NSString *path = nvmtl_spvcache_path_air(ad, key, @"fc1");
++        NSString *path = nvmtl_spvcache_rw(nvmtl_spvcache_path_air(ad, key, @"fc1"));
+         if (!path || [path isEqualToString:mine] || nvmtl_spvcache_exists(path)) continue;
+         NSString *stage = nil; NSMutableData *packed = nil; size_t n = 0;
+         if (!nvmtl_fcwarm_unpack(key, &stage, &packed, &n)) continue;
+@@ -1981,7 +2064,7 @@ static void nvmtl_fcwarm_kick(NSString *ll, XeMTLAirDigest *ad, NSString *mine)
+                     for (size_t k = 0; k < n; k++) pay[k] = bytes[k];
+                     NSString *e = nil;
+                     BOOL reused = NO;
+-                    NSData *spv = nvmtl_fc_translate_once(path, llCopy, stage, idx, sz, pay, n, &e, &reused);
++                    NSData *spv = nvmtl_fc_translate_once(path.lastPathComponent, llCopy, stage, idx, sz, pay, n, &e, &reused);
+                     if (spv && nvmtl_is_spirv(spv)) {
+                         if (!reused && nvmtl_fcwarm_write_atomic(spv, path)) gFcStored++;
+                         os_unfair_lock_lock(&gFcWarmLock);
+@@ -2048,18 +2131,17 @@ static void nvmtl_fcwarm_kick(NSString *ll, XeMTLAirDigest *ad, NSString *mine)
+     NSData *json = [NSJSONSerialization dataWithJSONObject:config options:NSJSONWritingSortedKeys error:NULL];
+     XeMTLAirDigest *airDigest = nvmtl_air_state(ll);
+     if (!json || !airDigest) return nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
+-    NSString *path = nvmtl_spvcache_path_air(airDigest, json, @"fc1");
+-    // <wtl>
+-    NSString *memoKey = path ?: nvmtl_spvcache_memo_key_air(airDigest, json, @"fc1");
++    NSString *memoKey = nvmtl_spvcache_path_air(airDigest, json, @"fc1");
+     uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+     const BOOL fcCacheOn = !getenv("XEMTL_FCCACHE_OFF");
+     NSData *hit = fcCacheOn ? [nvmtl_memo() objectForKey:memoKey] : nil;
+-    if (hit) { gFcHit++; nvmtl_cache_touch(path); return hit; }   // return memo hit before any speculative kick
++    if (hit) { gFcHit++; return hit; }   // return memo hit before any speculative kick
+     BOOL fcFromShared = NO;
+-    if (fcCacheOn && path) hit = nvmtl_spvcache_read(path, &fcFromShared);
++    NSString *path = fcCacheOn ? nvmtl_spvcache_rw(memoKey) : nil;
++    if (fcCacheOn) hit = nvmtl_spvcache_read(memoKey, path, &fcFromShared);
+     if (fcCacheOn && path && !hit) {
+         hit = nvmtl_fcwarm_take_or_join(path);
+-        if (!hit) hit = nvmtl_spvcache_read(path, &fcFromShared);
++        if (!hit) hit = nvmtl_spvcache_read(memoKey, path, &fcFromShared);
+     }
+     // </wtl>
+     uint32_t magic = 0;
+@@ -2068,7 +2150,7 @@ static void nvmtl_fcwarm_kick(NSString *ll, XeMTLAirDigest *ad, NSString *mine)
+         if (magic == 0x07230203) {
+             gFcHit++; if (!fcFromShared) nvmtl_cache_touch(path);
+             [nvmtl_memo() setObject:hit forKey:memoKey cost:hit.length];   // <wtl>
+-            if (fcCacheOn) nvmtl_fcwarm_kick(ll, airDigest, path);
++            if (fcCacheOn && path) nvmtl_fcwarm_kick(ll, airDigest, path);
+             nvlog("fc cache: HIT %s %lu B %.1f ms [%lu hit, %lu miss, %lu stored]", name.UTF8String,
+                   (unsigned long)hit.length, (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6,
+                   gFcHit, gFcMiss, gFcStored);
+@@ -2079,7 +2161,7 @@ static void nvmtl_fcwarm_kick(NSString *ll, XeMTLAirDigest *ad, NSString *mine)
+     NSData *result = fcCacheOn && memoKey
+         ? nvmtl_fc_translate_once(memoKey, ll, stage, idx, sizes, payloads, n, err, &reused)
+         : nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
+-    if (reused) { gFcHit++; nvmtl_cache_touch(path); return result; }
++    if (reused) { gFcHit++; if (path) nvmtl_cache_touch(path); return result; }
+     gFcMiss++;
+     const uint64_t elapsed_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0;
+     if (result && fcCacheOn && path && nvmtl_fcwarm_on() &&
+@@ -2090,7 +2172,7 @@ static void nvmtl_fcwarm_kick(NSString *ll, XeMTLAirDigest *ad, NSString *mine)
+             NSData *stored = [result copy]; NSString *file = [path copy];
+             nvmtl_cache_io(^{ if (nvmtl_fcwarm_write_atomic(stored, file)) gFcStored++; });
+         }
+-        if (fcCacheOn) nvmtl_fcwarm_kick(ll, airDigest, path);
++        if (fcCacheOn && path) nvmtl_fcwarm_kick(ll, airDigest, path);
+         nvlog("fc cache: miss %s %lu B %.1f ms [%lu hit, %lu miss, %lu stored]", name.UTF8String,
+               (unsigned long)result.length, elapsed_ns / 1e6,
+               gFcHit, gFcMiss, gFcStored);
+@@ -2141,16 +2223,16 @@ static int nvmtl_reflect_air(XeMTLFunction *function, NSString *ll, NSString *st
+     NSDictionary *config = @{ @"stage": stage ?: @"", @"fc": fc, @"fcx": @(xlate_refl_fc != NULL) };
+     NSData *json = [NSJSONSerialization isValidJSONObject:config]
+                  ? [NSJSONSerialization dataWithJSONObject:config options:NSJSONWritingSortedKeys error:NULL] : nil;
+-    NSString *path = (airDigest && json) ? nvmtl_spvcache_path_air(airDigest, json, @"refl1") : nil;
+-    // <wtl>
+-    NSString *memoKey = path ?: ((airDigest && json) ? nvmtl_spvcache_memo_key_air(airDigest, json, @"refl1") : nil);
++    NSString *path = nil;
++    NSString *memoKey = (airDigest && json) ? nvmtl_spvcache_path_air(airDigest, json, @"refl1") : nil;
+     const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+     const BOOL useCache = memoKey && !getenv("XEMTL_REFLCACHE_OFF") && !getenv("XEMTL_SPVCACHE_OFF");
+     if (useCache) {
+         NSData *mem = [nvmtl_memo() objectForKey:memoKey];
+-        if (mem) { ++gRfHit; nvmtl_safe_utimes(path); return mem; }
++        if (mem) { ++gRfHit; return mem; }
+         BOOL rfFromShared = NO;
+-        NSData *hit = path ? nvmtl_spvcache_read(path, &rfFromShared) : nil;
++        path = nvmtl_spvcache_rw(memoKey);
++        NSData *hit = nvmtl_spvcache_read(memoKey, path, &rfFromShared);
+         id obj = hit.length ? [NSJSONSerialization JSONObjectWithData:hit options:0 error:NULL] : nil;
+         if ([obj isKindOfClass:[NSDictionary class]] && [(NSDictionary *)obj count]) {
+             unsigned long hn = ++gRfHit; if (!rfFromShared) nvmtl_safe_utimes(path);
+@@ -2191,14 +2273,19 @@ static int nvmtl_reflect_air(XeMTLFunction *function, NSString *ll, NSString *st
+         [key appendBytes:&idx[q] length:sizeof idx[q]]; [key appendBytes:&sizes[q] length:sizeof sizes[q]];
+         if (sizes[q] && payloads[q]) [key appendBytes:payloads[q] length:sizes[q]]; }
+     free(ord);
+-    NSString *path = nvmtl_spvcache_path(key, @"lk1");
++    NSString *leaf = nvmtl_spvcache_path(key, @"lk1");
++    BOOL enabled = !getenv("XEMTL_LINKCACHE_OFF") && !getenv("XEMTL_FCCACHE_OFF");
++    NSData *mem = enabled ? [nvmtl_memo() objectForKey:leaf] : nil;
++    if (mem) { gLkHit++; return mem; }
++    NSString *path = enabled ? nvmtl_spvcache_rw(leaf) : nil;
+     const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+     BOOL lkFromShared = NO;
+-    NSData *hit = (getenv("XEMTL_LINKCACHE_OFF") || getenv("XEMTL_FCCACHE_OFF")) ? nil : nvmtl_spvcache_read(path, &lkFromShared);
++    NSData *hit = enabled ? nvmtl_spvcache_read(leaf, path, &lkFromShared) : nil;
+     uint32_t magic = 0;
+     if (hit.length >= 20 && hit.length % 4 == 0) {
+         memcpy(&magic, hit.bytes, 4);
+         if (magic == 0x07230203) {
++            [nvmtl_memo() setObject:hit forKey:leaf cost:hit.length];
+             unsigned long hn = ++gLkHit; if (!lkFromShared) nvmtl_safe_utimes(path);
+             if (!(hn & (hn - 1))) nvlog("link cache: HIT %lu B %.2f ms [%lu hit, %lu miss, %lu stored]", (unsigned long)hit.length,
+                                         (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6, hn, (unsigned long)gLkMiss, (unsigned long)gLkStored);
+@@ -2207,6 +2294,7 @@ static int nvmtl_reflect_air(XeMTLFunction *function, NSString *ll, NSString *st
+     }
+     unsigned long mn = ++gLkMiss;
+     NSData *result = nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
++    if (enabled && nvmtl_is_spirv(result)) [nvmtl_memo() setObject:result forKey:leaf cost:result.length];
+     if (result && path && [result writeToFile:path atomically:YES]) gLkStored++;
+     if (!(mn & (mn - 1))) nvlog("link cache: miss %lu B %.2f ms [%lu hit, %lu miss, %lu stored]", (unsigned long)result.length,
+                                 (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6, (unsigned long)gLkHit, mn, (unsigned long)gLkStored);
+@@ -2627,12 +2715,11 @@ static void nvmtl_air_argbuf_walk(NSDictionary *nodes, NSString *node, NSUIntege
+     NSData *json=[NSJSONSerialization dataWithJSONObject:config options:NSJSONWritingSortedKeys error:NULL];
+     XeMTLAirDigest *airDigest=nvmtl_air_state(fn->_air);
+     if(!json || !airDigest)return nvmtl_translate_variant_uncached(fn,states,tgLen,err);
+-    NSString *path=nvmtl_spvcache_path_air(airDigest,json,@"variant1");
+-    // <wtl>
+-    NSString *memoKey=path ?: nvmtl_spvcache_memo_key_air(airDigest,json,@"variant1");   // no cache folder: the memo still serves this process
++    NSString *memoKey=nvmtl_spvcache_path_air(airDigest,json,@"variant1");
+     NSData *mem=[nvmtl_memo() objectForKey:memoKey];
+-    if(mem){nvmtl_safe_utimes(path);return mem;}
+-    NSData *hit=path?nvmtl_spvcache_read(path,NULL):nil;uint32_t magic=0;
++    if(mem)return mem;
++    NSString *path=nvmtl_spvcache_rw(memoKey);
++    NSData *hit=nvmtl_spvcache_read(memoKey,path,NULL);uint32_t magic=0;
+     if(hit.length>=20 && hit.length%4==0){memcpy(&magic,hit.bytes,4);if(magic==0x07230203){[nvmtl_memo() setObject:hit forKey:memoKey cost:hit.length];nvlog("variant cache: hit %s",fn->_fname.UTF8String);return hit;}}
+     NSData *result=nvmtl_translate_variant_uncached(fn,states,tgLen,err);
+     if(result){if(nvmtl_is_spirv(result))[nvmtl_memo() setObject:result forKey:memoKey cost:result.length];BOOL stored=path&&[result writeToFile:path atomically:YES];nvlog("variant cache: miss %s stored=%d",fn->_fname.UTF8String,stored);}
+@@ -2652,12 +2739,13 @@ static void nvmtl_air_argbuf_walk(NSDictionary *nodes, NSString *node, NSUIntege
+     // makes one for each icon it draws, in a fresh process per app). Kept like the compute variants.
+     NSData *tail=[NSJSONSerialization dataWithJSONObject:@{@"stage":fn->_stage ?: @"",@"entry":fn->_fname ?: @"",@"key":s ?: @""} options:NSJSONWritingSortedKeys error:NULL];
+     XeMTLAirDigest *airDigest=nvmtl_air_state(fn->_air);
+-    NSString *path=(airDigest && tail)?nvmtl_spvcache_path_air(airDigest,tail,@"sampler1"):nil;
+-    NSString *memoKey=path ?: ((airDigest && tail)?nvmtl_spvcache_memo_key_air(airDigest,tail,@"sampler1"):nil);
++    NSString *memoKey=(airDigest && tail)?nvmtl_spvcache_path_air(airDigest,tail,@"sampler1"):nil;
++    NSString *path=nil;
+     if(memoKey){
+         NSData *mem=[nvmtl_memo() objectForKey:memoKey];
+-        if(mem){nvmtl_safe_utimes(path);return mem;}
+-        NSData *hit=path?nvmtl_spvcache_read(path,NULL):nil;
++        if(mem)return mem;
++        path=nvmtl_spvcache_rw(memoKey);
++        NSData *hit=nvmtl_spvcache_read(memoKey,path,NULL);
+         if(nvmtl_is_spirv(hit)){[nvmtl_memo() setObject:hit forKey:memoKey cost:hit.length];return hit;}
+     }
+     // </wtl>
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 1006af9..239069e 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -297,8 +297,7 @@ static MTLDataType nvmtl_air_fc_type(NSString *t) {
+ static void nvmtl_buffer_sync_out(XeMTLBuffer *b);
+ static void nvbt(const char *tag, int *count, int max) {
+     if (*count >= max) return; (*count)++;
+-    extern const char *nvmtl_log_path(void);
+-    FILE *f = fopen(nvmtl_log_path(), "a"); if (!f) return;
++    FILE *f = nvmtl_log_open(); if (!f) return;
+     NSArray *syms = [NSThread callStackSymbols];
+     fprintf(f, "pid %d NVMTL: BT %s #%d (%lu frames)\n", getpid(), tag, *count, (unsigned long)syms.count);
+     for (NSUInteger i = 1; i < syms.count && i < 14; i++) fprintf(f, "pid %d NVMTL:    %s\n", getpid(), [syms[i] UTF8String]);
+@@ -762,7 +761,7 @@ static int nvmtl_res2_on(void) {
+ static BOOL nvmtl_res2_movable(XeMTLTexture *t) {
+     return !t->_parent && !t->_viewParent && !t->_backBuf && !t->_heap && !t->_subHeap && !t->_surf && !t->_vramOn && !t->_ownView
+         && !t->_shareable && !__atomic_load_n(&t->_nviews, __ATOMIC_ACQUIRE) && t->_i.img && !t->_i.placed && t->_i.usage
+-        && !t->_i.vpair && t->_i.samples <= 1 && !(t->_i.usage & 0x20u );
++        && !t->_i.rg_srgb && !t->_i.vpair && t->_i.samples <= 1 && !(t->_i.usage & 0x20u );
+ }
+ static os_unfair_lock gRes2RegLock = OS_UNFAIR_LOCK_INIT;
+ static NSHashTable *gRes2Reg;
+@@ -1288,6 +1287,7 @@ - (IOSurfaceRef)iosurface { return NULL; }
+     return pad;
+ }
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bpr {
++    if (d.pixelFormat == MTLPixelFormatRG8Unorm_sRGB) return nil;
+     extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
+     if (!d) return nil;
+     if (d.textureType == MTLTextureTypeTextureBuffer) return nvmtl_texbuf_make(self, d, offset);
+@@ -1801,7 +1801,8 @@ - (BOOL)nvmtlT4Revalidate {
+             ok = !rc && nextOwn;
+         }
+         if (ok && swz) {
+-            ok = !nvmtl_vk_image_view_create_range_swz([self nvi], vkf, a8, 0, 0, 0, 0,
++            ok = !nvmtl_vk_image_view_create_range_swz([self nvi], vkf, a8,
++                _baseLevel, _parent ? _mips : 0, _baseSlice, _parent ? _viewSlices : 0,
+                 _viewType ? _viewType : 2u, s4, &nextSwz) && nextSwz;
+         }
+         nvmtl_t4_view_later(_ownView); _ownView = NULL;
+@@ -1839,12 +1840,24 @@ - (void *)nvview {
+ - (void *)nvsampleview {
+     { XeMTLTexture *r_ = _parent ? _parent : self; if (r_->_imgGen != _t4gen && ![self nvmtlT4Revalidate]) return NULL; }   // <wtl> §32.16
+     return _swzView ? _swzView : [self nvview]; }
++static MTLTextureSwizzleChannels nvmtl_rg_swizzle(MTLTextureSwizzleChannels sw) {
++    MTLTextureSwizzle *channels[] = { &sw.red, &sw.green, &sw.blue, &sw.alpha };
++    for (int i = 0; i < 4; ++i) {
++        if (*channels[i] == MTLTextureSwizzleBlue) *channels[i] = MTLTextureSwizzleZero;
++        if (*channels[i] == MTLTextureSwizzleAlpha) *channels[i] = MTLTextureSwizzleOne;
++    }
++    return sw;
++}
+ /* MTLTextureDescriptor.swizzle applies when the texture is sampled or read, not to attachments or shader writes, so it
+  * gets a view of its own for the sampled binds and the identity view stays for everything else. IconServices hands
+  * gray + alpha image layers over as RG8 with swizzle (r, r, r, g); with the swizzle dropped, alpha landed in green. */
+ void nvmtl_texture_desc_swizzle(XeMTLTexture *t, MTLTextureDescriptor *d) {
+     if (!t || !d || ![d respondsToSelector:@selector(swizzle)]) return;
+-    const MTLTextureSwizzleChannels sw = d.swizzle;
++    MTLTextureSwizzleChannels sw = d.swizzle;
++    if (d.pixelFormat == MTLPixelFormatRG8Unorm_sRGB) {
++        t->_i.rg_srgb = 1;
++        sw = nvmtl_rg_swizzle(sw);
++    }
+     if (sw.red == MTLTextureSwizzleRed && sw.green == MTLTextureSwizzleGreen && sw.blue == MTLTextureSwizzleBlue && sw.alpha == MTLTextureSwizzleAlpha) return;
+     t->_swz = sw; t->_hasSwz = YES;
+     if (d.textureType == MTLTextureTypeTextureBuffer || d.sampleCount > 1 || t->_tbView) {
+@@ -2588,6 +2601,7 @@ static void nvmtl_finish_blit_mips(NSMutableSet *__strong *set, BOOL success) {
+     *set = nil;
+ }
+ 
++static int nvmtl_rg_mip_submit(nvk_queue *q, nvk_image *im);
+ static void nvmtl_mip_autofill(XeMTLTexture *t, const void *bytes, size_t row, MTLRegion region, NSUInteger level) {
+     XeMTLTexture *r = t->_parent ?: t;
+     if (level + t->_baseLevel > 0) { r->_mipsWritten = YES; return; }
+@@ -2595,6 +2609,12 @@ static void nvmtl_mip_autofill(XeMTLTexture *t, const void *bytes, size_t row, M
+     nvk_image *im = [t nvi]; if (!im) return; uint32_t w = im->w, h = im->h;
+     if (im->mtl_type != 2 || im->bw > 1 || (im->layers ? im->layers : 1) > 1 || w > 2048 || h > 2048) return;
+     if (region.origin.x || region.origin.y || region.size.width != w || region.size.height != h) return;
++    if (im->rg_srgb) {
++        // Filter decoded texels on the GPU, including implicit level-zero fills.
++        if (nvmtl_rg_mip_submit(t->_q, im) == -2)
++            (void)CFBridgingRetain(r); // Keep the root and its backing owners pinned with the lost submission.
++        return;
++    }
+     unsigned bpp; switch (t.pixelFormat) {
+         case MTLPixelFormatA8Unorm: case MTLPixelFormatR8Unorm: case MTLPixelFormatR8Unorm_sRGB: bpp = 1; break;
+         case MTLPixelFormatRG8Unorm: case MTLPixelFormatRG8Unorm_sRGB: bpp = 2; break;
+@@ -2677,7 +2697,25 @@ - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSU
+     if (v) v->_isDrawable = t->_isDrawable;
+     return v;
+ }
++static BOOL nvmtl_rg_view_compatible(MTLPixelFormat src, MTLPixelFormat dst) {
++    // The expanded backing cannot alias either linear RG8 or its physical RGBA format.
++    return src == dst || (src != MTLPixelFormatRG8Unorm_sRGB && dst != MTLPixelFormatRG8Unorm_sRGB);
++}
++// Keep the identity attachment view. Only sampling sees the missing channels.
++static BOOL nvmtl_rg_sample_view(XeMTLTexture *v, MTLTextureSwizzleChannels requested) {
++    MTLTextureSwizzleChannels sw = nvmtl_rg_swizzle(requested);
++    const uint8_t s4[4] = { sw.red, sw.green, sw.blue, sw.alpha };
++    void *sample = NULL;
++    if (nvmtl_vk_image_view_create_range_swz([v nvi], VK_FORMAT_R8G8B8A8_SRGB, 0,
++            v->_baseLevel, v->_mips, v->_baseSlice, v->_viewSlices, v->_viewType, s4, &sample) || !sample) return NO;
++    if (v->_swzView) nvmtl_vk_image_view_destroy(v->_swzView);
++    v->_swzView = sample;
++    v->_swz = sw;
++    v->_hasSwz = YES;
++    return YES;
++}
+ - (id<MTLTexture>)nvmtlViewWithFormat:(MTLPixelFormat)f levels:(NSRange)levels {
++    if (!nvmtl_rg_view_compatible(_fmt, f)) return nil;
+     if (nvmtl_prot_root(self) && !nvmtl_prot_format(f)) return nil;
+     if (!levels.length || levels.location >= self.mipmapLevelCount || levels.length > self.mipmapLevelCount - levels.location) return nil;
+     if ([self nvi]->mtl_type == 9) return nvmtl_texbuf_view(self, f);
+@@ -2707,6 +2745,7 @@ - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSU
+         nvlog("newTextureView: view create FAILED"); return nil;
+     }
+     v->_stex = [v nvi]->storage && !a8 && nvmtl_vk_format_is_storage(vkf);
++    if (f == MTLPixelFormatRG8Unorm_sRGB && !nvmtl_rg_sample_view(v, v.swizzle)) return nil;
+     return v;
+ }
+ int nvmtl_vk_cmd_attachment_view_fmt(nvk_cmdbuf *c, nvk_image *img, int depth, uint32_t level, uint32_t slice, uint32_t vkfmt, int a8,
+@@ -2722,6 +2761,7 @@ static uint32_t nvmtl_tex_attach_vkfmt(XeMTLTexture *t, int *a8) {
+ }
+ - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)f textureType:(MTLTextureType)tt
+                                          levels:(NSRange)levels slices:(NSRange)slices {
++    if (!nvmtl_rg_view_compatible(_fmt, f)) return nil;
+     if (nvmtl_prot_root(self) && (tt != MTLTextureType2D || !nvmtl_prot_format(f))) return nil;
+     NSUInteger availableSlices = self.textureType == MTLTextureTypeCube ? 6 : self.textureType == MTLTextureTypeCubeArray ? self.arrayLength * 6 : self.arrayLength;
+     if (!levels.length || levels.location >= self.mipmapLevelCount || levels.length > self.mipmapLevelCount - levels.location ||
+@@ -2753,6 +2793,7 @@ static uint32_t nvmtl_tex_attach_vkfmt(XeMTLTexture *t, int *a8) {
+     uint32_t nslices = (uint32_t)slices.length;
+     if (nvmtl_vk_image_view_create_range([v nvi], vkf, a8, v->_baseLevel, v->_mips, v->_baseSlice, nslices, (uint32_t)tt, &v->_ownView)) { nvlog("newTextureView: typed view FAILED"); return nil; }
+     v->_stex = [v nvi]->storage && !a8 && nvmtl_vk_format_is_storage(vkf);
++    if (f == MTLPixelFormatRG8Unorm_sRGB && !nvmtl_rg_sample_view(v, v.swizzle)) return nil;
+     return v;
+ }
+ - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)f textureType:(MTLTextureType)tt
+@@ -2764,6 +2805,7 @@ static uint32_t nvmtl_tex_attach_vkfmt(XeMTLTexture *t, int *a8) {
+         return nil; }
+     XeMTLTexture *v = (XeMTLTexture *)[self newTextureViewWithPixelFormat:f textureType:tt levels:levels slices:slices];
+     if (!v || identity) return v;
++    if (f == MTLPixelFormatRG8Unorm_sRGB) return nvmtl_rg_sample_view(v, sw) ? v : nil;
+     extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
+     uint32_t vkf = 0, bpp = 0; int a8 = 0; void *nv = NULL;
+     const uint8_t s4[4] = { (uint8_t)sw.red, (uint8_t)sw.green, (uint8_t)sw.blue, (uint8_t)sw.alpha };
+@@ -5766,6 +5808,7 @@ - (void)dealloc { for (uint32_t k = 0; k < _npk; k++) nvmtl_vk_image_destroy(&_p
+     return b;
+ }
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)off {
++    if (d.pixelFormat == MTLPixelFormatRG8Unorm_sRGB) return nil;
+     extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
+     extern int nvmtl_depthfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *aspect);
+     extern nvk_queue *nvmtl_device_queue(void);
+@@ -5857,6 +5900,7 @@ - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)a {
+     return s.accelerationStructureSize ? [self newAccelerationStructureWithSize:s.accelerationStructureSize offset:off] : nil;
+ }
+ - (id<MTLTexture>)nvmtlPlacedTexture:(MTLTextureDescriptor *)d charge:(NSUInteger)charge align:(NSUInteger)al {
++    if (d.pixelFormat == MTLPixelFormatRG8Unorm_sRGB) return nil;
+     extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
+     extern int nvmtl_depthfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *aspect);
+     extern nvk_queue *nvmtl_device_queue(void);
+@@ -6751,6 +6795,9 @@ - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLev
+     const BOOL overwrite = [s nvi] != [d nvi] && (!s->_surf || !d->_surf || IOSurfaceGetID(s->_surf) != IOSurfaceGetID(d->_surf))
+         && nvmtl_surface_full_overwrite(d, (MTLRegion){dof, size}, dl, ds);
+     if (!prot && !overwrite) nvmtl_surface_in_for_cb(_cb, d);
++    if ([s nvi]->rg_srgb != [d nvi]->rg_srgb) {
++        nvmtl_blit_recorded(_cb, -1, @"Incompatible RG8 backing"); return;
++    }
+     const int rc = (prot ? nvmtl_vk_cmd_copy_image_sub3_checked : nvmtl_vk_cmd_copy_image_sub3)(&_cb->_c, [s nvi], (uint32_t)sl + s->_baseLevel, (uint32_t)ss + s->_baseSlice, (uint32_t)so.x, (uint32_t)so.y, (uint32_t)so.z,
+                                 [d nvi], (uint32_t)dl + d->_baseLevel, (uint32_t)ds + d->_baseSlice, (uint32_t)dof.x, (uint32_t)dof.y, (uint32_t)dof.z,
+                                 (uint32_t)size.width, (uint32_t)size.height, (uint32_t)(size.depth ? size.depth : 1));
+@@ -6869,6 +6916,33 @@ - (void)copyFromTexture:(id<MTLTexture>)src toTexture:(id<MTLTexture>)dst {
+     [self copyFromTexture:s sourceSlice:0 sourceLevel:sl toTexture:d destinationSlice:0 destinationLevel:dl
+                sliceCount:slices levelCount:MIN(s.mipmapLevelCount - sl, d.mipmapLevelCount - dl)];
+ }
++// Both intermediates are UNORM so channel expansion does not apply a transfer
++// function. The final same-size image copy preserves the encoded bytes exactly.
++static int nvmtl_rg_convert(nvk_cmdbuf *, nvk_image *, nvk_image *);
++static int nvmtl_rg_buffer_copy(XeMTLCommandBuffer *cb, nvk_buffer *buf, size_t off, NSUInteger row,
++                                nvk_image *im, MTLOrigin origin, MTLSize size, uint32_t level, uint32_t slice, BOOL upload) {
++    if (row > UINT32_MAX || origin.x > UINT32_MAX || origin.y > UINT32_MAX ||
++        !size.width || size.width > im->w || !size.height || size.height > im->h) return -1;
++    uint32_t w = (uint32_t)size.width, h = (uint32_t)size.height;
++    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG8Unorm
++                                width:w height:h mipmapped:NO];
++    td.storageMode = MTLStorageModePrivate;
++    XeMTLTexture *rg = (XeMTLTexture *)[cb->_queue->_dev newTextureWithDescriptor:td];
++    td.pixelFormat = MTLPixelFormatRGBA8Unorm;
++    XeMTLTexture *rgba = (XeMTLTexture *)[cb->_queue->_dev newTextureWithDescriptor:td];
++    if (!rg || !rgba || !nvmtl_retain_resource(cb, rg) || !nvmtl_retain_resource(cb, rgba)) return -1;
++    nvk_cmdbuf *c = &cb->_c;
++    uint32_t x = (uint32_t)origin.x, y = (uint32_t)origin.y;
++    uint32_t z = im->mtl_type == 7 ? slice : 0, layer = im->mtl_type == 7 ? 0 : slice;
++    int rc = upload
++        ? nvmtl_vk_cmd_copy_buffer_to_image_level_layer(c, buf, off, (uint32_t)row, &rg->_i, 0, 0, w, h, 0, 0)
++        : nvmtl_vk_cmd_copy_image_sub3(c, im, level, layer, x, y, z, &rgba->_i, 0, 0, 0, 0, 0, w, h, 1);
++    if (rc) return rc;
++    if (nvmtl_rg_convert(c, upload ? &rg->_i : &rgba->_i, upload ? &rgba->_i : &rg->_i)) return -1;
++    return upload
++        ? nvmtl_vk_cmd_copy_image_sub3(c, &rgba->_i, 0, 0, 0, 0, 0, im, level, layer, x, y, z, w, h, 1)
++        : nvmtl_vk_cmd_copy_image_to_buffer_level_layer(c, &rg->_i, 0, 0, w, h, buf, off, (uint32_t)row, 0, 0);
++}
+ - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)row
+    sourceBytesPerImage:(NSUInteger)img sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst
+       destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dof {
+@@ -6893,7 +6967,10 @@ - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceByte
+     if (!overwrite) nvmtl_surface_in_for_cb(_cb, t);
+     { BOOL vol = [t nvi]->mtl_type == 7; NSUInteger nz = vol ? (size.depth ? size.depth : 1) : 1; NSUInteger per = img ? img : row * size.height; int rc = 0;
+       for (NSUInteger zi = 0; zi < nz && !rc; zi++)
+-          rc = nvmtl_vk_cmd_copy_buffer_to_image_level_layer(&_cb->_c, &b->_b, so + zi * per, (uint32_t)row, [t nvi],
++          rc = [t nvi]->rg_srgb
++              ? nvmtl_rg_buffer_copy(_cb, &b->_b, so + zi * per, row, [t nvi], dof, size, (uint32_t)dl + t->_baseLevel,
++                                     (uint32_t)(vol ? dof.z + zi : ds + t->_baseSlice), YES)
++              : nvmtl_vk_cmd_copy_buffer_to_image_level_layer(&_cb->_c, &b->_b, so + zi * per, (uint32_t)row, [t nvi],
+                                       (uint32_t)dof.x, (uint32_t)dof.y, (uint32_t)size.width, (uint32_t)size.height, (uint32_t)dl + t->_baseLevel, (uint32_t)(vol ? dof.z + zi : ds + t->_baseSlice));
+       if (!nvmtl_blit_recorded(_cb, rc, @"Buffer to texture recording failed")) return;
+       XeMTLTexture *r = t->_parent ?: t;
+@@ -6945,7 +7022,10 @@ - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLev
+       g_trace_mute = was; }
+     { BOOL vol = [t nvi]->mtl_type == 7; NSUInteger nz = vol ? (size.depth ? size.depth : 1) : 1; NSUInteger per = img ? img : row * size.height; int rc = 0;
+       for (NSUInteger zi = 0; zi < nz && !rc; zi++)
+-          rc = nvmtl_vk_cmd_copy_image_to_buffer_level_layer(&_cb->_c, [t nvi], (uint32_t)so.x, (uint32_t)so.y,
++          rc = [t nvi]->rg_srgb
++              ? nvmtl_rg_buffer_copy(_cb, &b->_b, dof + zi * per, row, [t nvi], so, size, (uint32_t)sl + t->_baseLevel,
++                                     (uint32_t)(vol ? so.z + zi : ss + t->_baseSlice), NO)
++              : nvmtl_vk_cmd_copy_image_to_buffer_level_layer(&_cb->_c, [t nvi], (uint32_t)so.x, (uint32_t)so.y,
+                                       (uint32_t)size.width, (uint32_t)size.height, &b->_b, dof + zi * per, (uint32_t)row, (uint32_t)sl + t->_baseLevel, (uint32_t)(vol ? so.z + zi : ss + t->_baseSlice));
+       (void)nvmtl_blit_recorded(_cb, rc, @"Texture to buffer recording failed"); }
+ }
+diff --git a/plugin/NVMTLQoS.m b/plugin/NVMTLQoS.m
+index bcbcd5f..d045748 100644
+--- a/plugin/NVMTLQoS.m
++++ b/plugin/NVMTLQoS.m
+@@ -10,6 +10,7 @@
+ #include <pthread/qos.h>
+ #include <stdatomic.h>
+ #include <sys/resource.h>
++#include <errno.h>
+ #include <string.h>
+ #include <stdlib.h>
+ #include <time.h>
+@@ -41,9 +42,14 @@ static int nvmtl_qos_proc_darwin_bg(void) {
+     uint64_t next = atomic_load_explicit(&next_ns, memory_order_acquire);
+     /* One refresher. Concurrent commits use the previous result without waiting. */
+     if (now >= next && atomic_compare_exchange_strong(&next_ns, &next, UINT64_MAX)) {
+-        const int bg = getpriority(PRIO_DARWIN_PROCESS, 0) == PRIO_DARWIN_BG;
++        const int saved = errno;
++        errno = 0;
++        const int value = getpriority(PRIO_DARWIN_PROCESS, 0);
++        const int denied = errno == EPERM || errno == EACCES;
++        const int bg = !errno && value == PRIO_DARWIN_BG;
++        errno = saved;
+         atomic_store_explicit(&cached, bg, memory_order_relaxed);
+-        atomic_store_explicit(&next_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 250000000ull, memory_order_release);
++        atomic_store_explicit(&next_ns, denied ? UINT64_MAX : clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 250000000ull, memory_order_release);
+     }
+     return atomic_load_explicit(&cached, memory_order_relaxed);
+ }
+diff --git a/plugin/XeMTLDevice.m b/plugin/XeMTLDevice.m
+index fbca123..19b479f 100644
+--- a/plugin/XeMTLDevice.m
++++ b/plugin/XeMTLDevice.m
+@@ -28,6 +28,9 @@
+ #include "nvmtl_sample_positions.h"
+ #include "nvmtl_log_failure.h"
+ #include <sys/sysctl.h>
++#include <sys/stat.h>
++#include <errno.h>
++#include <fcntl.h>
+ #ifndef NVMTL_RELEASE
+ #define NVMTL_RELEASE 0
+ #endif
+@@ -168,22 +171,45 @@ static int nvlog_dropped(const char *fmt, uint64_t *rep) {
+     if (n % NVLOG_EVERY == 0) { *rep = n; return 0; }
+     return 1;
+ }
+-const char *nvmtl_log_path(void) {
++// No create/delete probes. Check the closest existing parent before mkdir.
++static bool nvmtl_writable_dir(NSString *path) {
++    if (!path.isAbsolutePath) return false;
++    struct stat st;
++    while (path.length) {
++        const char *p = path.fileSystemRepresentation;
++        if (!p) return false;
++        if (!lstat(p, &st)) return S_ISDIR(st.st_mode) && access(p, W_OK | X_OK) == 0;
++        if (errno != ENOENT || path.length == 1) break;
++        path = path.stringByDeletingLastPathComponent;
++    }
++    return false;
++}
++
++static FILE *nvmtl_log_open(void) {
+ #if NVMTL_RELEASE
+-    return "/private/tmp/nvmtl-off.log";
++    return NULL;
+ #endif
+-    // A diagnostic probe needs its own file even when the system log is writable.
+-    // Otherwise the per-run fault watcher reads an empty file and misses GPU faults.
+-    const char *requested = getenv("XEMTL_LOG_PATH");
+-    if (requested && *requested) return requested;
+-    static char path[1024]; static int decided;
+-    if (!decided) {
+-        decided = 1;
+-        FILE *f = fopen("/tmp/xemtl.log", "a");
+-        if (f) { fclose(f); snprintf(path, sizeof path, "/tmp/xemtl.log"); }
+-        else { const char *t = getenv("TMPDIR"); snprintf(path, sizeof path, "%s/xemtl.log", (t && *t) ? t : "/private/tmp"); }
+-    }
+-    return path;
++    static dispatch_once_t once;
++    static char path[PATH_MAX];
++    static _Atomic int disabled;
++    dispatch_once(&once, ^{
++        const char *requested = getenv("XEMTL_LOG_PATH");
++        const char *tmp = getenv("TMPDIR");
++        const char *dirs[] = { tmp, "/tmp" };
++        for (unsigned i = 0; i < 2; ++i) {
++            if (requested && *requested) {
++                if (i || strlcpy(path, requested, sizeof path) >= sizeof path) break;
++            } else if (!dirs[i] || snprintf(path, sizeof path, "%s/xemtl.log", dirs[i]) >= sizeof path) continue;
++            if (nvmtl_writable_dir(@(path).stringByDeletingLastPathComponent.stringByResolvingSymlinksInPath) &&
++                (!access(path, W_OK) || errno == ENOENT)) return;
++        }
++        atomic_store(&disabled, 1);
++    });
++    if (atomic_load(&disabled)) return NULL;
++    int fd = open(path, O_APPEND | O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
++    FILE *file = fd < 0 ? NULL : fdopen(fd, "a");
++    if (!file) { if (fd >= 0) close(fd); atomic_store(&disabled, 1); }
++    return file;
+ }
+ void nvlog(const char *fmt, ...) {
+     const int vkpcache = strncmp(fmt, "vkpcache:", 9) == 0;
+@@ -205,7 +231,7 @@ void nvlog(const char *fmt, ...) {
+     if (__builtin_expect(g_verbose_log || is_key, 0)) {
+         if (is_err) syslog(LOG_ERR, "NVMTL: %s", t);
+         else if (g_verbose_log) syslog(LOG_NOTICE, "NVMTL: %s", t);
+-        FILE *f = fopen(nvmtl_log_path(), "a"); if (f) { fprintf(f, "pid %d NVMTL: %s\n", getpid(), t); fclose(f); }
++        FILE *f = nvmtl_log_open(); if (f) { fprintf(f, "pid %d NVMTL: %s\n", getpid(), t); fclose(f); }
+     }
+ #endif
+ }
+@@ -758,10 +784,10 @@ static bool nvmtl_process_is_allowed(void)
+     // WindowServer before its "!WindowServer" line is reached.
+     // An Intel accelerator over XeGfx that owns the panel (BIOS Hybrid, NMIntelFB as its head) reports
+     // debug.nmxaccel_headless 0: WindowServer composites there. Any other AMD/Intel accelerator stays apps-only.
+-    { int hv = 0, nx = 1; size_t hn = sizeof hv, nn = sizeof nx;
++    if (!strcmp(me, "WindowServer")) { int hv = 0, nx = 1; size_t hn = sizeof hv, nn = sizeof nx;
+       const int xe_owns_panel = nvmtl_vk_vendor() == 0x8086 &&
+                                 sysctlbyname("debug.nmxaccel_headless", &nx, &nn, NULL, 0) == 0 && nx == 0;
+-      if (!strcmp(me, "WindowServer") && !xe_owns_panel && (nvmtl_vk_vendor() != 0x10de ||
++      if (!xe_owns_panel && (nvmtl_vk_vendor() != 0x10de ||
+                                           (sysctlbyname("debug.xegfxaccel_headless", &hv, &hn, NULL, 0) == 0 && hv))) {
+           nvlog("  headless GPU: no device for WindowServer (it composites on the GPU that owns the display)"); return false; } }
+     if (getenv("XEMTL_ENABLE")) return true;
+@@ -879,7 +905,12 @@ static void nvmtl_install_hw_resource_pools(id dev)
+ }
+ - (BOOL)isLowPower { return YES; }
+ - (BOOL)isRemovable { return NO; }
+-- (BOOL)isHeadless { int v=1; size_t n=sizeof(v); sysctlbyname("debug.nmxaccel_headless",&v,&n,NULL,0); return v != 0; }
++- (BOOL)isHeadless {
++    const char *name = getprogname();
++    if (!name || strcmp(name, "WindowServer")) return NO;
++    int v = 0; size_t n = sizeof v;
++    return sysctlbyname("debug.nmxaccel_headless", &v, &n, NULL, 0) != 0 || n != sizeof v || v != 0;
++}
+ - (instancetype)initWithAcceleratorPort:(mach_port_t)port {
+     nvlog("-[XeMTLDevice initWithAcceleratorPort:%u] in %s", port, getprogname());
+     self = [super initWithAcceleratorPort:port];
+@@ -1037,7 +1068,7 @@ static int nvmtl_pixfmt(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8)
+     case MTLPixelFormatR16Sint:          *vk = 75 ;               *bpp = 2;  return 0;
+     case MTLPixelFormatR16Float:         *vk = 76 ;             *bpp = 2;  return 0;
+     case MTLPixelFormatRG8Unorm:         *vk = 16 ;             *bpp = 2;  return 0;
+-    case MTLPixelFormatRG8Unorm_sRGB:    *vk = 16 ;  *bpp = 2;  return 0;
++    case MTLPixelFormatRG8Unorm_sRGB:    *vk = VK_FORMAT_R8G8B8A8_SRGB; *bpp = 4;  return 0;
+     case MTLPixelFormatRG8Snorm:         *vk = 17 ;             *bpp = 2;  return 0;
+     case MTLPixelFormatRG8Uint:          *vk = 20 ;              *bpp = 2;  return 0;
+     case MTLPixelFormatRG8Sint:          *vk = 21 ;              *bpp = 2;  return 0;
+@@ -1168,6 +1199,10 @@ static BOOL nvmtl_desc_drawable(MTLTextureDescriptor *d) {
+ }
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
+     if (nvmtl_vk_init()) return nil;
++    // ANV MTL has no R8G8_SRGB. Only internal, single-sample images can expand.
++    if (d.pixelFormat == MTLPixelFormatRG8Unorm_sRGB &&
++        (d.textureType == MTLTextureTypeTextureBuffer || d.sampleCount != 1 ||
++         (d.usage & MTLTextureUsageShaderWrite))) return nil;
+     if (d.textureType == MTLTextureTypeTextureBuffer) {
+         extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
+         uint32_t vkf = 0, bpp = 0; int a8 = 0;
+@@ -1211,6 +1246,7 @@ static BOOL nvmtl_desc_drawable(MTLTextureDescriptor *d) {
+     if (wantStex && !t->_stex) { static unsigned long lost; lost++;
+         if (!(lost & (lost - 1))) nvlog("newTextureWithDescriptor: pixel format %lu asked for ShaderWrite and NVK cannot make it a storage image — shader writes to it will be LOST (%lu texture(s) so far in this process)", (unsigned long)d.pixelFormat, lost); }
+     nvmtl_texture_desc_swizzle(t, d);
++    if (d.pixelFormat == MTLPixelFormatRG8Unorm_sRGB && !t->_swzView) return nil;
+     nvlog("newTextureWithDescriptor: %lux%lu%s -> %p", (unsigned long)d.width, (unsigned long)d.height, t->_stex ? " +storage" : "", (__bridge void *)t); return t; }
+ 
+ typedef struct { uint32_t magic, seed, gen; } nvmtl_vram_tag;
+@@ -1378,6 +1414,7 @@ static inline BOOL nvmtl_layout_pinned(XeMTLTexture *root) {
+ static id nvmtl_prot_import(id device, MTLTextureDescriptor *d, IOSurfaceRef s, NSUInteger plane, BOOL *handled);
+ static char nvmtl_surface_cache_key;
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surf plane:(NSUInteger)plane {
++    if (d.pixelFormat == MTLPixelFormatRG8Unorm_sRGB) return nil;
+     if (surf) {
+         BOOL handled = NO;
+         id t = nvmtl_prot_import(self, d, surf, plane, &handled);
+@@ -2418,6 +2455,18 @@ static int nvmtl_blend_from(MTLRenderPipelineColorAttachmentDescriptor *ca, int
+             return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: colour attachment %u pixel format %lu not carried by this driver", i, (unsigned long)ca.pixelFormat]);
+         if (nvmtl_blend_from(ca, noFrag, sa8, &rt.blend[i]))
+             return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: colour attachment %u has a blend factor or operation this driver cannot translate (the reason is the preceding \"blend:\" log line)", i]);
++        if (ca.pixelFormat == MTLPixelFormatRG8Unorm_sRGB) {
++            // Metal reads missing destination alpha as one, even after a clear
++            // with arbitrary alpha. Never let the backing alpha affect RGB.
++            nvk_blend_state *b = &rt.blend[i];
++            b->write_mask &= VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT;
++            uint32_t *factors[] = { &b->src_rgb, &b->dst_rgb };
++            for (unsigned k = 0; k < 2; ++k) {
++                if (*factors[k] == VK_BLEND_FACTOR_DST_ALPHA) *factors[k] = VK_BLEND_FACTOR_ONE;
++                else if (*factors[k] == VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA ||
++                         *factors[k] == VK_BLEND_FACTOR_SRC_ALPHA_SATURATE) *factors[k] = VK_BLEND_FACTOR_ZERO;
++            }
++        }
+         if (sa8) {
+             a8mask |= 1u << i;
+             if (rt.blend[i].enabled) {   // the red lane is Metal's alpha: blend it with the alpha factors and operation
+@@ -2568,7 +2617,7 @@ static NSInteger nvmtl_pipeline_compile_width(void) {
+     if (e && *e) { const long v = strtol(e, NULL, 10); if (v >= 1 && v <= 64) return v; }
+     int cores = nvmtl_sysctl_int("hw.nperflevels") > 1 ? nvmtl_sysctl_int("hw.perflevel0.physicalcpu") : 0;
+     if (cores <= 0) cores = nvmtl_sysctl_int("hw.physicalcpu");
+-    if (cores <= 0) cores = (int)NSProcessInfo.processInfo.activeProcessorCount;
++    if (cores <= 0) return 2;
+     NSInteger width = cores > 1 ? cores - 1 : 1;
+     if (width > 8) width = 8;
+     const NSInteger byMemory = (NSInteger)(NSProcessInfo.processInfo.physicalMemory >> 31);
+@@ -2715,6 +2764,7 @@ - (BOOL)supportsPrimitiveMotionBlur { return NO; }
+ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescriptor *)d {
+     const char *why = NULL; uint32_t vkf = 0, bpp = 0; int a8 = 0; MTLPixelFormat f = d ? d.pixelFormat : MTLPixelFormatInvalid;
+     if (!d) why = "no descriptor";
++    else if (f == MTLPixelFormatRG8Unorm_sRGB) why = "RG8 sRGB expansion cannot alias an IOSurface";
+     else if (nvmtl_xr_backend_format(f)) why = "XR backend storage is not native IOSurface XR encoding";
+     else if (d.textureType != MTLTextureType2D) why = "not a 2D texture";
+     else if (d.mipmapLevelCount != 1) why = "mipmapped";
+diff --git a/plugin/flmh_board_vkcache.h b/plugin/flmh_board_vkcache.h
+index fbb4001..0ade4e7 100644
+--- a/plugin/flmh_board_vkcache.h
++++ b/plugin/flmh_board_vkcache.h
+@@ -336,7 +336,7 @@ static void pc_checkpoint(void)
+ 
+ static inline void pc_created(void)
+ {
+-    if (!g_vkpc.cache) return;
++    if (!g_vkpc.cache || !g_vkpc.changes) return;
+     uint64_t now = pc_now(), last = atomic_load(&g_vkpc.last);
+     while (last < now && !atomic_compare_exchange_weak(&g_vkpc.last, &last, now)) {}
+     atomic_fetch_add(&g_vkpc.generation, 1);
+@@ -367,16 +367,35 @@ static pc_scope pc_get_scope(void)
+     return force && !strcmp(force, "1") ? PC_TEST : PC_OFF;
+ }
+ 
++static bool pc_can_persist(pc_scope scope)
++{
++    if (scope == PC_OFF) return false;
++    if (scope == PC_TEST) {
++        const char *custom = getenv("XEMTL_VK_PCACHE_DIR");
++        return custom && nvmtl_writable_dir(@(custom));
++    }
++    char base[PATH_MAX];
++    size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, base, sizeof base);
++    return n && n <= sizeof base &&
++           nvmtl_writable_dir([@(base) stringByAppendingPathComponent:@"WindowServer/xemtl/vkcache"]);
++}
++
+ static void pc_init(const VkPhysicalDeviceProperties *pp)
+ {
+     pc_scope scope = pc_get_scope();
+-    if (scope == PC_OFF) return;
++    if (scope == PC_OFF && nvmtl_disk_cache_disallowed()) return;
+     bool test = scope == PC_TEST;
+     const char *why = "backend";
+     if (pp->vendorID != 0x8086) goto disabled;
+     PFN_vkCreatePipelineCache create = (PFN_vkCreatePipelineCache)pvkGetDeviceProcAddr(g_dev, "vkCreatePipelineCache");
+     g_vkpc.data = (PFN_vkGetPipelineCacheData)pvkGetDeviceProcAddr(g_dev, "vkGetPipelineCacheData");
+     if (!create || !g_vkpc.data) goto disabled;
++    if (!pc_can_persist(scope)) {
++        VkPipelineCacheCreateInfo empty = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
++        VkPipelineCache cache = VK_NULL_HANDLE;
++        if (create(g_dev, &empty, NULL, &cache) == VK_SUCCESS) g_vkpc.cache = cache;
++        return;
++    }
+     const char *debug = getenv("INTEL_DEBUG") ?: "";
+     g_vkpc.identity = (pc_header){ .magic = "XEMTLPC1", .version = 1, .fbfetch = nvmtl_fbfetch_on() | (g_fbloop << 1),
+                                    .vendor = pp->vendorID, .device = pp->deviceID };
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 6e8d31a..01158b6 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -123,6 +123,9 @@ static int g_sample_loader_unwrapped;
+ #if FLMH_MIXED_ARCHIVE
+ static bool qa_control;
+ #endif
++static bool nvmtl_priority_retry(bool requested, VkResult result) {
++    return requested && (result == VK_ERROR_NOT_PERMITTED_KHR || result == VK_ERROR_INITIALIZATION_FAILED);
++}
+ static VkInstance g_inst; static VkPhysicalDevice g_pdev; static VkDevice g_dev; static VkQueue g_queue;
+ static int g_host_query_reset, g_occlusion_precise;
+ static int g_atomic64_buffer, g_atomic64_shared;
+@@ -621,8 +624,7 @@ static VkBool32 VKAPI_PTR nvmtl_vkmsg_cb(VkDebugUtilsMessageSeverityFlagBitsEXT
+     const int error = (sev & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0;
+     syslog(error ? LOG_ERR : LOG_NOTICE, "XeMTL Vulkan: %s", t);
+     nvmtl_loss_driver_message(t, error);
+-    extern const char *nvmtl_log_path(void);
+-    FILE *f = fopen(nvmtl_log_path(), "a");
++    FILE *f = nvmtl_log_open();
+     if (f) {
+         if (rep) fprintf(f, "pid %d NVMTL: %s   [logged %llu times now%s]\n", getpid(), t, (unsigned long long)rep, full ? ", table full" : "");
+         else     fprintf(f, "pid %d NVMTL: %s%s\n", getpid(), t, full ? "   [table full]" : "");
+@@ -744,89 +746,16 @@ static int nvmtl_vk_initialize(void)
+         setenv("NVRM_FLUSH_TIMEOUT_MS", budget, 1);
+         nvlog("vk: GPU wait budget %s ms for %s (WindowServer keeps 5000 - a frozen desktop is worse than a dropped frame)", budget, getprogname());
+     }
+-    if (!getenv("MESA_SHADER_CACHE_DIR") && !getenv("XDG_CACHE_HOME") && !getenv("XEMTL_NO_MESA_CACHE_DIR")) {
+-        const char *home = getenv("HOME");
+-        int home_ok = 0;
+-        if (home && *home) {
+-            char hcache[PATH_MAX], hprobe[PATH_MAX];
+-            if (snprintf(hcache, sizeof hcache, "%s/.cache", home) < (int)sizeof hcache) {
+-                mkdir(hcache, 0700);
+-                if (snprintf(hprobe, sizeof hprobe, "%s/.xemtl-mprobe-%d", hcache, getpid()) < (int)sizeof hprobe) {
+-                    int fd = open(hprobe, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+-                    if (fd >= 0) { close(fd); unlink(hprobe); home_ok = 1; }
+-                }
+-            }
+-        }
+-        if (!home_ok) {
+-            char ucd[PATH_MAX], utd[PATH_MAX], p1[PATH_MAX], p2[PATH_MAX], dir[PATH_MAX], probe[PATH_MAX];
+-            dir[0] = '\0';
+-            const char *prog = getprogname();
+-            int set_ok = 0;
+-            const size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, ucd, sizeof ucd);
+-            if (n > 0 && n <= sizeof ucd) {
+-                if (prog && *prog) {
+-                    if (snprintf(p1, sizeof p1, "%s%s", ucd, prog) < (int)sizeof p1 &&
+-                        snprintf(p2, sizeof p2, "%s%s/xemtl", ucd, prog) < (int)sizeof p2 &&
+-                        snprintf(dir, sizeof dir, "%s%s/xemtl/mesa-cache", ucd, prog) < (int)sizeof dir) {
+-                        mkdir(p1, 0700);
+-                        mkdir(p2, 0700);
+-                        mkdir(dir, 0700);
+-                        if (snprintf(probe, sizeof probe, "%s/.probe-%d", dir, getpid()) < (int)sizeof probe) {
+-                            int fd = open(probe, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+-                            if (fd >= 0) { close(fd); unlink(probe); set_ok = 1; }
+-                        }
+-                    }
+-                }
+-                if (!set_ok && snprintf(dir, sizeof dir, "%snvmtl-mesa", ucd) < (int)sizeof dir) {
+-                    mkdir(dir, 0700);
+-                    if (snprintf(probe, sizeof probe, "%s/.probe-%d", dir, getpid()) < (int)sizeof probe) {
+-                        int fd = open(probe, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+-                        if (fd >= 0) { close(fd); unlink(probe); set_ok = 1; }
+-                    }
+-                }
+-            }
+-            if (!set_ok && home && *home) {
+-                CFBundleRef mb = CFBundleGetMainBundle();
+-                CFStringRef bid = mb ? CFBundleGetIdentifier(mb) : NULL;
+-                char bbuf[256];
+-                if (bid && CFStringGetCString(bid, bbuf, sizeof bbuf, kCFStringEncodingUTF8) && bbuf[0]) {
+-                    if (snprintf(p1, sizeof p1, "%s/Library/Caches/%s/com.apple.e5rt.e5bundlecache", home, bbuf) < (int)sizeof p1 &&
+-                        snprintf(p2, sizeof p2, "%s/xemtl", p1) < (int)sizeof p2 &&
+-                        snprintf(dir, sizeof dir, "%s/mesa-cache", p2) < (int)sizeof dir) {
+-                        mkdir(p1, 0700);
+-                        mkdir(p2, 0700);
+-                        mkdir(dir, 0700);
+-                        if (snprintf(probe, sizeof probe, "%s/.probe-%d", dir, getpid()) < (int)sizeof probe) {
+-                            int fd = open(probe, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+-                            if (fd >= 0) { close(fd); unlink(probe); set_ok = 1; }
+-                        }
+-                    }
+-                }
+-            }
+-            if (!set_ok) {
+-                const size_t tn = confstr(_CS_DARWIN_USER_TEMP_DIR, utd, sizeof utd);
+-                if (tn > 0 && tn <= sizeof utd &&
+-                    snprintf(p1, sizeof p1, "%sTemporaryItems", utd) < (int)sizeof p1 &&
+-                    snprintf(p2, sizeof p2, "%s/xemtl", p1) < (int)sizeof p2 &&
+-                    snprintf(dir, sizeof dir, "%s/mesa-cache", p2) < (int)sizeof dir) {
+-                    mkdir(p1, 0700);
+-                    mkdir(p2, 0700);
+-                    mkdir(dir, 0700);
+-                    if (snprintf(probe, sizeof probe, "%s/.probe-%d", dir, getpid()) < (int)sizeof probe) {
+-                        int fd = open(probe, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+-                        if (fd >= 0) { close(fd); unlink(probe); set_ok = 1; }
+-                    }
+-                }
+-            }
+-            if (set_ok) {
+-                setenv("MESA_SHADER_CACHE_DIR", dir, 1);
+-                nvlog("vk: %s has no writable HOME (%s) - Mesa shader disk cache at %s", prog ?: "?", home ?: "unset", dir);
+-            } else {
+-                nvlog("vk: %s: no writable Mesa cache dir (%s) - shader backend recompiles every start", prog ?: "?", dir);
+-            }
+-        }
+-    }
+-    if (nvmtl_vk_vendor() == 0x8086 &&
++    // Leave XDG_RUNTIME_DIR to the host. The installed Mesa reads its disk
++    // policy at ICD startup. Never redirect it to an unrelated writable domain.
++    const char *mesa = getenv("MESA_SHADER_CACHE_DIR");
++    if (!mesa) mesa = getenv("XDG_CACHE_HOME");
++    const char *home = getenv("HOME");
++    NSString *cacheRoot = mesa ? @(mesa) : (home ? [@(home) stringByAppendingPathComponent:@".cache"] : nil);
++    const bool disk = !nvmtl_disk_cache_disallowed() && nvmtl_writable_dir(cacheRoot);
++    if (!disk && !getenv("MESA_SHADER_CACHE_DISABLE"))
++        setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);
++    if (disk && nvmtl_vk_vendor() == 0x8086 &&
+         !getenv("XEMTL_NO_MESA_RO_FOZ") &&
+         !getenv("MESA_DISK_CACHE_READ_ONLY_FOZ_DBS") &&
+         !getenv("MESA_DISK_CACHE_MULTI_FILE") &&
+@@ -837,59 +766,6 @@ static int nvmtl_vk_initialize(void)
+         setenv("MESA_DISK_CACHE_READ_ONLY_FOZ_DBS",
+                "../../../../../../../../../../../../../../../../Library/GPUBundles/xemtl/mesa-ro/shared", 0);
+     }
+-    if (!getenv("XEMTL_NO_XDG_RUNTIME_DIR")) {
+-        const char *cur_xdg = getenv("XDG_RUNTIME_DIR");
+-        int xdg_ok = 0;
+-        char probe[PATH_MAX];
+-        if (cur_xdg && *cur_xdg) {
+-            if (access(cur_xdg, W_OK) == 0 &&
+-                snprintf(probe, sizeof probe, "%s/.xemtl-xdg-%d", cur_xdg, getpid()) < (int)sizeof probe) {
+-                int fd = open(probe, O_RDWR | O_CREAT | O_EXCL, 0600);
+-                if (fd >= 0) { close(fd); unlink(probe); xdg_ok = 1; }
+-            }
+-        } else {
+-            /* Keep default Mesa /tmp/xdg-runtime-mesa-<uid> behavior untouched when /tmp is writable. */
+-            char mdir[PATH_MAX];
+-            if (snprintf(mdir, sizeof mdir, "/tmp/xdg-runtime-mesa-%ld", (long)geteuid()) < (int)sizeof mdir) {
+-                struct stat st;
+-                int dir_ok = (stat(mdir, &st) == 0 && S_ISDIR(st.st_mode)) ||
+-                             (access("/tmp", W_OK) == 0 && mkdir(mdir, 0700) == 0);
+-                if (dir_ok && access(mdir, W_OK) == 0 &&
+-                    snprintf(probe, sizeof probe, "%s/.xemtl-xdg-%d", mdir, getpid()) < (int)sizeof probe) {
+-                    int fd = open(probe, O_RDWR | O_CREAT | O_EXCL, 0600);
+-                    if (fd >= 0) { close(fd); unlink(probe); xdg_ok = 1; }
+-                }
+-            }
+-        }
+-        if (!xdg_ok) {
+-            char utd[PATH_MAX], cand[4][PATH_MAX];
+-            int ncand = 0;
+-            const size_t tn = confstr(_CS_DARWIN_USER_TEMP_DIR, utd, sizeof utd);
+-            if (tn > 0 && tn <= sizeof utd) {
+-                if (snprintf(cand[ncand], sizeof cand[ncand], "%sTemporaryItems", utd) < (int)sizeof cand[ncand]) ncand++;
+-                if (snprintf(cand[ncand], sizeof cand[ncand], "%s", utd) < (int)sizeof cand[ncand]) ncand++;
+-            }
+-            const char *tmpd = getenv("TMPDIR");
+-            if (tmpd && *tmpd) {
+-                if (snprintf(cand[ncand], sizeof cand[ncand], "%s/TemporaryItems", tmpd) < (int)sizeof cand[ncand]) ncand++;
+-                if (snprintf(cand[ncand], sizeof cand[ncand], "%s", tmpd) < (int)sizeof cand[ncand]) ncand++;
+-            }
+-            for (int ci = 0; ci < ncand; ci++) {
+-                size_t clen = strlen(cand[ci]);
+-                while (clen > 1 && cand[ci][clen - 1] == '/') cand[ci][--clen] = '\0';
+-                mkdir(cand[ci], 0700);
+-                if (snprintf(probe, sizeof probe, "%s/.xemtl-xdg-%d", cand[ci], getpid()) < (int)sizeof probe) {
+-                    int fd = open(probe, O_RDWR | O_CREAT | O_EXCL, 0600);
+-                    if (fd >= 0) {
+-                        close(fd); unlink(probe);
+-                        setenv("XDG_RUNTIME_DIR", cand[ci], 1);
+-                        nvlog("vk: %s sandbox XDG_RUNTIME_DIR -> %s", getprogname() ?: "?", cand[ci]);
+-                        break;
+-                    }
+-                }
+-            }
+-        }
+-    }
+     // <wtl> §37.14 phase 2: compressed scanout needs images with no fast-cleared blocks -- MTL_RC_CCS has no clear colour
+     // and the display cannot decode them (ANV fast-clears to the default value in GENERAL; on this GPU, CCS_E and not FCV,
+     // nofc leaves none).  So WindowServer starts with fast clears off when the switch is there at its start:
+@@ -1232,21 +1108,43 @@ static int nvmtl_vk_initialize(void)
+     // older core refuses with NOT_PERMITTED and the queue is made at the default priority, as before.
+     VkDeviceQueueGlobalPriorityCreateInfoKHR qprio = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR, NULL,
+                                                        VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR };
+-    const char *me = getprogname(); int made = 0;
++    const char *me = getprogname();
+     const nvmtl_qos_class qc = nvmtl_qos_classify(me, nvmtl_qos_is_frontmost());
+     const int qp = nvmtl_qos_global_priority(qc);
+     qprio.globalPriority = qp == 2 ? VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR
+                         : qp == 1 ? VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR : VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR;
+     prio = nvmtl_qos_queue_priority(qc);
+-    if (have[16] && !getenv("XEMTL_NO_PRIORITY")) {
+-        qci.pNext = &qprio;
+-        const VkResult pr = pvkCreateDevice(g_pdev, &dci, NULL, &g_dev);
+-        nvlog("vk: %s queue at %s GPU priority: %s (VkResult %d)", me ?: "?", qp == 2 ? "HIGH" : qp == 1 ? "MEDIUM" : "LOW",
+-              pr == VK_SUCCESS ? "yes" : "refused, default priority", (int)pr);
+-        made = pr == VK_SUCCESS;
+-        qci.pNext = NULL;
+-    }
+-    if (!made) VKCK(pvkCreateDevice(g_pdev, &dci, NULL, &g_dev), "vkCreateDevice");
++    const bool requested = have[16] && !getenv("XEMTL_NO_PRIORITY");
++    if (requested) qci.pNext = &qprio;
++    VkDevice pending = VK_NULL_HANDLE;
++    const VkResult first = pvkCreateDevice(g_pdev, &dci, NULL, &pending);
++    VkResult result = first;
++    if (first != VK_SUCCESS) {
++        // Output handles are undefined on error. Publish only a successful attempt.
++        nvmtl_loss_event(requested ? "create_device_priority" : "create_device_default",
++                         NULL, 1, first, g_state, g_state, 0, 0, 0, 0, 1);
++        nvlog("vk: vkCreateDevice first stage=%s -> %d", requested ? "global-priority" : "default", first);
++        if (nvmtl_priority_retry(requested, first)) {
++            qci.pNext = NULL;
++            pending = VK_NULL_HANDLE;
++            result = pvkCreateDevice(g_pdev, &dci, NULL, &pending);
++            nvlog("vk: vkCreateDevice retry default -> %d (first %d)", result, first);
++        }
++    }
++    if (result != VK_SUCCESS) {
++        PFN_vkDestroyDebugUtilsMessengerEXT drop = (PFN_vkDestroyDebugUtilsMessengerEXT)
++            pvkGetInstanceProcAddr(g_inst, "vkDestroyDebugUtilsMessengerEXT");
++        PFN_vkDestroyInstance destroy = (PFN_vkDestroyInstance)pvkGetInstanceProcAddr(g_inst, "vkDestroyInstance");
++        if (g_vkmsg && drop) drop(g_inst, g_vkmsg, NULL);
++        g_vkmsg = VK_NULL_HANDLE;
++        if (destroy) destroy(g_inst, NULL);
++        g_pdev = VK_NULL_HANDLE; g_inst = VK_NULL_HANDLE;
++        return -1;
++    }
++    g_dev = pending;
++    qci.pNext = NULL;
++    if (requested && first == VK_SUCCESS)
++        nvlog("vk: %s queue at %s GPU priority: yes (VkResult 0)", me ?: "?", qp == 2 ? "HIGH" : qp == 1 ? "MEDIUM" : "LOW");
+     g_fbloop = loop.attachmentFeedbackLoopLayout;
+     if (g_fbloop) nvlog("vk: attachment feedback loop ON (VK_EXT_attachment_feedback_loop_layout)");
+     DEVICE_FNS(LOAD_D)
+@@ -2846,6 +2744,7 @@ static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uin
+    IOSurface textures are private per process and copied out after every GPU write. */
+ static int nvmtl_gpu_headless(void)
+ {
++    if (nvmtl_vk_vendor() == 0x10de && (!getprogname() || strcmp(getprogname(), "WindowServer"))) return 0;
+     static int h = -1;
+     /* AMD/Intel (NMXAccel): WindowServer draws into NMXGPU's framebuffer, so this device is always an app-only GPU */
+     if (h < 0 && nvmtl_vk_vendor() != 0x10de) { h = 1; nvlog("AMD/Intel GPU: IOSurfaces are copied out to system memory"); }
+@@ -10453,6 +10352,46 @@ int nvmtl_asyncup_submit_cb(nvk_image *img, nvk_cmdbuf *src_cb, const char *who)
+     return nvmtl_asyncup_begin(&owner, au, who);
+ }
+ 
++// Hold the same per-image reservation as a synchronous upload until the
++// witness is known. A lost mip submit owns the image and cmd, but no staging.
++static int nvmtl_rg_mip_submit(nvk_queue *q, nvk_image *im) {
++    if (nvmtl_asyncup_finish(im, nvmtl_asyncup_take(im))) return -2;
++    nvk_image *owner __attribute__((cleanup(nvmtl_asyncup_cancel))) = im;
++    nvk_cmdbuf c;
++    if (nvmtl_vk_cmd_begin(q, &c)) return -1;
++    if (nvmtl_vk_cmd_generate_range(&c, im, 0, im->mips, 0, 1, 1)) {
++        nvmtl_vk_cmd_abandon(&c);
++        return -1;
++    }
++    int rc = nvmtl_vk_submit_wait(&c);
++    if (rc == -2) {
++        owner = NULL; // cleanup must never clear NVMTL_UP_LOST
++        return nvmtl_syncup_lost(im, &(nvk_buffer){0}, &c);
++    }
++    return rc;
++}
++// Prove both monotone row ranges before allocating staging or touching any row.
++static bool nvmtl_row_layout(const void *base, size_t stride, size_t cols, size_t rows,
++                             size_t bpp, bool rg, size_t *pitch, size_t *bytes) {
++    size_t payload, last, span;
++    return base && rows && cols && (!rg || bpp == 4) &&
++        !__builtin_mul_overflow(cols, rg ? 2 : bpp, &payload) && stride >= payload &&
++        !__builtin_mul_overflow(rows - 1, stride, &last) &&
++        !__builtin_add_overflow(last, payload, &span) && span <= PTRDIFF_MAX &&
++        (uintptr_t)base <= UINTPTR_MAX - span &&
++        !__builtin_mul_overflow(cols, bpp, pitch) &&
++        !__builtin_mul_overflow(rows, *pitch, bytes) && *bytes <= PTRDIFF_MAX;
++}
++static void nvmtl_rg_expand(uint8_t *dst, const uint8_t *src, uint32_t width) {
++    for (; width; --width, src += 2, dst += 4) {
++        dst[0] = src[0]; dst[1] = src[1]; dst[2] = 0; dst[3] = 255;
++    }
++}
++static void nvmtl_rg_pack(uint8_t *dst, const uint8_t *src, uint32_t width) {
++    for (; width; --width, src += 4, dst += 2) {
++        dst[0] = src[0]; dst[1] = src[1];
++    }
++}
+ int nvmtl_vk_image_write_region_level(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes,
+                                       uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t level)
+ { return nvmtl_vk_image_write_region_level_layer(q, img, src, row_bytes, x, y, w, h, level, 0); }
+@@ -10468,8 +10407,8 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const
+     const size_t bpp = img->bpp ? img->bpp : 4;
+     const uint32_t cols = nvmtl_blocks(w, img->bw), rows = nvmtl_blocks(h, img->bh);
+     if (img->bw > 1 && ((x % img->bw) || (y % img->bh))) { nvlog("image_write_region: origin (%u,%u) is not block-aligned (%ux%u blocks)", x, y, img->bw, img->bh); return -1; }
+-    if (row_bytes < (size_t)cols * bpp) { nvlog("image_write_region: bytesPerRow %zu < %u blocks * %zu B", row_bytes, cols, bpp); return -1; }
+-    const size_t bytes = (size_t)cols * rows * bpp;
++    size_t pitch, bytes;
++    if (!nvmtl_row_layout(src, row_bytes, cols, rows, bpp, img->rg_srgb, &pitch, &bytes)) return -1;
+     // Decide sync vs async. Async gives the upload its own staging buffer + command buffer so the submission
+     // can be left in flight; sync keeps the shared per-thread staging buffer and waits (the default path).
+     nvmtl_up_state upst = { 0 };
+@@ -10488,7 +10427,12 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const
+         stageb = &stage_sync; c = &local_cb;
+     }
+     uint8_t *dst = (uint8_t *)stageb->map;
+-    for (uint32_t r = 0; r < rows; r++) memcpy(dst + (size_t)r * cols * bpp, (const uint8_t *)src + (size_t)r * row_bytes, (size_t)cols * bpp);
++    for (uint32_t r = 0; r < rows; ++r) {
++        uint8_t *out = dst + (size_t)r * pitch;
++        const uint8_t *in = (const uint8_t *)src + (size_t)r * row_bytes;
++        if (img->rg_srgb) nvmtl_rg_expand(out, in, cols);
++        else memcpy(out, in, pitch);
++    }
+     if (nvmtl_vk_cmd_begin(q, c)) { if (au) { nvmtl_vk_buffer_destroy(&au->stage); free(au); } return -1; }
+     img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+@@ -10536,9 +10480,10 @@ int nvmtl_vk_image_read_region_level_layer(nvk_queue *q, nvk_image *img, void *d
+     const size_t bpp = img->bpp ? img->bpp : 4;
+     const uint32_t cols = nvmtl_blocks(w, img->bw), rows = nvmtl_blocks(h, img->bh);
+     if (img->bw > 1 && ((x % img->bw) || (y % img->bh))) { nvlog("image_read_region: origin (%u,%u) is not block-aligned", x, y); return -1; }
+-    if (row_bytes < (size_t)cols * bpp) { nvlog("image_read_region: bytesPerRow %zu < %u blocks * %zu B", row_bytes, cols, bpp); return -1; }
++    size_t pitch, bytes;
++    if (!nvmtl_row_layout(dst, row_bytes, cols, rows, bpp, img->rg_srgb, &pitch, &bytes)) return -1;
+     nvk_buffer stage;
+-    if (nvmtl_vk_stage(q, (size_t)cols * rows * bpp, &stage)) return -1;
++    if (nvmtl_vk_stage(q, bytes, &stage)) return -1;
+     nvk_cmdbuf c; if (nvmtl_vk_cmd_begin(q, &c)) return -1;
+     img_to(&c, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+@@ -10546,7 +10491,12 @@ int nvmtl_vk_image_read_region_level_layer(nvk_queue *q, nvk_image *img, void *d
+     pvkCmdCopyImageToBuffer(c.cb, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, (VkBuffer)stage.buf, 1, &bic);
+     if (nvmtl_vk_submit_wait(&c)) return -1;
+     const uint8_t *src = (const uint8_t *)stage.map;
+-    for (uint32_t r = 0; r < rows; r++) memcpy((uint8_t *)dst + (size_t)r * row_bytes, src + (size_t)r * cols * bpp, (size_t)cols * bpp);
++    for (uint32_t r = 0; r < rows; ++r) {
++        uint8_t *out = (uint8_t *)dst + (size_t)r * row_bytes;
++        const uint8_t *in = src + (size_t)r * pitch;
++        if (img->rg_srgb) nvmtl_rg_pack(out, in, cols);
++        else memcpy(out, in, pitch);
++    }
+     return 0;
+ }
+ 
+@@ -11421,6 +11371,23 @@ int nvmtl_vk_cmd_copy_image_to_buffer_level_layer(nvk_cmdbuf *c, nvk_image *img,
+     return 0;
+ }
+ 
++static int nvmtl_rg_convert(nvk_cmdbuf *c, nvk_image *src, nvk_image *dst) {
++    const VkAccessFlags rw = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
++    nvmtl_vk_cmd_barrier(c);
++    img_to(c, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rw, VK_ACCESS_TRANSFER_READ_BIT,
++           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
++    img_to(c, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, rw, VK_ACCESS_TRANSFER_WRITE_BIT,
++           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
++    if (c->barrier_error) return -1;
++    VkImageSubresourceLayers sub = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++    VkOffset3D end = {(int32_t)src->w, (int32_t)src->h, 1};
++    VkImageBlit region = {sub, {{0}, end}, sub, {{0}, end}};
++    pvkCmdBlitImage(c->cb, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                   dst->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_NEAREST);
++    nvmtl_vk_cmd_barrier(c);
++    return c->barrier_error ? -1 : 0;
++}
++
+ // Only single-sample, optimal color images with a linear blit path.
+ // Optional level-zero autofill must never invalidate an otherwise valid upload.
+ static int nvmtl_can_generate_mips(const nvk_image *img)
+diff --git a/plugin/nvmtl_vk.h b/plugin/nvmtl_vk.h
+index e590198..8c8c98e 100644
+--- a/plugin/nvmtl_vk.h
++++ b/plugin/nvmtl_vk.h
+@@ -18,6 +18,7 @@ typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc;
+                  void *arena; uint64_t aoff; /* <wtl> §37.17: suballocated from that image arena block at that offset (mem is the block's) */
+                  struct nvmtl_fb_ref *fb_cache; void *fb_view; uint32_t fb_fmt, fb_w, fb_h; /* v19 1-slot VkFramebuffer cache */
+                  uint8_t fbloop;
++                 uint8_t rg_srgb; /* 2 logical bytes, RGBA8 sRGB storage */
+                  uint8_t host_dirty; /* reused parked host-alias image needs explicit host-write visibility barrier */ } nvk_image;
+ #define NVMTL_NVAR 16
+ #define NVMTL_NVAR_MAX 4096

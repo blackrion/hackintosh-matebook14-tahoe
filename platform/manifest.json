@@ -209,7 +209,8 @@
       "subsystems/display-kms/patches/slices/38-xemtl-qos-priority-and-ws-telemetry.patch",
       "subsystems/display-kms/patches/slices/39-xemtl-attachment-feedback-loop.patch",
       "subsystems/display-kms/patches/slices/40-xemtl-scheduled-after-submit.patch",
-      "subsystems/display-kms/patches/slices/41-xemtl-protected-ccs-scanout.patch"
+      "subsystems/display-kms/patches/slices/41-xemtl-protected-ccs-scanout.patch",
+      "subsystems/display-kms/patches/slices/45-xemtl-sandbox-and-rg8-srgb.patch"
     ],
     "kms_translator": [
       "subsystems/display-kms/patches/translator/01-air-inline-splat.patch",

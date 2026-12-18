@@ -48,6 +48,7 @@
 | `42-kernel-irq-latency` | core |
 | `43-kernel-tc2-probe` | core |
 | `44-kernel-backlight` | core |
+| `45-xemtl-sandbox-and-rg8-srgb` | plugin |
 
 Slice 44 keeps brightness on AppleBacklightDisplay and the existing i915
 backlight path. It publishes paired parameters and native property-change
