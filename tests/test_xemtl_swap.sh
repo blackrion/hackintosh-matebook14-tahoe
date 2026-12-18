@@ -193,7 +193,15 @@ set -eu
 if [ -f "$XEMTL_GPUBUNDLES/inject" ]; then
   mode=$(cat "$XEMTL_GPUBUNDLES/inject")
   rm "$XEMTL_GPUBUNDLES/inject"
-  if [ "$mode" = mismatch ]; then
+  if [ "$mode" = double_failure ]; then
+    echo broken > "$(cat "$XEMTL_GPUBUNDLES/cache_target")"
+    echo second > "$XEMTL_GPUBUNDLES/inject"
+  elif [ "$mode" = second ]; then
+    echo "compensating sync failed" >&2
+    exit 2
+  elif [ "$mode" = cache_mismatch ]; then
+    echo broken > "$(cat "$XEMTL_GPUBUNDLES/cache_target")"
+  elif [ "$mode" = mismatch ]; then
     echo broken > "$XEMTL_GPUBUNDLES/xemtl/libxemtl_translate.dylib"
   else
     exit 1
@@ -245,3 +253,152 @@ cmp "$s/old-driver" "$live"
 cmp "$s/unsigned-nv" "$fallback/$nv"
 for f in "$mac/$xe" "$mac/$nv" "$fallback/$xe"; do cmp "$s/lib1" "$f"; done
 echo "PASS: driver-only rollback preserves signed local and unsigned external translators"
+
+cp ../subsystems/graphics-metal/spvcache_rebake.py "$s/mock/graphics-metal/"
+cp "$s/lib1" "$fallback/$nv"
+# Exercise receipt and transaction handling even on hosts without a translator.
+# Only substitute a validator for success paths if the real tool is absent.
+export XEMTL_SPIRV_VAL="$(command -v spirv-val || echo /usr/bin/true)"
+fixture() {
+  python3 -B - "$pkg" "$xe" "$1" <<'PY'
+import json, sys
+from pathlib import Path
+from test_spvcache_rebake import SHADER, companion_fixture, spv
+p, lib, mode = Path(sys.argv[1]), *sys.argv[2:]
+blob = {"header": SHADER[:20], "short": SHADER[:-4]}.get(mode, SHADER)
+digest = companion_fixture(p / "spvcache", spv.sha((p / lib).read_bytes()), blob)
+if mode != "stray":
+    path = p / "XeMTLDriver.sha256.json"
+    doc = json.loads(path.read_bytes())
+    doc["spvcache/spvcache.sha256.json"] = digest
+    path.write_text(json.dumps(doc))
+PY
+}
+refuse_cache() {
+  swap install "$pkg/XeMTLDriver" 2>"$s/error" && fail "accepted $1"
+  grep -Fq "$1" "$s/error" || { cat "$s/error"; fail "unexpected refusal"; }
+  [ ! -e "$fallback/spvcache" ] || fail "published rejected cache"
+  cmp "$s/old-driver" "$live"
+}
+fixture stray
+refuse_cache "spvcache directory and receipt must match"
+for mode in header short; do
+  fixture "$mode"
+  refuse_cache "SPIR-V"
+done
+fixture valid
+XEMTL_SPIRV_VAL="$s/missing" refuse_cache "spirv-val unavailable"
+XEMTL_SPIRV_VAL=/usr/bin/false refuse_cache "spirv-val rejected"
+echo "PASS: six-entry compatibility / unbound cache / matching malformed cache / required validator"
+
+# Two independently signed translator images, each run against the same AIR.
+# No privileged actions, even when a real translator is available.
+installed="/Library/GPUBundles/XeMTLDriver.bundle/Contents/MacOS/$xe"
+if [ -f "$installed" ]; then
+  cp "$s/lib1" "$fallback/$nv"
+  for gen in previous next; do
+    dir="$s/$gen"
+    mkdir "$dir"
+    cp "$s/p1" "$dir/XeMTLDriver"
+    cp "$installed" "$dir/$xe"
+    if [ "$gen" = previous ]; then
+      codesign -f -s - -i org.test.previous "$dir/$xe"
+    fi
+    python3 -B - "$dir" "$xe" <<'PY'
+import sys
+from pathlib import Path
+from test_spvcache_rebake import run_bake
+p = Path(sys.argv[1])
+run_bake(p, p / sys.argv[2], p / "spvcache")
+PY
+  done
+  cache="$fallback/spvcache"
+  swap install "$s/previous/XeMTLDriver"
+  check_cache() {
+    local f
+    [ "$(stat -f %Lp "$cache")" = 755 ] || fail "cache mode"
+    for f in "$s/$1/spvcache/"*.spv; do
+      cmp "$f" "$cache/${f##*/}" || fail "lost $1 entry"
+      [ "$(stat -f %Lp "$cache/${f##*/}")" = 644 ] || fail "file mode"
+    done
+  }
+  check_cache previous
+  next="$s/next"
+  candidate="$next/XeMTLDriver"
+  entry=("$next/spvcache/"*.fc1.*)
+  [ -f "${entry[0]}" ] && [ ! -e "$cache/${entry[0]##*/}" ] || fail "expected fresh FC key"
+  mv "${entry[0]}" "$s/held"
+  ln -s "$s/held" "${entry[0]}"
+  swap install "$candidate" 2>/dev/null && fail "accepted symlink"
+  rm "${entry[0]}"
+  mv "$s/held" "${entry[0]}"
+  mv "$next/spvcache" "$s/held"
+  ln -s "$s/held" "$next/spvcache"
+  swap install "$candidate" 2>/dev/null && fail "accepted cache symlink"
+  rm "$next/spvcache"
+  mv "$s/held" "$next/spvcache"
+  cp "$s/previous/$xe" "$next/$xe"
+  swap install "$candidate" 2>/dev/null && fail "accepted wrong translator tag"
+  cp "$installed" "$next/$xe"
+  python3 -B - "$next" "$xe" "$nv" <<'PY'
+from pathlib import Path
+import hashlib, json, shutil, sys
+p = Path(sys.argv[1])
+shutil.copyfile(p / sys.argv[2], p / sys.argv[3])
+names = ["XeMTLDriver", *sys.argv[2:], "spvcache/spvcache.sha256.json"]
+for n in ("LICENSE", "COPYING", "THIRD-PARTY-NOTICES-TRANSLATOR.txt"):
+    (p / n).write_text("fixture")
+    names.append(n)
+(p / "XeMTLDriver.sha256.json").write_text(json.dumps({
+    n: hashlib.sha256((p / n).read_bytes()).hexdigest() for n in names}))
+PY
+  mv "$next/spvcache" "$s/held"
+  swap install "$candidate" 2>/dev/null && fail "stripped companion"
+  mv "$s/held" "$next/spvcache"
+  manifest="$next/spvcache/spvcache.sha256.json"
+  cp "$manifest" "$s/held"
+  echo >> "$manifest"
+  swap install "$candidate" 2>/dev/null && fail "changed companion receipt"
+  mv "$s/held" "$manifest"
+  inject failure install "$candidate"
+  check_cache previous
+  [ ! -e "$cache/${entry[0]##*/}" ] || fail "failed sync published cache"
+  echo "$cache/${entry[0]##*/}" > "$XEMTL_GPUBUNDLES/cache_target"
+  inject cache_mismatch install "$candidate"
+  check_cache previous
+  [ ! -e "$cache/${entry[0]##*/}" ] || fail "corrupt publication survived"
+  swap install "$candidate"
+  check_cache previous
+  check_cache next
+  swap rollback
+  cmp "$s/previous/$xe" "$mac/$xe"
+  check_cache previous
+  check_cache next
+  echo "PASS: real SPIR-V companion install / sync recovery / warm rollback"
+else
+  echo "SKIP: signed XeMTL translator unavailable for companion test"
+fi
+
+# First sync succeeds but corrupts the publication. Recovery must survive
+# failure of the second sync even when the live files have been restored.
+cp "$live" "$s/before-double"
+prior=("$bk/"*.XeMTLDriver)
+target=("$pkg/spvcache/"*.spv)
+echo "$fallback/spvcache/${target[0]##*/}" > "$XEMTL_GPUBUNDLES/cache_target"
+echo double_failure > "$XEMTL_GPUBUNDLES/inject"
+PATH="$s:$PATH" XEMTL_SWAP_NO_SYNC=0 bash "$s/mock/graphics-metal/xemtl-swap.sh" install "$pkg/XeMTLDriver" 2>"$s/error" &&
+  fail "double failure reported success"
+grep -Fq "compensating sync failed" "$s/error" || fail "second sync not attempted"
+grep -Fq "DO NOT REBOOT until trust is restored" "$s/error" || fail "missing fatal warning"
+staging=("$bk/".swap-*)
+[ "${#staging[@]}" = 1 ] && [ -f "${staging[0]}/exchange-in-progress" ] &&
+  [ -f "${staging[0]}/MacOS/XeMTLDriver" ] || fail "lost recovery staging"
+saved=("$bk/"*.XeMTLDriver)
+[ "${#saved[@]}" -eq "$((${#prior[@]} + 1))" ] || fail "lost transaction backup"
+last=${saved[${#prior[@]}]}
+cmp "$s/before-double" "$last"
+cmp "$last" "$live"
+cmp "$last.files/$xe" "$mac/$xe"
+[ -f "$last.files/state.json" ] || fail "lost backup manifest"
+[ ! -e "$(cat "$XEMTL_GPUBUNDLES/cache_target")" ] || fail "failed cache still live"
+echo "PASS: failed rollback sync retains backup, marker and staging"

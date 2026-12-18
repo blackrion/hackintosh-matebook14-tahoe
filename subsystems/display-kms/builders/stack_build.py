@@ -242,16 +242,26 @@ def _publish_xemtl(stage: pathlib.Path, out: pathlib.Path) -> None:
         hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
     if hashes["libnvmtl_translate.dylib"] != hashes["libxemtl_translate.dylib"]:
         raise SystemExit("translator copies differ")
+    companion = stage / "spvcache"
+    if companion.is_dir():
+        cache_manifest = "spvcache/spvcache.sha256.json"
+        hashes[cache_manifest] = hashlib.sha256((stage / cache_manifest).read_bytes()).hexdigest()
     receipt = "XeMTLDriver.sha256.json"
     (stage / receipt).write_text(json.dumps(hashes, indent=2) + "\n")
     # Publish the receipt first so an interrupted update fails validation.
     for name in (receipt, *PACKAGE_FILES):
         (stage / name).replace(out / name)
+    if companion.is_dir():
+        companion.rename(out / "spvcache")
 
 
 def cmd_build_xemtl(args) -> int:
     import os
     src, out = args.src.resolve(), args.out.resolve()
+    if args.fcwarm and not args.spvcache_corpus:
+        raise SystemExit("--fcwarm requires --spvcache-corpus")
+    if (out / "spvcache").exists() or (out / "spvcache").is_symlink():
+        raise SystemExit("existing spvcache companion: choose a fresh --out")
     plugin = src / "plugin"
     if not (plugin / "XeMTLDevice.m").is_file():
         raise SystemExit(f"no plugin/XeMTLDevice.m in {src}")
@@ -264,6 +274,16 @@ def cmd_build_xemtl(args) -> int:
         _build_translator(src, stage)
         _build_driver(plugin, stage / "XeMTLDriver", args.vulkan_headers or
                       os.environ.get("XEGFX_VULKAN_HEADERS") or src / "deps/Vulkan-Headers/include")
+        if args.spvcache_corpus:
+            tool = REPO / "subsystems/graphics-metal/spvcache_rebake.py"
+            cmd = [sys.executable, "-I", "-B", str(tool), "bake",
+                   "--translator", str(stage / "libxemtl_translate.dylib"),
+                   "--cache", str(stage / "spvcache"), "--corpus", str(args.spvcache_corpus)]
+            if args.fcwarm:
+                cmd.extend(["--fcwarm", str(args.fcwarm)])
+            subprocess.run(cmd, check=True)
+            if not (stage / "spvcache/spvcache.sha256.json").is_file():
+                raise SystemExit("missing spvcache companion")
         _publish_xemtl(stage, out)
     print(f"PASS: XeMTLDriver and translator built in {out}")
     return 0
@@ -302,6 +322,8 @@ def main(argv: list[str]) -> int:
             p.add_argument("--drm-src", type=pathlib.Path,
                            help="drm-kmod tree for kms_drm patches (default: SRC/deps/xe-src/drm-kmod)")
         if name == "build-xemtl":
+            p.add_argument("--spvcache-corpus", type=pathlib.Path, help="rebake trusted aircache after signing")
+            p.add_argument("--fcwarm", type=pathlib.Path, help="optional captured .fcwarm.v1")
             p.add_argument("--vulkan-headers", help="Vulkan-Headers include directory")
     p_v = sub.add_parser("verify-kext")
     p_v.add_argument("kext", type=pathlib.Path)

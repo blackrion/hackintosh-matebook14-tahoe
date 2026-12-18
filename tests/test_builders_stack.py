@@ -218,6 +218,50 @@ def test_build_xemtl_replaces_bundled_translator() -> None:
                 assert (out / "libxemtl_translate.dylib").read_bytes() == b"new"
 
 
+def test_build_spvcache_after_signing() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        src = pathlib.Path(tmp).resolve()
+        (src / "plugin").mkdir()
+        (src / "plugin/XeMTLDevice.m").touch()
+        (src / "translator").mkdir()
+        for name in ("LICENSE", "COPYING"):
+            (src / "translator" / name).write_text("fixture")
+        out = src / "out"
+        argv = ["build-xemtl", "--src", str(src), "--out", str(out), "--fcwarm", "records"]
+        with TestCase().assertRaisesRegex(SystemExit, "requires"):
+            stack_build.main(argv)
+        argv.extend(["--spvcache-corpus", "air"])
+
+        def build(cmd, cwd=None, check=False):
+            assert check
+            if cmd[0] == "cargo":
+                release = pathlib.Path(cmd[-1]) / "x86_64-apple-darwin/release"
+                release.mkdir(parents=True)
+                (release / "libnvmtl_translate.dylib").write_bytes(b"unsigned")
+            elif cmd[0] == "codesign":
+                pathlib.Path(cmd[-1]).write_bytes(b"signed")
+            elif cmd[0] == "xcrun":
+                pathlib.Path(cmd[cmd.index("-o") + 1]).write_bytes(b"XeMTLDevice nvmtl_snap")
+            elif "bake" in cmd:
+                lib = pathlib.Path(cmd[cmd.index("--translator") + 1])
+                assert lib.name == "libxemtl_translate.dylib" and lib.read_bytes() == b"signed"
+                assert cmd[-4:] == ["--corpus", "air", "--fcwarm", "records"]
+                cache = pathlib.Path(cmd[cmd.index("--cache") + 1])
+                assert cache.parent == lib.parent != out
+                cache.mkdir()
+                (cache / "spvcache.sha256.json").write_bytes(b"receipt fixture")
+
+        with mock.patch.object(stack_build, "_apply"), \
+             mock.patch.object(stack_build.subprocess, "run", side_effect=build), \
+             mock.patch.object(stack_build.subprocess, "check_output", return_value="_nvmtl_translate"):
+            assert stack_build.main(argv) == 0
+            receipt = json.loads((out / "XeMTLDriver.sha256.json").read_text())
+            name = "spvcache/spvcache.sha256.json"
+            assert receipt[name] == hashlib.sha256((out / name).read_bytes()).hexdigest()
+            with TestCase().assertRaisesRegex(SystemExit, "existing spvcache"):
+                stack_build.main(argv[:5])
+
+
 def test_stack_check_runs() -> None:
     # `check` must pass in a clean checkout (XEGFX_FW unset only yields a note)
     with mock.patch.dict(os.environ):

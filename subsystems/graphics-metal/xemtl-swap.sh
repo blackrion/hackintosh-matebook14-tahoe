@@ -61,12 +61,14 @@ transaction() {
   [ -f "$LIVE" ] || die "no live plugin at $LIVE"
   if [ "$1" = install ]; then check_binary "$2"; fi
   ensure_snapshot
-  /usr/bin/python3 -I -B - "$GB" "$KEEP" "$(dirname "${BASH_SOURCE[0]}")/../security/nmtrust-sync.sh" "$@" <<'PY'
-import ctypes, fcntl, hashlib, json, os, re, shutil, subprocess, sys, tempfile
+  /usr/bin/python3 -I -B - "$GB" "$KEEP" "$(dirname "${BASH_SOURCE[0]}")" "$@" <<'PY'
+import ctypes, fcntl, hashlib, json, os, re, runpy, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 gb = Path(sys.argv[1]).resolve()
-keep, sync, action = int(sys.argv[2]), sys.argv[3], sys.argv[4]
+keep, tools, action = int(sys.argv[2]), Path(sys.argv[3]).resolve(), sys.argv[4]
+sync = tools / "../security/nmtrust-sync.sh"
+cache_manifest = "spvcache/spvcache.sha256.json"
 live = gb / "XeMTLDriver.bundle/Contents/MacOS"
 bk = gb / ".xemtl-backup"
 driver = "XeMTLDriver"
@@ -145,21 +147,30 @@ def sources(backups, before):
         require(backups, "no backup")
         src = backups[-1]
         if "-set-" not in src.name:  # pre-set backup, driver only
-            return {driver: src}, {driver: digest(src)}
+            return {driver: src}, {driver: digest(src)}, None
         side = bk / (src.name + ".files")
         data = (side / "state.json").read_bytes()
         require(src.name.endswith("-set-" + hashlib.sha256(data).hexdigest() + ".XeMTLDriver"),
                 "corrupt backup manifest")
         hashes = json.loads(data)
         require(hashes.keys() == paths.keys() and hashes[driver], "incomplete backup")
-        return {k: src if k == driver else side / k for k in paths}, hashes
+        return {k: src if k == driver else side / k for k in paths}, hashes, None
 
     src = Path(sys.argv[5]).absolute()
     folder = src.parent
     libs = [folder / n for n in (xe, nv) if digest(folder / n) is not None]
     candidate = {driver: digest(src), **{lib.name: digest(lib) for lib in libs}}
+    companion = folder / "spvcache"
+    present = companion.exists() or companion.is_symlink()
+    cache_hash = None
     if digest(folder / receipt) or digest(folder / notice):
         hashes = json.loads((folder / receipt).read_text())
+        require((cache_manifest in hashes) == present,
+                "spvcache directory and receipt must match")
+        if cache_manifest in hashes:
+            cache_hash = hashes.pop(cache_manifest)
+            require(isinstance(cache_hash, str) and re.fullmatch("[0-9a-f]{64}", cache_hash),
+                    "invalid spvcache receipt")
         require(set(hashes) == {driver, xe, nv, notice, "LICENSE", "COPYING"}, "incomplete package")
         for name, value in hashes.items():
             actual = candidate[name] if name in candidate else digest(folder / name)
@@ -177,7 +188,7 @@ def sources(backups, before):
             if key == xe or before[key] or (key == nv and (folder / nv) in libs):
                 files[key] = libs[0]
                 expected[key] = value
-    return files, expected
+    return files, expected, (companion, cache_hash) if present else None
 
 def run(work):
     backups = sorted(bk.glob("*.XeMTLDriver"))
@@ -186,7 +197,17 @@ def run(work):
         if sides:
             require(backups and sides[-1].name[:-6] <= backups[-1].name, "missing backup driver")
     before = {k: digest(p) for k, p in paths.items()}
-    files, hashes = sources(backups, before)
+    files, hashes, companion_spec = sources(backups, before)
+    cache = gb / "xemtl/spvcache"
+    merged = work / "spvcache"
+    cache_files = {}
+    if companion_spec:
+        companion, cache_hash = companion_spec
+        require(xe in hashes, "companion needs a packaged translator")
+        # Use the operator's validator and our own helper, never load the candidate.
+        helper = runpy.run_path(str(tools / "spvcache_rebake.py"))
+        cache_files = helper["prepare_install"](companion, hashes[xe], cache_hash, cache, merged)
+        cache_before = {name: digest(cache / name) for name in cache_files}
     if action == "install" and xe in files:
         for key, path in paths.items():
             if key != driver and before[key]:
@@ -230,28 +251,51 @@ def run(work):
             changes.append((work / key, paths[key]))
     if not after[xe]:
         changes.reverse()
+    new_cache = bool(cache_files) and not cache.exists()
+    if cache_files:
+        changes.insert(0, (merged, cache))
     done = []
     marker = work / "exchange-in-progress"
     marker.touch()
     syncing = False
     try:
         for a, b in changes:
-            exchange(a, b)
+            if new_cache and b == cache:
+                b.parent.mkdir(mode=0o755, exist_ok=True)
+                a.rename(b)
+            else:
+                exchange(a, b)
             done.append((a, b))
         check_state(after)
+        if cache_files:
+            helper["check_installed"](cache, cache_files)
         syncing = True
         sync_trust()
         check_state(after)
+        if cache_files:
+            helper["check_installed"](cache, cache_files)
     except BaseException:
         for a, b in reversed(done):
-            exchange(a, b)
-        check_state(before)
+            if new_cache and b == cache:
+                b.rename(a)
+            else:
+                exchange(a, b)
+        def check_restored():
+            check_state(before)
+            if cache_files:
+                require(not cache.is_symlink() and (not cache.exists() if new_cache else cache.is_dir()),
+                        "cache layout not restored")
+                for name, expected in cache_before.items():
+                    require(digest(cache / name) == expected, f"cache rollback mismatch: {name}")
+
+        check_restored()
+        if syncing:
+            sync_trust()
+            check_restored()
         marker.unlink()
         if action == "install":
             backup.unlink()
             shutil.rmtree(bk / (backup.name + ".files"))
-        if syncing:
-            sync_trust()
         raise
     marker.unlink()
     if action == "install":
@@ -275,7 +319,7 @@ try:
         run(work)
     finally:
         if (work / "exchange-in-progress").exists():
-            print(f"Recovery required, displaced files retained in {work}. Do not restart.", file=sys.stderr)
+            print(f"FATAL: Recovery required, displaced files retained in {work}. DO NOT REBOOT until trust is restored and disk state verified.", file=sys.stderr)
         else:
             shutil.rmtree(work)
 except Exception as exc:
