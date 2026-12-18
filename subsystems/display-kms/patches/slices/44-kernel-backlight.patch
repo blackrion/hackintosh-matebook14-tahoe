@@ -278,14 +278,14 @@ diff --git a/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp b/kexts/XeGfxDisplay/src/Xe
 -            syncParam(gIODisplayUsableLinearBrightnessKey, linearTarget);
 -    }
 -    if (isUserSet || clamped >= kXeGfxMinBacklight)
-+        // Only the first linear write after a mode transition can be a replay.
-+        // A newer perceptual request wins over the exact pre-mode snapshot.
-+        // Return false so IODisplay::setForKey does not overwrite the leaf.
++        // CoreDisplay repeats the snapshot both before and after a slider
++        // change. Matching writes must not consume or extend the window.
 +        if (isLinearKey && fModeLevel >= 0) {
-+            const bool replay = linearTarget == fModeLevel && fSavedLevel != fModeLevel &&
-+                                mach_absolute_time() < fModeUntil;
-+            fModeLevel = -1;
-+            if (replay) {
++            if (clamped != fModeLevel || mach_absolute_time() >= fModeUntil) {
++                fModeLevel = -1;
++            } else if (fSavedLevel != fModeLevel) {
++                // A newer perceptual target wins. Returning false also
++                // prevents IODisplay::setForKey from replacing its leaf.
 +                IOLockUnlock(fState);
 +                return false;
 +            }

@@ -51,8 +51,12 @@
 
 Slice 44 keeps brightness on AppleBacklightDisplay and the existing i915
 backlight path. It publishes paired parameters and native property-change
-messages, serializes asynchronous updates and rejects one stale linear restore
-after a mode change if a newer perceptual request intervened. Run
+messages and serializes asynchronous updates. For four seconds after a mode
+change, repeated writes of the pre-change linear level cannot undo a newer
+perceptual target. Matching writes before the adjustment leave the guard
+armed. A different linear value ends it immediately. An intentional linear
+return to the exact old level can also be rejected during this interval.
+Perceptual restores remain available. Run
 `python3 -B tests/test_brightness.py` with the offline pins below. The test
 cannot verify WindowServer cache updates or physical panel luminance.
 

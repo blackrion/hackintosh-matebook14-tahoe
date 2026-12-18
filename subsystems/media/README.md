@@ -16,7 +16,9 @@
 
 在全新进程中，先查 `avc1` 或 `hvc1` 都可能首次返回 NO。实测第一次查询返回时 Xe 库已经载入，交换查询顺序后失败跟着首项走。客户端可在查询前创建 Metal 设备。预热只解决这次解码能力查询，不能启用未注册的编码器。
 
-[XeMTL 注册逻辑](../display-kms/patches/slices/08-xemtl-safety-video-qos.patch) 默认只选 HEVC。使用本版编码库的客户端可在启动进程前指定 `INTELXEVENC_CODECS=hevc,h264`，并在创建会话前初始化 Metal。单独设置变量不会触发注册。旧库即使成功编码，分层 B 帧也可能产生损坏的 H.264 参考列表。不要给旧库全局打开 H.264。
+[XeMTL 注册逻辑](../display-kms/patches/slices/08-xemtl-safety-video-qos.patch) 默认注册 HEVC 和 H.264 硬件编码器，跳过 WindowServer。客户端应在创建首个 VT 会话前初始化 Metal。需要限制编码器时，在启动进程前设置 `INTELXEVENC_CODECS=hevc` 可只注册 HEVC。显式列表会保留，单独设置变量不会触发注册。
+
+启用此默认值前须配套使用已修复 H.264 单层 B 帧的编码库。旧库即使成功编码，分层 B 帧也可能产生损坏的参考列表。仍用旧库时请保留 HEVC 单编码器配置。
 
 [编码补丁](patches/videotoolbox-encoder-anv-relocatable.patch) 保留 H.264 的三张连续 B 帧，默认不让 B 帧相互引用。实时和禁止重排的会话仍不用 B 帧。仅用于实验的 `INTELXEVENC_BDEPTH=2` 在本机可重现坏流。HEVC 和 AV1 的默认层级不变。
 

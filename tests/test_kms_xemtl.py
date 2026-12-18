@@ -6,7 +6,7 @@ import re
 import unittest
 
 from _native import run_native, headers, WARN, ARC
-from _paths import REPO, postimage
+from _paths import REPO, ordered, postimage
 
 def test_kms_xemtl_fcwarm() -> str:
     """Issue #21: extracted <fcwarm21> ObjC ARC ASan/UBSan behavioral regression."""
@@ -331,6 +331,17 @@ int main(void) {{
 """
     return run_native("kms_21_fcwarm", src_21, "m", [
         *ARC, "-O2", *WARN, "-Wno-unused-function", "-fsanitize=address,undefined"])
+
+def test_kms_xemtl_encoder_defaults() -> str:
+    source = patch_source("08-xemtl-safety-video-qos.patch", "plugin/XeMTLDevice.m")
+    register = source.split("static void xemtl_intelxe_enc_register(void)", 1)[1].split("\n}", 1)[0]
+    ordered(register,
+            'if (!me || !strcmp(me, "WindowServer")) return;',
+            'if (getenv("XEMTL_NO_VIDEOENC"))',
+            'setenv("INTELXEVENC_CODECS", "hevc,h264", 0);',
+            'int ok = reg_all();')
+    assert register.count('"INTELXEVENC_CODECS"') == 1
+    return "PASS: XeMTL defaults to HEVC and H.264, preserves overrides and skips WindowServer"
 
 def test_kms_xemtl_ws_name() -> str:
     """Compile the patched -name and its guard so the test exercises the actual fallback."""

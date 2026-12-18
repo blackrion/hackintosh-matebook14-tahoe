@@ -179,6 +179,50 @@ static bool set(int k,u32 n){
     if(k<5) display.root->value[k]=std::min(n,100u);
     return true;
 }
+static void passB(XeGfxFramebuffer *fb){
+    auto v=display.root->value;
+    assert(set(0,75)); drain();
+    assert(v[0]==75 && v[1]==55 && last==55 && fb->pref==55);
+    xgBacklightModeChanged(bl); // 120 Hz HiDPI desktop reduced for the 10 s hold
+    tick+=10824000000ULL;
+    xgBacklightModeChanged(bl); // restored at 15:46:30.822
+    const u64 restored=tick;
+    auto at=[&](u64 ms){ tick=restored+ms*1000000; };
+    // CoreDisplay repeats the old linear value during setmode's 2 s wait.
+    at(1014); assert(set(1,55)); drain();
+    at(2013); assert(set(1,55)); drain();
+    // Gamma and EDR finish at +2169/+2252 ms without changing the mode.
+    at(2300); assert(set(0,45)); drain();
+    const int prior=writes, sent=notices;
+    at(2822); const bool accepted=set(1,55); drain();
+    at(3300); // WTL reads one second after setting perceptual brightness.
+    assert(v[0]==45 && v[1]==21 && v[2]==21 && last==21 && fb->pref==21);
+    assert(!accepted && !queued && writes==prior && notices==sent);
+    assert(set(0,75)); drain();
+    at(3831); assert(set(1,55)); drain();
+    at(4300);
+    assert(v[0]==75 && v[1]==55 && v[2]==55 && last==55 && fb->pref==55);
+}
+static void replayBoundaries(){
+    xgBacklightModeChanged(bl);
+    const u64 start=tick;
+    assert(set(0,45)); drain();
+    tick=start+2822000000ULL;
+    assert(!set(1,55) && !queued);
+    tick=start+3999999999ULL;
+    assert(!set(1,55) && !queued && last==21);
+    tick=start+4000000000ULL;
+    assert(set(1,55)); drain(); assert(last==55);
+
+    // A new linear choice ends protection, even if followed by a return
+    // to the exact old value before expiry.
+    xgBacklightModeChanged(bl);
+    assert(set(0,45) && set(1,46) && set(1,55)); drain(); assert(last==55);
+    // A request below the floor is distinct from a replay of 5%.
+    assert(set(1,5)); drain();
+    xgBacklightModeChanged(bl);
+    assert(set(0,45) && set(1,0)); drain(); assert(last==5);
+}
 static void teardown(){
     afterRetain=duringWrite=nullptr;
     auto *p=bl->parent;
@@ -227,6 +271,8 @@ int main(){
     drain(); assert(last==46 && writes==3);
     xgBacklightModeChanged(bl); assert(set(0,70));
     tick+=5000000000ULL; assert(set(1,46)); drain(); assert(last==46);
+    passB(fb);
+    replayBoundaries();
     assert(set(0,0)); drain(); assert(last==5 && v[2]==5);
     assert(set(1,0)); drain(); assert(last==5 && v[2]==5);
     assert(set(0,999)); drain(); assert(last==100);
@@ -266,7 +312,7 @@ int main(){
     fb->release();
     raceTeardown(true);
     raceTeardown(false);
-    puts("PASS brightness: native leaves/messages, mode replay, slider, PM, KAPI, failures and in-flight teardown");
+    puts("PASS brightness: native leaves/messages, Pass B, replay boundaries, slider, PM, KAPI, failures and in-flight teardown");
 }
 """
 
