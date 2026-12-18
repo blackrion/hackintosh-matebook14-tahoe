@@ -46,6 +46,13 @@
 | `40-xemtl-scheduled-after-submit` | plugin |
 | `41-xemtl-protected-ccs-scanout` | plugin |
 
+The separate `kms_translator` group applies `translator/01-air-inline-splat.patch` and
+`translator/02-air-singleton-sampler.patch` to metal2vulkan in the plugin checkout. `build-xemtl` needs Cargo,
+Rust 1.87+ with the x86_64 Apple Darwin target and the locked wrapper dependencies.
+For offline builds, prefetch them and set `CARGO_NET_OFFLINE=true`. Package
+`libxemtl_translate.dylib` beside `XeMTLDriver` (identical to the staged
+`libnvmtl_translate.dylib`). The loader hashes the loaded library for the shader cache tag.
+
 ## Metal comparisons
 
 [Build the probes](../../../tests/test_metal_probe_build.py) into a new directory. CI only compiles them. For a device comparison use a trusted driver with the matching AIR runtime beside it. The blit probe also accepts no argument to test the system device.

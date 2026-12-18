@@ -2,6 +2,8 @@
 """Hermetic tests for subsystems/display-kms/builders/ (manifest wiring, vendored scripts, firmware gate). No clang, no network."""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 from unittest import TestCase, mock
 import pathlib
@@ -159,6 +161,62 @@ def test_verify_kext_rejects_fixture() -> None:
         except Exception:
             return
         assert not result["ok"]
+
+def test_build_xemtl_replaces_bundled_translator() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td).resolve()
+        (root / "plugin").mkdir()
+        (root / "plugin/XeMTLDevice.m").touch()
+        out = root / "out"
+        out.mkdir()
+        (out / "libxemtl_translate.dylib").write_bytes(b"old")
+
+        translator = root / "translator"
+        translator.mkdir()
+        for name in ("LICENSE", "COPYING"):
+            with TestCase().assertRaisesRegex(SystemExit, name):
+                stack_build._translator_notices(root, out, stack_build.load_manifest())
+            (translator / name).write_text("original " + name)
+
+        def build(cmd, cwd=None, check=False):
+            if cmd[0] == "cargo":
+                assert cwd == root / "translator/wrapper" and check and "--locked" in cmd
+                target = pathlib.Path(cmd[cmd.index("--target-dir") + 1])
+                release = target / "x86_64-apple-darwin/release"
+                release.mkdir(parents=True)
+                (release / "libnvmtl_translate.dylib").write_bytes(b"new")
+            elif cmd[0] == "xcrun":
+                pathlib.Path(cmd[cmd.index("-o") + 1]).write_bytes(b"XeMTLDevice nvmtl_snap")
+
+        with mock.patch.object(stack_build, "_apply") as apply, \
+             mock.patch.object(stack_build.subprocess, "run", side_effect=build), \
+             mock.patch.object(stack_build.subprocess, "check_output", return_value="_nvmtl_translate"):
+            assert stack_build.main(["build-xemtl", "--src", td, "--out", str(out)]) == 0
+            assert "translator/**" in apply.call_args.args[2]
+        for name in ("libxemtl_translate.dylib", "libnvmtl_translate.dylib"):
+            assert (out / name).read_bytes() == b"new"
+
+
+        for name in ("LICENSE", "COPYING"):
+            assert (out / name).read_text() == "original " + name
+        notice = (out / "THIRD-PARTY-NOTICES-TRANSLATOR.txt").read_text()
+        for token in ("metal2vulkan", "Copyright (C) Anees Iqbal", "LGPL-3.0-or-later",
+                      "replaceable", "libxemtl_translate.dylib", "WTLNvidiaGfx.git",
+                      *stack_build.load_manifest()["patches"]["kms_translator"]):
+            assert token in notice
+        receipt = json.loads((out / "XeMTLDriver.sha256.json").read_text())
+        assert receipt == {n: hashlib.sha256((out / n).read_bytes()).hexdigest()
+                           for n in stack_build.PACKAGE_FILES}
+        for missing in stack_build.PACKAGE_FILES:
+            with tempfile.TemporaryDirectory() as tmp:
+                stage = pathlib.Path(tmp)
+                for name in stack_build.PACKAGE_FILES:
+                    if name != missing:
+                        (stage / name).write_bytes(b"candidate")
+                with TestCase().assertRaisesRegex(SystemExit, missing):
+                    stack_build._publish_xemtl(stage, out)
+                assert (out / "libxemtl_translate.dylib").read_bytes() == b"new"
+
 
 def test_stack_check_runs() -> None:
     # `check` must pass in a clean checkout (XEGFX_FW unset only yields a note)

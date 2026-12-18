@@ -1,0 +1,31 @@
+From: R2 local adaptation of yuanshuai2017 intel-gpu-macos-driver PR #16 (786b3500)
+Subject: [PATCH] metal2vulkan: retain splat when inlining AIR call arguments
+SPDX-License-Identifier: LGPL-3.0-or-later
+
+--- a/translator/translator/src/native/inline.rs
++++ b/translator/translator/src/native/inline.rs
+@@ -447,6 +447,9 @@
+ fn arg_value_token(chunk: &str) -> Option<String> {
+     let toks = super::lex::split_top_level_whitespace(chunk);
+     let last = *toks.last()?;
++    if toks.len() >= 2 && toks[toks.len() - 2] == "splat" && last.starts_with('(') {
++        return Some(format!("splat {last}"));
++    }
+     if last.starts_with('%') {
+         return Some(last.to_string());
+     }
+@@ -1418,6 +1421,14 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn splat_constant_call_argument_keeps_splat_keyword() {
++        assert_eq!(
++            super::arg_value_token("<3 x float> splat (float 0x3FA47AE140000000)").as_deref(),
++            Some("splat (float 0x3FA47AE140000000)")
++        );
++    }
+ 
+     #[test]
+     fn repeated_inlining_starts_after_existing_namespace() {

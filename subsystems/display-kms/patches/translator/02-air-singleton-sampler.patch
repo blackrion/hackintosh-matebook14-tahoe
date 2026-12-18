@@ -1,0 +1,79 @@
+Subject: [PATCH] metal2vulkan: reuse the bound sampler for proven singleton byval loads
+Adapted for the older emitter from intel-gpu-macos-driver #16 (786b3500).
+SPDX-License-Identifier: LGPL-3.0-or-later
+
+--- a/translator/translator/src/passes/stage_input/mod.rs
++++ b/translator/translator/src/passes/stage_input/mod.rs
+@@ -218,6 +218,7 @@
+     },
+     Sampler {
+         var: Word,
++        singleton_array: bool,
+         specialized_state: Option<StaticSamplerState>,
+     },
+     Buffer { var: Word, wrap: BufWrap },
+@@ -902,6 +903,9 @@
+                 *pid,
+                 ParamBinding::Sampler {
+                     var,
++                    singleton_array: ptr_pointee(&defs, *pty)
++                        .and_then(|ty| array_type(&defs, ty))
++                        .is_some_and(|(_, len)| len == 1),
+                     specialized_state,
+                 },
+             ));
+--- a/translator/translator/src/passes/resources/collapse.rs
++++ b/translator/translator/src/passes/resources/collapse.rs
+@@ -655,6 +655,7 @@
+             }
+             ParamBinding::Sampler {
+                 var,
++                singleton_array,
+                 specialized_state,
+             } => {
+                 let sty = ctx.ty_sampler();
+@@ -670,7 +671,43 @@
+                     ctx.specialized_runtime_sampler_values.insert(lid);
+                 }
+                 resource_values.insert(lid);
+-                splices.push((pid, lid));
++                if singleton_array {
++                    // AIR passes [1 x sampler] by value. Reuse the existing descriptor load,
++                    // including its specialization state, only for proven element-zero loads.
++                    let mut ids = HashSet::new();
++                    for fact in &ctx.emit_sidecar.local_pointer_field_loads {
++                        if fact.root == pid {
++                            if !matches!(fact.indices.as_slice(), [] | [0] | [0, 0]) {
++                                return Err("invalid singleton sampler index".into());
++                            }
++                            ids.insert(fact.id);
++                        }
++                    }
++                    if ctx.emit_sidecar.local_pointer_dynamic_field_loads.iter().any(|f| f.root == pid) {
++                        return Err("dynamic singleton sampler index".into());
++                    }
++                    for block in &mut ctx.module.functions[entry_idx].blocks {
++                        block.instructions.retain(|inst| {
++                            if let Some(id) = inst.result_id.filter(|id| ids.contains(id)) {
++                                splices.push((id, lid));
++                                return false;
++                            }
++                            true
++                        });
++                    }
++                    ctx.emit_sidecar.local_pointer_field_loads.retain(|f| f.root != pid);
++                    super::retire_dead_pointer_projections(ctx, entry_idx, [pid]);
++                    // Any surviving use would treat a descriptor as an aggregate pointer.
++                    if ctx.module.functions[entry_idx].blocks.iter()
++                        .flat_map(|b| &b.instructions)
++                        .flat_map(|i| &i.operands)
++                        .any(|op| matches!(op, Operand::IdRef(id) if *id == pid))
++                    {
++                        return Err("unresolved singleton sampler projection".into());
++                    }
++                } else {
++                    splices.push((pid, lid));
++                }
+             }
+             ParamBinding::HeapImage {
+                 slot,

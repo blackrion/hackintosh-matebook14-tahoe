@@ -1396,6 +1396,23 @@ int main(void) {
         self.assertIn("drivers/gpu/drm/drm_vblank.c", stats)
         self.assertIn("wake_up_all(&vblank->queue);", additions(path.name, path.parent))
 
+    def test_filtered_translator_patch_is_an_error(self):
+        target = next(t for t in canary.load_targets(stack.load_manifest())
+                      if t["upstream"] == "wtl_nvidia_gfx_plugin")
+        patches = [p for p in target["patches"] if "/translator/" in p]
+        self.assertEqual(patches, stack.patch_files(stack.load_manifest(), ["kms_translator"]))
+        self.assertEqual([Path(p).name for p in patches],
+                         ["01-air-inline-splat.patch", "02-air-singleton-sampler.patch"])
+        self.assertEqual(target["patches"], stack.patch_files(stack.load_manifest(), stack.XEMTL_GROUPS))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with mock.patch.object(canary, "prepare_pinned", return_value=root):
+                result = canary.run_target(dict(target, patches=patches, includes=["plugin/**"]),
+                                           root, REPO, pins=root)
+            self.assertEqual([p["status"] for p in result["patches"]], ["conflict", "conflict"])
+            with self.assertRaisesRegex(SystemExit, "no paths matched"):
+                stack._apply(root, patches, ("plugin/**",))
+
     def test_offline_canary_fails_closed(self):
         target = canary.load_targets(stack.load_manifest())[0]
         with tempfile.TemporaryDirectory() as td, mock.patch.object(canary, "_run") as remote:

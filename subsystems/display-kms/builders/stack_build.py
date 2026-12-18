@@ -20,11 +20,13 @@ The source trees are not vendored (they are upstream checkouts pinned by platfor
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import pathlib
 import shutil
 import subprocess
 import sys
+import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parents[2]
@@ -36,13 +38,13 @@ SCRIPTS = HERE / "scripts"
 CORE_WTL_GROUPS = ["kms_core"]
 DRM_GROUPS = ["kms_drm"]
 CORE_GROUPS = [*CORE_WTL_GROUPS, *DRM_GROUPS]  # everything build-core needs
-XEMTL_GROUPS = ["kms_plugin"]
+XEMTL_GROUPS = ["kms_plugin", "kms_translator"]
 
 # A slice may carry paths for several trees (board identity: core+plugin; boot handoff: core+drm+bootguard).
 # `git apply --include` routes each tree without splitting the patch file again.
 CORE_INCLUDES = ("gpu/**", "kexts/**", "tools/**", "flmh_board_mtl.h")
 DRM_INCLUDES = ("drivers/**",)
-PLUGIN_INCLUDES = ("plugin/**",)
+PLUGIN_INCLUDES = ("plugin/**", "translator/**")
 
 # Vendored script -> path inside the core source tree (they resolve ../.. themselves).
 SCRIPT_INSTALL = {
@@ -125,10 +127,12 @@ def _install_scripts(src: pathlib.Path) -> None:
 def _apply(src: pathlib.Path, patches: list[str], includes: tuple[str, ...] = ()) -> None:
     inc = [f"--include={i}" for i in includes]
     for rel in patches:
-        check = subprocess.run(["git", "-C", str(src), "apply", "--check", *inc, str(REPO / rel)],
+        check = subprocess.run(["git", "-C", str(src), "apply", "--check", "--numstat", *inc, str(REPO / rel)],
                                capture_output=True, text=True)
         if check.returncode != 0:
             raise SystemExit(f"patch does not apply: {rel}\n{check.stderr.strip()[:400]}")
+        if not check.stdout.strip():
+            raise SystemExit(f"no paths matched patch routing: {rel}")
         subprocess.run(["git", "-C", str(src), "apply", *inc, str(REPO / rel)], check=True)
         print(f"  applied {rel}")
 
@@ -180,16 +184,92 @@ def cmd_build_core(args) -> int:
     return 0
 
 
+def _build_translator(src: pathlib.Path, stage: pathlib.Path) -> None:
+    wrapper = src / "translator" / "wrapper"
+    target = stage / "target"
+    arch = "x86_64-apple-darwin"
+    subprocess.run(["cargo", "build", "--locked", "--release", "--target", arch,
+                    "--target-dir", str(target)], cwd=wrapper, check=True)
+    # NVMTLLibraryLoad opens the Xe name beside XeMTLDriver and hashes those bytes.
+    lib = stage / "libxemtl_translate.dylib"
+    shutil.copy2(target / arch / "release" / "libnvmtl_translate.dylib", lib)
+    subprocess.run(["strip", "-S", str(lib)], check=True)
+    subprocess.run(["install_name_tool", "-id", f"@rpath/{lib.name}", str(lib)], check=True)
+    subprocess.run(["codesign", "-f", "-s", "-", str(lib)], check=True)
+    exports = subprocess.check_output(["nm", "-gUj", str(lib)], text=True).splitlines()
+    if "_nvmtl_translate" not in exports:
+        raise SystemExit("translator missing nvmtl_translate export")
+    shutil.copy2(lib, stage / "libnvmtl_translate.dylib")
+    print(f"translator SHA-256: {hashlib.sha256(lib.read_bytes()).hexdigest()}")
+
+
+TRANSLATOR_NOTICE = "THIRD-PARTY-NOTICES-TRANSLATOR.txt"
+PACKAGE_FILES = ("LICENSE", "COPYING", TRANSLATOR_NOTICE, "libnvmtl_translate.dylib",
+                 "libxemtl_translate.dylib", "XeMTLDriver")
+
+
+def _translator_notices(src: pathlib.Path, stage: pathlib.Path, manifest: dict) -> None:
+    for name in ("LICENSE", "COPYING"):
+        original = src / "translator" / name
+        if not original.is_file() or not original.stat().st_size:
+            raise SystemExit(f"missing translator/{name}")
+        shutil.copyfile(original, stage / name)
+        if (stage / name).read_bytes() != original.read_bytes():
+            raise SystemExit(f"incomplete translator/{name}")
+    upstream = manifest["upstreams"]["wtl_nvidia_gfx_plugin"]
+    patches = "\n".join(manifest["patches"]["kms_translator"])
+    (stage / TRANSLATOR_NOTICE).write_text(f"""metal2vulkan (AIR to SPIR-V)
+Copyright (C) Anees Iqbal
+LGPL-3.0-or-later. See LICENSE and COPYING supplied with this package.
+Corresponding source: {upstream['url']} at {upstream['rev']}, translator/
+including translator/wrapper. Local changes preserve inline splat arguments and
+handle singleton sampler loads. Patches in the matching release of
+https://github.com/blackrion/hackintosh-matebook14-tahoe (platform/manifest.json):
+{patches}
+The translator is a replaceable shared library. Rebuild translator/wrapper with
+cargo build --locked --release. Use the ABI-compatible libnvmtl_translate.dylib
+as libxemtl_translate.dylib beside XeMTLDriver. Keep both copies identical,
+sign the replacement and refresh package checksums and system trust before use.
+""", encoding="utf-8")
+
+
+def _publish_xemtl(stage: pathlib.Path, out: pathlib.Path) -> None:
+    hashes = {}
+    for name in PACKAGE_FILES:
+        path = stage / name
+        if not path.is_file() or not path.stat().st_size:
+            raise SystemExit(f"incomplete XeMTL package: {name}")
+        hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    if hashes["libnvmtl_translate.dylib"] != hashes["libxemtl_translate.dylib"]:
+        raise SystemExit("translator copies differ")
+    receipt = "XeMTLDriver.sha256.json"
+    (stage / receipt).write_text(json.dumps(hashes, indent=2) + "\n")
+    # Publish the receipt first so an interrupted update fails validation.
+    for name in (receipt, *PACKAGE_FILES):
+        (stage / name).replace(out / name)
+
+
 def cmd_build_xemtl(args) -> int:
     import os
     src, out = args.src.resolve(), args.out.resolve()
     plugin = src / "plugin"
     if not (plugin / "XeMTLDevice.m").is_file():
         raise SystemExit(f"no plugin/XeMTLDevice.m in {src}")
-    _apply(src, patch_files(load_manifest(), XEMTL_GROUPS), PLUGIN_INCLUDES)
+    manifest = load_manifest()
+    _apply(src, patch_files(manifest, XEMTL_GROUPS), PLUGIN_INCLUDES)
     out.mkdir(parents=True, exist_ok=True)
-    dest = out / "XeMTLDriver"
-    inc = args.vulkan_headers or os.environ.get("XEGFX_VULKAN_HEADERS") or str(src / "deps/Vulkan-Headers/include")
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        stage = pathlib.Path(tmp)
+        _translator_notices(src, stage, manifest)
+        _build_translator(src, stage)
+        _build_driver(plugin, stage / "XeMTLDriver", args.vulkan_headers or
+                      os.environ.get("XEGFX_VULKAN_HEADERS") or src / "deps/Vulkan-Headers/include")
+        _publish_xemtl(stage, out)
+    print(f"PASS: XeMTLDriver and translator built in {out}")
+    return 0
+
+
+def _build_driver(plugin: pathlib.Path, dest: pathlib.Path, inc) -> None:
     cmd = ["xcrun", "clang", "-arch", "x86_64", "-bundle", "-fobjc-arc", "-O2",
            "-Wno-protocol", "-Wno-incomplete-implementation", "-mmacosx-version-min=15.0",
            f"-I{inc}", "-o", str(dest), "XeMTLDevice.m",
@@ -202,8 +282,6 @@ def cmd_build_xemtl(args) -> int:
     for needle in ("XeMTLDevice", "nvmtl_snap"):
         if needle.encode() not in blob:
             raise SystemExit(f"XeMTLDriver verification failed: {needle} not found")
-    print(f"PASS: XeMTLDriver built at {dest}")
-    return 0
 
 
 def cmd_verify(args) -> int:

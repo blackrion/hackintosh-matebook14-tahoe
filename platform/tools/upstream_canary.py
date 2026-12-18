@@ -51,13 +51,13 @@ TARGETS = [
         "groups": ["kms_drm"],
         "includes": ["drivers/**"],
     },
-    # Every kms_plugin patch modifies plugin/*, i.e. the WTLNvidiaGfx plugin tree (after the
+    # The plugin and translator groups share one checkout, i.e. the WTLNvidiaGfx plugin tree (after the
     # ArrowWhatever port), not the ArrowWhatever repository itself.
     {
         "name": "WTLNvidiaGfx-plugin",
         "upstream": "wtl_nvidia_gfx_plugin",
-        "groups": ["kms_plugin"],
-        "includes": ["plugin/**"],
+        "groups": ["kms_plugin", "kms_translator"],
+        "includes": ["plugin/**", "translator/**"],
     },
     {
         "name": "S0ixStandby",
@@ -199,7 +199,10 @@ def run_target(t: dict, workdir: pathlib.Path, patch_root: pathlib.Path, *,
         if not patch.is_file():
             res["patches"].append({"patch": rel, "status": "missing", "detail": "patch file not in repo"})
             continue
-        check = _run(["git", "-C", str(dest), "apply", "--check", "--whitespace=nowarn", *inc, str(patch)])
+        check = _run(["git", "-C", str(dest), "apply", "--check", "--numstat", "--whitespace=nowarn", *inc, str(patch)])
+        if check.returncode == 0 and not check.stdout.strip():
+            res["patches"].append(classify(rel, 1, "no paths matched patch routing"))
+            continue
         if check.returncode == 0:
             # apply it for real: the next patch in an ordered stack may depend on this hunk's context
             applied = _run(["git", "-C", str(dest), "apply", "--whitespace=nowarn", *inc, str(patch)])

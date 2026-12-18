@@ -1,12 +1,12 @@
 #!/bin/bash
-# xemtl-swap.sh -- swap the XeMTLDriver Metal plugin binary in place, with a backup and NMTrust CDHash sync.
+# xemtl-swap.sh -- swap XeMTLDriver and any companion translator together, with a backup and NMTrust CDHash sync.
 #
 # The new CDHash is only trusted after NMTrustList.kext is rebuilt into the AuxKC AND the Mac restarts: until then any
 # process that newly loads Metal would be refused the plugin.  So swap right before you restart, then restart at once.
 #
-#   sudo bash subsystems/graphics-metal/xemtl-swap.sh install <XeMTLDriver Mach-O>   back up the live binary, install the new one, sync NMTrust
+#   sudo bash subsystems/graphics-metal/xemtl-swap.sh install <XeMTLDriver Mach-O>   back up and install the set, sync NMTrust
 #   sudo bash subsystems/graphics-metal/xemtl-swap.sh rollback                       put the newest backup back, sync NMTrust
-#   bash subsystems/graphics-metal/xemtl-swap.sh status                              live binary SHA-256 and the backups kept
+#   bash subsystems/graphics-metal/xemtl-swap.sh status                              live file SHA-256 and the backups kept
 #
 # Env (tests): XEMTL_GPUBUNDLES (default /Library/GPUBundles), XEMTL_SWAP_NO_SYNC=1 skips nmtrust-sync,
 #              XEMTL_SWAP_NO_SNAPSHOT=1 skips the pre-write APFS local snapshot guard (tests only).
@@ -54,86 +54,255 @@ ensure_snapshot() {
   echo "verified new APFS snapshot: $created"
 }
 
-sync_trust() {
-  if [ "${XEMTL_SWAP_NO_SYNC:-0}" = 1 ]; then echo "  (NMTrust sync skipped: XEMTL_SWAP_NO_SYNC=1)"; return 0; fi
-  local dir
-  dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  bash "$dir/../security/nmtrust-sync.sh" || die "nmtrust-sync failed -- run 'sudo bash subsystems/graphics-metal/xemtl-swap.sh rollback' before restarting"
+# The loader prefers MacOS/libxemtl_translate.dylib over the external fallback.
+# Exchange MacOS as one unit. Keep the displaced directory outside NMTrust's scan.
+transaction() {
+  need_root
+  [ -f "$LIVE" ] || die "no live plugin at $LIVE"
+  if [ "$1" = install ]; then check_binary "$2"; fi
+  ensure_snapshot
+  /usr/bin/python3 -I -B - "$GB" "$KEEP" "$(dirname "${BASH_SOURCE[0]}")/../security/nmtrust-sync.sh" "$@" <<'PY'
+import ctypes, fcntl, hashlib, json, os, re, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+gb = Path(sys.argv[1]).resolve()
+keep, sync, action = int(sys.argv[2]), sys.argv[3], sys.argv[4]
+live = gb / "XeMTLDriver.bundle/Contents/MacOS"
+bk = gb / ".xemtl-backup"
+driver = "XeMTLDriver"
+xe, nv = "libxemtl_translate.dylib", "libnvmtl_translate.dylib"
+notice = "THIRD-PARTY-NOTICES-TRANSLATOR.txt"
+receipt = "XeMTLDriver.sha256.json"
+external = ("xemtl/" + xe, "xemtl/" + nv)
+paths = {driver: live / driver, xe: live / xe, nv: live / nv,
+         **{key: gb / key for key in external}}
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+def digest(path):
+    require(not path.is_symlink(), f"refusing symlink: {path}")
+    if not path.exists():
+        return None
+    require(path.is_file(), f"not a regular file: {path}")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+def verify(path, is_driver=False):
+    kind = subprocess.check_output(["/usr/bin/file", "-b", path], text=True)
+    expected = "bundle" if is_driver else "dynamically linked shared library"
+    require("Mach-O 64-bit " + expected + " x86_64" in kind, f"wrong Mach-O: {path}")
+    if is_driver:
+        require(b"XeMTLDevice" in path.read_bytes(), "wrong driver")
+    else:
+        exports = subprocess.check_output(["/usr/bin/nm", "-gUj", path], text=True)
+        require("_nvmtl_translate" in exports.splitlines(), f"wrong translator: {path}")
+    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", path], check=True)
+
+def copy_checked(src, dst, expected):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    require(digest(dst) == expected, f"copy mismatch: {dst}")
+
+def check_state(expected):
+    for key, path in paths.items():
+        require(digest(path) == expected[key], f"hash mismatch: {path}")
+
+def exchange(a, b):
+    # Darwin renamex_np(RENAME_SWAP) fails without changing either name.
+    if ctypes.CDLL(None, use_errno=True).renamex_np(os.fsencode(a), os.fsencode(b), 2):
+        raise OSError(ctypes.get_errno(), f"cannot exchange {a} and {b}")
+
+def sync_trust():
+    if os.environ.get("XEMTL_SWAP_NO_SYNC") != "1":
+        subprocess.run(["/bin/bash", sync], check=True)
+
+def save_backup(work, before, backups):
+    stamp = subprocess.check_output(["date", "+%Y%m%d-%H%M%S"], text=True).strip()
+    seq = 0
+    if backups:
+        match = re.match(r"^(\d{8}-\d{6})-(?:v(\d{6})-)?", backups[-1].name)
+        if match and match[1] >= stamp:
+            stamp, seq = match[1], int(match[2] or -1) + 1
+    require(seq < 1000000, "backup sequence exhausted")
+    data = json.dumps(before, sort_keys=True).encode()
+    name = f"{stamp}-v{seq:06d}-set-{hashlib.sha256(data).hexdigest()}.XeMTLDriver"
+    backup = bk / name
+    side = bk / (name + ".files")
+    require(not backup.exists() and not side.exists(), "backup collision")
+    files = work / "files"
+    files.mkdir()
+    (files / "state.json").write_bytes(data)
+    for key, value in before.items():
+        if value is not None:
+            copy_checked(paths[key], work / driver if key == driver else files / key, value)
+    files.rename(side)
+    (work / driver).rename(backup)  # publish only after all sidecars exist
+    return backup
+
+def sources(backups, before):
+    if action == "rollback":
+        require(backups, "no backup")
+        src = backups[-1]
+        if "-set-" not in src.name:  # pre-set backup, driver only
+            return {driver: src}, {driver: digest(src)}
+        side = bk / (src.name + ".files")
+        data = (side / "state.json").read_bytes()
+        require(src.name.endswith("-set-" + hashlib.sha256(data).hexdigest() + ".XeMTLDriver"),
+                "corrupt backup manifest")
+        hashes = json.loads(data)
+        require(hashes.keys() == paths.keys() and hashes[driver], "incomplete backup")
+        return {k: src if k == driver else side / k for k in paths}, hashes
+
+    src = Path(sys.argv[5]).absolute()
+    folder = src.parent
+    libs = [folder / n for n in (xe, nv) if digest(folder / n) is not None]
+    candidate = {driver: digest(src), **{lib.name: digest(lib) for lib in libs}}
+    if digest(folder / receipt) or digest(folder / notice):
+        hashes = json.loads((folder / receipt).read_text())
+        require(set(hashes) == {driver, xe, nv, notice, "LICENSE", "COPYING"}, "incomplete package")
+        for name, value in hashes.items():
+            actual = candidate[name] if name in candidate else digest(folder / name)
+            require(value and actual == value,
+                    f"package hash mismatch: {name}")
+    files = {driver: src}
+    expected = {driver: candidate[driver]}
+    if libs:
+        value = candidate[libs[0].name]
+        for lib in libs:
+            require(candidate[lib.name] == value, "translator copies differ")
+            verify(lib)
+        # Always provide the preferred name. Refresh every existing alias too.
+        for key in (xe, nv, *external):
+            if key == xe or before[key] or (key == nv and (folder / nv) in libs):
+                files[key] = libs[0]
+                expected[key] = value
+    return files, expected
+
+def run(work):
+    backups = sorted(bk.glob("*.XeMTLDriver"))
+    if action == "rollback":
+        sides = sorted(bk.glob("*-set-*.XeMTLDriver.files"))
+        if sides:
+            require(backups and sides[-1].name[:-6] <= backups[-1].name, "missing backup driver")
+    before = {k: digest(p) for k, p in paths.items()}
+    files, hashes = sources(backups, before)
+    if action == "install" and xe in files:
+        for key, path in paths.items():
+            if key != driver and before[key]:
+                verify(path)  # refuse to publish a set without a usable rollback
+    stage = work / "MacOS"
+    subprocess.run(["/bin/cp", "-a", live, stage], check=True)
+    after = before.copy()
+    for key, src in files.items():
+        # A driver-only rollback must not re-sign or revalidate an untouched
+        # legacy library. Still check its backup and keep the live hash guards.
+        if action == "rollback" and key != driver and before[key] == hashes[key]:
+            require(digest(src) == hashes[key], f"backup hash mismatch: {src}")
+            continue
+        dst = work / key if key in external else stage / key
+        if dst.exists():
+            dst.unlink()
+        after[key] = hashes[key]
+        if hashes[key] is None:
+            continue
+        copy_checked(src, dst, hashes[key])
+        dst.chmod(0o755)
+        if key == driver:
+            # Clang produces unsigned bundles. Reject broken signatures before re-signing.
+            info = subprocess.run(["/usr/bin/codesign", "-d", dst], capture_output=True)
+            if b"not signed at all" not in info.stderr:
+                verify(dst, True)
+            if action == "install" or info.returncode:
+                subprocess.run(["/usr/bin/codesign", "-f", "-s", "-", "-i",
+                                "org.watchthelight.XeMTLDriver", dst], check=True)
+                after[key] = digest(dst)
+        verify(dst, key == driver)
+
+    check_state(before)
+    if action == "install":
+        backup = save_backup(work, before, backups)
+    # Restore fallback first if rollback will remove the bundled translator.
+    changes = [(stage, live)]
+    for key in external:
+        if before[key] != after[key]:
+            require(before[key] and after[key], "external translator layout changed")
+            changes.append((work / key, paths[key]))
+    if not after[xe]:
+        changes.reverse()
+    done = []
+    marker = work / "exchange-in-progress"
+    marker.touch()
+    syncing = False
+    try:
+        for a, b in changes:
+            exchange(a, b)
+            done.append((a, b))
+        check_state(after)
+        syncing = True
+        sync_trust()
+        check_state(after)
+    except BaseException:
+        for a, b in reversed(done):
+            exchange(a, b)
+        check_state(before)
+        marker.unlink()
+        if action == "install":
+            backup.unlink()
+            shutil.rmtree(bk / (backup.name + ".files"))
+        if syncing:
+            sync_trust()
+        raise
+    marker.unlink()
+    if action == "install":
+        print(f"installed {after[driver][:12]}, backup {backup}")
+        for old in backups[:max(0, len(backups) + 1 - keep)]:
+            old.unlink()
+            side = bk / (old.name + ".files")
+            if side.is_dir():
+                shutil.rmtree(side)
+    else:
+        print(f"restored {backups[-1].name}")
+
+try:
+    lock = os.open(gb, os.O_RDONLY)
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    for path in (bk, live, gb / "xemtl"):
+        require(path.resolve() == path, f"unexpected symlink: {path}")
+    bk.mkdir(mode=0o700, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix=".swap-", dir=bk))
+    try:
+        run(work)
+    finally:
+        if (work / "exchange-in-progress").exists():
+            print(f"Recovery required, displaced files retained in {work}. Do not restart.", file=sys.stderr)
+        else:
+            shutil.rmtree(work)
+except Exception as exc:
+    sys.exit(f"xemtl-swap: {exc}")
+PY
+  echo "DONE. Restart now so the new CDHash is trusted."
 }
 
-install_atomic() {  # src -> live, same directory rename so a reader never sees half a file
-  local src="$1" tmp
-  tmp="$(mktemp "$LIVE.XXXXXX")"
-  cp -f "$src" "$tmp" && chmod 755 "$tmp"
-  codesign -f -s - -i org.watchthelight.XeMTLDriver "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; die "ad-hoc signing failed"; }
-  mv -f "$tmp" "$LIVE"
-}
-
-# cp -p retains the source mtime. Order by timestamp and sequence instead.
-# "v" sorts after the hex digest in legacy names from the same second.
 shopt -s nullglob
 load_backups() {
   backups=("$BK"/*.XeMTLDriver)
   count=${#backups[@]}
-  last=""
-  if (( count )); then last=${backups[count-1]}; fi
-}
-
-backup_live() {
-  local stamp seq=0 name dest
-  stamp="$(date +%Y%m%d-%H%M%S)"
-  load_backups
-  name=${last##*/}
-  # Continue from the newest remaining file even after a clock adjustment.
-  if [[ "$name" =~ ^([0-9]{8}-[0-9]{6})- ]] && [[ "${BASH_REMATCH[1]}" > "$stamp" ]]; then
-    stamp=${BASH_REMATCH[1]}
-  fi
-  if [[ "$name" =~ ^${stamp}-v([0-9]{6})- ]]; then
-    seq=$((10#${BASH_REMATCH[1]} + 1))
-  fi
-  (( seq < 1000000 )) || die "backup sequence exhausted for $stamp"
-  printf -v dest '%s/%s-v%06d-%s.XeMTLDriver' "$BK" "$stamp" "$seq" "$1"
-  (set -C; : > "$dest") || die "backup path already in use: $dest"
-  cp -p "$LIVE" "$dest" || { rm -f "$dest"; die "could not back up $LIVE"; }
-  if (( count >= KEEP )); then
-    rm -f "${backups[@]:0:count-KEEP+1}"
-  fi
-}
-
-cmd_install() {
-  need_root; check_binary "$1"; [ -f "$LIVE" ] || die "no live plugin at $LIVE"
-  local new old; new="$(sha "$1")"; old="$(sha "$LIVE")"
-  ensure_snapshot
-  mkdir -p "$BK"
-  backup_live "${old:0:12}"
-  install_atomic "$1"
-  echo "installed ${new:0:12} (was ${old:0:12}); backup in $BK"
-  sync_trust
-  echo "DONE. Restart now so the new CDHash is trusted. Undo: sudo bash subsystems/graphics-metal/xemtl-swap.sh rollback (then restart)."
-}
-
-cmd_rollback() {
-  need_root
-  load_backups
-  [ -n "$last" ] || die "no backup in $BK"
-  check_binary "$last"
-  ensure_snapshot
-  install_atomic "$last"
-  echo "restored $(basename "$last")"
-  sync_trust
-  echo "DONE. Restart now."
 }
 
 cmd_status() {
   [ -f "$LIVE" ] && echo "live   $(sha "$LIVE" | cut -c1-12)  $LIVE" || echo "live   (missing) $LIVE"
-  local i
+  local i f
+  for f in "${LIVE%/*}"/lib{xe,nv}mtl_translate.dylib "$GB"/xemtl/lib{xe,nv}mtl_translate.dylib; do
+    if [ -f "$f" ]; then echo "live   $(sha "$f" | cut -c1-12)  $f"; fi
+  done
   load_backups
   for ((i=count-1; i>=0; i--)); do echo "backup ${backups[i]}"; done
 }
 
 case "${1:-}" in
-  install)  [ $# -eq 2 ] || die "usage: install <XeMTLDriver Mach-O>"; cmd_install "$2" ;;
-  rollback) cmd_rollback ;;
+  install)  [ $# -eq 2 ] || die "usage: install <XeMTLDriver Mach-O>"; transaction install "$2" ;;
+  rollback) transaction rollback ;;
   status)   cmd_status ;;
   *)        sed -n '/^#   sudo/,/^#   bash/p' "$0" | sed 's/^#   //'; exit 2 ;;
 esac

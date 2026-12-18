@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import subprocess
 import tempfile
@@ -36,7 +37,7 @@ def test_load_targets_routes_drm_and_plugin_trees() -> None:
     assert targets["drm-kmod"]["includes"] == ["drivers/**"]
     assert targets["WTLNvidiaGfx-plugin"]["patches"] == ["subsystems/display-kms/patches/5.patch"]
     assert targets["WTLNvidiaGfx-plugin"]["rev"] == "ppp"
-    assert targets["WTLNvidiaGfx-plugin"]["includes"] == ["plugin/**"]
+    assert targets["WTLNvidiaGfx-plugin"]["includes"] == ["plugin/**", "translator/**"]
     assert targets["S0ixStandby"]["patches"] == ["subsystems/power-s0ix/patch/6.patch"]
     assert targets["WTLNvidiaGfx"]["rev"] == "aaa"
 
@@ -132,12 +133,13 @@ def test_missing_arrow_commit_prevents_primary_extraction() -> None:
         assert not work.exists()
 
 def test_main_writes_summary() -> None:
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ):
+        os.environ.pop("FLMH_CANARY_PINS", None)
         root = pathlib.Path(td)
         src = root / "src"
-        init_repo(src, "f", "x", "b")
+        init_repo(src, "flmh_board_mtl.h", "x", "b")
         p = root / "p.patch"
-        p.write_text("diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1,2 @@\n x\n+y\n", encoding="utf-8")
+        p.write_text("diff --git a/flmh_board_mtl.h b/flmh_board_mtl.h\n--- a/flmh_board_mtl.h\n+++ b/flmh_board_mtl.h\n@@ -1 +1,2 @@\n x\n+y\n", encoding="utf-8")
         (root / "platform").mkdir()
         manifest = root / "platform" / "manifest.json"
         manifest.write_text(json.dumps({
@@ -150,7 +152,8 @@ def test_main_writes_summary() -> None:
         rc = canary.main(["--manifest", str(manifest), "--workdir", str(root / "work"),
                           "--summary", str(summary), "--json"])
         assert rc == 0
-        assert "Upstream canary" in summary.read_text(encoding="utf-8")
+        report = summary.read_text(encoding="utf-8")
+        assert "Upstream canary" in report and "applied 1/1" in report
 
 if __name__ == "__main__":
     run_cases(globals())
