@@ -3,6 +3,7 @@
 华为 MateBook 14 2024（`FLMH-XX-PCB`，Core Ultra 5 125H / Arc Xe-LPG `8086:7D55` / `2880×1920@120Hz` OLED / AX201 `8086:7E40`）× macOS 26.7.3 Tahoe（`25G342`）与 Windows 11 双系统的配置与源码仓库。
 
 - 操作边界见 [AGENTS.md](AGENTS.md)，质量与验证矩阵见 [docs/quality.md](docs/quality.md)
+- [原生 Mac 体验开发计划](docs/native-mac-roadmap.md)列出近期任务、并行开发顺序和整机验收条件
 - 系统运行路径、清单约束与硬件边界见 [platform/architecture.md](platform/architecture.md)，版本与补丁真源见 [platform/manifest.json](platform/manifest.json)
 - 写前快照核验、EFI 备份、带写权限的部署回滚与故障恢复统一见 [docs/runbooks/recovery.md](docs/runbooks/recovery.md)
 - 显卡补丁索引与运行时开关见 [subsystems/display-kms/patches/README.md](subsystems/display-kms/patches/README.md)
