@@ -47,6 +47,14 @@
 | `41-xemtl-protected-ccs-scanout` | plugin |
 | `42-kernel-irq-latency` | core |
 | `43-kernel-tc2-probe` | core |
+| `44-kernel-backlight` | core |
+
+Slice 44 keeps brightness on AppleBacklightDisplay and the existing i915
+backlight path. It publishes paired parameters and native property-change
+messages, serializes asynchronous updates and rejects one stale linear restore
+after a mode change if a newer perceptual request intervened. Run
+`python3 -B tests/test_brightness.py` with the offline pins below. The test
+cannot verify WindowServer cache updates or physical panel luminance.
 
 Slice 43 is off by default. Only the boot argument `xegfx_ext_tc2=1` enables
 a one-shot TC2 diagnostic after successful eDP handoff. Look for `tc2:` in
@@ -57,12 +65,23 @@ The transfer budget is 25 ms plus 5 ms for STOP. No link training, external
 framebuffer or hotplug worker is added. Run `python3 -B tests/test_tc2_probe.py`
 with `FLMH_CANARY_PINS` set for the compiled offline tests.
 
-The separate `kms_translator` group applies `translator/01-air-inline-splat.patch` and
-`translator/02-air-singleton-sampler.patch` to metal2vulkan in the plugin checkout. `build-xemtl` needs Cargo,
+The separate `kms_translator` group applies `translator/01-air-inline-splat.patch`,
+`translator/02-air-singleton-sampler.patch` and `translator/03-air-intersect-cull.patch` to metal2vulkan in the plugin checkout. `build-xemtl` needs Cargo,
 Rust 1.87+ with the x86_64 Apple Darwin target and the locked wrapper dependencies.
 For offline builds, prefetch them and set `CARGO_NET_OFFLINE=true`. Package
 `libxemtl_translate.dylib` beside `XeMTLDriver` (identical to the staged
 `libnvmtl_translate.dylib`). The loader hashes the loaded library for the shader cache tag.
+
+## Compute ray queries
+
+Slice 26 moves direct acceleration structures into a separate Vulkan push descriptor set.
+A primitive query builds a temporary identity instance. An instance query uses the supplied
+top-level structure. Translator patch 03 reads the triangle cull mode after AIR's winding
+field for both signatures. Rebuild the driver and translator together.
+
+Run `python3 -B tests/test_raytracing.py` offline. Add `--live "$OUT/XeMTLDriver"` to
+verify the loaded image and read back primitive IDs, opposite windings, transformed
+instances and rebuilds on a GPU. Use a private bundle with its matching runtime.
 
 ## Metal comparisons
 

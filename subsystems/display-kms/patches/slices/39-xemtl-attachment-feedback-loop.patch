@@ -422,10 +422,10 @@ index ee8b6d0..d3c496c 100644
 @@ -987,15 +989,18 @@ static int nvmtl_vk_initialize(void)
                                      "VK_EXT_mutable_descriptor_type", "VK_KHR_cooperative_matrix", "VK_EXT_calibrated_timestamps", "VK_EXT_sample_locations", "VK_KHR_pipeline_executable_properties",
                                      "VK_EXT_provoking_vertex", "VK_KHR_vertex_attribute_divisor",
-                                     "VK_KHR_global_priority" };
--    const char *exts[17]; uint32_t next = 0; int have[17] = {0};
+                                     "VK_KHR_global_priority", "VK_KHR_push_descriptor" };
+-    const char *exts[18]; uint32_t next = 0; int have[18] = {0};
 +    int have_loop = 0;
-+    const char *exts[18]; uint32_t next = 0; int have[17] = {0};
++    const char *exts[19]; uint32_t next = 0; int have[18] = {0};
      uint32_t na = 0;
      if (pvkEnumerateDeviceExtensionProperties &&
          pvkEnumerateDeviceExtensionProperties(g_pdev, NULL, &na, NULL) == VK_SUCCESS && na) {
@@ -434,7 +434,7 @@ index ee8b6d0..d3c496c 100644
 -            for (uint32_t i = 0; i < na; i++)
 +            for (uint32_t i = 0; i < na; i++) {
 +                if (!strcmp(props[i].extensionName, VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME)) have_loop = 1;
-                 for (int w = 0; w < 17; w++)
+                 for (int w = 0; w < 18; w++)
                      if (!have[w] && !strcmp(props[i].extensionName, kWant[w])) { have[w] = 1; exts[next++] = kWant[w]; }
 +            }
          free(props);

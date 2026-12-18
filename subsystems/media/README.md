@@ -12,6 +12,22 @@
 
 普通客户端的 VP9 许可检查早于取候选。Xe 注册流程执行到 `VTRegisterSupplementalVideoDecoderIfAvailable('vp09')` 才会打开进程开关。若首次请求提前返回，原样重试不会自行启用它。列表有 VP9 或单看错误码 `-12906` 都不足以判断会话是否获准。
 
+### H.264 首调、硬编与播放（25G342）
+
+在全新进程中，先查 `avc1` 或 `hvc1` 都可能首次返回 NO。实测第一次查询返回时 Xe 库已经载入，交换查询顺序后失败跟着首项走。客户端可在查询前创建 Metal 设备。预热只解决这次解码能力查询，不能启用未注册的编码器。
+
+[XeMTL 注册逻辑](../display-kms/patches/slices/08-xemtl-safety-video-qos.patch) 默认只选 HEVC。使用本版编码库的客户端可在启动进程前指定 `INTELXEVENC_CODECS=hevc,h264`，并在创建会话前初始化 Metal。单独设置变量不会触发注册。旧库即使成功编码，分层 B 帧也可能产生损坏的 H.264 参考列表。不要给旧库全局打开 H.264。
+
+[编码补丁](patches/videotoolbox-encoder-anv-relocatable.patch) 保留 H.264 的三张连续 B 帧，默认不让 B 帧相互引用。实时和禁止重排的会话仍不用 B 帧。仅用于实验的 `INTELXEVENC_BDEPTH=2` 在本机可重现坏流。HEVC 和 AV1 的默认层级不变。
+
+在搭载 Xe 的 macOS 上，将 `KIT` 指向解压后含 `vtencq` 的目录，旁边放指向匹配 ANV 的 `libvulkan_intel.dylib` 链接。运行[硬编回归](verify_h264.py) 需要 `ffprobe`。脚本只在子进程内注册候选编码器，用苹果软件解码核对每一帧，再独立检查码流和 B 帧。
+
+```sh
+python3 -B subsystems/media/verify_h264.py "$KIT"
+```
+
+排查 AVPlayer 首播时，分别记录请求播放到首帧的耗时和实际播放时长。三秒计数会包含预滚等待。设置 `INTELXEDEC_TRACE` 为可写文件前缀时，`done_us` 记录复制完成，后续向 VT 交付和 BGRA 转换仍会耗时。可用相同原片请求原生 `420v` 输出作对照。
+
 ### AV1 胶片颗粒
 
 [解码补丁](patches/videotoolbox-gen12-av1-and-64-bindings.patch) 按流的位深探测硬件颗粒能力。Meteor Lake 仅支持无颗粒配置时，direct 将颗粒参数随帧保存，libavcodec 导出参数。重显沿用参考帧参数，预测始终读取干净的参考图。继承颗粒的槽位必须在当前参考列表内，且持有有效画面和颗粒参数。非法引用、参数损坏或无法核实隐藏帧归属时返回错误。

@@ -1,0 +1,380 @@
+diff --git a/gpu/xkpi/src/i915/xg_display_hook.c b/gpu/xkpi/src/i915/xg_display_hook.c
+--- a/gpu/xkpi/src/i915/xg_display_hook.c
++++ b/gpu/xkpi/src/i915/xg_display_hook.c
+@@ -1865,6 +1865,15 @@
+ 		return (XG_KMS_ERR_UNSUPPORTED);
+ 	dev = conn->base.dev;
+ 	drm_modeset_lock(&dev->mode_config.connection_mutex, NULL);
++	/* intel_backlight_set_acpi() is void and silently skips disconnected
++	 * pipes. A disabled panel only updates its cache. Don't report either
++	 * case as a successful user brightness change. */
++	if (panel->backlight.max <= panel->backlight.min ||
++	    (set_percent >= 0 && (!conn->base.state || !conn->base.state->crtc ||
++	    (set_percent && !panel->backlight.enabled)))) {
++		drm_modeset_unlock(&dev->mode_config.connection_mutex);
++		return (XG_KMS_ERR_NOT_READY);
++	}
+ 	if (set_percent >= 0) {
+ 		if (set_percent > 100)
+ 			set_percent = 100;
+diff --git a/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp b/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp
+--- a/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp
++++ b/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp
+@@ -18,6 +18,7 @@
+ #include "XeGfxDisplay.h"
+ 
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOMessage.h>
+ #include <IOKit/IOCommandGate.h>
+ #include <IOKit/IONotifier.h>
+ #include <kern/clock.h>
+@@ -1582,6 +1583,8 @@
+     fModeSet = false;
+     return kIOReturnSuccess;
+ }
++
++static void xgBacklightModeChanged(XeGfxBacklightHandler *bl);
+ 
+ IOReturn
+ XeGfxFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth)
+@@ -1624,6 +1627,7 @@
+         fBootDeskPending = false;
+         k4SaveMode(fMeasuredModes[base].refreshMHz, fDeskW, fDeskH);
+         if (changed) {
++            xgBacklightModeChanged(fBacklight);
+             fCurrentId  = mode;
+             fCurrentIdx = 0;
+             return kIOReturnSuccess;
+@@ -3116,10 +3120,7 @@
+         IOLockUnlock(fGate);
+         return kIOReturnSuccess;
+     default:
+-        /* M4 backlight goes here: there is no kConnectionBacklightLevel in
+-         * the kernel headers; the panel is driven through the display
+-         * parameters dictionary (kIODisplayParametersBrightnessKey) which
+-         * XeGfxAGDC owns.  See docs/03-PLAN.md M4. */
++        /* The internal panel uses IODisplayParameterHandler below. */
+         return IOFramebuffer::setAttributeForConnection(connectIndex, attribute,
+                                                         value);
+     }
+@@ -3135,7 +3136,7 @@
+ static const SInt32 kXeGfxMinBacklight = 5;   /* never 0: some panels switch the backlight off completely */
+ static const char kXeGfxUserBacklight[] = "xegfx-b1-user-pct";
+ 
+-/* Perceptual (0..100) -> linear DPCD 0x340 (%) Gamma 2.2 LUT mapped over usable 5..100 range */
++/* Perceptual (0..100) -> linear i915 backlight (%) Gamma 2.2 LUT mapped over usable 5..100 range */
+ static const uint8_t kXeGfxPerceptToLinear[101] = {
+      0,  5,  5,  5,  5,  5,  5,  5,  5,  5,  6,  6,  6,  6,  6,  6,  7,  7,  7,  7,
+      8,  8,  8,  9,  9,  9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 16, 16, 17,
+@@ -3168,10 +3169,16 @@
+     XeGfxKmsBacklightFn fFn = nullptr;
+     void *fCtx = nullptr;
+     thread_call_t fApply = nullptr;
+-    volatile SInt32 fPending = -1;
+-    volatile SInt32 fBlanked = 0;
+-    SInt32 fLevel = 100;
+-    SInt32 fSavedLevel = 100;
++    // Never hold this lock across KAPI, client notifications or IORegistry calls.
++    IOLock *fState = nullptr;
++    SInt32 fPending = -1;
++    bool fApplying = false, fStopping = false, fBlanked = false;
++    bool fUserPending = false, fRefresh = false;
++    void queueLocked(SInt32 percent);
++    SInt32 fLevel = 100;       // last confirmed user level, never a fade
++    SInt32 fSavedLevel = 100;  // user target, independent of PM fades
++    SInt32 fModeLevel = -1;
++    uint64_t fModeUntil = 0;
+     bool   fAllowZeroPm = false;
+     IODisplay *fDisplay = nullptr;  /* non-owning; updated by setDisplay() */
+     void syncParam(const OSSymbol *otherKey, SInt32 val);
+@@ -3179,10 +3186,12 @@
+ public:
+     static XeGfxBacklightHandler *with(XeGfxKmsBacklightFn fn, void *ctx, uint32_t level, bool allowZeroPm);
+     void setBlank(bool blank);
++    void modeChanged();
++    void disconnect();
+     bool setDisplay(IODisplay *display) APPLE_KEXT_OVERRIDE;
+     bool doIntegerSet(OSDictionary *params, const OSSymbol *paramName, UInt32 value) APPLE_KEXT_OVERRIDE;
+     bool doDataSet(const OSSymbol *, OSData *) APPLE_KEXT_OVERRIDE { return false; }
+-    bool doUpdate() APPLE_KEXT_OVERRIDE { return true; }
++    bool doUpdate() APPLE_KEXT_OVERRIDE;
+     void free() APPLE_KEXT_OVERRIDE;
+ };
+ OSDefineMetaClassAndStructors(XeGfxBacklightHandler, IODisplayParameterHandler)
+@@ -3192,26 +3201,66 @@
+ {
+     XeGfxBacklightHandler *h = OSTypeAlloc(XeGfxBacklightHandler);
+     if (!h || !h->init()) { OSSafeReleaseNULL(h); return nullptr; }
++    if (!fn || level > 100 || !(h->fState = IOLockAlloc())) { h->release(); return nullptr; }
+     h->fFn = fn;
+     h->fCtx = ctx;
+     h->fApply = thread_call_allocate(applyFire, h);
+-    h->fLevel = level <= 100 ? (SInt32)level : 100;
+-    h->fSavedLevel = h->fLevel >= kXeGfxMinBacklight ? h->fLevel : kXeGfxMinBacklight;
++    h->fLevel = h->fSavedLevel = level < (uint32_t)kXeGfxMinBacklight ? kXeGfxMinBacklight : (SInt32)level;
+     h->fAllowZeroPm = allowZeroPm;
+     if (!h->fApply) { h->release(); return nullptr; }
+     return h;
+ }
+ 
++// One retained invocation owns the drain, including the interval between
++// enqueue and dispatch. thread_call_free alone does not wait for a running call.
+ void
+-XeGfxBacklightHandler::setBlank(bool blank)
++XeGfxBacklightHandler::queueLocked(SInt32 percent)
+ {
+-    __atomic_store_n(&fBlanked, blank ? 1 : 0, __ATOMIC_RELEASE);
+-    SInt32 target = blank ? 0 : (fSavedLevel >= kXeGfxMinBacklight ? fSavedLevel : kXeGfxMinBacklight);
+-    XLOG("S0ixPM: backlight setBlank(%d) -> %d%%", blank ? 1 : 0, (int)target);
+-    fPending = target;
++    if (fStopping) return;
++    fPending = percent;
++    if (fApplying) return;
++    fApplying = true;
++    retain();
+     thread_call_enter(fApply);
++}
++
++void
++XeGfxBacklightHandler::disconnect()
++{
++    IOLockLock(fState);
++    fStopping = true;
++    fPending = -1;
++    IOLockUnlock(fState);
++}
++
++void
++XeGfxBacklightHandler::modeChanged()
++{
++    // CoreDisplay can reapply the old linear level after a desktop resize.
++    // Bound the snapshot to mode settling, never to ordinary slider traffic.
++    uint64_t window;
++    nanoseconds_to_absolutetime(4000000000ULL, &window);
++    IOLockLock(fState);
++    fModeLevel = fBlanked ? -1 : fSavedLevel;
++    fModeUntil = mach_absolute_time() + window;
++    IOLockUnlock(fState);
+ }
+ 
++static void xgBacklightModeChanged(XeGfxBacklightHandler *bl)
++{
++    if (bl) bl->modeChanged();
++}
++
++void
++XeGfxBacklightHandler::setBlank(bool blank)
++{
++    IOLockLock(fState);
++    fModeLevel = -1;
++    fBlanked = blank && fAllowZeroPm;
++    queueLocked(fBlanked ? 0 : fSavedLevel);
++    IOLockUnlock(fState);
++}
++
+ static void
+ xgBacklightSetBlank(XeGfxBacklightHandler *bl, bool blank)
+ {
+@@ -3228,6 +3277,7 @@
+         while (!thread_call_free(fApply)) { thread_call_cancel(fApply); IOSleep(1); }
+         fApply = nullptr;
+     }
++    if (fState) IOLockFree(fState);
+     IODisplayParameterHandler::free();
+ }
+ 
+@@ -3253,12 +3303,16 @@
+     OSDictionary *params = cur ? OSDictionary::withDictionary(cur) : OSDictionary::withCapacity(5);
+     OSSafeReleaseNULL(old);
+     if (!params) return false;
+-    const SInt32 percept = xgLinearToPerceptual(fLevel);
+-    const SInt32 usable = fLevel < kXeGfxMinBacklight ? kXeGfxMinBacklight : fLevel;
++    IOLockLock(fState);
++    const SInt32 usable = fSavedLevel;
++    fModeLevel = -1;
++    fRefresh = false;
++    IOLockUnlock(fState);
++    const SInt32 percept = xgLinearToPerceptual(usable);
+     IODisplay::addParameter(params, gIODisplayBrightnessKey, 0, 100);
+     IODisplay::setParameter(params, gIODisplayBrightnessKey, percept);
+     IODisplay::addParameter(params, gIODisplayLinearBrightnessKey, 0, 100);
+-    IODisplay::setParameter(params, gIODisplayLinearBrightnessKey, fLevel);
++    IODisplay::setParameter(params, gIODisplayLinearBrightnessKey, usable);
+     if (gIODisplayUsableLinearBrightnessKey) {
+         IODisplay::addParameter(params, gIODisplayUsableLinearBrightnessKey, kXeGfxMinBacklight, 100);
+         IODisplay::setParameter(params, gIODisplayUsableLinearBrightnessKey, usable);
+@@ -3269,18 +3323,56 @@
+     }
+     if (gIODisplayLinearBrightnessProbeKey) {
+         IODisplay::addParameter(params, gIODisplayLinearBrightnessProbeKey, 0, 100);
+-        IODisplay::setParameter(params, gIODisplayLinearBrightnessProbeKey, fLevel);
++        IODisplay::setParameter(params, gIODisplayLinearBrightnessProbeKey, usable);
+     }
+-    display->setProperty(gIODisplayParametersKey, params);
++    const bool published = display->setProperty(gIODisplayParametersKey, params);
+     params->release();
+     XLOG("B1: brightness parameters on %s, panel linear %d%% perceptual %d%% (gamma2.2+usable)",
+-         display->getName(), (int)fLevel, (int)percept);
++         display->getName(), (int)usable, (int)percept);
++    return published;
++}
++
++// AppleBacklightExpert sends the NUL-terminated property name on the display,
++// padding short names to two machine words. Never pass uninitialized padding.
++static void xgBrightnessChanged(IODisplay *display, const OSSymbol *key)
++{
++    if (!display || !key) return;
++    const char *name = key->getCStringNoCopy();
++    size_t size = strlen(name) + 1;
++    char payload[32] = {};
++    if (size > sizeof(payload)) return;
++    memcpy(payload, name, size);
++    display->messageClients(kIOMessageServicePropertyChange, payload, size < 16 ? 16 : size);
++}
++
++bool
++XeGfxBacklightHandler::doUpdate()
++{
++    // Repair a rejected asynchronous target on the next family update.
++    // Only IODisplay callbacks may touch the non-owning display pointer.
++    if (!fDisplay) return false;
++    IOLockLock(fState);
++    const bool refresh = fRefresh;
++    const SInt32 level = fLevel;
++    fRefresh = false;
++    IOLockUnlock(fState);
++    if (refresh) {
++        syncParam(gIODisplayBrightnessKey, xgLinearToPerceptual(level));
++        syncParam(gIODisplayLinearBrightnessKey, level);
++        syncParam(gIODisplayUsableLinearBrightnessKey, level);
++        xgBrightnessChanged(fDisplay, gIODisplayBrightnessKey);
++        xgBrightnessChanged(fDisplay, gIODisplayLinearBrightnessKey);
++        xgBrightnessChanged(fDisplay, gIODisplayUsableLinearBrightnessKey);
++    }
+     return true;
+ }
+ 
+ bool
+ XeGfxBacklightHandler::doIntegerSet(OSDictionary *params, const OSSymbol *paramName, UInt32 value)
+ {
++    if (!paramName || !fDisplay) return false;
++    // Each write is queued immediately. A commit has no separate hardware work.
++    if (paramName->isEqualTo(kIODisplayParametersCommitKey)) return doUpdate();
+     /* Pure curve conversion probe used by CoreDisplay::GetUserBrightness /
+      * RefreshUserBrightness: Gamma 2.2 curve between linear-brightness-probe
+      * and brightness-probe. Never touch panel hardware or user-pref NVRAM. */
+@@ -3302,20 +3394,37 @@
+     const SInt32 perceptVal = isLinearKey ? xgLinearToPerceptual(linearTarget) : clamped;
+     /* setForKey supplies the leaf {value,min,max}; PM/fade writes are not user prefs. */
+     const bool isUserSet = params && params->getObject("value") && value <= 100;
++    IOLockLock(fState);
++    if (fStopping) { IOLockUnlock(fState); return false; }
+     if (isUserSet) {
+-        XeGfxFramebuffer *fb = OSDynamicCast(XeGfxFramebuffer, getProvider());
+-        if (fb) fb->rememberUserBacklight(linearTarget);
+-        syncParam(isLinearKey ? gIODisplayBrightnessKey : gIODisplayLinearBrightnessKey,
+-                  isLinearKey ? perceptVal : linearTarget);
+-        if (gIODisplayUsableLinearBrightnessKey)
+-            syncParam(gIODisplayUsableLinearBrightnessKey, linearTarget);
+-    }
+-    if (isUserSet || clamped >= kXeGfxMinBacklight)
++        // Only the first linear write after a mode transition can be a replay.
++        // A newer perceptual request wins over the exact pre-mode snapshot.
++        // Return false so IODisplay::setForKey does not overwrite the leaf.
++        if (isLinearKey && fModeLevel >= 0) {
++            const bool replay = linearTarget == fModeLevel && fSavedLevel != fModeLevel &&
++                                mach_absolute_time() < fModeUntil;
++            fModeLevel = -1;
++            if (replay) {
++                IOLockUnlock(fState);
++                return false;
++            }
++        }
+         fSavedLevel = linearTarget;
+-    if (fAllowZeroPm && __atomic_load_n(&fBlanked, __ATOMIC_ACQUIRE))
+-        return true;
+-    fPending = linearTarget;
+-    thread_call_enter(fApply);
++        fUserPending = true;
++        fRefresh = false;
++    }
++    if (!fBlanked) queueLocked(linearTarget);
++    IOLockUnlock(fState);
++    if (isUserSet) {
++        // Publish the complete tuple before clients can resample it. setForKey
++        // also writes the requested leaf after this callback returns.
++        syncParam(gIODisplayBrightnessKey, perceptVal);
++        syncParam(gIODisplayLinearBrightnessKey, isLinearKey ? clamped : linearTarget);
++        syncParam(gIODisplayUsableLinearBrightnessKey, linearTarget);
++        xgBrightnessChanged(fDisplay, gIODisplayBrightnessKey);
++        xgBrightnessChanged(fDisplay, gIODisplayLinearBrightnessKey);
++        xgBrightnessChanged(fDisplay, gIODisplayUsableLinearBrightnessKey);
++    }
+     return true;
+ }
+ 
+@@ -3323,17 +3432,36 @@
+ XeGfxBacklightHandler::applyFire(thread_call_param_t p, thread_call_param_t)
+ {
+     XeGfxBacklightHandler *me = (XeGfxBacklightHandler *)p;
+-    SInt32 v;
+-    do { v = me->fPending; } while (!OSCompareAndSwap((UInt32)v, (UInt32)-1, (volatile UInt32 *)&me->fPending));
+-    if (v < 0) return;
+-    int32_t percent = v > 100 ? 100 : v;
+-    const bool allowZero = me->fAllowZeroPm && (__atomic_load_n(&me->fBlanked, __ATOMIC_ACQUIRE) != 0);
+-    if (!allowZero && percent < kXeGfxMinBacklight)
+-        percent = kXeGfxMinBacklight;
+-    uint32_t now = 0;
+-    uint32_t rc = me->fFn(me->fCtx, percent, &now);
+-    if (rc == XEGFX_OK) me->fLevel = percent;
+-    else XLOG("B1: setting %d%% failed (0x%x)", (int)percent, rc);
++    // Pin the parent across the entire drain, including unlocked panel writes.
++    IORegistryEntry *parent = me->copyParentEntry(gIOServicePlane);
++    XeGfxFramebuffer *fb = OSDynamicCast(XeGfxFramebuffer, parent);
++    IOLockLock(me->fState);
++    while (me->fPending >= 0) {
++        const SInt32 percent = me->fPending;
++        me->fPending = -1;
++        IOLockUnlock(me->fState);
++        uint32_t now = 0;
++        uint32_t rc = me->fFn(me->fCtx, percent, &now);
++        IOLockLock(me->fState);
++        if (me->fStopping) break;
++        const bool ok = rc == XEGFX_OK && now == (uint32_t)percent;
++        if (percent && me->fPending < 0 && me->fUserPending && me->fSavedLevel == percent) {
++            me->fUserPending = false;
++            if (ok) {
++                me->fLevel = (SInt32)now;
++                if (fb) fb->rememberUserBacklight(percent);
++            } else {
++                me->fRefresh = true;
++                me->fSavedLevel = me->fLevel;
++                me->fModeLevel = -1;
++            }
++        }
++        if (!ok) XLOG("B1: requested %d%% got %u%% (0x%x)", (int)percent, now, rc);
++    }
++    me->fApplying = false;
++    IOLockUnlock(me->fState);
++    if (parent) parent->release();
++    me->release();
+ }
+ 
+ void
+@@ -3371,7 +3499,7 @@
+     if (xgNvramU32(kXeGfxUserBacklight, &saved) && saved >= (uint32_t)kXeGfxMinBacklight && saved <= 100) {
+         const uint32_t bootLevel = level;
+         uint32_t actual = level;
+-        if (level == saved || (fn(fCtx, (int32_t)saved, &actual) == XEGFX_OK && actual <= 100)) {
++        if (level == saved || (fn(fCtx, (int32_t)saved, &actual) == XEGFX_OK && actual == saved)) {
+             level = actual;
+             rememberUserBacklight((SInt32)saved);
+             setProperty("XeGfxBacklightRestored", (unsigned long long)level, 32);
+@@ -4395,6 +4523,7 @@
+     }
+ 
+     if (fBacklight) {
++        fBacklight->disconnect();
+         fBacklight->detach(this);
+         OSSafeReleaseNULL(fBacklight);
+     }

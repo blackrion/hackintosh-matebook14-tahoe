@@ -19,7 +19,7 @@ import upstream_canary as canary
 CPP_FLAGS = ["-std=c++17", "-Wall", "-Werror"]
 SLICES = Path("subsystems/display-kms/patches/slices")
 ROUTES = {
-    "kms_core": (stack.CORE_INCLUDES, [1, 2, 3, 4, 5, 14, 15, 16, 25, 28, 32, 37, 42, 43]),
+    "kms_core": (stack.CORE_INCLUDES, [1, 2, 3, 4, 5, 14, 15, 16, 25, 28, 32, 37, 42, 43, 44]),
     "kms_drm": (stack.DRM_INCLUDES, [3]),
     "kms_plugin": (stack.PLUGIN_INCLUDES, [1, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 29, 30, 31, 33, 34, 35, 36, 38, 39, 40, 41]),
 }
@@ -1363,7 +1363,7 @@ int main(void) {
     def test_order_and_routing(self):
         manifest = stack.load_manifest()
         files = sorted(p.relative_to(REPO) for p in (REPO / SLICES).glob("*.patch"))
-        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 44)))
+        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 45)))
         docs = (REPO / SLICES.parent / "README.md").read_text()
         self.assertEqual([line for line in docs.splitlines() if line.startswith("| `")],
                          slice_index.render(manifest["patches"]).splitlines()[2:])
@@ -1402,14 +1402,15 @@ int main(void) {
         patches = [p for p in target["patches"] if "/translator/" in p]
         self.assertEqual(patches, stack.patch_files(stack.load_manifest(), ["kms_translator"]))
         self.assertEqual([Path(p).name for p in patches],
-                         ["01-air-inline-splat.patch", "02-air-singleton-sampler.patch"])
+                         ["01-air-inline-splat.patch", "02-air-singleton-sampler.patch",
+                          "03-air-intersect-cull.patch"])
         self.assertEqual(target["patches"], stack.patch_files(stack.load_manifest(), stack.XEMTL_GROUPS))
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             with mock.patch.object(canary, "prepare_pinned", return_value=root):
                 result = canary.run_target(dict(target, patches=patches, includes=["plugin/**"]),
                                            root, REPO, pins=root)
-            self.assertEqual([p["status"] for p in result["patches"]], ["conflict", "conflict"])
+            self.assertEqual([p["status"] for p in result["patches"]], ["conflict", "conflict", "conflict"])
             with self.assertRaisesRegex(SystemExit, "no paths matched"):
                 stack._apply(root, patches, ("plugin/**",))
 

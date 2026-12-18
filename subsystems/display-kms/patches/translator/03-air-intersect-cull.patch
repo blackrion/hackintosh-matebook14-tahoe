@@ -1,0 +1,97 @@
+diff --git a/translator/translator/src/passes/air_calls/ray_query.rs b/translator/translator/src/passes/air_calls/ray_query.rs
+index a62f9c8..cd835e1 100644
+--- a/translator/translator/src/passes/air_calls/ray_query.rs
++++ b/translator/translator/src/passes/air_calls/ray_query.rs
+@@ -16,6 +16,7 @@ const RAY_FLAG_SKIP_TRIANGLES: u32 = 0x100;
+ const RAY_FLAG_SKIP_AABBS: u32 = 0x200;
+ 
+ struct IntersectionParams {
++    reverse_facing: Option<Word>,
+     triangle_cull_mode: Word,
+     geometry_cull_mode: Word,
+     opacity_cull_mode: Word,
+@@ -526,9 +527,23 @@ impl Lowering {
+             RAY_FLAG_TERMINATE_ON_FIRST_HIT,
+         );
+         let cull_front = self.equals(out, ctx, p.triangle_cull_mode, 1);
+-        flags = self.or_flag(out, ctx, flags, cull_front, RAY_FLAG_CULL_FRONT_FACING);
+         let cull_back = self.equals(out, ctx, p.triangle_cull_mode, 2);
+-        flags = self.or_flag(out, ctx, flags, cull_back, RAY_FLAG_CULL_BACK_FACING);
++        // Swap the two predicates together so cull-none stays disabled.
++        let (front, back) = if let Some(reverse) = p.reverse_facing {
++            let mut choose = |ccw, cw| {
++                let id = ctx.module.fresh_id();
++                out.push(Instruction::new(
++                    Op::Select, Some(self.bool_ty), Some(id),
++                    vec![Operand::IdRef(reverse), Operand::IdRef(ccw), Operand::IdRef(cw)],
++                ));
++                id
++            };
++            (choose(cull_back, cull_front), choose(cull_front, cull_back))
++        } else {
++            (cull_front, cull_back)
++        };
++        flags = self.or_flag(out, ctx, flags, front, RAY_FLAG_CULL_FRONT_FACING);
++        flags = self.or_flag(out, ctx, flags, back, RAY_FLAG_CULL_BACK_FACING);
+         let cull_opaque = self.equals(out, ctx, p.opacity_cull_mode, 1);
+         flags = self.or_flag(out, ctx, flags, cull_opaque, RAY_FLAG_CULL_OPAQUE);
+         let cull_non_opaque = self.equals(out, ctx, p.opacity_cull_mode, 2);
+@@ -913,6 +928,7 @@ impl Lowering {
+             ));
+         }
+         Ok(IntersectionParams {
++            reverse_facing: None,
+             triangle_cull_mode: id_operand(call, first + 1)?,
+             geometry_cull_mode: id_operand(call, first + 2)?,
+             opacity_cull_mode: id_operand(call, first + 3)?,
+@@ -1241,14 +1257,18 @@ pub(in crate::passes) fn lower_ray_queries(
+         } else {
+             id_operand(&call, 6)?
+         };
+-        let params = IntersectionParams {
+-            triangle_cull_mode: id_operand(&call, n - 10)?,
+-            geometry_cull_mode: id_operand(&call, n - 9)?,
+-            opacity_cull_mode: id_operand(&call, n - 8)?,
+-            forced_opacity: id_operand(&call, n - 7)?,
+-            accept_any_intersection: id_operand(&call, n - 1)?,
+-        };
++        // AIR ends in winding, the cull/opacity fields and accept_any.
++        // Instanced queries have one extra boolean just before accept_any.
++        // Use the same winding-relative offsets as intersection_query::reset.
++        let winding = n - 10 - usize::from(
++            family.instancing == crate::meta::AirIntersectionInstancing::SingleLevel,
++        );
++        let mut params = lw.params_from(&call, winding)?;
+         let mut split = CallSiteSplit::open(ctx, entry_idx, b, i, "air.intersect")?;
++        // AIR winding 0 (clockwise) matches the Vulkan face reported by this AS.
++        // Keep the comparison in SPIR-V for nonconstant intersector settings.
++        let reverse = lw.equals(&mut split.prefix, ctx, id_operand(&call, winding)?, 1);
++        params.reverse_facing = Some(reverse);
+         let continuation = split.continuation(ctx);
+         let query = lw.new_query_variable(ctx, entry_idx);
+         let header = ctx.module.fresh_id();
+@@ -1442,6 +1462,16 @@ pub(in crate::passes) fn lower_ray_queries(
+                         vec![Operand::IdRef(matrix), Operand::LiteralBit32(u32::from(column % 4))]));
+                     value
+                 }
++                Field::FrontFacing => {
++                    let face = lw.get(&mut m, ctx, Op::RayQueryGetIntersectionFrontFaceKHR,
++                                      field_ty, query, true);
++                    let value = ctx.module.fresh_id();
++                    m.push(Instruction::new(
++                        Op::LogicalNotEqual, Some(field_ty), Some(value),
++                        vec![Operand::IdRef(face), Operand::IdRef(reverse)],
++                    ));
++                    value
++                }
+                 Field::InstanceLevel => return Err("ray query: multi-level instancing requires hierarchy path metadata; unsupported".into()),
+                 field => {
+                     let op = match field {
+@@ -1450,7 +1480,6 @@ pub(in crate::passes) fn lower_ray_queries(
+                         Field::GeometryId => Op::RayQueryGetIntersectionGeometryIndexKHR,
+                         Field::InstanceId => Op::RayQueryGetIntersectionInstanceIdKHR,
+                         Field::Barycentrics => Op::RayQueryGetIntersectionBarycentricsKHR,
+-                        Field::FrontFacing => Op::RayQueryGetIntersectionFrontFaceKHR,
+                         _ => return Err("ray query: unhandled AIR result field".into()),
+                     };
+                     lw.get(&mut m, ctx, op, field_ty, query, true)

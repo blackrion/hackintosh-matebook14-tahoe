@@ -1,13 +1,13 @@
-Subject: [PATCH 0033] videotoolbox/encoder: allow relocatable INTELXE_ANV_DEFAULT override in intelxevenc.c
+Subject: [PATCH 0033] videotoolbox/encoder: relocatable ANV and flat H.264 B frames
 
 Lets build_videotoolbox_flmh.py pass ANV=@loader_path/libvulkan_intel.dylib to
 videotoolbox/encoder/build.sh so libintelxevenc.dylib works cleanly inside both
 /Library/GPUBundles/xemtl (KMS) and /Library/GPUBundles/nvmtl without hardcoded
-paths.
+paths. Keep H.264 reordering without requiring Xe2 reference B support.
 ---
 --- a/videotoolbox/encoder/intelxevenc.c
 +++ b/videotoolbox/encoder/intelxevenc.c
-@@ -32,7 +32,9 @@
+@@ -31,7 +31,9 @@
  #include "libavutil/opt.h"
  #include "libavutil/pixdesc.h"
  
@@ -17,6 +17,24 @@ paths.
  #define MAX_PENDING 128
  #define UP_RING 16      // import uploads in flight per encoder
  #define UP_SURFACES 24  // imported IOSurfaces kept per encoder
+@@ -632,13 +634,14 @@
+ 	//   encode_huc_brc_{init,update}_packet.cpp / encode_av1_brc.cpp). HEVC 1080p60 VBR 3/6/12 Mbit/s on Aerial: BD-rate
+ 	//   -12.9% PSNR-Y / -3.5% VMAF against 2 flat B frames. AV1 needs FFmpeg to send several hidden frames per temporal
+ 	//   unit (codecs-enc2 libavcodec); before, it had 1 B frame.
+-	// - H.264: GopRefDist 4, pyramid: 3 B frames in 2 levels (b_depth 2). Needs Mesa 0076 (H.264 slice headers with
+-	//   reference list modifications and MMCOs); before, 2 flat B frames.
++	// - H.264: keep three B frames but use flat references. The Xe2 pyramid requires Mesa 0076
++	//   (list modifications and MMCOs). With FLMH ANV the first reference B group can leave
++	//   subsequent pictures undecodable even when every encode callback succeeds.
+ 	// One P reference: Intel's P frames use two (NumRefActiveP 2 at TU4), which now encode right (Mesa 0077, codecs-enc2
+ 	// libavcodec) but measured worse on the B580 here (INTELXEVENC_REFS=2 to try).
+ 	c->max_b_frames = s->allow_reorder && !s->realtime && gop != 1 ? (s->codec == 'avc1' ? 3 : 7) : 0;
+ 	{ const char *be = getenv("INTELXEVENC_BFRAMES"); if (be && *be && c->max_b_frames) c->max_b_frames = atoi(be); }   // tests
+-	int b_depth = c->max_b_frames >= 7 ? 3 : c->max_b_frames >= 3 ? 2 : 1;
++	int b_depth = s->codec == 'avc1' ? 1 : (c->max_b_frames >= 7 ? 3 : c->max_b_frames >= 3 ? 2 : 1);
+ 	{ const char *bd = getenv("INTELXEVENC_BDEPTH"); if (bd && *bd) b_depth = atoi(bd); }   // tests
+ 
+ 	// rate control: constant bit rate, average bit rate (VBR, optionally capped by the data rate limits), or quality
 --- a/videotoolbox/encoder/build.sh
 +++ b/videotoolbox/encoder/build.sh
 @@ -9,10 +9,11 @@

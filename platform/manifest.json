@@ -169,7 +169,8 @@
       "subsystems/display-kms/patches/slices/32-kernel-ccs-ggtt-cache.patch",
       "subsystems/display-kms/patches/slices/37-kernel-boot-handoff-seamless.patch",
       "subsystems/display-kms/patches/slices/42-kernel-irq-latency.patch",
-      "subsystems/display-kms/patches/slices/43-kernel-tc2-probe.patch"
+      "subsystems/display-kms/patches/slices/43-kernel-tc2-probe.patch",
+      "subsystems/display-kms/patches/slices/44-kernel-backlight.patch"
     ],
     "kms_drm": [
       "subsystems/display-kms/patches/kernel/xegfx-drm-shmem-multipage.patch",
@@ -212,7 +213,8 @@
     ],
     "kms_translator": [
       "subsystems/display-kms/patches/translator/01-air-inline-splat.patch",
-      "subsystems/display-kms/patches/translator/02-air-singleton-sampler.patch"
+      "subsystems/display-kms/patches/translator/02-air-singleton-sampler.patch",
+      "subsystems/display-kms/patches/translator/03-air-intersect-cull.patch"
     ],
     "mesa_anv": [
       "subsystems/graphics-metal/patches/aw-0033-mesa-anv-xemtl-residency-pointer-push.patch",
