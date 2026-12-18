@@ -146,10 +146,10 @@ index 43e040c..4325fc8 100644
 +    return !hasLit;
 +}
 +
- static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitch, bool waitIdle,
+ static bool nvAccelXeFlipArm(NVXeCcsLease &lease, IOSurface *s, unsigned w, unsigned h, unsigned pitch, bool waitIdle,
                               void (*armed)(void *) = nullptr, void *armedArg = nullptr, void *snap = nullptr,
                               bool *kept = nullptr, uint64_t epoch = 0)
-@@ -2958,6 +3001,36 @@ static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitc
+@@ -2958,6 +3001,36 @@ static bool nvAccelXeFlipArm(NVXeCcsLease &lease, IOSurface *s, unsigned w, unsigned h, unsigned pitc
          if (kept) *kept = true;
          return false;
      }
@@ -186,7 +186,7 @@ index 43e040c..4325fc8 100644
  #endif
      // Claim under the watchdog's lock before colour or layout can commit a
      // plane. Only the reservation spans hardware calls, mapping and latch.
-@@ -3159,6 +3232,12 @@ static bool nvAccelXeFlipArm(IOSurface *s, unsigned w, unsigned h, unsigned pitc
+@@ -3159,6 +3232,12 @@ static bool nvAccelXeFlipArm(NVXeCcsLease &lease, IOSurface *s, unsigned w, unsigned h, unsigned pitc
          IODelay(250);
      }
      nvXeTlNote(&NVXeTl::latch);

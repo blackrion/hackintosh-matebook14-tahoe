@@ -1,8 +1,255 @@
 diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
-index 088e3ec..9389c07 100644
+index 088e3ec..7b85c31 100644
 --- a/plugin/NVMTLEventSync.m
 +++ b/plugin/NVMTLEventSync.m
-@@ -452,12 +452,93 @@ static BOOL nvmtl_ws_publish_settled(NSArray *settled, XeMTLCommandBuffer *cb) {
+@@ -294,8 +294,6 @@ static BOOL nvmtl_ws_kernel_waits(void) {
+     return atomic_load(&nvmtl_ws_marks_on) == 1;
+ }
+ static const void *const nvmtl_ws_marks_key = &nvmtl_ws_marks_key;
+-// §32.16: a pending mark also tells the accelerator the layout this commit draws the surface in (Tile4 or linear)
+-static void nvmtl_ws_mark(uint32_t sid, BOOL pending, BOOL tile4) { (void)nvmtl_vk_surface_gpu_mark2(sid, pending ? 1 : 0, tile4); }
+ // Marking WindowServer's surfaces newest in VRAM at commit is only safe when NVAccel's page-off waits for a pending
+ // surface (NVAccelSurfaceWait). Without that wait a CPU lock or a copied present pages the surface off while the GPU
+ // is still drawing it: blank window panes, a torn band, a Dock without its icons. Such an accelerator (a package that
+@@ -312,45 +310,82 @@ static BOOL nvmtl_ws_surface_wait(void) {
+ }
+ // What one WindowServer command buffer holds: the surfaces it marked pending in the kernel, and the textures whose shared
+ // VRAM its commit marked newest. early is fixed at commit (nvmtl_ws_surface_wait): the marks are released part by part.
+-@interface XeMTLSurfaceHolds : NSObject { @public NSMutableSet *ids; NSSet *dirtied; BOOL early; uint64_t t0, tSched, tDone; unsigned nparts, nwaits; NSMutableDictionary *seqs; } @end
++@interface XeMTLSurfaceHolds : NSObject { @public NSMutableSet *ids; NSSet *dirtied; BOOL early; uint64_t t0, tSched, tDone; unsigned nparts, nwaits; NSMutableDictionary *seqs, *writes; } @end
+ @implementation XeMTLSurfaceHolds @end
+-// A texture whose part has landed while its surface is still held, published by the holder that releases it last.
+-// dirtied: the commit marked its VRAM newest, so publication is bookkeeping only (nvmtlSurfaceOutDirtied:).
+-@interface XeMTLDeferredPublication : NSObject { @public XeMTLTexture *texture; BOOL dirtied; __weak XeMTLCommandBuffer *owner; } @end
++// GPU retirement lets page-off unwind. Only the final publication verdict
++// releases a numbered mark. Overlapping writers share one publication batch
++// per SID, retaining every token even if a texture is superseded.
++@interface XeMTLDeferredPublication : NSObject {
++@public
++    uint32_t sid;
++    NSMutableArray<NSNumber *> *marks;
++    NSMutableOrderedSet<XeMTLTexture *> *textures;
++    NSMutableSet<XeMTLTexture *> *dirtied;
++    BOOL failed;
++}
++@end
+ @implementation XeMTLDeferredPublication @end
+-// The kernel keeps one pending bit per surface, with no owner. WindowServer commits overlapping command buffers that
+-// write the same surface, so the holders are counted here and the kernel mark is released only when the last of them has
+-// finished with it; an older command buffer finishing first would otherwise release a surface the newer one still writes.
+-// With the early ordering nothing is published while its surface is still held. A dirtied texture's bookkeeping would
+-// call the surface current with another write in flight; a full publication (a private copy, or a texture whose commit
+-// mark was refused) locks the surface, and that lock's page-off would wait for a mark only this completion thread can
+-// release. Those textures wait in nvmtl_ws_deferred for the holder that releases the surface last.
+-// The lock is its own, never the command-buffer class lock, and nothing that can wait for the accelerator runs under it:
+-// a page-off waiting for a mark holds the accelerator lock, and the release it waits for must always get through.
+ static NSCountedSet *nvmtl_ws_pending_holds;
+-// Protected by nvmtl_ws_lock. A fallback mark is a separate coalesced bit.
+-// A later numbered release acknowledges only its own token, never that bit.
+-static NSMutableSet<NSNumber *> *nvmtl_ws_legacy_holds;
+-static NSMutableDictionary<NSNumber *, NSMutableArray<XeMTLDeferredPublication *> *> *nvmtl_ws_deferred;
++static NSMutableDictionary<NSNumber *, XeMTLDeferredPublication *> *nvmtl_ws_deferred;
+ static NSObject *nvmtl_ws_lock(void) {
+     static NSObject *lock; static dispatch_once_t once;
+     dispatch_once(&once, ^{ lock = [NSObject new]; });
+     return lock;
+ }
+-static void nvmtl_ws_defer(XeMTLCommandBuffer *owner, XeMTLTexture *t, BOOL dirtied, uint32_t sid) {
++// Count from admission through the final acknowledgement, including
++// detached publication batches and delayed verdicts. Once a SID fills its
++// window it cannot start another batch until the entire old one drains.
++enum { NVMTL_WS_PER_SID = 8, NVMTL_WS_MARKS = 64 };
++static NSCountedSet *nvmtl_ws_outstanding;
++static unsigned nvmtl_ws_total;
++static NSMutableDictionary<NSNumber *, dispatch_group_t> *nvmtl_ws_drains;
++static void nvmtl_ws_admitted(NSNumber *key) {
++    if (!nvmtl_ws_outstanding) nvmtl_ws_outstanding = [NSCountedSet new];
++    [nvmtl_ws_outstanding addObject:key];
++    ++nvmtl_ws_total;
++    if ([nvmtl_ws_outstanding countForObject:key] == NVMTL_WS_PER_SID) {
++        if (!nvmtl_ws_drains) nvmtl_ws_drains = [NSMutableDictionary new];
++        dispatch_group_t group = dispatch_group_create();
++        dispatch_group_enter(group);
++        nvmtl_ws_drains[key] = group;
++    }
++}
++static void nvmtl_ws_ack(uint32_t sid) {
++    NSNumber *key = @(sid);
++    @synchronized (nvmtl_ws_lock()) {
++        [nvmtl_ws_outstanding removeObject:key];
++        --nvmtl_ws_total;
++        dispatch_group_t group = nvmtl_ws_drains[key];
++        if (group && ![nvmtl_ws_outstanding countForObject:key]) {
++            [nvmtl_ws_drains removeObjectForKey:key];
++            dispatch_group_leave(group);
++        }
++    }
++}
++// Under the holds lock. No IOSurface operation runs under that lock.
++static XeMTLDeferredPublication *nvmtl_ws_batch(NSNumber *key) {
++    if (!nvmtl_ws_deferred) nvmtl_ws_deferred = [NSMutableDictionary new];
++    XeMTLDeferredPublication *d = nvmtl_ws_deferred[key];
++    if (!d) {
++        d = [XeMTLDeferredPublication new];
++        d->sid = key.unsignedIntValue;
++        d->marks = [NSMutableArray new];
++        d->textures = [NSMutableOrderedSet new];
++        d->dirtied = [NSMutableSet new];
++        nvmtl_ws_deferred[key] = d;
++    }
++    return d;
++}
++static void nvmtl_ws_defer(XeMTLSurfaceHolds *holds, XeMTLTexture *t, NSNumber *key) {
+     @synchronized (nvmtl_ws_lock()) {
+-        if (!nvmtl_ws_deferred) nvmtl_ws_deferred = [NSMutableDictionary new];
+-        NSMutableArray *waiting = nvmtl_ws_deferred[@(sid)];
+-        if (!waiting) nvmtl_ws_deferred[@(sid)] = waiting = [NSMutableArray new];
+-        // a texture written again keeps only its latest place in the order: published at its earlier place, a private
+-        // copy written between the two would be copied out after it and leave the older pixels current
+-        for (NSUInteger i = 0; i < waiting.count; i++) if (((XeMTLDeferredPublication *)waiting[i])->texture == t) { [waiting removeObjectAtIndex:i]; break; }
+-        XeMTLDeferredPublication *d = [XeMTLDeferredPublication new];
+-        d->texture = t; d->dirtied = dirtied; d->owner = owner;
+-        [waiting addObject:d];
+-    }
+-}
+-// One holder lets go of a surface. The last one releases the kernel mark and moves the textures waiting for it to settled.
++        if (![holds->ids containsObject:key]) return;
++        if (!holds->writes) holds->writes = [NSMutableDictionary new];
++        NSMutableOrderedSet *writes = holds->writes[key];
++        if (!writes) holds->writes[key] = writes = [NSMutableOrderedSet new];
++        [writes removeObject:t];
++        [writes addObject:t];
++    }
++}
+ // §37.29: a composite whose kernel mark is released late (the flip waits for it): commit -> scheduled -> GPU done ->
+ // release, in ms, logged so the 100 ms flip timeouts can be placed.  Rate limited.
+ static _Atomic unsigned nvmtl_ws_late_n;
+@@ -375,51 +410,70 @@ static void nvmtl_ws_late_note(XeMTLSurfaceHolds *h, uint32_t sid, BOOL last) {
+           (unsigned long long)atomic_load_explicit(&g_w3_fbloop_barriers, memory_order_relaxed));
+ }
+ static void nvmtl_ws_release(XeMTLSurfaceHolds *holds, uint32_t sid, NSMutableArray *settled, BOOL failed) {
+-    NSNumber *n = @(sid);
++    NSNumber *key = @(sid);
+     @synchronized (nvmtl_ws_lock()) {
+-        if (![holds->ids containsObject:n]) return;
+-        [holds->ids removeObject:n];
+-        [nvmtl_ws_pending_holds removeObject:n];
+-        // §37.30: a numbered mark is this command buffer's own and goes now; the kernel keeps the others' marks
+-        const uint32_t seq = [holds->seqs[n] unsignedIntValue];
+-        const BOOL more = [nvmtl_ws_pending_holds countForObject:n] != 0;
+-        if (!more && seq && [nvmtl_ws_legacy_holds containsObject:n]) {
+-            // Retire the deferred legacy bit while this exact token still
+-            // protects the surface. Clearing it *after* a numbered failure
+-            // could turn a later legacy serial into a spurious retry.
+-            nvmtl_ws_mark(sid, NO, NO);
+-            [nvmtl_ws_legacy_holds removeObject:n];
+-        }
+-        if (failed) {
+-            [nvmtl_ws_deferred removeObjectForKey:n];
+-            if (seq) nvmtl_vk_surface_mark_failed(sid, seq);
+-            else nvlog("marks: FAILED submission sid=%u unnumbered legacy mark, release only, no publication", sid);
+-        } else if (seq) (void)nvmtl_vk_surface_gpu_mark3(sid, 0, 0, seq, NULL);
+-        if (more) {
+-            if (!seq) {
+-                if (!nvmtl_ws_legacy_holds) nvmtl_ws_legacy_holds = [NSMutableSet new];
+-                [nvmtl_ws_legacy_holds addObject:n];
+-            }
+-            nvmtl_ws_late_note(holds, sid, NO);
+-            return;
+-        }
+-        nvmtl_ws_late_note(holds, sid, YES);
+-        if (!seq) {
+-            nvmtl_ws_mark(sid, NO, NO);
+-            [nvmtl_ws_legacy_holds removeObject:n];
++        if (![holds->ids containsObject:key]) return;
++        [holds->ids removeObject:key];
++        [nvmtl_ws_pending_holds removeObject:key];
++        NSNumber *mark = holds->seqs[key];
++        XeMTLDeferredPublication *d = nvmtl_ws_batch(key);
++        [d->marks addObject:mark];
++        NSMutableOrderedSet *writes = holds->writes[key];
++        [holds->writes removeObjectForKey:key];
++        if (failed || !writes.count || !nvmtl_vk_write_landed(sid, mark.unsignedLongLongValue)) {
++            d->failed = YES;
++        } else for (XeMTLTexture *t in writes) {
++            [d->textures removeObject:t];
++            [d->textures addObject:t];
++            if ([holds->dirtied containsObject:t]) [d->dirtied addObject:t];
++            else [d->dirtied removeObject:t];
+         }
+-        NSArray *waiting = nvmtl_ws_deferred[n];
+-        if (waiting) { [settled addObjectsFromArray:waiting]; [nvmtl_ws_deferred removeObjectForKey:n]; }
+-    }
+-}
+-// Publishes what was waiting, after the marks are released. Returns NO when one of cb's own textures could not be
+-// published (its command buffer fails, as before); another command buffer's has already completed, so that is logged.
++        BOOL more = [nvmtl_ws_pending_holds countForObject:key] != 0;
++        nvmtl_ws_late_note(holds, sid, !more);
++        // A failed writer invalidates the shared copy. Reject all tokens
++        // already waiting for it without waiting for another GPU callback.
++        // A confirmed shared VRAM mark needs only its own bookkeeping.
++        // A private copy, including any earlier part, must wait for the last
++        // writer to avoid touching the pages while another writer is active.
++        if (more && !d->failed && d->dirtied.count != d->textures.count) return;
++        [nvmtl_ws_deferred removeObjectForKey:key];
++        [settled addObject:d];
++    }
++}
++// The delayed queue owns one immutable verdict per unconfirmed mark.
++// A mark keeps its admission credit until ack, so even if the reply was
++// lost after kernel removal there can be at most 64 ordinary jobs. Protected marks own no WS credit.
++// No command buffer, texture or surface lock survives in a retry block.
++static void nvmtl_ws_retry_verdict(uint32_t sid, uint64_t mark, BOOL failed, BOOL credited, unsigned shift) {
++    const int64_t delay = (10ll << shift) * NSEC_PER_MSEC;
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++        if (nvmtl_vk_write_finish(sid, mark, failed)) {
++            if (credited) nvmtl_ws_ack(sid);
++        }
++        else nvmtl_ws_retry_verdict(sid, mark, failed, credited, shift < 7 ? shift + 1 : shift);
++    });
++}
++// No publication lock across the copy or the kernel verdict. Until all
++// textures of this SID have succeeded, every contributing mark is pending.
+ static BOOL nvmtl_ws_publish_settled(NSArray *settled, XeMTLCommandBuffer *cb) {
+     BOOL ok = YES;
+     for (XeMTLDeferredPublication *d in settled) {
+-        if (d->dirtied ? [d->texture nvmtlSurfaceOutDirtied:YES] : [d->texture nvmtlSurfaceOut]) continue;
+-        if (cb && d->owner == cb) ok = NO;
+-        else nvlog("WindowServer surface %u: publication after its last write refused", (unsigned)IOSurfaceGetID(d->texture->_surf));
++        BOOL published = !d->failed && d->textures.count != 0;
++        if (published) for (XeMTLTexture *t in d->textures) {
++            if ([d->dirtied containsObject:t] ? [t nvmtlSurfaceOutDirtied:YES] : [t nvmtlSurfaceOut]) continue;
++            published = NO;
++            break;
++        }
++        for (NSNumber *mark in d->marks) {
++            int rc = nvmtl_vk_write_finish(d->sid, mark.unsignedLongLongValue, !published);
++            if (rc) nvmtl_ws_ack(d->sid);
++            else nvmtl_ws_retry_verdict(d->sid, mark.unsignedLongLongValue, !published, YES, 0);
++            if (rc != 1) {
++                nvlog("marks: unconfirmed publication sid=%u seq=%u", d->sid, mark.unsignedIntValue);
++                ok = NO;
++            }
++        }
++        if (!published) ok = NO;
+     }
+     return ok;
+ }
+@@ -431,11 +485,8 @@ static BOOL nvmtl_ws_publish_settled(NSArray *settled, XeMTLCommandBuffer *cb) {
+ // do_finish_and_clear_capture_state). The VRAM copy was marked newest only after the GPU finished, so a lock that came
+ // first found the system copy current and read zeros (black screenshots, blank Dock thumbnails, black lock screen).
+ // Marked here, the lock pages the surface off, and the page-off waits for the pending mark to clear.
+-// The VRAM mark takes the accelerator lock, which a page-off waiting for a pending surface holds until the completion
+-// thread releases that surface. So it runs outside the class lock (the completion thread takes that one between command
+-// buffers), and before this command buffer's own pending marks: with those in first, a page-off of a surface this
+-// command buffer writes would wait for it, and it cannot complete while its commit waits here. Either way only the
+-// kernel's 100 ms bound would end the wait, and the page-off would then copy unfinished pixels.
++// Use only the nonblocking dirty attempt after admission. A page-off
++// holding the accelerator lock may already be waiting on our GPU phase.
+ // The VRAM mark moves the IOSurface seed, so the pending-write records are stamped after it
+ // (nvmtl_surface_register_writes): a record stamped before the move matched nothing, every frame's read of the surface
+ // still in flight took the CPU path (page-off, wait, 8 MB upload) on the compositor's thread, and a 144 Hz desktop ran
+@@ -452,29 +503,144 @@ static BOOL nvmtl_ws_publish_settled(NSArray *settled, XeMTLCommandBuffer *cb) {
      return [sets copy];
  }
  static void nvmtl_tile4_after_commit(NSArray<NSSet *> *sets);
@@ -69,18 +316,12 @@ index 088e3ec..9389c07 100644
 +        XeMTLTexture *r = entry[0];
 +        uint32_t seq = [entry[2] unsignedIntValue];
 +        @synchronized (r->_protLock) { r->_protFailed = YES; }
-+        BOOL ack = NO;
-+        for (unsigned attempt = 0; attempt < 3 && !ack; ++attempt)
-+            ack = nvmtl_vk_protected_mark(key.unsignedIntValue, 3, &seq);
-+        if (ack) [cb->_protPending removeObjectForKey:key];
-+        else {
-+            @synchronized (nvmtl_prot_table()) {
-+                if (!r->_protUnconfirmedSeq) r->_protUnconfirmedSeq = seq;
-+            }
-+            nvmtl_prot_isolate(r);
-+            nvlog("protected: failure-unconfirmed sid=%u seq=%u", key.unsignedIntValue, seq);
-+            nvmtl_prot_error(r, cb, "failure-unconfirmed");
-+        }
++        // Protected admission always uses selector 13. Transfer each exact
++        // token to the same retry path without consuming a WS credit.
++        uint64_t mark = (13ull << 32) | seq;
++        if (!nvmtl_vk_write_finish(key.unsignedIntValue, mark, YES))
++            nvmtl_ws_retry_verdict(key.unsignedIntValue, mark, YES, NO, 0);
++        [cb->_protPending removeObjectForKey:key];
 +        if (cb->_uncertainSubmission) nvmtl_prot_isolate(r);
 +        if (entry.count == 4) nvmtl_prot_pin(r, -1, NO, NO);
 +    }
@@ -91,85 +332,261 @@ index 088e3ec..9389c07 100644
      NSMutableSet *ids = nil, *tile4 = nil;
      for (XeMTLSubmissionPart *part in cb->_parts) {
          if (![part isKindOfClass:[XeMTLSubmissionPart class]]) continue;
-         for (XeMTLTexture *t in part->surfaces) if (t->_surf) {
+-        for (XeMTLTexture *t in part->surfaces) if (t->_surf) {
+-            const uint32_t sid = (uint32_t)IOSurfaceGetID(t->_surf);
+-            if (IOSurfaceGetPlaneCount(t->_surf) <= 1) {
+-                nvmtl_vk_tile4_note_dim(sid, (uint32_t)IOSurfaceGetWidth(t->_surf),
+-                                        (uint32_t)IOSurfaceGetHeight(t->_surf),
+-                                        (uint32_t)IOSurfaceGetBytesPerRow(t->_surf));
++        for (XeMTLTexture *t in part->surfaces) {
 +            if (nvmtl_prot_root(t)) continue;
-             const uint32_t sid = (uint32_t)IOSurfaceGetID(t->_surf);
-             if (IOSurfaceGetPlaneCount(t->_surf) <= 1) {
-                 nvmtl_vk_tile4_note_dim(sid, (uint32_t)IOSurfaceGetWidth(t->_surf),
-@@ -518,6 +599,7 @@ static void nvmtl_ws_mark_pending(XeMTLCommandBuffer *cb) {
-     if (!holds || !holds->early) {
-         NSMutableArray *releaseNow = nil;
-         for (XeMTLTexture *t in part->surfaces) {
-+            if (nvmtl_prot_root(t)) continue;
-             if (![t nvmtlTryPoCurrent]) [publish addObject:t];
-             if (!holds) continue;
-             XeMTLTexture *r = t->_parent ? t->_parent : t;
-@@ -540,6 +622,7 @@ static void nvmtl_ws_mark_pending(XeMTLCommandBuffer *cb) {
++            XeMTLTexture *root = t->_parent ?: t;
++            if (!root->_surf) continue;
++            const uint32_t sid = (uint32_t)IOSurfaceGetID(root->_surf);
++            if (IOSurfaceGetPlaneCount(root->_surf) <= 1) {
++                nvmtl_vk_tile4_note_dim(sid, (uint32_t)IOSurfaceGetWidth(root->_surf),
++                                        (uint32_t)IOSurfaceGetHeight(root->_surf),
++                                        (uint32_t)IOSurfaceGetBytesPerRow(root->_surf));
+             }
+             if (!ids) ids = [NSMutableSet new];
+             [ids addObject:@(sid)];
+-            const XeMTLTexture *root = t->_parent ? t->_parent : t;   // a view's flag is a copy; the root's is current
+             if (root->_tile4) { if (!tile4) tile4 = [NSMutableSet new]; [tile4 addObject:@(sid)]; }
+         }
      }
-     NSMutableArray *last = [NSMutableArray new];
-     for (XeMTLTexture *t in part->surfaces) {
+     if (!ids) return;
+     XeMTLSurfaceHolds *holds = [XeMTLSurfaceHolds new];
+-    holds->ids = ids; holds->early = nvmtl_ws_surface_wait();
++    holds->ids = [NSMutableSet new];
++    holds->seqs = [NSMutableDictionary new];
++    holds->early = nvmtl_ws_surface_wait();
+     holds->t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); holds->nparts = (unsigned)cb->_parts.count;   // §37.29
+     for (XeMTLSubmissionPart *part in cb->_parts) if ([part isKindOfClass:[XeMTLSubmissionPart class]] && part->waitEvent) holds->nwaits++;
++    // Admission precedes dirty publication and submit-ahead. Partial admission
++    // is unwound by mark_ready on the command buffer's error path.
++    objc_setAssociatedObject(cb, nvmtl_ws_marks_key, holds, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    // Check the entire set before taking any credits. Never sleep under
++    // the holds lock or hold a partial batch while another SID drains.
++    // Bound a reentrant commit whose own caller may be needed for progress.
++    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC);
++    for (;;) {
++        dispatch_group_t drain = nil;
++        @synchronized (nvmtl_ws_lock()) {
++            for (NSNumber *n in ids) {
++                drain = nvmtl_ws_drains[n];
++                if (drain) break;
++            }
++            if (!drain) {
++                if (ids.count > NVMTL_WS_MARKS - nvmtl_ws_total) break;
++                if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
++                for (NSNumber *n in ids) {
++                    uint64_t mark = nvmtl_vk_write_begin(n.unsignedIntValue, [tile4 containsObject:n]);
++                    if (!mark) break;
++                    nvmtl_ws_admitted(n);
++                    [nvmtl_ws_pending_holds addObject:n];
++                    [holds->ids addObject:n];
++                    holds->seqs[n] = @(mark);
++                }
++                break;
++            }
++        }
++        if (dispatch_group_wait(drain, deadline)) break;
++    }
++    if (holds->ids.count != ids.count) {
++        cb->_admissionFailed = YES;
++        [cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain
++            code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:
++                @"Surface write cannot be tracked by the accelerator"}]];
++        return;
++    }
+     if (holds->early) {
+         // nullmoth b7e8013 (#566): one kernel mark per (surfaceID, plane) per commit to cut redundant accel lock ioctls.
+         NSMutableSet *dirtied = [NSMutableSet new];
+@@ -485,83 +651,52 @@ static void nvmtl_ws_mark_pending(XeMTLCommandBuffer *cb) {
+                 if (!t->_surf || !t->_vramOn) continue;
+                 const uint32_t sid = (uint32_t)IOSurfaceGetID(t->_surf), plane = (uint32_t)t->_plane;
+                 NSNumber *key = @(((uint64_t)sid << 8) | (plane & 0xffu)), *done = marked[key];
+-                if (!done) { done = @(nvmtl_vk_surface_dirty(sid, plane)); marked[key] = done; }
++                // A page-off may already be waiting on our new mark.
++                if (!done) { done = @(nvmtl_vk_surface_dirty_try(sid, plane)); marked[key] = done; }
+                 if (!done.intValue) [dirtied addObject:t];
+             }
+         }
+         holds->dirtied = dirtied;
+     }
+-    @synchronized (nvmtl_ws_lock()) {
+-        if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
+-        for (NSNumber *n in ids) {
+-            [nvmtl_ws_pending_holds addObject:n];
+-            uint32_t seq = 0;   // §37.30
+-            if (nvmtl_vk_surface_gpu_mark3(n.unsignedIntValue, 1, [tile4 containsObject:n], 0, &seq) && seq) {
+-                if (!holds->seqs) holds->seqs = [NSMutableDictionary new];
+-                holds->seqs[n] = @(seq);
+-            } else nvmtl_ws_mark(n.unsignedIntValue, YES, [tile4 containsObject:n]);
+-        }
+-    }
+-    objc_setAssociatedObject(cb, nvmtl_ws_marks_key, holds, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ }
+-// The GPU has finished part index of cb. Without the early ordering, returns every texture of the part for nvmtlSurfaceOut
+-// and keeps the marks until the end of the command buffer (nvmtl_ws_mark_ready), as before. With it, returns nothing:
+-// this command buffer's mark on a surface is released after the last of its parts that writes the surface, and settled
+-// receives what the releases freed, to be published after them (a CPU lock waiting in the page-off for a mark holds the
+-// surface's lock, which publication takes). Released earlier, the swap or a capture would read the surface with a later
+-// part's write still in flight.
++// The GPU has finished part index. Both commit orderings use the same
++// publication barrier. Only untracked textures take the direct path.
+ static NSArray *nvmtl_ws_part_landed(XeMTLCommandBuffer *cb, NSUInteger index, NSMutableArray *settled) {
+     XeMTLSubmissionPart *part = cb->_parts[index];
+     XeMTLSurfaceHolds *holds = objc_getAssociatedObject(cb, nvmtl_ws_marks_key);
+-    if (holds) holds->tDone = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);   // §37.29
++    if (holds) holds->tDone = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+     NSMutableArray *publish = [NSMutableArray new];
+-    if (!holds || !holds->early) {
+-        NSMutableArray *releaseNow = nil;
+-        for (XeMTLTexture *t in part->surfaces) {
++    NSMutableSet *last = [NSMutableSet new];
++    for (XeMTLTexture *t in part->surfaces) {
 +        if (nvmtl_prot_root(t)) continue;
-         if (!t->_surf) { [publish addObject:t]; continue; }
-         const uint32_t sid = (uint32_t)IOSurfaceGetID(t->_surf);
-         // deferred before the release below, so the release that turns out to be the last one publishes it
-@@ -613,6 +696,56 @@ - (void)dealloc {
++        XeMTLTexture *root = t->_parent ?: t;
++        if (!holds || !root->_surf) {
+             if (![t nvmtlTryPoCurrent]) [publish addObject:t];
+-            if (!holds) continue;
+-            XeMTLTexture *r = t->_parent ? t->_parent : t;
+-            if (!r->_surf) continue;
+-            const uint32_t sid = (uint32_t)IOSurfaceGetID(r->_surf);
+-            BOOL later = NO;
+-            for (NSUInteger i = index + 1; i < cb->_parts.count && !later; i++) {
+-                XeMTLSubmissionPart *next = cb->_parts[i];
+-                if (![next isKindOfClass:[XeMTLSubmissionPart class]]) continue;
+-                for (XeMTLTexture *other in next->surfaces)
+-                    if (other->_surf && (uint32_t)IOSurfaceGetID(other->_surf) == sid) { later = YES; break; }
+-            }
+-            if (!later) {
+-                if (!releaseNow) releaseNow = [NSMutableArray new];
+-                [releaseNow addObject:@(sid)];
+-            }
++            continue;
+         }
+-        for (NSNumber *n in releaseNow) nvmtl_ws_release(holds, n.unsignedIntValue, settled, NO);
+-        return publish;
+-    }
+-    NSMutableArray *last = [NSMutableArray new];
+-    for (XeMTLTexture *t in part->surfaces) {
+-        if (!t->_surf) { [publish addObject:t]; continue; }
+-        const uint32_t sid = (uint32_t)IOSurfaceGetID(t->_surf);
+-        // deferred before the release below, so the release that turns out to be the last one publishes it
+-        nvmtl_ws_defer(cb, t, [holds->dirtied containsObject:t], sid);
+-        BOOL later = NO;
+-        for (NSUInteger i = index + 1; i < cb->_parts.count && !later; i++) {
+-            XeMTLSubmissionPart *next = cb->_parts[i];
+-            if (![next isKindOfClass:[XeMTLSubmissionPart class]]) continue;
+-            for (XeMTLTexture *other in next->surfaces) if (other->_surf && (uint32_t)IOSurfaceGetID(other->_surf) == sid) { later = YES; break; }
++        NSNumber *key = @(IOSurfaceGetID(root->_surf));
++        nvmtl_ws_defer(holds, t, key);
++        [last addObject:key];
++    }
++    for (NSUInteger i = index + 1; i < cb->_parts.count && last.count; ++i) {
++        XeMTLSubmissionPart *next = cb->_parts[i];
++        if (![next isKindOfClass:[XeMTLSubmissionPart class]]) continue;
++        for (XeMTLTexture *t in next->surfaces) {
++            XeMTLTexture *root = t->_parent ?: t;
++            if (root->_surf) [last removeObject:@(IOSurfaceGetID(root->_surf))];
+         }
+-        if (!later) [last addObject:@(sid)];
+     }
+-    for (NSNumber *n in last) nvmtl_ws_release(holds, n.unsignedIntValue, settled, NO);
++    for (NSNumber *key in last) nvmtl_ws_release(holds, key.unsignedIntValue, settled, NO);
+     return publish;
+ }
+-// The command buffer has finished (or failed): every hold it still has is released, and what was waiting is published.
++// A hold left at command-buffer teardown has no final landed part. Never
++// synthesize success from command-buffer status alone.
+ static void nvmtl_ws_mark_ready(XeMTLCommandBuffer *cb) {
+     XeMTLSurfaceHolds *holds = objc_getAssociatedObject(cb, nvmtl_ws_marks_key);
+     if (!holds) return;
+     NSArray *ids; @synchronized (nvmtl_ws_lock()) { ids = holds->ids.allObjects; }
+     NSMutableArray *settled = [NSMutableArray new];
+-    for (NSNumber *n in ids) nvmtl_ws_release(holds, n.unsignedIntValue, settled, cb->_submissionFailed);
++    for (NSNumber *n in ids) nvmtl_ws_release(holds, n.unsignedIntValue, settled, YES);
+     objc_setAssociatedObject(cb, nvmtl_ws_marks_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+     (void)nvmtl_ws_publish_settled(settled, nil);
+ }
+@@ -613,6 +748,74 @@ - (void)dealloc {
  static NSMutableArray<XeMTLCommandBuffer *> *nvmtl_pending_buffers;
  static BOOL nvmtl_pumping;
  static void nvmtl_pump_buffers(void);
 +
-+// A failed timeline covers all still-unsatisfied values up to its target.
-+// Weak identity prevents address reuse. Spill displaced live entries onto
-+// their event (one scalar, lifetime bounded by the event) so churn cannot
-+// strand a waiter. Never call an event getter under the table lock.
++// Only a promised signal can fail. Keep distinct targets on the event
++// itself, never retaining the event or its command buffers. Prune on
++// progress and bound history even for a permanently stalled timeline.
 +static char nvmtl_failure_key;
-+static uint64_t nvmtl_failed_target(id event, uint64_t record) {
-+    static __weak id events[64];
-+    static uint64_t targets[64];
++static BOOL nvmtl_failed_target(id event, uint64_t value, BOOL record) {
++    if (!value) return NO;
++    uint64_t have = [event respondsToSelector:@selector(signaledValue)] ?
++        ((uint64_t(*)(id,SEL))objc_msgSend)(event,@selector(signaledValue)) : 0;
 +    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-+    unsigned i = ((uintptr_t)(__bridge void *)event >> 4) & 63;
 +    pthread_mutex_lock(&lock);
-+    __attribute__((objc_precise_lifetime)) id prior = events[i];
-+    uint64_t target = prior == event ? targets[i] :
-+        [objc_getAssociatedObject(event, &nvmtl_failure_key) unsignedLongLongValue];
-+    if (record > target) {
-+        if (prior && prior != event)
-+            objc_setAssociatedObject(prior, &nvmtl_failure_key, @(targets[i]), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-+        events[i] = event;
-+        targets[i] = target = record;
++    NSMutableOrderedSet<NSNumber *> *failed = objc_getAssociatedObject(event, &nvmtl_failure_key);
++    if (have) for (NSUInteger i = failed.count; i > 0; --i)
++        if (failed[i-1].unsignedLongLongValue <= have) [failed removeObjectAtIndex:i-1];
++    if (record && value > have) {
++        if (!failed) {
++            failed = [NSMutableOrderedSet new];
++            objc_setAssociatedObject(event, &nvmtl_failure_key, failed, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++        }
++        [failed addObject:@(value)];
++        if (failed.count > 256) [failed removeObjectAtIndex:0];
 +    }
++    BOOL hit = [failed containsObject:@(value)];
++    if (failed && !failed.count)
++        objc_setAssociatedObject(event, &nvmtl_failure_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 +    pthread_mutex_unlock(&lock);
-+    return target;
++    return hit;
 +}
 +static void nvmtl_fail_signals(XeMTLCommandBuffer *cb) {
-+    if (!cb->_protAssociated && !cb->_protPending) return;
++    if (!cb->_admissionFailed && !cb->_protAssociated && !cb->_protPending) return;
 +    BOOL wake = NO;
 +    for (NSUInteger i = cb->_nextPart; i < cb->_parts.count; i++) {
 +        XeMTLSubmissionPart *p = cb->_parts[i];
 +        if (![p isKindOfClass:[XeMTLSubmissionPart class]]) continue;
 +        if (p->signalEvent) {
-+            nvmtl_failed_target(p->signalEvent, p->value);
++            nvmtl_failed_target(p->signalEvent, p->value, YES);
 +            wake = YES;
 +        }
 +        for (NSArray *s in p->signals) {
-+            nvmtl_failed_target(s[0], [s[1] unsignedLongLongValue]);
++            nvmtl_failed_target(s[0], [s[1] unsignedLongLongValue], YES);
 +            wake = YES;
 +        }
 +    }
 +    if (wake) nvmtl_pump_buffers();
 +}
 +static BOOL nvmtl_failed_wait(XeMTLCommandBuffer *cb, XeMTLSubmissionPart *p) {
-+    if (!p->value || nvmtl_failed_target(p->waitEvent, 0) < p->value) return NO;
++    if (!nvmtl_failed_target(p->waitEvent, p->value, NO)) return NO;
++    // A second queue may still deliver this exact signal. Retirement
++    // replaces completed parts under the same lock. Recheck after unlock.
++    @synchronized ([XeMTLCommandBuffer class]) {
++        for (XeMTLCommandBuffer *other in nvmtl_pending_buffers) {
++            if (other == cb || other.error) continue;
++            for (NSUInteger i = other->_nextPart; i < other->_parts.count; ++i) {
++                XeMTLSubmissionPart *q = other->_parts[i];
++                if (![q isKindOfClass:[XeMTLSubmissionPart class]]) continue;
++                if (q->signalEvent == p->waitEvent && q->value == p->value) return NO;
++                for (NSArray *s in q->signals)
++                    if (s[0] == p->waitEvent && [s[1] unsignedLongLongValue] == p->value) return NO;
++            }
++        }
++    }
 +    if (((uint64_t(*)(id,SEL))objc_msgSend)(p->waitEvent,@selector(signaledValue)) >= p->value) return NO;
 +    cb->_protAssociated = YES; // propagate through intermediate ordinary CBs too
 +    [cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain
-+        code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:@"Protected event producer failed"}]];
++        code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:@"Event producer failed"}]];
 +    return YES;
 +}
 +
  static BOOL nvmtl_async_commit_on(void) {
      static int on = -1;
      if (on < 0) { const char *e = getenv("XEMTL_ASYNC_COMMIT"); on = !(e && e[0] == '0');
-@@ -659,7 +792,10 @@ - (void)nvmtlSealPartWithSignal:(id)event value:(uint64_t)value restart:(BOOL)re
+@@ -659,7 +862,10 @@ - (void)nvmtlSealPartWithSignal:(id)event value:(uint64_t)value restart:(BOOL)re
      // Another process may read an IOSurface once its writer is scheduled, and nothing orders its queue after ours.
      static int after = -1; if (after < 0) { const char *e = getenv("XEMTL_SCHEDULE_AFTER_SURFACE_WRITES"); after = e && e[0] == '1'; }
      XeMTLTexture *drawable = _present ? (_present->_parent ?: _present) : nil;
@@ -181,7 +598,7 @@ index 088e3ec..9389c07 100644
      part->scratch = [_scratch copy]; part->signalEvent = event; part->value = value;
      part->encoders = _nEnc - _nEncSealed; _nEncSealed = _nEnc;
      if (_g79Sig.count) { part->signals = [_g79Sig copy]; [_g79Sig removeAllObjects]; }
-@@ -811,8 +947,13 @@ - (BOOL)nvmtlFinishExecution:(NSError *)error {
+@@ -811,8 +1017,13 @@ - (BOOL)nvmtlFinishExecution:(NSError *)error {
          }
      }
      // Resolve the first error before taking the completion lock below.
@@ -195,7 +612,7 @@ index 088e3ec..9389c07 100644
      double deviceStart = 0, deviceEnd = 0;
      if (!error && _gpuTimingSeen && !_gpuTimingInvalid)
          (void)nvmtl_vk_interval_seconds(&_gpuTiming, &deviceStart, &deviceEnd);
-@@ -1209,6 +1350,18 @@ - (BOOL)nvmtlAdvancePart {
+@@ -1209,6 +1420,18 @@ - (BOOL)nvmtlAdvancePart {
          }
          uint64_t have = ((uint64_t(*)(id,SEL))objc_msgSend)(part->waitEvent,@selector(signaledValue));
          if (have < part->value) {
@@ -214,15 +631,20 @@ index 088e3ec..9389c07 100644
              // Ordered execution has retired the prefix successfully. Only a
              // live wait can require the submitting CPU to signal after return.
              [self nvmtlMarkScheduled];
-@@ -1302,6 +1455,7 @@ - (BOOL)nvmtlAdvancePart {
+@@ -1302,9 +1525,10 @@ - (BOOL)nvmtlAdvancePart {
          if (result == 0) [self nvmtlCollectDeviceTiming:&part->commands];
          BOOL published = result == 0;
          nvmtl_finish_blit_mips(&part->blitMips, published);
 +        if (published && _protPending.count) published = nvmtl_prot_landed(self, part);
          if (published) {
-             // the GPU has finished this part: its surfaces' kernel marks are released (nvmtl_ws_part_landed) before the
-             // surface work below, which takes the surface's own lock
-@@ -1349,6 +1503,14 @@ - (void)nvmtlSubmitWithEvents {
+-            // the GPU has finished this part: its surfaces' kernel marks are released (nvmtl_ws_part_landed) before the
+-            // surface work below, which takes the surface's own lock
++            // Land first, then publish outside the holds lock. Only the
++            // publication result can make the surface readable.
+             NSMutableArray *settled = [NSMutableArray new];
+             for (XeMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) if (![texture nvmtlSurfaceOut]) published = NO;
+             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
+@@ -1349,6 +1573,14 @@ - (void)nvmtlSubmitWithEvents {
      // nvmtl_ws_mark_pending). This command buffer is committed and holds its queue reservation, but nothing submits it
      // (_commitMarking stops the submit-ahead pass) or completes it (it is not pending yet) before its marks are in.
      if (!self.error) nvmtl_ws_mark_pending(self);
@@ -237,7 +659,16 @@ index 088e3ec..9389c07 100644
      BOOL flushAppSurf = NO;
      BOOL syncAppSurf = NO;
      @synchronized ([XeMTLCommandBuffer class]) {
-@@ -1927,6 +2089,7 @@ static void nvmtl_tile4_after_commit(NSArray<NSSet *> *sets)
+@@ -1881,7 +2113,7 @@ static void nvmtl_ccs_promote(XeMTLTexture *r)
+     if (!nvmtl_tile4_relayout([r device], r, to)) { atomic_fetch_add(&fails, 1); nvmtl_po_diag_inc(20); nvmtl_ccs_failed(r, &fails, &total, &pauseUntil, now); nvlog("ccs: surface %u: copy from its pages FAILED -- stays over them", sid); return; }
+     @synchronized (nvmtl_surface_sync(r)) {
+         @synchronized (r) {
+-            if (nvmtl_vk_ccs_publish(&to->_i)) {
++            if (nvmtl_vk_ccs_publish(&to->_i, r->_surf)) {
+                 atomic_fetch_add(&fails, 1); nvmtl_po_diag_inc(20);
+                 nvmtl_ccs_failed(r, &fails, &total, &pauseUntil, now);
+                 nvlog("ccs: surface %u: registration failed after copy", sid);
+@@ -1927,6 +2159,7 @@ static void nvmtl_tile4_after_commit(NSArray<NSSet *> *sets)
      for (NSSet *surfaces in sets) {
          for (XeMTLTexture *t in surfaces) {
              XeMTLTexture *r = t->_parent ? t->_parent : t;
@@ -249,7 +680,7 @@ diff --git a/plugin/NVMTLObjects.h b/plugin/NVMTLObjects.h
 index f2d7c71..0081250 100644
 --- a/plugin/NVMTLObjects.h
 +++ b/plugin/NVMTLObjects.h
-@@ -57,6 +57,15 @@ static inline void *nvmtl_buf_cpu(XeMTLBuffer *b) { nvmtl_buf_settle(b); return
+@@ -57,6 +57,14 @@ static inline void *nvmtl_buf_cpu(XeMTLBuffer *b) { nvmtl_buf_settle(b); return
    uint32_t _poCount; uint64_t _poWinNs;   // <wtl> §36.12: page-offs in the current one-second window
    BOOL _poDrawn; uint64_t _poBornNs;      // <wtl> §36.12: the GPU drew the copy (it must reach the pages before it goes), and when it was made
    BOOL _poCand, _poEverDrawn; uint32_t _poDraws;        // <wtl> §36.12: drawn over its pages until it proves long-lived (nvmtl_po_promote); commits drawing it
@@ -260,21 +691,20 @@ index f2d7c71..0081250 100644
 +  unsigned _protWriters;
 +  BOOL _protIsolated;
 +  NSData *_protUncertainClear;
-+  uint32_t _protUnconfirmedSeq;
 +  NSObject *_protLock; // serializes validity, failure and registration, never the public texture monitor
    BOOL _ccs, _ccsWant, _ccsTried;         // <wtl> §37.14: the private copy is a compressed scanout image (nvmtl_ccs_promote); make one; tried once
    uint16_t _ccsDefer; uint8_t _ccsDemotes;
    _Atomic unsigned _recordingRefs;
-@@ -158,6 +167,8 @@ extern id gNVMTLMainDevice;
+@@ -158,6 +166,8 @@ extern id gNVMTLMainDevice;
    NSMutableArray *_handlers;
    NSMutableArray *_scratch;
    NSMutableSet *_resources;
-+  BOOL _protAssociated;
++  BOOL _protAssociated, _admissionFailed;
 +  NSMutableDictionary *_protPending;
    NSMutableSet *_surfDirty;
    NSMutableSet<XeMTLTexture *> *_recordedRoots;
    NSMapTable<XeMTLTexture *, XeMTLBuffer *> *_mipUploads;
-@@ -242,6 +253,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
+@@ -242,6 +252,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
  #define NVMTL_NBUFAT 32   /* buffer argument indices an encoder tracks (Metal has 31) */
  @interface XeMTLRenderCommandEncoder : NSObject <MTLRenderCommandEncoder> {
    @public XeMTLCommandBuffer *_cb; XeMTLEncoderInfo *_info; XeMTLTexture *_target; float _clear[4]; BOOL _begun;
@@ -770,7 +1200,7 @@ index 4adf578..bec3167 100644
          if (d.depthAttachment.texture && d.stencilAttachment.texture && d.depthAttachment.texture != d.stencilAttachment.texture)
              [e nvmtlSamplePositionError:@"split DS pass setup failed"];
 diff --git a/plugin/XeMTLDevice.m b/plugin/XeMTLDevice.m
-index d848ac3..8ee8a93 100644
+index d848ac3..4be8100 100644
 --- a/plugin/XeMTLDevice.m
 +++ b/plugin/XeMTLDevice.m
 @@ -279,6 +279,7 @@ static bool nvmtl_accel_armed(void)
@@ -796,7 +1226,7 @@ index d848ac3..8ee8a93 100644
      @synchronized(self) {
          static __unsafe_unretained id s_lastDev;
          static NSMapTable *s_lastCache;
-@@ -1457,6 +1464,322 @@ static void nvmtl_roots_log(IOSurfaceRef surf, size_t w, size_t h, MTLTextureDes
+@@ -1457,6 +1464,315 @@ static void nvmtl_roots_log(IOSurfaceRef surf, size_t w, size_t h, MTLTextureDes
      nvlog("roots: surface %u %zux%zu fmt %lu usage 0x%lx seed %u roots %d: %s", (unsigned)IOSurfaceGetID(surf), w, h,
            (unsigned long)d.pixelFormat, (unsigned long)d.usage, IOSurfaceGetSeed(surf), nvmtl_roots_others(surf, nil), what);
  }
@@ -819,6 +1249,8 @@ index d848ac3..8ee8a93 100644
 +static unsigned g_protIsolatedCount;
 +static BOOL g_protTimer;
 +static uint64_t nvmtl_prot_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
++// Hot cache only. A writer owns the root, a published export has its
++// own retirement slot, and a queued flip owns the kernel registration.
 +static const uint64_t nvmtl_prot_window = 500ull * NSEC_PER_MSEC;
 +
 +// Under the table lock only. Release displaced roots outside this lock:
@@ -881,15 +1313,6 @@ index d848ac3..8ee8a93 100644
 +}
 +static BOOL nvmtl_prot_reserved(uint32_t sid) {
 +    @synchronized (nvmtl_prot_table()) { return g_protReservations[@(sid)] != nil; }
-+}
-+static void nvmtl_prot_unpin_failed(nvk_image *copy) {
-+    @synchronized (nvmtl_prot_table()) {
-+        NSNumber *sid = @(copy->ccs_sid);
-+        NSArray *reservation = g_protReservations[sid];
-+        if ([reservation[0] unsignedLongLongValue] == copy->protected_gen)
-+            g_protReservations[sid] = [reservation arrayByAddingObject:
-+                [NSData dataWithBytesNoCopy:copy length:sizeof *copy freeWhenDone:YES]];
-+    }
 +}
 +static void nvmtl_prot_retired(uint32_t sid, uint64_t gen) {
 +    @synchronized (nvmtl_prot_table()) {
@@ -1098,7 +1521,7 @@ index d848ac3..8ee8a93 100644
 +            return nil;
 +        }
 +        if (result) why = pinned ? "initial-clear" : "pin-capacity";
-+        else if (!nvmtl_vk_ccs_on() || nvmtl_vk_ccs_publish(&r->_i)) why = "initial-register";
++        else if (!nvmtl_vk_ccs_on() || nvmtl_vk_ccs_publish(&r->_i, s)) why = "initial-register";
 +        else {
 +            r->_protContentValid = r->_protCcs = YES;
 +            nvmtl_texture_desc_swizzle(r, d);
@@ -1135,10 +1558,128 @@ index 9090aa4..1f4a74b 100644
                      nvmtl_log_fault_word(text, "FAULT") || strstr(text, "-> -") ||
                      strstr(text, "missing") || strstr(text, "cannot") ||
 diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
-index 568347c..c191ad0 100644
+index 568347c..6bd6dfe 100644
 --- a/plugin/nvmtl_vk.c
 +++ b/plugin/nvmtl_vk.c
-@@ -3039,6 +3039,32 @@ static int nvmtl_t4_scanout_enabled(void)
+@@ -2891,12 +2891,11 @@ int nvmtl_vk_surface_dirty_try(uint32_t surfaceID, uint32_t plane) { return nvmt
+ static io_connect_t g_mark_conn;
+ static io_connect_t nvmtl_mark_conn(void)
+ {
+-    static int opened;
+-    if (!opened) {
+-        opened = 1;
+-        if (!g_nmx_accel || IOServiceOpen(g_nmx_accel, mach_task_self(), 0x58474452u /* 'XGDR' */, &g_mark_conn) != KERN_SUCCESS)
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        if (!g_nmx_accel || IOServiceOpen(g_nmx_accel, mach_task_self(), 0x58474452u, &g_mark_conn))
+             g_mark_conn = 0;
+-    }
++    });
+     return g_mark_conn;
+ }
+ static uint32_t nvmtl_nmx_surface_mark(uint32_t surfaceID, int pending)
+@@ -2968,50 +2967,62 @@ static void nvmtl_t4_reply(uint32_t surfaceID, uint64_t out)
+         if (added) nvlog("Tile4: surface %u (%ux%u pitch %u) is a scanout surface", surfaceID, hw, hh, hrow);
+     }
+ }
+-static _Atomic int g_seq_sel;   // <wtl> §37.30: 0 untried, 1 selector 13 answers, -1 it does not
+-int nvmtl_vk_surface_gpu_mark3(uint32_t surfaceID, int op, int tile4, uint32_t seq, uint32_t *seq_out)
++// Both wire routes must prove two-phase publication support before a write can be admitted.
++// Selector 2 with four inputs is the numbered compatibility protocol.
++// Never replay an ambiguous admission or clear a failed mark as successful.
++static int nvmtl_write_capable(unsigned selector)
+ {
+-    if (seq_out) *seq_out = 0;
+-    if ((pnvk_surface_dirty && g_dev) || atomic_load(&g_seq_sel) < 0 || !nvmtl_mark_conn()) return 0;
+-    const uint64_t in[4] = { surfaceID, (uint64_t)op, tile4 ? 1u : 0u, seq };
+-    uint64_t out[2] = { 0, 0 }; uint32_t outn = 2;
+-    const kern_return_t kr = IOConnectCallScalarMethod(g_mark_conn, 13, in, 4, out, &outn);
+-    if (kr == KERN_SUCCESS) {
+-        if (atomic_exchange(&g_seq_sel, 1) != 1) nvlog("marks: one numbered mark per command buffer (selector 13); a flip waits only for the work before it");
+-        nvmtl_t4_reply(surfaceID, out[0]);
+-        if (seq_out) *seq_out = (uint32_t)out[1];
+-        return 1;
++    static _Atomic unsigned supported;
++    unsigned bit = 1u << selector;
++    if (atomic_load(&supported) & bit) return 1;
++    const uint64_t probe[4] = {0, 4, 0, 0};
++    uint64_t out[2] = {0}; uint32_t count = 2;
++    if (IOConnectCallScalarMethod(g_mark_conn, selector, probe, 4, out, &count) ||
++        count != 2 || out[0] || out[1] != 2) return 0;
++    atomic_fetch_or(&supported, bit);
++    return 1;
++}
++uint64_t nvmtl_vk_write_begin(uint32_t sid, int tile4)
++{
++    if (!sid || !nvmtl_mark_conn()) return 0;
++    const uint64_t in[4] = {sid, 1, 2u | (tile4 ? 1u : 0u), 0};
++    for (unsigned selector = 13; selector; selector = selector == 13 ? 2 : 0) {
++        if (!nvmtl_write_capable(selector)) continue;
++        uint64_t out[2] = {0}; uint32_t count = 2;
++        kern_return_t kr = IOConnectCallScalarMethod(g_mark_conn, selector, in, 4, out, &count);
++        if (kr == kIOReturnUnsupported || kr == kIOReturnBadArgument) continue;
++        if (kr || count != 2 || !out[1] || out[1] > UINT32_MAX) return 0;
++        nvmtl_t4_reply(sid, out[0]);
++        return ((uint64_t)selector << 32) | out[1];
+     }
+-    int untried = 0;
+-    if (atomic_compare_exchange_strong(&g_seq_sel, &untried, -1)) nvlog("marks: no selector 13 (0x%x) -- one mark per surface", kr);
+     return 0;
+ }
+-// W2-5 selector 13: unknown operations can succeed on old kernels, so
+-// require the exact surface-zero handshake before sending a failure token.
+-void nvmtl_vk_surface_mark_failed(uint32_t sid, uint32_t seq)
++static int nvmtl_write_step(uint32_t sid, uint64_t mark, unsigned op)
+ {
+-    if (!sid || !seq || !nvmtl_mark_conn()) {
+-        nvlog("marks: FAILED submission sid=%u seq=%u, no numbered mark connection", sid, seq);
+-        return;
++    unsigned selector = (unsigned)(mark >> 32), seq = (unsigned)mark;
++    if (!sid || !seq || (selector != 13 && selector != 2) || !nvmtl_mark_conn()) return 0;
++    const uint64_t in[4] = {sid, op, 0, seq};
++    // Retrying this exact verdict cannot release a later writer. Never
++    // downgrade an ambiguous failure to an ordinary clear.
++    for (unsigned attempt = 0; attempt < 3; ++attempt) {
++        uint64_t out[2] = {0}; uint32_t count = 2;
++        kern_return_t kr = IOConnectCallScalarMethod(g_mark_conn, selector, in, 4, out, &count);
++        if (kr == kIOReturnNoMemory || kr == kIOReturnBusy) continue;
++        // The mark connection is opened once and never reuses a token.
++        // A lost reply followed by exact absence, or owner close, ends
++        // retries without claiming a successful publication.
++        if (op != 4 && (kr == kIOReturnNotFound || kr == kIOReturnNotOpen)) return -1;
++        return !kr && count == 2 && (!op || (!out[0] && out[1] == seq));
+     }
+-    const uint64_t probe[4] = {0, 3, 0, 0};
+-    uint64_t out[2] = {0}; uint32_t count = 2;
+-    kern_return_t kr = IOConnectCallScalarMethod(g_mark_conn, 13, probe, 4, out, &count);
+-    const int supported = kr == KERN_SUCCESS && count == 2 && !out[0] && out[1] == 1;
+-    if (!supported) {
+-        if ((kr != KERN_SUCCESS || count != 2 || out[1]) && kr != kIOReturnUnsupported && kr != kIOReturnBadArgument) {
+-            nvlog("marks: FAILED submission sid=%u seq=%u, ambiguous probe 0x%x, retaining mark", sid, seq, kr);
+-            return;
+-        }
+-        nvlog("marks: FAILED submission sid=%u seq=%u, legacy kernel lacks op 3, release only, no publication", sid, seq);
+-    }
+-    // Legacy op 0 releases only this numbered hold. Never clear seq=0 or
+-    // retry a rejected failure as a successful frame on a capable kernel.
+-    const uint64_t in[4] = {sid, supported ? 3u : 0u, 0, seq};
+-    count = 2; out[0] = out[1] = 0;
+-    kr = IOConnectCallScalarMethod(g_mark_conn, 13, in, 4, out, &count);
+-    if (kr || (supported && (count != 2 || out[0] || out[1] != seq)))
+-        nvlog("marks: FAILED submission sid=%u seq=%u, release unconfirmed 0x%x", sid, seq, kr);
++    return 0;
++}
++int nvmtl_vk_write_landed(uint32_t sid, uint64_t mark)
++{
++    return nvmtl_write_step(sid, mark, 4);
++}
++int nvmtl_vk_write_finish(uint32_t sid, uint64_t mark, int failed)
++{
++    return nvmtl_write_step(sid, mark, failed ? 3 : 0);
+ }
+ uint32_t nvmtl_vk_surface_gpu_mark2(uint32_t surfaceID, int pending, int tile4)
+ {
+@@ -3039,6 +3050,32 @@ static int nvmtl_t4_scanout_enabled(void)
      return !atomic_load(&off) && atomic_load(&g_t4_sel) == 1 && atomic_load(&g_t4_on);
  }
  // 1 when surface (id, w, h, row) is a known scanout surface
@@ -1171,7 +1712,68 @@ index 568347c..c191ad0 100644
  int nvmtl_vk_is_scanout_dim(uint32_t id, uint32_t w, uint32_t h, uint32_t row)
  {
      if (!id || !w || !h || !row) return 0;
-@@ -3247,7 +3273,7 @@ int nvmtl_vk_image_create_ccs(uint32_t sid, uint32_t w, uint32_t h, uint32_t vkf
+@@ -3167,6 +3204,60 @@ static int nvmtl_ccs_handle(int efd, uint32_t *handle)
+         if (fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode) && p_drmPrimeFDToHandle(fd, efd, handle) == 0) { last = fd; return fd; }
+     return -1;
+ }
++// One job per export, reserved before the ioctl. No allocation or queue
++// overflow during dealloc. A private fd pins its open file description,
++// and the job generation distinguishes successive uses of the same slot.
++typedef struct nvmtl_ccs_job {
++    uint64_t generation;
++    io_connect_t connection;
++    VkDevice device;
++    struct __IOSurface *surface;
++    int fd, queued;
++    unsigned retries;
++    nvk_image image;
++} nvmtl_ccs_job;
++static pthread_mutex_t g_ccs_jobs_lock = PTHREAD_MUTEX_INITIALIZER;
++static nvmtl_ccs_job g_ccs_jobs[32];
++static uint64_t g_ccs_generation;
++static void nvmtl_ccs_release(const nvk_image *img);
++static int nvmtl_ccs_reserve(nvk_image *img, int fd)
++{
++    pthread_mutex_lock(&g_ccs_jobs_lock);
++    for (unsigned i = 0; i < sizeof(g_ccs_jobs)/sizeof(g_ccs_jobs[0]); ++i) {
++        nvmtl_ccs_job *job = &g_ccs_jobs[i];
++        if (job->generation) continue;
++        job->generation = img->ccs_generation = ++g_ccs_generation;
++        job->connection = g_mark_conn;
++        job->device = g_dev;
++        job->fd = img->ccs_drmfd = fd;
++        img->ccs_job = job;
++        pthread_mutex_unlock(&g_ccs_jobs_lock);
++        return 1;
++    }
++    pthread_mutex_unlock(&g_ccs_jobs_lock);
++    return 0;
++}
++static int nvmtl_ccs_current(const nvk_image *img)
++{
++    nvmtl_ccs_job *job = img->ccs_job;
++    return job && job->generation && img->ccs_generation == job->generation &&
++           job->connection == g_mark_conn && job->device == g_dev && job->fd == img->ccs_drmfd;
++}
++static void nvmtl_ccs_return(nvmtl_ccs_job *job)
++{
++    if (job->surface) CFRelease(job->surface);
++    close(job->fd);
++    pthread_mutex_lock(&g_ccs_jobs_lock);
++    memset(job, 0, sizeof *job);
++    pthread_mutex_unlock(&g_ccs_jobs_lock);
++}
++static int nvmtl_ccs_unexport(nvk_image *img)
++{
++    if (!nvmtl_ccs_current(img) || img->ccs_registered || !p_drmIoctl) return 0;
++    struct nvmtl_xg_bo_scanout u = { img->ccs_handle, img->ccs_token, 0 };
++    return !p_drmIoctl(img->ccs_drmfd, NVMTL_XG_BO_UNSCANOUT, &u);
++}
++
+ static int nvmtl_ccs_probe(VkFormat fmt, VkImageUsageFlags usage, VkImageCreateFlags flags)
+ {
+     static PFN_vkGetPhysicalDeviceImageFormatProperties2 fp2;
+@@ -3247,12 +3338,21 @@ int nvmtl_vk_image_create_ccs(uint32_t sid, uint32_t w, uint32_t h, uint32_t vkf
                                 ((uint64_t)w * out->bpp + 127ull) / 128ull * 4096ull;
      if (l0.offset != 0 || l0.rowPitch < (uint64_t)w * out->bpp || (l1.offset & 4095) ||
          l1.offset < l0.size || l1.offset < tile4_min ||
@@ -1179,8 +1781,23 @@ index 568347c..c191ad0 100644
 +        l1.rowPitch != (l0.rowPitch + 511) / 512 * 64 || !l1.size || l1.offset > mr.size || l1.size > mr.size - l1.offset) { why = "plane layout"; vr = VK_ERROR_UNKNOWN; goto fail; }
      VkMemoryGetFdInfoKHR gi = { VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, NULL, mem, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT };
      if ((vr = gfd(g_dev, &gi, &efd)) != VK_SUCCESS || efd < 0) { why = "vkGetMemoryFdKHR"; goto fail; }
-     drmfd = nvmtl_ccs_handle(efd, &handle);
-@@ -3267,6 +3293,7 @@ int nvmtl_vk_image_create_ccs(uint32_t sid, uint32_t w, uint32_t h, uint32_t vkf
+-    drmfd = nvmtl_ccs_handle(efd, &handle);
++    const int source = nvmtl_ccs_handle(efd, &handle);
++    // Own the open file description from BO_SCANOUT to BO_UNSCANOUT.
++    // Never borrow an fd number across an asynchronous retry.
++    if (source >= 0) drmfd = fcntl(source, F_DUPFD_CLOEXEC, 0);
++    if (drmfd >= 0 && p_drmPrimeFDToHandle(drmfd, efd, &handle)) {
++        close(drmfd); drmfd = -1;
++    }
+     close(efd); efd = -1;
+     if (drmfd < 0) { why = "no GEM handle for the export"; vr = VK_ERROR_UNKNOWN; goto fail; }
++    if (!nvmtl_ccs_reserve(out, drmfd)) {
++        why = "retirement capacity"; vr = VK_ERROR_OUT_OF_HOST_MEMORY; close(drmfd); goto fail;
++    }
+     bs.handle = handle;
+     if (p_drmIoctl(drmfd, NVMTL_XG_BO_SCANOUT, &bs) != 0 || !bs.token) { why = "BO_SCANOUT"; vr = (VkResult)-errno; bs.token = 0; goto fail; }
+     // <wtl> §37.19: the handle must name this image's memory (a stale export once named a surface import instead)
+@@ -3267,6 +3367,7 @@ int nvmtl_vk_image_create_ccs(uint32_t sid, uint32_t w, uint32_t h, uint32_t vkf
          { 0, 0, 0, 0 }, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
      if ((vr = nvmtl_opaque_CreateImageView(g_dev, &vci, NULL, &out->view)) != VK_SUCCESS) {
          why = "vkCreateImageView"; goto fail; }
@@ -1188,64 +1805,132 @@ index 568347c..c191ad0 100644
      out->ccs_sid = sid; out->ccs_token = bs.token; out->ccs_handle = handle; out->ccs_drmfd = drmfd;
      nvmtl_commit_image(out);
      nvlog("ccs: surface %u %ux%u -> a compressed scanout image: %llu bytes (GEM %llu), pitch %llu, CCS at %llu pitch %llu, token %u",
-@@ -3281,13 +3308,33 @@ fail: ;
+@@ -3281,53 +3382,99 @@ fail: ;
      nvlog("ccs: surface %u %ux%u: %s FAILED (%d)%s -- stays as it is", sid, w, h, why ? why : "?", (int)vr,
            static_fail ? " (static unsupported)" : "");
      if (efd >= 0) close(efd);
 -    if (bs.token) { struct nvmtl_xg_bo_scanout u = { handle, bs.token, 0 }; (void)p_drmIoctl(drmfd, NVMTL_XG_BO_UNSCANOUT, &u); }
 +    if (bs.token) {
-+        struct nvmtl_xg_bo_scanout u = { handle, bs.token, 0 };
-+        for (unsigned attempt = 1; attempt <= 3; attempt++) {
-+            if (!p_drmIoctl(drmfd, NVMTL_XG_BO_UNSCANOUT, &u)) break;
-+            nvlog("ccs: create rollback BO_UNSCANOUT FAILED sid=%u token=%u attempt=%u", sid, bs.token, attempt);
-+            if (attempt < 3) usleep(10000);
-+        }
-+    }
++        out->ccs_sid = sid; out->ccs_token = bs.token; out->ccs_handle = handle;
++        // No committed Vulkan accounting yet. Only the export needs retry.
++        nvk_image rollback = *out;
++        rollback.img = NULL;
++        nvmtl_ccs_release(&rollback);
++    } else if (out->ccs_job) nvmtl_ccs_return(out->ccs_job);
      if (out->view) pvkDestroyImageView(g_dev, (VkImageView)out->view, NULL);
      if (out->img) pvkDestroyImage(g_dev, (VkImage)out->img, NULL);
      if (out->mem) pvkFreeMemory(g_dev, (VkDeviceMemory)out->mem, NULL);
      memset(out, 0, sizeof *out);
      return static_fail ? -2 : -1;
  }
+-int nvmtl_vk_ccs_publish(nvk_image *img)
 +// Failed creation never handed this export to the display. Drop the pin
 +// synchronously. image_destroy preserves uncertain GPU storage on device loss.
 +void nvmtl_vk_ccs_discard(nvk_image *img)
 +{
 +    if (!img || !img->ccs_token || img->ccs_registered) return;
-+    struct nvmtl_xg_bo_scanout u = { img->ccs_handle, img->ccs_token, 0 };
-+    if (!p_drmIoctl || p_drmIoctl(img->ccs_drmfd, NVMTL_XG_BO_UNSCANOUT, &u)) {
-+        nvlog("ccs: unscanout failed for unpublished token %u, deferring release", img->ccs_token);
-+        return;
-+    }
++    if (!nvmtl_ccs_unexport(img)) return; // dealloc queues the same reserved job
++    nvmtl_ccs_return(img->ccs_job);
++    img->ccs_job = NULL;
 +    img->ccs_token = 0;
 +    nvmtl_vk_image_destroy(img);
 +}
- int nvmtl_vk_ccs_publish(nvk_image *img)
++int nvmtl_vk_ccs_publish(nvk_image *img, struct __IOSurface *surface)
  {
      if (!img || !img->ccs_token || img->ccs_registered || !nvmtl_mark_conn()) return -1;
-@@ -3323,9 +3370,20 @@ static void nvmtl_ccs_release(const nvk_image *img)
-         }
-         if (kr) { nvlog("ccs: token %u unselect failed (0x%x), retaining export", copy->ccs_token, kr); return; }
-         struct nvmtl_xg_bo_scanout u = { copy->ccs_handle, copy->ccs_token, 0 };
+-    const uint64_t in[5] = { img->ccs_sid, img->ccs_token, img->ccs_pitch, img->ccs_offset, img->ccs_aux_pitch };
+-    const kern_return_t kr = IOConnectCallScalarMethod(g_mark_conn, 9, in, 5, NULL, NULL);
+-    if (kr == KERN_SUCCESS) img->ccs_registered = 1;
++    if (!nvmtl_ccs_current(img) || !surface || IOSurfaceGetID(surface) != img->ccs_sid) return -1;
++    const uint64_t in[6] = { img->ccs_sid, img->ccs_token, img->ccs_pitch, img->ccs_offset,
++                             img->ccs_aux_pitch, img->protected_gen };
++    const kern_return_t kr = IOConnectCallScalarMethod(g_mark_conn, 9, in, img->protected_gen ? 6 : 5, NULL, NULL);
++    if (kr == KERN_SUCCESS) {
++        // Keep the SID bound across root dealloc and asynchronous unselect.
++        CFRetain(surface);
++        img->ccs_job->surface = surface;
++        img->ccs_registered = 1;
++    }
+     return kr;
+ }
+ int nvmtl_vk_ccs_unselect(nvk_image *img)
+ {
+     if (!img || !img->ccs_token) return -1;
+     if (!img->ccs_registered) return 0;
+-    if (!nvmtl_mark_conn()) return -1;
++    if (!nvmtl_ccs_current(img)) return -1;
+     const uint64_t in[2] = { img->ccs_sid, img->ccs_token };
+     const kern_return_t kr = IOConnectCallScalarMethod(g_mark_conn, 10, in, 2, NULL, NULL);
+-    // The kernel tests front/previous/uncertain even on a missing token. Busy is NOT an acknowledgement.
+-    if (kr != KERN_SUCCESS && kr != kIOReturnNotFound) return kr;
++    if (kr != KERN_SUCCESS) return kr;
+     img->ccs_registered = 0;
+     return 0;
+ }
+-// Unpublished and already unselected exports only need BO_UNSCANOUT. A root destroyed
+-// without demotion can still be frontmost, so keep its BO until the accelerator lets go.
++// A job has one outstanding callback. ccs_registered transitions to zero
++// only on selector acknowledgement. Later retries issue only UNSCANOUT.
++static void nvmtl_ccs_step(nvmtl_ccs_job *job);
++static void nvmtl_prot_unpin_failed(nvmtl_ccs_job *job)
++{
++    if (job->retries < 7) ++job->retries;
++    if (job->retries == 3)
++        nvlog("ccs: retrying token %u (selected=%u)", job->image.ccs_token, job->image.ccs_registered);
++    const uint64_t delay = (10ull << job->retries) * NSEC_PER_MSEC;
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++        nvmtl_ccs_step(job);
++    });
++}
++static void nvmtl_ccs_step(nvmtl_ccs_job *job)
++{
++    nvk_image *img = &job->image;
++    // Before kernel admission, the compositor can still own a private
++    // surface after the hot cache drops its last texture. Keep the export
++    // through that use. Selector 10 serializes actual admission vs removal.
++    if (!nvmtl_ccs_current(img) ||
++        (img->protected_gen && img->ccs_registered && job->surface && IOSurfaceIsInUse(job->surface)) ||
++        nvmtl_vk_ccs_unselect(img) || !nvmtl_ccs_unexport(img)) {
++        nvmtl_prot_unpin_failed(job);
++        return;
++    }
++    img->ccs_token = 0;
++    if (img->protected_gen) nvmtl_prot_retired(img->ccs_sid, img->protected_gen);
++    if (img->img) nvmtl_vk_image_destroy(img);
++    nvmtl_ccs_return(job);
++}
+ static void nvmtl_ccs_release(const nvk_image *img)
+ {
+-    nvk_image *copy = malloc(sizeof *copy);
+-    if (!copy) return;   // leaked rather than freed while it may be scanned
+-    *copy = *img;
++    nvmtl_ccs_job *job = img->ccs_job;
++    pthread_mutex_lock(&g_ccs_jobs_lock);
++    if (!job || !job->generation || job->generation != img->ccs_generation || job->queued) {
++        pthread_mutex_unlock(&g_ccs_jobs_lock);
++        return;
++    }
++    job->queued = 1;
++    job->image = *img;
++    pthread_mutex_unlock(&g_ccs_jobs_lock);
+     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+-        int kr; unsigned tries = 0;
+-        while ((kr = nvmtl_vk_ccs_unselect(copy)) == kIOReturnBusy) {
+-            if (++tries == 50 || tries % 3000 == 0) nvlog("ccs: surface %u token %u still on the display after %u tries", copy->ccs_sid, copy->ccs_token, tries);
+-            usleep(200000);
+-        }
+-        if (kr) { nvlog("ccs: token %u unselect failed (0x%x), retaining export", copy->ccs_token, kr); return; }
+-        struct nvmtl_xg_bo_scanout u = { copy->ccs_handle, copy->ccs_token, 0 };
 -        if (p_drmIoctl) (void)p_drmIoctl(copy->ccs_drmfd, NVMTL_XG_BO_UNSCANOUT, &u);
-+        for (unsigned attempt = 1; ; attempt++) {
-+            if (p_drmIoctl && !p_drmIoctl(copy->ccs_drmfd, NVMTL_XG_BO_UNSCANOUT, &u)) break;
-+            nvlog("ccs: BO_UNSCANOUT failed sid=%u token=%u attempt=%u, retaining export",
-+                  copy->ccs_sid, copy->ccs_token, attempt);
-+            if (attempt == 3) {
-+                // Keep the metadata reachable with its outstanding SID.
-+                if (copy->protected_gen) nvmtl_prot_unpin_failed(copy);
-+                return;
-+            }
-+            usleep(10000);
-+        }
-         nvlog("ccs: surface %u token %u released (0x%x after %u tries)", copy->ccs_sid, copy->ccs_token, kr, tries);
-         copy->ccs_token = 0;
-+        if (copy->protected_gen) nvmtl_prot_retired(copy->ccs_sid, copy->protected_gen);
-         nvmtl_vk_image_destroy(copy);
-         free(copy);
+-        nvlog("ccs: surface %u token %u released (0x%x after %u tries)", copy->ccs_sid, copy->ccs_token, kr, tries);
+-        copy->ccs_token = 0;
+-        nvmtl_vk_image_destroy(copy);
+-        free(copy);
++        nvmtl_ccs_step(job);
      });
-@@ -5156,6 +5214,7 @@ int nvmtl_vk_trace_buffers(nvk_cmdbuf *c, char *out, size_t cap)
+ }
+ // </wtl>
+@@ -5156,6 +5303,7 @@ int nvmtl_vk_trace_buffers(nvk_cmdbuf *c, char *out, size_t cap)
  }
  int nvmtl_vk_bind_texture(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_image *img)
  {
@@ -1253,7 +1938,15 @@ index 568347c..c191ad0 100644
      if (index >= NVMTL_NTEX) { nvlog("bind texture: index %u is outside [0,%d)", index, NVMTL_NTEX); return -1; }
      if (!img) {
          if (index < NVMTL_NSTEX && nvmtl_vk_bind_storage_view(c, set, index, NULL)) return -1;
-@@ -8898,6 +8957,7 @@ int nvmtl_vk_image_reback(nvk_image *i, int to_sysmem, int a8)
+@@ -8869,7 +9017,6 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b)
+     nvmtl_perf_note(NVP_BUFDEL, t0, n);
+ }
+ 
+-static void nvmtl_ccs_release(const nvk_image *img);
+ static void nvmtl_v19_fb_destroy(nvk_image *i) {
+     if (!i) return;
+     pthread_mutex_lock(&g_v19_fb_mu);
+@@ -8898,6 +9045,7 @@ int nvmtl_vk_image_reback(nvk_image *i, int to_sysmem, int a8)
  {
      if (g_state != 1 || !i || !i->img || i->placed || i->arena || !i->usage || i->vpair || i->samples > 1 || i->mtl_type == 4 || i->mtl_type > 7
          || (i->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) return -1;
@@ -1261,7 +1954,7 @@ index 568347c..c191ad0 100644
      if (nvmtl_vk_image_upload_barrier(i)) return -2;   // migrating the image recreates its memory: drain a pending upload first
      if (!to_sysmem == !i->sysmem) return 1;
      const uint32_t t = i->mtl_type;
-@@ -8981,6 +9041,7 @@ int nvmtl_vk_mig_batch_end(void)
+@@ -8981,6 +9129,7 @@ int nvmtl_vk_mig_batch_end(void)
  }
  int nvmtl_vk_image_migrate(nvk_image *i, int to_sysmem, int a8, nvk_image *old_out)
  {
@@ -1269,7 +1962,7 @@ index 568347c..c191ad0 100644
      if (nvmtl_vk_image_upload_barrier(i)) return -2;
      if (g_state != 1 || !i || !i->img || i->placed || i->arena || !i->usage || i->vpair || i->samples > 1 || i->mtl_type == 4 || i->mtl_type > 7
          || (i->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) return -1;
-@@ -9207,6 +9268,7 @@ static int nvmtl_async_surface_upload(void)
+@@ -9207,6 +9356,7 @@ static int nvmtl_async_surface_upload(void)
  static int nvmtl_syncup_lost(nvk_image *img, nvk_buffer *slot, const nvk_cmdbuf *cmd);
  int nvmtl_vk_image_write(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes)
  {
@@ -1277,7 +1970,7 @@ index 568347c..c191ad0 100644
      if (nvmtl_vk_image_upload_barrier(img)) return -2;
      // <wtl>
      if (nvmtl_async_surface_upload() && img->bw <= 1 && img->bh <= 1 && (img->layers ? img->layers : 1) == 1) {
-@@ -9275,6 +9337,7 @@ static void nvmtl_readback_layout(nvk_cmdbuf *c, nvk_image *img)
+@@ -9275,6 +9425,7 @@ static void nvmtl_readback_layout(nvk_cmdbuf *c, nvk_image *img)
  
  int nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes)
  {
@@ -1285,7 +1978,7 @@ index 568347c..c191ad0 100644
      if (nvmtl_vk_image_upload_barrier(img)) return -2;   // a readback must observe a pending async upload: finish it first
      const size_t bpp = img->bpp ? img->bpp : 4;
      const uint32_t cols = nvmtl_blocks(img->w, img->bw), rows = nvmtl_blocks(img->h, img->bh);
-@@ -9878,6 +9941,7 @@ int nvmtl_vk_surface_host_get(IOSurfaceRef surf, nvk_buffer *out)
+@@ -9878,6 +10029,7 @@ int nvmtl_vk_surface_host_get(IOSurfaceRef surf, nvk_buffer *out)
      memset(out, 0, sizeof *out);
      if (!surf) return -1;
      void *base = IOSurfaceGetBaseAddress(surf);
@@ -1293,7 +1986,7 @@ index 568347c..c191ad0 100644
      const size_t alloc = IOSurfaceGetAllocSize(surf);
      const uint32_t id = IOSurfaceGetID(surf);
      const size_t up = g_host_align ? (alloc + g_host_align - 1) & ~(g_host_align - 1) : alloc;   // <wtl> §37.17: the size the import tries first
-@@ -9980,6 +10044,7 @@ static int nvmtl_async_tex_upload(void);
+@@ -9980,6 +10132,7 @@ static int nvmtl_async_tex_upload(void);
  // to_image: buffer -> image (surface-in), else image -> buffer (surface-out); off/row_bytes locate the plane in hb
  int nvmtl_vk_image_xfer_host(nvk_queue *q, nvk_image *img, nvk_buffer *hb, size_t off, size_t row_bytes, int to_image)
  {
@@ -1301,7 +1994,7 @@ index 568347c..c191ad0 100644
      const size_t bpp = img->bpp ? img->bpp : 4;
      const size_t need = off + (img->h ? row_bytes * (img->h - 1) : 0) + (size_t)img->w * bpp;
      if (!hb->buf || img->bw > 1 || img->bh > 1 || (img->layers ? img->layers : 1) != 1 || !img->w || !img->h
-@@ -10249,6 +10314,7 @@ int nvmtl_vk_image_write_region_level(nvk_queue *q, nvk_image *img, const void *
+@@ -10249,6 +10402,7 @@ int nvmtl_vk_image_write_region_level(nvk_queue *q, nvk_image *img, const void *
  int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes,
                                        uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t level, uint32_t layer)
  {
@@ -1309,7 +2002,7 @@ index 568347c..c191ad0 100644
      if (nvmtl_asyncup_finish(img, nvmtl_asyncup_take(img))) return -2;
      nvk_image *owner __attribute__((cleanup(nvmtl_asyncup_cancel))) = img;
      if (layer >= (img->layers ? img->layers : 1)) { nvlog("image_write_region: layer %u — this image has %u", layer, img->layers ? img->layers : 1); return -1; }
-@@ -10317,6 +10383,7 @@ int nvmtl_vk_image_read_region_level(nvk_queue *q, nvk_image *img, void *dst, si
+@@ -10317,6 +10471,7 @@ int nvmtl_vk_image_read_region_level(nvk_queue *q, nvk_image *img, void *dst, si
  int nvmtl_vk_image_read_region_level_layer(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes,
                                       uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t level, uint32_t layer)
  {
@@ -1317,7 +2010,7 @@ index 568347c..c191ad0 100644
      if (nvmtl_vk_image_upload_barrier(img)) return -2;   // a readback must observe a pending async upload: finish it first
      if (layer >= (img->layers ? img->layers : 1)) { nvlog("image_read_region: layer %u — this image has %u", layer, img->layers ? img->layers : 1); return -1; }
      { const uint32_t lw = img->w >> level ? img->w >> level : 1, lh = img->h >> level ? img->h >> level : 1;
-@@ -10698,7 +10765,13 @@ int nvmtl_vk_bind_fbloop(nvk_cmdbuf *c, uint32_t index, void *view)
+@@ -10698,7 +10853,13 @@ int nvmtl_vk_bind_fbloop(nvk_cmdbuf *c, uint32_t index, void *view)
      return nvmtl_vk_bind_storage_view(c, 1, index, NULL);
  }
  
@@ -1331,7 +2024,7 @@ index 568347c..c191ad0 100644
  {
      if (view && !img) return -1;
      if (index >= NVMTL_NTEX) { nvlog("bind texture view: index %u is outside [0,%d)", index, NVMTL_NTEX); return -1; }
-@@ -11119,6 +11192,7 @@ static uint32_t nvmtl_blit_texel_bytes(const nvk_image *img)
+@@ -11119,6 +11280,7 @@ static uint32_t nvmtl_blit_texel_bytes(const nvk_image *img)
  int nvmtl_vk_cmd_copy_buffer_to_image_level_layer(nvk_cmdbuf *c, nvk_buffer *b, size_t off, uint32_t row_bytes,
                                    nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t level, uint32_t layer)
  {
@@ -1339,7 +2032,7 @@ index 568347c..c191ad0 100644
      if (img && nvmtl_vk_image_upload_failed(img)) return -2;
      if (level >= (img->mips ? img->mips : 1)) { nvlog("copy_buffer_to_image: level %u — this image has %u", level, img->mips ? img->mips : 1); return -1; }
      const uint32_t lw = nvmtl_lvl(img->w, level), lh = nvmtl_lvl(img->h, level);
-@@ -11150,6 +11224,7 @@ int nvmtl_vk_cmd_copy_image_to_buffer_layer(nvk_cmdbuf *c, nvk_image *img, uint3
+@@ -11150,6 +11312,7 @@ int nvmtl_vk_cmd_copy_image_to_buffer_layer(nvk_cmdbuf *c, nvk_image *img, uint3
  int nvmtl_vk_cmd_copy_image_to_buffer_level_layer(nvk_cmdbuf *c, nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                                    nvk_buffer *b, size_t off, uint32_t row_bytes, uint32_t level, uint32_t layer)
  {
@@ -1347,7 +2040,7 @@ index 568347c..c191ad0 100644
      if (img && nvmtl_vk_image_upload_failed(img)) return -2;
      if (level >= (img->mips ? img->mips : 1)) { nvlog("copy_image_to_buffer: level %u — this image has %u", level, img->mips ? img->mips : 1); return -1; }
      const uint32_t lw = nvmtl_lvl(img->w, level), lh = nvmtl_lvl(img->h, level);
-@@ -11860,9 +11935,19 @@ static int nvmtl_blit_formats(uint32_t a, uint32_t b)
+@@ -11860,9 +12023,19 @@ static int nvmtl_blit_formats(uint32_t a, uint32_t b)
      return 0;
  }
  
@@ -1368,31 +2061,49 @@ index 568347c..c191ad0 100644
      if ((dst && nvmtl_vk_image_upload_failed(dst)) || (src && nvmtl_vk_image_upload_failed(src))) return -2;
      if (!depth) depth = 1;
 diff --git a/plugin/nvmtl_vk.h b/plugin/nvmtl_vk.h
-index ae33e4d..25850f9 100644
+index ae33e4d..d8f3124 100644
 --- a/plugin/nvmtl_vk.h
 +++ b/plugin/nvmtl_vk.h
-@@ -13,6 +13,7 @@ typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int
+@@ -13,6 +13,8 @@ typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int
  typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; uint32_t layout; uint32_t mips; uint32_t fmt, bpp; uint32_t storage, mtl_type, layers; int placed; uint32_t bw, bh; uint32_t samples; uint32_t sysmem; uint32_t vkflags, usage;  uint32_t vpair;  uint64_t up_token; uint32_t kind;
                   uint32_t ccs_sid, ccs_token, ccs_handle; int ccs_drmfd; /* token reserves the BO independently of display selection */
                   uint32_t ccs_pitch, ccs_offset, ccs_aux_pitch, ccs_registered;
 +                 uint64_t protected_gen, ccs_bo_bytes;
++                 struct nvmtl_ccs_job *ccs_job; uint64_t ccs_generation;
                   void *arena; uint64_t aoff; /* <wtl> §37.17: suballocated from that image arena block at that offset (mem is the block's) */
                   struct nvmtl_fb_ref *fb_cache; void *fb_view; uint32_t fb_fmt, fb_w, fb_h; /* v19 1-slot VkFramebuffer cache */
                   uint8_t fbloop;
-@@ -464,6 +465,8 @@ uint32_t nvmtl_vk_surface_gpu_mark(uint32_t surfaceID, int pending);
+@@ -397,7 +399,10 @@ int nvmtl_vk_image_upload_barrier(nvk_image *img);
+ static inline int nvmtl_vk_image_upload_failed(const nvk_image *img) {
+     return __atomic_load_n(&img->up_token, __ATOMIC_ACQUIRE) == UINT64_MAX;
+ }
+-void nvmtl_vk_surface_mark_failed(uint32_t sid, uint32_t seq);
++uint64_t nvmtl_vk_write_begin(uint32_t sid, int tile4);
++int nvmtl_vk_write_landed(uint32_t sid, uint64_t mark);
++// 1 acknowledged, 0 unconfirmed, -1 token absent or owner closed.
++int nvmtl_vk_write_finish(uint32_t sid, uint64_t mark, int failed);
+ void nvmtl_vk_queue_destroy(nvk_queue *q);
+ size_t nvmtl_vk_allocated_bytes(void);
+ uint64_t nvmtl_vk_buffer_address(nvk_buffer *b);
+@@ -462,9 +467,8 @@ int nvmtl_vk_surface_dirty_try(uint32_t surfaceID, uint32_t plane);
+ uint32_t nvmtl_vk_surface_gpu_mark(uint32_t surfaceID, int pending);
+ /* §32.16 Tile4 scanout: selector 2 marks (pending 1/0, or 2 = layout only), scanout surfaces, content layouts */
  uint32_t nvmtl_vk_surface_gpu_mark2(uint32_t surfaceID, int pending, int tile4);
- /* <wtl> §37.30: selector 13, one numbered mark per command buffer; 1 when the accelerator took it (*seq_out: the new
-  * mark's number for op 1), 0 when it has no selector 13 (use mark2) */
+-/* <wtl> §37.30: selector 13, one numbered mark per command buffer; 1 when the accelerator took it (*seq_out: the new
+- * mark's number for op 1), 0 when it has no selector 13 (use mark2) */
+-int nvmtl_vk_surface_gpu_mark3(uint32_t surfaceID, int op, int tile4, uint32_t seq, uint32_t *seq_out);
 +int nvmtl_vk_scanout_geom_match(uint32_t w, uint32_t h, uint32_t row);
 +int nvmtl_vk_protected_mark(uint32_t sid, unsigned op, uint32_t *seq);
- int nvmtl_vk_surface_gpu_mark3(uint32_t surfaceID, int op, int tile4, uint32_t seq, uint32_t *seq_out);
  void nvmtl_vk_tile4_note_dim(uint32_t surfaceID, uint32_t w, uint32_t h, uint32_t row);
  int nvmtl_vk_tile4_scanout(uint32_t surfaceID);
-@@ -477,6 +480,7 @@ void nvmtl_vk_po_done(uint32_t surfaceID, uint32_t seq, int ok);
+ int nvmtl_vk_tile4_scanout_dim(uint32_t surfaceID, uint32_t w, uint32_t h, uint32_t row);
+@@ -477,7 +481,8 @@ void nvmtl_vk_po_done(uint32_t surfaceID, uint32_t seq, int ok);
  void nvmtl_vk_po_detach(uint32_t surfaceID);
  // <wtl> §37.14 phase 2: compressed scanout (native-display docs/37-RENDER-COMPRESSION.md)
  int nvmtl_vk_ccs_on(void);
+-int nvmtl_vk_ccs_publish(nvk_image *img);
 +void nvmtl_vk_ccs_discard(nvk_image *img);
- int nvmtl_vk_ccs_publish(nvk_image *img);
++int nvmtl_vk_ccs_publish(nvk_image *img, struct __IOSurface *surface);
  int nvmtl_vk_ccs_unselect(nvk_image *img);
  int nvmtl_vk_image_create_ccs(uint32_t surfaceID, uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int stex, nvk_image *out);
+ // </wtl>
