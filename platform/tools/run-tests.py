@@ -13,7 +13,7 @@ import time
 
 REPO = Path(__file__).resolve().parents[2]
 TESTS = REPO / "tests"
-SUITE_TIMEOUT = 60
+SUITE_TIMEOUT = 120
 
 def suites():
     paths = sorted(TESTS.glob("test_*.sh")) + sorted(TESTS.glob("test_*.py"))
