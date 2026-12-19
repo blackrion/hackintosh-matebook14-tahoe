@@ -173,7 +173,7 @@ def test_libdrm_xgdr() -> str:
         (drm / "xf86drm.c").write_text(
             "static int mock_from_devid(void)\n{\n    DIR *sysdir;\n    sysdir = opendir(DRM_DIR_NAME);\n    if (!sysdir)\n        return -errno;\n    closedir(sysdir);\n    return 0;\n}\n"
             "drm_public int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device)\n{\n    struct stat sbuf;\n\n    if (fd == -1)\n        return -EINVAL;\n    (void)sbuf; (void)flags; (void)device; return 0;\n}\n"
-            "drm_public int drmGetDevices2(uint32_t flags, drmDevicePtr devices[], int max_devices)\n{\n    DIR *sysdir;\n    int ret;\n    if (drm_device_validate_flags(flags))\n        return -EINVAL;\n\n    sysdir = opendir(DRM_DIR_NAME);\n    if (!sysdir)\n        return -errno;\n    closedir(sysdir);\n    (void)ret; (void)devices; (void)max_devices;\n    return 0;\n}\n"
+            "drm_public int drmGetDevices2(uint32_t flags, drmDevicePtr devices[], int max_devices)\n{\n    DIR *sysdir;\n    int ret, device_count = 0;\n    if (drm_device_validate_flags(flags))\n        return -EINVAL;\n\n    sysdir = opendir(DRM_DIR_NAME);\n    if (!sysdir)\n        return -errno;\n    closedir(sysdir);\n    (void)ret; (void)devices; (void)max_devices;\n    return 0;\n}\n"
             "drm_public char *drmGetDeviceNameFromFd2(int fd)\n{\n    (void)fd;\n    return NULL;\n}\n", encoding="utf-8")
         libdrm_mod.patch_sandbox_xgdr_libdrm(drm)
         libdrm_mod.patch_stale_export_fd_libdrm(drm)
@@ -183,7 +183,9 @@ def test_libdrm_xgdr() -> str:
         assert "drmXeGfxIsVirtualHandle(fd)" in xgc and "pipe(" not in xgc
         assert "drmXeGfxBuildVirtualDevice" in drm_c and "drmXeGfxProbeRenderPciInfo" in drm_c
         assert drm_c.count("drmXeGfxIsVirtualHandle(fd)") == 2
-        assert drm_c.index("drmXeGfxProbeRenderPciInfo") > drm_c.index("drmGetDevices2(")
+        enum = drm_c.split("drmGetDevices2(", 1)[1].split("\n}", 1)[0]
+        assert enum.count("drmXeGfxProbeDevices(") == 2
+        assert enum.index("closedir(sysdir)") < enum.index("if (device_count == 0)")
     c_src = headers("assert.h errno.h fcntl.h pthread.h stdio.h sys/ioctl.h sys/stat.h unistd.h") + """
 #define drm_public
 #define XG_FD_INST_FLAG 0x800000

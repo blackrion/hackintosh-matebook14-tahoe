@@ -99,11 +99,11 @@ static int remote_ioctl(int minor, unsigned long request, void *arg)
 """
 
 XG_CACHE = r"""/*
- * Lock-free fd -> devfs minor cache to eliminate per-ioctl fstat(2)/fcntl(2)
- * and lock contention on hot DRM submission loops.
- * Slot values: XG_RCACHE_UNSET (-2), XG_RCACHE_LOCAL (-1, RW char node), >=0 (remote minor).
+ * Nonnegative slots cache O_RDONLY remote minors. For denied O_RDWR
+ * ioctls, cache only the fallback decision: dup2 can replace the fd.
  */
 #define XG_RCACHE_MAX 1024
+#define XG_RCACHE_FALLBACK (-3)
 #define XG_RCACHE_UNSET (-2)
 #define XG_RCACHE_LOCAL (-1)
 static _Atomic int xg_rcache[XG_RCACHE_MAX];
@@ -363,10 +363,9 @@ static int xg_virtual_ioctl(int fd, unsigned long request, void *arg)
 }
 """
 
-XG_MINOR = r"""static int remote_minor_slow(int fd)
+XG_MINOR = r"""static int devfs_chr_minor(int fd)
 {
     struct stat st;
-    int fl, m;
 
     if (fd < 0 || fstat(fd, &st) != 0)
         return -1;
@@ -374,18 +373,88 @@ XG_MINOR = r"""static int remote_minor_slow(int fd)
         return -1;
     if ((st.st_rdev & XG_FD_INST_FLAG) == 0)
         return -1;
-    fl = fcntl(fd, F_GETFL);
+    return (int)(st.st_rdev & 0xffffff);
+}
+
+static int remote_minor_slow(int fd)
+{
+    int m = devfs_chr_minor(fd);
+    if (m < 0)
+        return -1;
+    int fl = fcntl(fd, F_GETFL);
     if (fl == -1)
         return -1;
     if ((fl & O_ACCMODE) != O_RDONLY) {
         xg_rcache_set(fd, XG_RCACHE_LOCAL);
         return -1;
     }
-    m = (int)(st.st_rdev & 0xffffff);
     xg_rcache_set(fd, m);
     return m;
 }
 
+"""
+
+XG_RAW = r"""drm_private void drmXeGfxInvalidateFd(int fd)
+{
+    xg_rcache_invalidate(fd);
+}
+
+drm_public int drmXeGfxRawIoctl(int fd, unsigned long request, void *arg)
+{
+    int ret, cached = XG_RCACHE_UNSET, minor;
+
+    if (drmXeGfxIsVirtualHandle(fd)) {
+        if (request == DRM_IOCTL_PRIME_HANDLE_TO_FD || request == DRM_IOCTL_PRIME_FD_TO_HANDLE ||
+            request == DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD || request == DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE ||
+            request == DRM_IOCTL_SYNCOBJ_EVENTFD || request == XG_DMA_BUF_IOCTL_EXPORT_SYNC_FILE ||
+            request == XG_DMA_BUF_IOCTL_IMPORT_SYNC_FILE) {
+            errno = EOPNOTSUPP;
+            return -1;
+        }
+        return xg_virtual_ioctl(fd, request, arg);
+    }
+    if ((unsigned)fd < XG_RCACHE_MAX)
+        cached = atomic_load_explicit(&xg_rcache[fd], memory_order_acquire);
+    if (cached == XG_RCACHE_FALLBACK) {
+        minor = devfs_chr_minor(fd);
+        if (minor >= 0)
+            return remote_ioctl(minor, request, arg);
+        xg_rcache_invalidate(fd);
+        goto local_ioctl;
+    }
+    minor = (cached != XG_RCACHE_UNSET) ? cached : remote_minor_slow(fd);
+    if (minor >= 0) {
+        ret = remote_ioctl(minor, request, arg);
+        if (ret == -1 && cached >= 0 && (errno == EBADF || errno == ENXIO || errno == ENODEV)) {
+            xg_rcache_invalidate(fd);
+            minor = remote_minor_slow(fd);
+            if (minor >= 0 && minor != cached)
+                return remote_ioctl(minor, request, arg);
+            if (minor < 0)
+                goto local_ioctl;
+        }
+        return ret;
+    }
+local_ioctl:
+    do {
+        ret = ioctl(fd, request, arg);
+    } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+    if (ret == -1 && (errno == EPERM || errno == EACCES)) {
+        int saved = errno;
+        minor = devfs_chr_minor(fd);
+        if (minor >= 0) {
+            xg_rcache_set(fd, XG_RCACHE_FALLBACK);
+            return remote_ioctl(minor, request, arg);
+        }
+        errno = saved;
+    } else if (ret == -1 && cached == XG_RCACHE_LOCAL && (errno == EBADF || errno == ENOTTY)) {
+        xg_rcache_invalidate(fd);
+        minor = remote_minor_slow(fd);
+        if (minor >= 0)
+            return remote_ioctl(minor, request, arg);
+    }
+    return ret;
+}
 """
 
 XG_OPEN = r"""drm_public int drmXeGfxProbeRenderPciInfo(void *pinfo_out, unsigned long ioctl_cmd)
@@ -420,6 +489,45 @@ drm_public int drmXeGfxOpen(const char *path, int flags)
     return -1;
 }
 """
+
+def patch_device_enumeration(dtxt: str) -> str:
+    start = dtxt.index("drm_public int drmGetDevices2(")
+    end = dtxt.index("\n}", start)
+    body = dtxt[start:end]
+    denied = "    if (!sysdir)\n        return -errno;"
+    closed = "    closedir(sysdir);"
+    assert body.count(denied) == body.count(closed) == 1, "Unexpected drmGetDevices2 layout"
+    body = body.replace(denied, r"""    if (!sysdir) {
+#ifdef __APPLE__
+        if (errno == EPERM || errno == EACCES)
+            return drmXeGfxProbeDevices(devices, max_devices, false);
+#endif
+        return -errno;
+    }""")
+    body = body.replace(closed, closed + r"""
+#ifdef __APPLE__
+    if (device_count == 0)
+        return drmXeGfxProbeDevices(devices, max_devices, true);
+#endif""")
+    helper = r"""#ifdef __APPLE__
+static int drmXeGfxProbeDevices(drmDevicePtr devices[], int max_devices, bool empty_dir)
+{
+    struct drm_pciinfo pinfo;
+    memclear(pinfo);
+    if (drmXeGfxProbeRenderPciInfo(&pinfo, DRM_IOCTL_GET_PCIINFO) != 0)
+        return empty_dir ? 0 : -errno;
+    if (!devices)
+        return 1;
+    if (max_devices <= 0)
+        return 0;
+    int ret = drmXeGfxBuildVirtualDevice(&pinfo, true, &devices[0]);
+    return ret ? ret : 1;
+}
+#endif
+
+"""
+    return dtxt[:start] + helper + body + dtxt[end:]
+
 
 def patch_sandbox_xgdr_libdrm(drm_dir: Path):
     """Add XGDR render handles and device discovery to WTL libdrm."""
@@ -509,26 +617,7 @@ def patch_sandbox_xgdr_libdrm(drm_dir: Path):
     )
     assert old_d1 in dtxt, f"Expected drmGetDevice2 anchor not found in {drm_c}"
     dtxt = dtxt.replace(old_d1, new_d1, 1)
-    old_d2 = (
-        "    if (drm_device_validate_flags(flags))\n        return -EINVAL;\n\n"
-        "    sysdir = opendir(DRM_DIR_NAME);\n"
-        "    if (!sysdir)\n        return -errno;\n"
-    )
-    new_d2 = (
-        "    if (drm_device_validate_flags(flags))\n        return -EINVAL;\n\n"
-        "    sysdir = opendir(DRM_DIR_NAME);\n"
-        "    if (!sysdir) {\n"
-        "#ifdef __APPLE__\n        if (errno == EPERM || errno == EACCES) {\n"
-        "            struct drm_pciinfo pinfo;\n            memclear(pinfo);\n"
-        "            if (drmXeGfxProbeRenderPciInfo(&pinfo, DRM_IOCTL_GET_PCIINFO) == 0) {\n"
-        "                if (devices == NULL)\n                    return 1;\n"
-        "                if (max_devices <= 0)\n                    return 0;\n"
-        "                ret = drmXeGfxBuildVirtualDevice(&pinfo, true, &devices[0]);\n"
-        "                return ret ? ret : 1;\n            }\n        }\n"
-        "#endif\n        return -errno;\n    }\n"
-    )
-    assert dtxt.count(old_d2) == 1, f"Expected unique drmGetDevices2 anchor in {drm_c}, got {dtxt.count(old_d2)}"
-    dtxt = dtxt.replace(old_d2, new_d2, 1)
+    dtxt = patch_device_enumeration(dtxt)
     old_d3 = "drm_public char *drmGetDeviceNameFromFd2(int fd)\n{\n"
     new_d3 = (
         "drm_public char *drmGetDeviceNameFromFd2(int fd)\n{\n"
@@ -576,55 +665,8 @@ def patch_ioctl_fastpath_libdrm(drm_dir: Path):
         "        ret = ioctl(fd, request, arg);\n"
         "    } while (ret == -1 && (errno == EINTR || errno == EAGAIN));\n    return ret;\n}\n"
     )
-    new_raw = r"""drm_private void drmXeGfxInvalidateFd(int fd)
-{
-    xg_rcache_invalidate(fd);
-}
-
-drm_public int drmXeGfxRawIoctl(int fd, unsigned long request, void *arg)
-{
-    int ret, cached = XG_RCACHE_UNSET, minor;
-
-    if (drmXeGfxIsVirtualHandle(fd)) {
-        if (request == DRM_IOCTL_PRIME_HANDLE_TO_FD || request == DRM_IOCTL_PRIME_FD_TO_HANDLE ||
-            request == DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD || request == DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE ||
-            request == DRM_IOCTL_SYNCOBJ_EVENTFD || request == XG_DMA_BUF_IOCTL_EXPORT_SYNC_FILE ||
-            request == XG_DMA_BUF_IOCTL_IMPORT_SYNC_FILE) {
-            errno = EOPNOTSUPP;
-            return -1;
-        }
-        return xg_virtual_ioctl(fd, request, arg);
-    }
-    if ((unsigned)fd < XG_RCACHE_MAX)
-        cached = atomic_load_explicit(&xg_rcache[fd], memory_order_acquire);
-    minor = (cached != XG_RCACHE_UNSET) ? cached : remote_minor_slow(fd);
-    if (minor >= 0) {
-        ret = remote_ioctl(minor, request, arg);
-        if (ret == -1 && cached >= 0 && (errno == EBADF || errno == ENXIO || errno == ENODEV)) {
-            xg_rcache_invalidate(fd);
-            minor = remote_minor_slow(fd);
-            if (minor >= 0 && minor != cached)
-                return remote_ioctl(minor, request, arg);
-            if (minor < 0)
-                goto local_ioctl;
-        }
-        return ret;
-    }
-local_ioctl:
-    do {
-        ret = ioctl(fd, request, arg);
-    } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
-    if (ret == -1 && cached == XG_RCACHE_LOCAL && (errno == EBADF || errno == ENOTTY || errno == EPERM)) {
-        xg_rcache_invalidate(fd);
-        minor = remote_minor_slow(fd);
-        if (minor >= 0)
-            return remote_ioctl(minor, request, arg);
-    }
-    return ret;
-}
-"""
     assert old_raw in ctxt, f"Expected drmXeGfxRawIoctl anchor not found in {xgc}"
-    ctxt = ctxt.replace(old_raw, new_raw, 1)
+    ctxt = ctxt.replace(old_raw, XG_RAW, 1)
     old_drop = "    xg_tab[i] = xg_tab[--xg_n];\n}"
     new_drop = "    xg_tab[i] = xg_tab[--xg_n];\n    atomic_store_explicit(&xg_n_atomic, xg_n, memory_order_release);\n}"
     assert old_drop in ctxt, f"Expected drop() anchor not found in {xgc}"

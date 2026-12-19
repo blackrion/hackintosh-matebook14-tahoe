@@ -20,6 +20,132 @@ def native(name, src):
     run_native(name, inc + src, "c", ["-std=c11", "-O1", *SANITIZE])
 
 
+def test_devfs_fallback():
+    native("devfs_fallback", r"""
+#define drm_public
+#define drm_private
+#define XG_FD_INST_FLAG 0x800000
+enum { DRM_IOCTL_PRIME_HANDLE_TO_FD, DRM_IOCTL_PRIME_FD_TO_HANDLE,
+       DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE,
+       DRM_IOCTL_SYNCOBJ_EVENTFD, XG_DMA_BUF_IOCTL_EXPORT_SYNC_FILE,
+       XG_DMA_BUF_IOCTL_IMPORT_SYNC_FILE };
+static int local_calls, remote_calls, local_error, remote_error, expected, tagged = -1;
+static int drmXeGfxIsVirtualHandle(int fd) { return 0; }
+static int xg_virtual_ioctl(int fd, unsigned long cmd, void *arg) { abort(); }
+static int local(int fd, unsigned long cmd, void *arg) {
+    ++local_calls;
+    errno = local_error;
+    return -1;
+}
+static int remote_ioctl(int minor, unsigned long cmd, void *arg) {
+    assert(minor == expected && cmd == 42);
+    ++remote_calls;
+    errno = remote_error;
+    return remote_error ? -1 : 0;
+}
+/* Offline, add only the instance bit to a real O_RDWR character device. */
+static int node_stat(int fd, struct stat *st) {
+    int rc = fstat(fd, st);
+    if (!rc && fd == tagged) st->st_rdev |= XG_FD_INST_FLAG;
+    return rc;
+}
+#define fstat(fd, st) node_stat(fd, st)
+#define ioctl local
+""" + drm.XG_CACHE + drm.XG_MINOR + drm.XG_RAW + r"""
+int main(void) {
+    xg_rcache_reset_all();
+    const char *live = getenv("FLMH_TEST_XGDR_GPU");
+    int gpu = live && !strcmp(live, "1");
+    int fd = open(gpu ? "/dev/dri/renderD128" : "/dev/null", O_RDWR);
+    assert(fd >= 0 && fd < XG_RCACHE_MAX && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDWR);
+    if (!gpu) tagged = fd;
+    struct stat st;
+    assert(!fstat(fd, &st) && S_ISCHR(st.st_mode) && (st.st_rdev & XG_FD_INST_FLAG));
+    expected = st.st_rdev & 0xffffff;
+    local_error = EPERM;
+    assert(xg_rcache[fd] == XG_RCACHE_UNSET);
+    assert(!drmXeGfxRawIoctl(fd, 42, NULL) && xg_rcache[fd] == XG_RCACHE_FALLBACK);
+    assert(!drmXeGfxRawIoctl(fd, 42, NULL) && local_calls == 1 && remote_calls == 2);
+    drmXeGfxInvalidateFd(fd);
+    local_error = EINVAL;
+    assert(drmXeGfxRawIoctl(fd, 42, NULL) == -1 && errno == EINVAL);
+    assert(xg_rcache[fd] == XG_RCACHE_LOCAL && remote_calls == 2);
+    local_error = EACCES;
+    remote_error = EIO;
+    assert(drmXeGfxRawIoctl(fd, 42, NULL) == -1 && errno == EIO && remote_calls == 3);
+    int plain = open("/dev/null", O_RDWR);
+    assert(plain >= 0 && devfs_chr_minor(plain) == -1);
+    local_error = EPERM;
+    assert(drmXeGfxRawIoctl(plain, 42, NULL) == -1 && errno == EPERM && remote_calls == 3);
+    /* Keep the old instance live so a stale remote route would succeed. */
+    assert(xg_rcache[fd] == XG_RCACHE_FALLBACK);
+    int held = dup(fd), pipes[2];
+    assert(held >= 0 && pipe(pipes) == 0);
+    if (!gpu) tagged = held;
+    assert(dup2(pipes[0], fd) == fd && devfs_chr_minor(held) == expected);
+    remote_error = 0;
+    local_error = ENOTTY;
+    int before = local_calls;
+    assert(drmXeGfxRawIoctl(fd, 42, NULL) == -1 && errno == ENOTTY);
+    assert(local_calls == before + 1 && remote_calls == 3);
+    assert(xg_rcache[fd] == XG_RCACHE_UNSET);
+    assert(!close(held) && !close(pipes[0]) && !close(pipes[1]));
+    assert(!close(plain) && !close(fd));
+}
+""")
+
+
+def test_empty_directory():
+    native("empty_dri", r"""
+#include <dirent.h>
+#define drm_public
+#define DRM_IOCTL_GET_PCIINFO 42
+#define memclear(x) memset(&(x), 0, sizeof(x))
+typedef int *drmDevicePtr;
+struct drm_pciinfo { int id; };
+static int dir_fd, probes, builds, fail, device;
+static char path[] = "/tmp/flmh-dri-XXXXXX";
+static int drmXeGfxProbeRenderPciInfo(struct drm_pciinfo *p, int cmd) {
+    assert(fcntl(dir_fd, F_GETFD) == -1 && errno == EBADF);
+    assert(cmd == 42 && !p->id);
+    ++probes;
+    p->id = 1;
+    return fail;
+}
+static int drmXeGfxBuildVirtualDevice(struct drm_pciinfo *p, bool fetch, drmDevicePtr *out) {
+    assert(fetch && p->id == 1);
+    ++builds;
+    *out = &device;
+    return 0;
+}
+""" + drm.patch_device_enumeration(r"""drm_public int drmGetDevices2(uint32_t flags, drmDevicePtr devices[], int max_devices)
+{
+    DIR *sysdir = opendir(path);
+    if (!sysdir)
+        return -errno;
+    dir_fd = dirfd(sysdir);
+    assert(dir_fd >= 0);
+    int device_count = 0;
+    struct dirent *dent;
+    while ((dent = readdir(sysdir)))
+        if (dent->d_name[0] != '.') ++device_count;
+    closedir(sysdir);
+    return device_count;
+}
+""") + r"""
+int main(void) {
+    assert(mkdtemp(path));
+    drmDevicePtr out = NULL;
+    assert(drmGetDevices2(0, NULL, 0) == 1);
+    assert(!drmGetDevices2(0, &out, 0) && !out && !builds);
+    assert(drmGetDevices2(0, &out, 1) == 1 && out == &device && builds == 1);
+    fail = -1;
+    assert(!drmGetDevices2(0, NULL, 0) && probes == 4);
+    assert(!rmdir(path));
+}
+""")
+
+
 def test_handles():
     assert mesa.libdrm.apply_libdrm_patches is drm.apply_libdrm_patches
     assert "pipe(" not in drm.XG_HANDLES + drm.XG_OPEN + drm.XG_TRANSPORT
