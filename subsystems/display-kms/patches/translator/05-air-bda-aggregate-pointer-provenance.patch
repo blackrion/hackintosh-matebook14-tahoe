@@ -138,7 +138,7 @@ index f2b3dca..cc06141 100644
          &mut self,
          call: &LlCall,
 diff --git a/translator/translator/src/native/emitter/body/core_inst.rs b/translator/translator/src/native/emitter/body/core_inst.rs
-index 71e139a..f5ccbf7 100644
+index 71e139a..3932694 100644
 --- a/translator/translator/src/native/emitter/body/core_inst.rs
 +++ b/translator/translator/src/native/emitter/body/core_inst.rs
 @@ -734,6 +734,43 @@ impl Emitter {
@@ -274,7 +274,7 @@ index 71e139a..f5ccbf7 100644
          if self.emit_mtl_force_not_checked_load_call(&call, &name, instructions)? {
              return Ok(());
          }
-@@ -2655,3 +2696,469 @@ impl Emitter {
+@@ -2655,3 +2696,474 @@ impl Emitter {
          hints.insert(last, merged);
      }
  }
@@ -431,7 +431,8 @@ index 71e139a..f5ccbf7 100644
 +    assert!(!e.alloca_write_blocks.contains_key("%root"));
 +    let writer_fn = e.ir.functions.iter().find(|f| f.name == "writer").unwrap();
 +    let mutated = crate::native::tir::build_from_blocks(&writer_fn.blocks).unwrap();
-+    assert!(e.alloca_write_blocks(&mutated).get("%p").is_some_and(|bs| bs.contains("write")));
++    let write_label = mutated.blocks[1].label.as_str();
++    assert!(e.alloca_write_blocks(&mutated).get("%p").is_some_and(|bs| bs.contains(write_label)));
 +    e.begin_local_field_block(0);
 +    for inst in &tir.blocks[0].insts {
 +        e.emit_body_inst(inst, &mut insts).unwrap();
@@ -718,15 +719,19 @@ index 71e139a..f5ccbf7 100644
 +    e.index_local_field_blocks(&tir);
 +    e.alloca_write_blocks = e.alloca_write_blocks(&tir);
 +    assert!(!e.alloca_write_blocks.contains_key("%slot"));
-+    assert!(e.block_dominates("init", "use_dom"));
-+    assert!(!e.block_dominates("init", "other"));
-+    assert!(!e.block_dominates("init", "join"));
++    let init_lbl = tir.blocks[1].label.clone();
++    let use_dom_lbl = tir.blocks[2].label.clone();
++    let other_lbl = tir.blocks[3].label.clone();
++    let join_lbl = tir.blocks[4].label.clone();
++    assert!(e.block_dominates(&init_lbl, &use_dom_lbl));
++    assert!(!e.block_dominates(&init_lbl, &other_lbl));
++    assert!(!e.block_dominates(&init_lbl, &join_lbl));
 +
 +    let word = LlType::Int(64);
-+    e.current_block = Some("init".into());
++    e.current_block = Some(init_lbl);
 +    e.begin_local_field_block(1);
 +    assert!(e.emit_pointer_to_local_field_store(&view, &slot, &word, &mut insts).unwrap());
-+    e.current_block = Some("use_dom".into());
++    e.current_block = Some(use_dom_lbl);
 +    e.begin_local_field_block(2);
 +    e.bda_forward_addresses.insert("dom_reload".into());
 +    let dom_reload = e.result_id("dom_reload", &view.ty).unwrap();
@@ -735,7 +740,7 @@ index 71e139a..f5ccbf7 100644
 +    ).unwrap());
 +    assert!(!e.bda_direct_addresses.contains_key("dom_reload"));
 +
-+    e.current_block = Some("join".into());
++    e.current_block = Some(join_lbl);
 +    e.begin_local_field_block(4);
 +    e.bda_forward_addresses.insert("join_reload".into());
 +    let join_reload = e.result_id("join_reload", &view.ty).unwrap();

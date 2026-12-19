@@ -1,8 +1,8 @@
 diff --git a/translator/translator/src/native/emit_tiers.rs b/translator/translator/src/native/emit_tiers.rs
-index 37df265..105b52a 100644
+index 37df265..948fd36 100644
 --- a/translator/translator/src/native/emit_tiers.rs
 +++ b/translator/translator/src/native/emit_tiers.rs
-@@ -947,3 +947,79 @@ fn mark_entry_buffer_params_raw(
+@@ -947,3 +947,107 @@ fn mark_entry_buffer_params_raw(
          .collect::<Vec<_>>();
      parsed.raw_buffer_params.extend(keys);
  }
@@ -81,6 +81,34 @@ index 37df265..105b52a 100644
 +    let inlined = inline::inline_cursor_call_sites(source, &sites)
 +        .expect("phi-folded descriptor argument must still inline refused callee");
 +    assert!(!inlined.contains("call <2 x float> @forward("));
++}
++
++#[test]
++fn w18_vfx_a_leaf_inline_loop_backedge_phi() {
++    let source = r#"
++%View = type { i64, <2 x float> }
++define <2 x float> @frag(ptr addrspace(2) %view, i1 %cond) {
++entry:
++  br label %loop
++loop:
++  %acc = phi <2 x float> [ zeroinitializer, %entry ], [ %step, %loop ]
++  %step = call <2 x float> @forward(ptr addrspace(2) %view)
++  br i1 %cond, label %loop, label %done
++done:
++  ret <2 x float> %acc
++}
++define internal <2 x float> @forward(ptr addrspace(2) %p) {
++entry:
++  %field = getelementptr inbounds %View, ptr addrspace(2) %p, i64 0, i32 1
++  %r = load <2 x float>, ptr addrspace(2) %field, align 8
++  ret <2 x float> %r
++}
++"#;
++    let sites = HashSet::from([("forward".to_string(), "%folded".to_string())]);
++    let inlined = inline::inline_cursor_call_sites(source, &sites)
++        .expect("loop-body leaf call must inline cleanly");
++    assert!(!inlined.contains("call <2 x float> @forward("));
++    assert!(!inlined.contains("%step"), "loop-header phi must not keep stale %step:\n{inlined}");
 +}
 diff --git a/translator/translator/src/native/emitter/body/calls.rs b/translator/translator/src/native/emitter/body/calls.rs
 index 7acb77d..f2b3dca 100644
@@ -230,7 +258,7 @@ index ea75a49..62acf4d 100644
                  }
                  if *addrspace == 3 {
 diff --git a/translator/translator/src/native/inline.rs b/translator/translator/src/native/inline.rs
-index 09234f4..8d200d0 100644
+index 09234f4..5a86d33 100644
 --- a/translator/translator/src/native/inline.rs
 +++ b/translator/translator/src/native/inline.rs
 @@ -180,7 +180,10 @@ pub(super) fn inline_cursor_call_sites(
@@ -253,3 +281,27 @@ index 09234f4..8d200d0 100644
      for (i, line) in body.iter().enumerate() {
          if let Some(c) = parse_call(line) {
              if internal.contains_key(&c.callee)
+@@ -1222,18 +1226,22 @@ fn inline_single_block_leaf(
+         replacement.push(rename_line(line, &value_map, &HashMap::new()));
+     }
+     let returned = returned?;
++    let mut before = body[..idx].to_vec();
+     let mut after = body[idx + 1..].to_vec();
+     if let Some(result) = &call.result {
+         if returned.is_empty() {
+             return None;
+         }
+         let result_map = HashMap::from([(result.clone(), returned)]);
++        for line in &mut before {
++            *line = rename_line(line, &result_map, &HashMap::new());
++        }
+         for line in &mut after {
+             *line = rename_line(line, &result_map, &HashMap::new());
+         }
+     }
+     let mut new_body = Vec::with_capacity(body.len() + replacement.len());
+-    new_body.extend_from_slice(&body[..idx]);
++    new_body.extend(before);
+     new_body.extend(replacement);
+     new_body.extend(after);
+     Some(new_body)
