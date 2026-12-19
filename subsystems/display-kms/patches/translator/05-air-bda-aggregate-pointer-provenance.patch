@@ -32,7 +32,7 @@ diff --git a/translator/translator/src/native/emitter/mod.rs b/translator/transl
 diff --git a/translator/translator/src/native/emitter/body/calls.rs b/translator/translator/src/native/emitter/body/calls.rs
 --- a/translator/translator/src/native/emitter/body/calls.rs
 +++ b/translator/translator/src/native/emitter/body/calls.rs
-@@ -1,6 +1,67 @@
+@@ -1,6 +1,71 @@
  use super::*;
  
  impl Emitter {
@@ -81,16 +81,20 @@ diff --git a/translator/translator/src/native/emitter/body/calls.rs b/translator
 +        &mut self,
 +        call: &LlCall,
 +    ) -> Result<(), String> {
-+        if self.local_pointer_fields.is_empty() {
++        if !self.bda_device_pointers || self.local_pointer_fields.is_empty() {
 +            return Ok(());
 +        }
 +        for (index, arg) in call.args.iter().enumerate() {
 +            let Some(root) = self.resolve_local_pointer_root(arg)? else { continue };
-+            if self.local_pointer_fields.keys().any(|key| key.root == root)
-+                && !self.readonly_local_argument(call, index)
-+            {
++            let drop_keys: Vec<_> = self.local_pointer_fields.iter()
++                .filter(|(key, val)| key.root == root && self.is_proven_descriptor_pointer(val))
++                .map(|(key, _)| key.clone())
++                .collect();
++            if !drop_keys.is_empty() && !self.readonly_local_argument(call, index) {
 +                // A may-write is not proof that a placeholder was overwritten.
-+                self.local_pointer_fields.retain(|key, _| key.root != root);
++                for key in &drop_keys {
++                    self.local_pointer_fields.remove(key);
++                }
 +                self.entry_local_descriptor_fields.retain(|key| key.root != root);
 +            }
 +        }
@@ -305,13 +309,15 @@ diff --git a/translator/translator/src/native/emitter/body/core_inst.rs b/transl
                      self.aggregate_pointer_values.insert(name.clone(), nested);
                  }
              }
-@@ -1489,6 +1503,29 @@
+@@ -1489,6 +1503,37 @@
          align: Option<u64>,
          instructions: &mut Vec<Instruction>,
      ) -> Result<(), String> {
 +        // Specialized store paths below can return without reaching the
-+        // pointer store helper. Invalidate first, even for an integer store.
-+        if !self.local_pointer_fields.is_empty() || !self.descriptor_zero_local_fields.is_empty() {
++        // pointer store helper. Invalidate BDA descriptor bindings first.
++        if self.bda_device_pointers
++            && (!self.local_pointer_fields.is_empty() || !self.descriptor_zero_local_fields.is_empty())
++        {
 +            if let Some(root) = self.resolve_local_pointer_root(&ptr)? {
 +                let key = self.local_pointer_field_key(&ptr)?;
 +                let unaffected = |field: &LocalPointerField| {
@@ -319,7 +325,13 @@ diff --git a/translator/translator/src/native/emitter/body/core_inst.rs b/transl
 +                        !field.indices.starts_with(&k.indices) && !k.indices.starts_with(&field.indices)
 +                    })
 +                };
-+                self.local_pointer_fields.retain(|field, _| unaffected(field));
++                let drop_keys: Vec<_> = self.local_pointer_fields.iter()
++                    .filter(|(field, val)| !unaffected(field) && self.is_proven_descriptor_pointer(val))
++                    .map(|(field, _)| field.clone())
++                    .collect();
++                for field in &drop_keys {
++                    self.local_pointer_fields.remove(field);
++                }
 +                self.entry_local_descriptor_fields.retain(unaffected);
 +                // A narrow store preserves part of the placeholder. A dynamic
 +                // index invalidates bindings but cannot prove which slot changed.
@@ -335,7 +347,7 @@ diff --git a/translator/translator/src/native/emitter/body/core_inst.rs b/transl
          if let LlValue::Local(ptr_name) = &ptr.value {
              if let Some(padding) = self.workgroup_padding_byte_pointers.get(ptr_name).cloned() {
                  let object_ty = self.resolve_type(&object.ty)?;
-@@ -1687,6 +1724,7 @@
+@@ -1687,6 +1730,7 @@
          line: &str,
          instructions: &mut Vec<Instruction>,
      ) -> Result<(), String> {
@@ -786,7 +798,7 @@ diff --git a/translator/translator/src/native/emitter/body/reinterpret_pointer.r
                      .ir
                      .preinlined_helper_pointer_loads
                      .contains(result_name)
-@@ -1552,36 +1611,69 @@
+@@ -1552,36 +1611,74 @@
          Ok(true)
      }
  
@@ -808,9 +820,11 @@ diff --git a/translator/translator/src/native/emitter/body/reinterpret_pointer.r
 +            return self.resolve_local_pointer_root(&gep.base);
 +        }
 +        let LlValue::Local(name) = &ptr.value else { return Ok(None) };
-+        if !matches!(self.pointer_storage.get(name),
-+            Some(StorageClass::Function | StorageClass::Private))
-+        {
++        let LlType::Ptr(addrspace) = self.resolve_type(&ptr.ty)? else {
++            return Ok(None);
++        };
++        let storage = self.pointer_storage_for(&ptr.value, addrspace)?;
++        if !matches!(storage, StorageClass::Function | StorageClass::Private) {
 +            return Ok(None);
 +        }
 +        let Some(mut root) = self.gep_provenance.get(name).map(|gep| gep.root)
@@ -863,6 +877,8 @@ diff --git a/translator/translator/src/native/emitter/body/reinterpret_pointer.r
 +        let Some(root) = self.resolve_local_pointer_root(ptr)? else { return Ok(None) };
 +        let ptr = self.local_pointer_source(ptr)?;
 +        let LlValue::Local(name) = &ptr.value else { return Ok(None) };
++        let LlType::Ptr(addrspace) = self.resolve_type(&ptr.ty)? else { return Ok(None) };
++        let storage = self.pointer_storage_for(&ptr.value, addrspace)?;
          let Some(provenance) = self.gep_provenance.get(name) else {
 -            if storage == StorageClass::Function
 -                && self
@@ -876,7 +892,8 @@ diff --git a/translator/translator/src/native/emitter/body/reinterpret_pointer.r
 -                }));
 -            }
 -            return Ok(None);
-+            return Ok(self.pointer_pointees.get(name).is_some_and(local_pointer_field_pointee)
++            return Ok((storage == StorageClass::Function
++                && self.pointer_pointees.get(name).is_some_and(local_pointer_field_pointee))
 +                .then(|| LocalPointerField { root, indices: Vec::new() }));
          };
          let Some(mut indices) = provenance
