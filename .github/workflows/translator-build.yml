@@ -1,0 +1,166 @@
+name: XeMTL Translator
+
+on:
+  pull_request:
+    paths:
+      - 'subsystems/display-kms/patches/translator/**'
+      - 'platform/manifest.json'
+      - '.github/workflows/translator-build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  translator:
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    env:
+      ARCH: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Prepare Rust
+        run: |
+          set -euo pipefail
+          if ! command -v rustup || ! cargo --version || ! rustc --version; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+            source "$HOME/.cargo/env"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          rustup target add "$ARCH"
+          cargo --version
+          rustc --version
+      - name: Fetch pinned translator and apply manifest patches
+        shell: python
+        run: |
+          import json, os, pathlib, subprocess
+          manifest = json.loads(pathlib.Path('platform/manifest.json').read_text())
+          pin = manifest['upstreams']['wtl_nvidia_gfx_plugin']
+          root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'wtl'
+          def git(*args):
+              subprocess.run(['git', '-C', root, *args], check=True)
+          root.mkdir()
+          git('init', '-q')
+          git('fetch', '--depth=1', '--no-tags', pin['url'], pin['rev'])
+          git('checkout', '--detach', pin['rev'])
+          for path in manifest['patches']['kms_translator']:
+              patch = pathlib.Path(path).resolve()
+              git('apply', '--check', patch)
+              git('apply', patch)
+      - name: Restore omitted public fixtures and test the library
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/wtl/translator/translator"
+          fixtures=validation/fixtures/public
+          mkdir -p "$fixtures"
+          rev=2868a1c5a469ece9941a7c93ea940999e08739cd
+          for name in kernel_nullable_branch_cursor kernel_nested_loop_constant_weight_walk vertex_narrow_attributes; do
+            curl --retry 3 -fsSL "https://raw.githubusercontent.com/steelbrain/metal2vulkan/$rev/crates/metal2vulkan-validation/fixtures/public/$name.ll" -o "$fixtures/$name.ll"
+          done
+          # WTL vendored just the library with the larger validation workspace lock.
+          # Prune unreachable packages, rejecting any change to a retained pin.
+          cp Cargo.lock "$RUNNER_TEMP/workspace.lock"
+          cargo metadata --format-version 1 > /dev/null
+          python3 - <<'PY'
+          import os, pathlib, tomllib
+          def pins(path):
+              lock = tomllib.loads(pathlib.Path(path).read_text(encoding='utf-8'))
+              return {(pkg['name'], pkg['version'], pkg.get('source'), pkg.get('checksum'))
+                      for pkg in lock['package']}
+          if pins('Cargo.lock') - pins(os.environ['RUNNER_TEMP'] + '/workspace.lock'):
+              raise SystemExit('unexpected dependency change')
+          PY
+          cargo test --locked --lib w18_vfx_ | tee "$RUNNER_TEMP/lib-tests.log"
+          for group in a_descriptor_helper b_aggregate_view b_local_field_descriptor_reload c_device_slot_clone; do
+            grep -E "w18_vfx_${group} \.\.\. ok$" "$RUNNER_TEMP/lib-tests.log"
+          done
+      - name: Check full library suite for regressions against upstream baseline
+        id: suite
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/wtl/translator/translator"
+          set +e
+          cargo test --locked --lib --no-fail-fast | tee "$RUNNER_TEMP/full-suite.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          python3 - "$RUNNER_TEMP/full-suite.log" "$rc" <<'PY'
+          import re, sys
+          log = open(sys.argv[1]).read()
+          rc = int(sys.argv[2])
+          # Known pre-existing failures in upstream WTL rev 497d521e (01..03 baseline).
+          baseline_xfail = {
+              "native::owned_cfg::tests::owned_module_enforces_texel_access_contracts",
+              "native::owned_cfg::tests::owned_texel_access_check_matches_vulkan_validation",
+              "native::parse::parse_tests::parse_type_typed_pointers",
+              "native::tests::buffers::native_device_buffer_array_keeps_direct_buffer_pointer_phi_network_modeled",
+              "native::tests::buffers::native_device_buffer_array_through_a_generic_state_pointer_stores_through_the_table",
+              "native::tests::buffers::native_forward_unmodeled_device_gep_phi_uses_typed_zero_not_pointer_phi",
+              "native::tests::buffers::native_helper_alloca_keeps_parameter_pointer_chain_real",
+              "native::tests::buffers::native_mtl_force_not_checked_i64_load_uses_bda_inttoptr_address",
+              "native::tests::intrinsics::native_air_pack_unorm_rgb10a2_rounds_the_exact_product",
+              "native::tests::intrinsics::native_air_pack_unorm_rgb565_f16_lowers_to_exact_fields",
+              "native::tests::intrinsics::native_fast_sincos_f32_zeroes_large_arguments",
+              "native::tests::textures::native_kernel_texture_sampler_metadata_bindings",
+              "native::tests::textures::native_kernel_unused_texture1d_uses_metadata_dimension",
+              "native::tests::textures::native_sampled_and_storage_views_of_one_metal_texture_use_distinct_bands",
+              "native::tests::textures::native_texture_and_sampler_binding_bands_cover_high_and_last_abi_indices",
+          }
+          failed = set(re.findall(r'^test (\S+)(?: - should panic)? \.\.\. FAILED$', log, re.M))
+          new_fails = sorted(failed - baseline_xfail)
+          if new_fails:
+              print("REGRESSION: unexpected test failures:", new_fails, file=sys.stderr)
+              sys.exit(1)
+          expected_rc = 101 if failed else 0
+          if rc != expected_rc:
+              print(f"Unexpected cargo test exit code: {rc} (expected {expected_rc})", file=sys.stderr)
+              sys.exit(rc or 1)
+          m = re.search(r'test result: .*?(\d+) passed; (\d+) failed;', log)
+          if not m or int(m.group(1)) < 2170:
+              print("Did not observe expected library test run", file=sys.stderr)
+              sys.exit(1)
+          if len(failed) != int(m.group(2)):
+              print("Failure count does not match parsed test names", file=sys.stderr)
+              sys.exit(1)
+          print(f"PASS: {m.group(1)} passed, {len(failed)} pre-existing upstream baseline failures, 0 regressions")
+          PY
+      - name: Build, sign and verify both library names
+        if: ${{ !cancelled() && steps.suite.outcome == 'success' }}
+        id: build
+        env:
+          LIB_TESTS: ${{ steps.suite.outcome }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/wtl/translator/wrapper"
+          cargo build --locked --release --target "$ARCH"
+          out="$RUNNER_TEMP/artifact"
+          mkdir "$out"
+          cp "target/$ARCH/release/libnvmtl_translate.dylib" "$out/libxemtl_translate.dylib"
+          cp "$RUNNER_TEMP/wtl/translator/"{LICENSE,COPYING} "$out/"
+          cd "$out"
+          lib=libxemtl_translate.dylib
+          strip -S "$lib"
+          install_name_tool -id "@rpath/$lib" "$lib"
+          codesign -f -s - "$lib"
+          codesign --verify --strict "$lib"
+          nm -gUj "$lib" | grep -Fx _nvmtl_translate
+          cp "$lib" libnvmtl_translate.dylib
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          manifest = json.loads((pathlib.Path(os.environ['GITHUB_WORKSPACE']) / 'platform/manifest.json').read_text())
+          hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in pathlib.Path.cwd().glob('*.dylib')}
+          if len(hashes) != 2 or len(set(hashes.values())) != 1:
+              raise SystemExit('translator copies differ')
+          report = dict(upstream=manifest['upstreams']['wtl_nvidia_gfx_plugin'],
+                        patches=manifest['patches']['kms_translator'], sha256=hashes,
+                        tests={'w18_vfx_': 'success', 'cargo test --locked --lib': os.environ['LIB_TESTS']})
+          pathlib.Path('TRANSLATOR-REPORT.json').write_text(json.dumps(report, indent=2) + '\n')
+          PY
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        with:
+          name: XeMTL-Translator-FLMH
+          path: ${{ runner.temp }}/artifact/
+          if-no-files-found: error
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}

@@ -1,0 +1,202 @@
+diff --git a/translator/translator/src/native/emit_tiers.rs b/translator/translator/src/native/emit_tiers.rs
+index 37df265..e51d33c 100644
+--- a/translator/translator/src/native/emit_tiers.rs
++++ b/translator/translator/src/native/emit_tiers.rs
+@@ -947,3 +947,50 @@ fn mark_entry_buffer_params_raw(
+         .collect::<Vec<_>>();
+     parsed.raw_buffer_params.extend(keys);
+ }
++
++#[test]
++fn w18_vfx_a_descriptor_helper() {
++    let mut source = r#"
++%View = type { i64, <2 x float> }
++define <2 x float> @frag(ptr addrspace(2) %view) {
++entry:
++  %color = call <2 x float> @forward(ptr addrspace(2) %view)
++  ret <2 x float> %color
++}
++define internal <2 x float> @forward(ptr addrspace(2) %p) {
++entry:
++  br label %body
++body:
++  %v = call <2 x float> @read_view(ptr addrspace(2) %p)
++  ret <2 x float> %v
++}
++define internal <2 x float> @read_view(ptr addrspace(2) %q) {
++entry:
++  br label %body
++body:
++  %field = getelementptr inbounds %View, ptr addrspace(2) %q, i64 0, i32 1
++  %r = load <2 x float>, ptr addrspace(2) %field, align 8
++  ret <2 x float> %r
++}
++"#.to_string();
++    for attempt in 0..=2 {
++        let mut ir = LlModule::parse_with_stage_meta(&source, None, Some("frag")).unwrap();
++        ir.entry_functions.insert("frag".into());
++        mark_all_device_buffers_raw(&mut ir, false);
++        let emitter = Emitter::new(ir).with_bda_device_pointers();
++        match emitter.emit_with_sidecar(None, None) {
++            Ok((module, _)) => {
++                assert!(attempt > 0);
++                assert!(module.functions.iter().flat_map(|f| &f.blocks)
++                    .flat_map(|b| &b.instructions).any(|i| i.class.opcode == spirv::Op::Load));
++                return;
++            }
++            Err(failure) => {
++                let sites = &failure.rejected.cursor_call_sites;
++                assert!(!sites.is_empty(), "{}", failure.error);
++                source = inline::inline_cursor_call_sites(&source, sites).unwrap();
++            }
++        }
++    }
++    panic!("descriptor forwarding did not converge");
++}
+diff --git a/translator/translator/src/native/emitter/body/calls.rs b/translator/translator/src/native/emitter/body/calls.rs
+index 7acb77d..f2b3dca 100644
+--- a/translator/translator/src/native/emitter/body/calls.rs
++++ b/translator/translator/src/native/emitter/body/calls.rs
+@@ -550,6 +550,13 @@ impl Emitter {
+         let mut ids = Vec::with_capacity(args.len() + nullness_args.len());
+         let mut workgroup_cursors = Vec::new();
+         for (index, arg, (param_name, param_ty)) in args {
++            // Decide the ABI before any pointer-valued fallback (including global decay).
++            if let LlType::Ptr(space) = param_ty {
++                if self.expects_raw_device_address(&call.callee, &param_name, space) {
++                    ids.push(self.required_device_address(&call.callee, &arg, instructions)?);
++                    continue;
++                }
++            }
+             if let Some(id) = self.data_buffer_array_call_arg_id(
+                 &call.callee,
+                 &param_name,
+@@ -881,6 +888,44 @@ impl Emitter {
+         Ok(Some(result))
+     }
+ 
++    fn required_device_address(
++        &mut self,
++        callee: &str,
++        arg: &TypedValue,
++        instructions: &mut Vec<Instruction>,
++    ) -> Result<Word, String> {
++        if matches!(arg.value, LlValue::Zero) {
++            return self.const_signed_int(64, 0);
++        }
++        if let LlValue::Local(name) = &arg.value {
++            let raw = self.raw_offsets.get(name);
++            if let Some(mut offset) = raw.cloned() {
++                if !offset.unmodelable && matches!(offset.addrspace, 1 | 2) {
++                    offset.device_addr_base = offset.device_addr_base
++                        .or_else(|| self.bda_direct_addresses.get(&offset.root).copied());
++                    if offset.device_addr_base.is_some() {
++                        return self.materialize_device_address(&offset, instructions);
++                    }
++                }
++            } else if let Some(&base) = self.bda_direct_addresses.get(name) {
++                return Ok(base);
++            }
++            let root = raw.map_or(name, |r| &r.root);
++            // Argument-buffer textures and samplers can also be descriptor
++            // placeholders with no ordinary pointer definition.
++            if (self.pointer_storage.get(root) == Some(&StorageClass::UniformConstant)
++                || self.opaque_resource_pointers.contains(name)
++                || self.opaque_sampler_pointers.contains(name))
++                && !self.bda_direct_addresses.contains_key(root)
++                && !raw.is_some_and(|r| r.device_addr_base.is_some())
++            {
++                self.cursor_call_sites.insert((callee.to_string(), name.clone()));
++                return Err(format!("descriptor {name} cannot satisfy @{callee} u64 address ABI"));
++            }
++        }
++        Err(format!("native emitter: missing device address for {arg:?} at @{callee} u64 parameter"))
++    }
++
+     pub(in crate::native::emitter) fn raw_device_call_arg_id(
+         &mut self,
+         callee: &str,
+@@ -1187,3 +1232,16 @@ fn constant_cursor_key(name: &str, definitions: &HashMap<&str, &LlGep>) -> Strin
+ fn argbuf_samplers_on() -> bool {
+     crate::argument_buffer_samplers_on()
+ }
++
++#[test]
++fn w18_vfx_a_descriptor_helper_real_base() {
++    let mut emitter = Emitter::new(crate::native::ir::LlModule::parse("define void @entry() {\nentry:\n  ret void\n}\n").unwrap())
++        .with_bda_device_pointers();
++    let base = emitter.const_signed_int(64, 4096).unwrap();
++    let mut raw = RawBufferOffset::root("p".into(), 2);
++    raw.device_addr_base = Some(base);
++    emitter.raw_offsets.insert("p".into(), raw);
++    let arg = TypedValue { ty: LlType::Ptr(2), value: LlValue::Local("p".into()) };
++    assert_eq!(emitter.required_device_address("helper", &arg, &mut vec![]).unwrap(), base);
++    assert!(emitter.cursor_call_sites.is_empty());
++}
+diff --git a/translator/translator/src/native/emitter/functions.rs b/translator/translator/src/native/emitter/functions.rs
+index ea75a49..62acf4d 100644
+--- a/translator/translator/src/native/emitter/functions.rs
++++ b/translator/translator/src/native/emitter/functions.rs
+@@ -342,7 +342,7 @@ pub(in crate::native) fn opaque_resource_pointer_values_by_function(
+                     if !matches!(instruction.result_ty, Some(LlType::Ptr(1)))
+                         || !matches!(
+                             instruction.opcode.as_str(),
+-                            "bitcast" | "freeze" | "phi" | "select"
++                            "metal2vulkan.inline_parameter" | "bitcast" | "freeze" | "phi" | "select"
+                         )
+                     {
+                         continue;
+@@ -665,16 +665,7 @@ impl Emitter {
+                         .get(name)
+                         .cloned()
+                         .unwrap_or_else(|| name.clone());
+-                    if self.bda_device_pointers
+-                        && (addrspace == 1
+-                            || (addrspace == 2
+-                                && self.ir.functions.iter().any(|g| {
+-                                    g.carrier_insts().any(|i| {
+-                                        i.call().as_deref().is_some_and(|c| c.callee == f.name)
+-                                    })
+-                                })))
+-                        && !self.ir.entry_functions.contains(&f.name)
+-                    {
++                    if self.expects_raw_device_address(&f.name, name, addrspace) {
+                         raw.device_addr_base = Some(id);
+                         self.used_device_address = true;
+                         self.pointer_storage
+@@ -2783,6 +2774,18 @@ impl Emitter {
+             .filter(vector_backed_workgroup_raw_pointee)
+     }
+ 
++    pub(super) fn expects_raw_device_address(&self, func: &str, name: &str, space: u32) -> bool {
++        self.bda_device_pointers
++            && !self.ir.entry_functions.contains(func)
++            && self.ir.raw_buffer_params.contains(&(func.to_string(), name.to_string()))
++            // A texture forwarded to an AIR intrinsic carries descriptor identity,
++            // even when the all-buffers tier marked every AS1 parameter raw.
++            && !self.opaque_resource_pointer_values.get(func).is_some_and(|set| set.contains(name))
++            && (space == 1 || (space == 2 && self.ir.functions.iter().any(|g| {
++                g.carrier_insts().any(|i| i.call().as_deref().is_some_and(|c| c.callee == func))
++            })))
++    }
++
+     pub(super) fn param_type_id(
+         &mut self,
+         func: &str,
+@@ -2806,15 +2809,7 @@ impl Emitter {
+                 .raw_buffer_params
+                 .contains(&(func.to_string(), name.to_string()))
+             {
+-                if self.bda_device_pointers
+-                    && (*addrspace == 1
+-                        || (*addrspace == 2
+-                            && self.ir.functions.iter().any(|g| {
+-                                g.carrier_insts()
+-                                    .any(|i| i.call().as_deref().is_some_and(|c| c.callee == func))
+-                            })))
+-                    && !self.ir.entry_functions.contains(func)
+-                {
++                if self.expects_raw_device_address(func, name, *addrspace) {
+                     return self.type_id(&LlType::Int(64));
+                 }
+                 if *addrspace == 3 {

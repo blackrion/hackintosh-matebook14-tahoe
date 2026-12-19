@@ -1412,14 +1412,16 @@ int main(void) {
         self.assertEqual(patches, stack.patch_files(stack.load_manifest(), ["kms_translator"]))
         self.assertEqual([Path(p).name for p in patches],
                          ["01-air-inline-splat.patch", "02-air-singleton-sampler.patch",
-                          "03-air-intersect-cull.patch"])
+                          "03-air-intersect-cull.patch", "04-air-descriptor-helper-inline.patch",
+                          "05-air-bda-aggregate-pointer-provenance.patch",
+                          "06-air-inline-device-handle-heap-loads.patch"])
         self.assertEqual(target["patches"], stack.patch_files(stack.load_manifest(), stack.XEMTL_GROUPS))
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             with mock.patch.object(canary, "prepare_pinned", return_value=root):
                 result = canary.run_target(dict(target, patches=patches, includes=["plugin/**"]),
                                            root, REPO, pins=root)
-            self.assertEqual([p["status"] for p in result["patches"]], ["conflict", "conflict", "conflict"])
+            self.assertEqual([p["status"] for p in result["patches"]], ["conflict"] * len(patches))
             with self.assertRaisesRegex(SystemExit, "no paths matched"):
                 stack._apply(root, patches, ("plugin/**",))
 

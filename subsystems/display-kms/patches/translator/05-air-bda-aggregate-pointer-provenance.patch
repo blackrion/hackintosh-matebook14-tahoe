@@ -1,0 +1,1053 @@
+diff --git a/translator/translator/src/native/emitter/mod.rs b/translator/translator/src/native/emitter/mod.rs
+--- a/translator/translator/src/native/emitter/mod.rs
++++ b/translator/translator/src/native/emitter/mod.rs
+@@ -67,6 +67,13 @@
+     vector_word_roots: HashMap<Word, VectorWordRoot>,
+     vector_word_pointers: HashMap<String, VectorWordPointer>,
+     local_pointer_fields: HashMap<LocalPointerField, TypedValue>,
++    entry_local_descriptor_fields: HashSet<LocalPointerField>,
++    descriptor_zero_local_fields: HashSet<LocalPointerField>,
++    bda_forwarded_local_fields: HashMap<LocalPointerField, HashSet<String>>,
++    block_succs: HashMap<String, Vec<String>>,
++    same_block_overwritten_zero_fields: HashSet<LocalPointerField>,
++    non_entry_mutated_allocas: HashSet<String>,
++    in_entry_block: bool,
+     pointer_forward_values: HashMap<String, TypedValue>,
+     raw_memcpy_shadows: HashMap<String, Vec<(u64, Word)>>,
+     imageblock_data_scratch: Option<(Word, LlType)>,
+@@ -378,6 +385,13 @@
+             vector_word_roots: HashMap::new(),
+             vector_word_pointers: HashMap::new(),
+             local_pointer_fields: HashMap::new(),
++            entry_local_descriptor_fields: HashSet::new(),
++            descriptor_zero_local_fields: HashSet::new(),
++            bda_forwarded_local_fields: HashMap::new(),
++            block_succs: HashMap::new(),
++            same_block_overwritten_zero_fields: HashSet::new(),
++            non_entry_mutated_allocas: HashSet::new(),
++            in_entry_block: true,
+             pointer_forward_values: HashMap::new(),
+             raw_memcpy_shadows: HashMap::new(),
+             imageblock_data_scratch: None,
+diff --git a/translator/translator/src/native/emitter/body/calls.rs b/translator/translator/src/native/emitter/body/calls.rs
+--- a/translator/translator/src/native/emitter/body/calls.rs
++++ b/translator/translator/src/native/emitter/body/calls.rs
+@@ -1,6 +1,67 @@
+ use super::*;
+ 
+ impl Emitter {
++    // Only loads through the parameter and its derived addresses are harmless.
++    // A loaded value is not itself an alias of the slot. Reject escapes, nested
++    // calls, unknown instructions and missing bodies conservatively.
++    pub(in crate::native::emitter) fn readonly_local_argument(
++        &self,
++        call: &LlCall,
++        index: usize,
++    ) -> bool {
++        let Some(f) = self.ir.functions.iter().find(|f| f.name == call.callee) else {
++            return false;
++        };
++        let Some((param, LlType::Ptr(_))) = f.params.get(index) else {
++            return false;
++        };
++        if f.blocks.is_empty() || f.blocks.iter().any(|b| b.typed.is_none()) {
++            return false;
++        }
++        let mut aliases = HashSet::from([param.clone()]);
++        loop {
++            let before = aliases.len();
++            for inst in f.carrier_insts() {
++                if !inst.uses_any(|name| aliases.contains(name)) {
++                    continue;
++                }
++                match inst.opcode.as_str() {
++                    "load" | "icmp" => {}
++                    "getelementptr" | "bitcast" | "addrspacecast" | "freeze"
++                    | "phi" | "select" | "metal2vulkan.inline_parameter" => {
++                        let Some(result) = &inst.result else { return false };
++                        aliases.insert(result.clone());
++                    }
++                    _ => return false,
++                }
++            }
++            if aliases.len() == before {
++                break;
++            }
++        }
++        !matches!(f.ret, LlType::Ptr(_))
++    }
++
++    pub(in crate::native::emitter) fn invalidate_local_call_fields(
++        &mut self,
++        call: &LlCall,
++    ) -> Result<(), String> {
++        if self.local_pointer_fields.is_empty() {
++            return Ok(());
++        }
++        for (index, arg) in call.args.iter().enumerate() {
++            let Some(root) = self.resolve_local_pointer_root(arg)? else { continue };
++            if self.local_pointer_fields.keys().any(|key| key.root == root)
++                && !self.readonly_local_argument(call, index)
++            {
++                // A may-write is not proof that a placeholder was overwritten.
++                self.local_pointer_fields.retain(|key, _| key.root != root);
++                self.entry_local_descriptor_fields.retain(|key| key.root != root);
++            }
++        }
++        Ok(())
++    }
++
+     pub(in crate::native::emitter) fn emit_mtl_force_not_checked_load_call(
+         &mut self,
+         call: &LlCall,
+diff --git a/translator/translator/src/native/emitter/functions.rs b/translator/translator/src/native/emitter/functions.rs
+--- a/translator/translator/src/native/emitter/functions.rs
++++ b/translator/translator/src/native/emitter/functions.rs
+@@ -364,6 +364,85 @@
+ }
+ 
+ impl Emitter {
++    pub(in crate::native::emitter) fn index_local_field_blocks(&mut self, tir: &TirFunction) {
++        for block in &tir.blocks {
++            let targets = block.terminator.successors().into_iter().map(str::to_owned).collect();
++            self.block_succs.insert(block.label.clone(), targets);
++        }
++    }
++
++    pub(in crate::native::emitter) fn can_reach_block(&self, from: &str, target: &str) -> bool {
++        let mut queue = std::collections::VecDeque::from([from]);
++        let mut seen = HashSet::from([from]);
++        while let Some(block) = queue.pop_front() {
++            for next in self.block_succs.get(block).into_iter().flatten() {
++                if next == target {
++                    return true;
++                }
++                if seen.insert(next.as_str()) {
++                    queue.push_back(next.as_str());
++                }
++            }
++        }
++        false
++    }
++
++    // Seed writes outside the entry, then walk SSA definitions backwards
++    // (including entry GEPs). This also handles out-of-order blocks and phis.
++    pub(in crate::native::emitter) fn non_entry_writes(&self, tir: &TirFunction) -> HashSet<String> {
++        let mut writes = HashSet::new();
++        for inst in tir.blocks.iter().skip(1).flat_map(|block| &block.insts) {
++            if inst.void_call_line().as_deref().is_some_and(is_ignored_call_line) {
++                continue;
++            }
++            if let Some(call) = inst.call().as_deref() {
++                // Use the same rewritten operands as emission after SSA renaming.
++                let operands = self.tir_inst_typed_operands(inst);
++                let args = operands.as_deref().filter(|args| args.len() == call.args.len())
++                    .unwrap_or(&call.args);
++                for (index, arg) in args.iter().enumerate() {
++                    if matches!(arg.ty, LlType::Ptr(_)) && !self.readonly_local_argument(call, index) {
++                        match &arg.value {
++                            LlValue::Local(name) => { writes.insert(name.clone()); }
++                            LlValue::Gep(_) => inst.visit_uses(|name| { writes.insert(name.into()); }),
++                            _ => {}
++                        }
++                    }
++                }
++            } else if matches!(inst.opcode.as_str(), "store" | "atomicrmw" | "cmpxchg" | "call" | "tail") {
++                // Include pointers escaping as the stored value as well.
++                inst.visit_uses(|name| { writes.insert(name.to_string()); });
++            }
++        }
++        loop {
++            let before = writes.len();
++            for inst in tir.blocks.iter().rev().flat_map(|block| block.insts.iter().rev()) {
++                if inst.result.as_ref().is_some_and(|name| writes.contains(name))
++                    && matches!(inst.opcode.as_str(), "getelementptr" | "bitcast" | "addrspacecast"
++                        | "phi" | "select" | "freeze" | "metal2vulkan.inline_parameter")
++                {
++                    inst.visit_uses(|name| { writes.insert(name.to_string()); });
++                }
++            }
++            if writes.len() == before {
++                return writes;
++            }
++        }
++    }
++
++    pub(in crate::native::emitter) fn begin_local_field_block(&mut self, index: usize) {
++        self.in_entry_block = index == 0;
++        if self.bda_device_pointers && !self.in_entry_block {
++            self.same_block_overwritten_zero_fields.clear();
++            let mut fields = std::mem::take(&mut self.local_pointer_fields);
++            fields.retain(|key, value| {
++                self.entry_local_descriptor_fields.contains(key)
++                    || !self.is_proven_descriptor_pointer(value)
++            });
++            self.local_pointer_fields = fields;
++        }
++    }
++
+     pub(super) fn emit_function(&mut self, f: &LlFunction) -> Result<(), String> {
+         let _plan_cache = crate::native::cfg::PlanCacheScope::enter();
+         self.values.clear();
+@@ -390,6 +469,13 @@
+         self.vector_word_roots.clear();
+         self.vector_word_pointers.clear();
+         self.local_pointer_fields.clear();
++        self.entry_local_descriptor_fields.clear();
++        self.descriptor_zero_local_fields.clear();
++        self.bda_forwarded_local_fields.clear();
++        self.block_succs.clear();
++        self.same_block_overwritten_zero_fields.clear();
++        self.non_entry_mutated_allocas.clear();
++        self.in_entry_block = true;
+         self.pointer_forward_values.clear();
+         self.raw_memcpy_shadows.clear();
+         self.dynamic_pointer_tables.clear();
+@@ -1446,8 +1532,13 @@
+             let id = self.fresh();
+             self.block_labels.insert(block.name.clone(), id);
+         }
++        if self.bda_device_pointers {
++            self.index_local_field_blocks(&tir);
++            self.non_entry_mutated_allocas = self.non_entry_writes(&tir);
++        }
+         let mut blocks = Vec::with_capacity(body_blocks.len());
+         for (block_idx, body_block) in body_blocks.iter().enumerate() {
++            self.begin_local_field_block(block_idx);
+             self.current_block = Some(body_block.name.clone());
+             let label = *self
+                 .block_labels
+diff --git a/translator/translator/src/native/emitter/body/core_inst.rs b/translator/translator/src/native/emitter/body/core_inst.rs
+--- a/translator/translator/src/native/emitter/body/core_inst.rs
++++ b/translator/translator/src/native/emitter/body/core_inst.rs
+@@ -734,6 +734,43 @@
+         Ok(())
+     }
+ 
++    pub(in crate::native::emitter) fn is_proven_descriptor_pointer(&self, pointer: &TypedValue) -> bool {
++        let LlValue::Local(name) = &pointer.value else {
++            return false;
++        };
++        matches!(pointer.ty, LlType::Ptr(1 | 2))
++            && self.pointer_storage.get(name) == Some(&StorageClass::UniformConstant)
++            && !self.bda_direct_addresses.contains_key(name)
++            && !self.unmodeled_pointers.contains(name)
++            && !self.raw_offsets.get(name).is_some_and(|raw| {
++                raw.device_addr_base.is_some()
++                    || self.bda_direct_addresses.contains_key(&raw.root)
++                    || raw.unmodelable
++                    || raw.const_off != 0
++                    || !raw.dyn_terms.is_empty()
++            })
++    }
++
++    fn record_aggregate_pointers(
++        &mut self,
++        aggregate: Word,
++        pointers: &HashMap<Vec<u32>, TypedValue>,
++        instructions: &mut Vec<Instruction>,
++    ) -> Result<(), String> {
++        for (path, pointer) in pointers {
++            if self.bda_device_pointers && !self.is_proven_descriptor_pointer(pointer) {
++                continue;
++            }
++            let source = self.value_id_in(&pointer.value, &pointer.ty, instructions)?;
++            self.emit_sidecar.aggregate_pointer_values.push(
++                crate::emit_sidecar::AggregatePointerValue {
++                    aggregate, source, indices: path.clone(),
++                },
++            );
++        }
++        Ok(())
++    }
++
+     pub(in crate::native::emitter) fn emit_insertvalue_typed(
+         &mut self,
+         composite: TypedValue,
+@@ -765,18 +802,7 @@
+                 }
+             }
+         }
+-        if !self.bda_device_pointers {
+-            for (path, pointer) in &pointer_values {
+-                let source = self.value_id_in(&pointer.value, &pointer.ty, instructions)?;
+-                self.emit_sidecar.aggregate_pointer_values.push(
+-                    crate::emit_sidecar::AggregatePointerValue {
+-                        aggregate: result,
+-                        source,
+-                        indices: path.clone(),
+-                    },
+-                );
+-            }
+-        }
++        self.record_aggregate_pointers(result, &pointer_values, instructions)?;
+         if !pointer_values.is_empty() {
+             self.aggregate_pointer_values
+                 .insert(name.clone(), pointer_values);
+@@ -873,19 +899,7 @@
+                     })
+                     .collect::<HashMap<_, _>>();
+                 if !nested.is_empty() {
+-                    if !self.bda_device_pointers {
+-                        for (path, pointer) in &nested {
+-                            let source =
+-                                self.value_id_in(&pointer.value, &pointer.ty, instructions)?;
+-                            self.emit_sidecar.aggregate_pointer_values.push(
+-                                crate::emit_sidecar::AggregatePointerValue {
+-                                    aggregate: result,
+-                                    source,
+-                                    indices: path.clone(),
+-                                },
+-                            );
+-                        }
+-                    }
++                    self.record_aggregate_pointers(result, &nested, instructions)?;
+                     self.aggregate_pointer_values.insert(name.clone(), nested);
+                 }
+             }
+@@ -1489,6 +1503,29 @@
+         align: Option<u64>,
+         instructions: &mut Vec<Instruction>,
+     ) -> Result<(), String> {
++        // Specialized store paths below can return without reaching the
++        // pointer store helper. Invalidate first, even for an integer store.
++        if !self.local_pointer_fields.is_empty() || !self.descriptor_zero_local_fields.is_empty() {
++            if let Some(root) = self.resolve_local_pointer_root(&ptr)? {
++                let key = self.local_pointer_field_key(&ptr)?;
++                let unaffected = |field: &LocalPointerField| {
++                    field.root != root || key.as_ref().is_some_and(|k| {
++                        !field.indices.starts_with(&k.indices) && !k.indices.starts_with(&field.indices)
++                    })
++                };
++                self.local_pointer_fields.retain(|field, _| unaffected(field));
++                self.entry_local_descriptor_fields.retain(unaffected);
++                // A narrow store preserves part of the placeholder. A dynamic
++                // index invalidates bindings but cannot prove which slot changed.
++                if let Some(key) = key {
++                    if matches!(self.resolve_type(&object.ty)?, LlType::Int(64) | LlType::Ptr(_))
++                        && !self.is_proven_descriptor_pointer(&object)
++                    {
++                        self.record_local_overwrite(&key);
++                    }
++                }
++            }
++        }
+         if let LlValue::Local(ptr_name) = &ptr.value {
+             if let Some(padding) = self.workgroup_padding_byte_pointers.get(ptr_name).cloned() {
+                 let object_ty = self.resolve_type(&object.ty)?;
+@@ -1687,6 +1724,7 @@
+         line: &str,
+         instructions: &mut Vec<Instruction>,
+     ) -> Result<(), String> {
++        self.invalidate_local_call_fields(&call)?;
+         if self.emit_zero_memset(&call, instructions)? {
+             return Ok(());
+         }
+@@ -1742,6 +1780,7 @@
+         call: LlCall,
+         instructions: &mut Vec<Instruction>,
+     ) -> Result<(), String> {
++        self.invalidate_local_call_fields(&call)?;
+         if self.emit_mtl_force_not_checked_load_call(&call, &name, instructions)? {
+             return Ok(());
+         }
+@@ -2655,3 +2694,334 @@
+         hints.insert(last, merged);
+     }
+ }
++
++#[test]
++fn w18_vfx_b_aggregate_view_updates() {
++    let mut e = Emitter::new(crate::native::ir::LlModule::parse("define void @entry() {\nentry:\n  ret void\n}\n").unwrap())
++        .with_bda_device_pointers();
++    let ptr = LlType::Ptr(2);
++    let inner = LlType::Struct(vec![ptr.clone(), LlType::Int(32)]);
++    let outer = LlType::Struct(vec![inner.clone()]);
++    let view = e.result_id("view", &ptr).unwrap();
++    e.pointer_storage.insert("view".into(), StorageClass::UniformConstant);
++    let local = |ty: &LlType, name: &str| TypedValue {
++        ty: ty.clone(), value: LlValue::Local(name.into()),
++    };
++    let mut insts = Vec::new();
++    e.emit_insertvalue_typed(TypedValue { ty: outer.clone(), value: LlValue::Undef },
++        local(&ptr, "view"), &[0, 0], "a".into(), &mut insts).unwrap();
++    e.emit_insertvalue_typed(local(&outer, "a"), TypedValue {
++        ty: LlType::Int(32), value: LlValue::Int(7),
++    }, &[0, 1], "b".into(), &mut insts).unwrap();
++    e.emit_extractvalue_typed(local(&outer, "b"), &[0], "c".into(), &mut insts).unwrap();
++    e.emit_insertvalue_typed(local(&inner, "c"), TypedValue {
++        ty: ptr, value: LlValue::Zero,
++    }, &[0], "d".into(), &mut insts).unwrap();
++    let facts = &e.emit_sidecar.aggregate_pointer_values;
++    assert_eq!(facts.len(), 3);
++    for (name, path) in [("a", vec![0, 0]), ("b", vec![0, 0]), ("c", vec![0])] {
++        assert!(facts.iter().any(|f| f.aggregate == e.values[name].0
++            && f.source == view && f.indices == path));
++    }
++}
++
++#[test]
++fn w18_vfx_b_local_field_descriptor_reload() {
++    let mut e = Emitter::new(crate::native::ir::LlModule::parse(
++        "define void @entry() {\nentry:\n  ret void\n}\n",
++    ).unwrap()).with_bda_device_pointers();
++    let mut insts = Vec::new();
++    let ptr = LlType::Ptr(2);
++    let word = LlType::Int(64);
++    let local = |name: &str| TypedValue {
++        ty: ptr.clone(),
++        value: LlValue::Local(name.into()),
++    };
++    e.emit_alloca_typed("slot".into(), &word, &mut insts).unwrap();
++    let slot = TypedValue { ty: LlType::Ptr(0), value: LlValue::Local("slot".into()) };
++    let view = e.result_id("view", &ptr).unwrap();
++    e.pointer_storage.insert("view".into(), StorageClass::UniformConstant);
++    e.pointer_pointees.insert("view".into(), LlType::Int(32));
++    assert!(e.emit_pointer_to_local_field_store(&local("view"), &slot, &word, &mut insts).unwrap());
++    e.bda_forward_addresses.insert("reload".into());
++    let result = e.result_id("reload", &ptr).unwrap();
++    assert!(e.emit_pointer_from_local_field_load(
++        "reload", result, &ptr, &slot, &word, &mut insts,
++    ).unwrap());
++    assert_eq!(e.pointer_storage["reload"], StorageClass::UniformConstant);
++    assert!(!e.bda_direct_addresses.contains_key("reload"));
++    assert!(insts.iter().any(|i| i.class.opcode == Op::CopyObject
++        && i.result_id == Some(result) && i.operands == vec![Operand::IdRef(view)]));
++    let aggregate = TypedValue {
++        ty: LlType::Struct(vec![LlType::Int(32), LlType::Int(32), ptr.clone()]),
++        value: LlValue::Undef,
++    };
++    e.emit_insertvalue_typed(aggregate, local("reload"), &[2], "agg".into(), &mut insts).unwrap();
++    assert!(e.emit_sidecar.aggregate_pointer_values.iter().any(|f|
++        f.aggregate == e.values["agg"].0 && f.source == result && f.indices == vec![2]));
++
++    let key = e.local_pointer_field_key(&slot).unwrap().unwrap();
++    assert!(e.local_pointer_fields.contains_key(&key));
++    e.emit_store_resolved(
++        TypedValue { ty: word.clone(), value: LlValue::Int(0) },
++        slot.clone(), Some(8), &mut insts,
++    ).unwrap();
++    assert!(!e.local_pointer_fields.contains_key(&key));
++    e.bda_forward_addresses.insert("cleared".into());
++    let cleared = e.result_id("cleared", &ptr).unwrap();
++    let start = insts.len();
++    assert!(e.emit_pointer_from_local_field_load(
++        "cleared", cleared, &ptr, &slot, &word, &mut insts,
++    ).unwrap());
++    let loaded_zero = e.bda_direct_addresses["cleared"];
++    assert!(insts[start..].iter().any(|i| i.class.opcode == Op::Load
++        && i.result_id == Some(loaded_zero)
++        && i.operands == vec![Operand::IdRef(e.values["slot"].0)]));
++    assert!(!insts[start..].iter().any(|i| i.class.opcode == Op::CopyObject
++        && i.result_id == Some(cleared) && i.operands == vec![Operand::IdRef(view)]));
++
++    e.emit_alloca_typed("second".into(), &word, &mut insts).unwrap();
++    let slot = TypedValue { ty: LlType::Ptr(0), value: LlValue::Local("second".into()) };
++    assert!(e.emit_pointer_to_local_field_store(&local("view"), &slot, &word, &mut insts).unwrap());
++    let address = e.const_signed_int(64, 4096).unwrap();
++    e.bda_direct_addresses.insert("device".into(), address);
++    e.pointer_storage.insert("device".into(), StorageClass::PhysicalStorageBuffer);
++    assert!(e.emit_pointer_to_local_field_store(&local("device"), &slot, &word, &mut insts).unwrap());
++    e.bda_forward_addresses.insert("physical".into());
++    let physical = e.result_id("physical", &ptr).unwrap();
++    assert!(e.emit_pointer_from_local_field_load(
++        "physical", physical, &ptr, &slot, &word, &mut insts,
++    ).unwrap());
++    assert_eq!(e.pointer_storage["physical"], StorageClass::PhysicalStorageBuffer);
++    let loaded = e.bda_direct_addresses["physical"];
++    assert!(insts.iter().any(|i| i.class.opcode == Op::Load
++        && i.result_id == Some(loaded) && i.operands == vec![Operand::IdRef(e.values["second"].0)]));
++}
++
++#[cfg(test)]
++fn w18_descriptor_slot() -> (Emitter, TypedValue, TypedValue, Vec<Instruction>) {
++    let ir = crate::native::ir::LlModule::parse(r#"
++define void @entry() {
++entry:
++  %root = alloca { i64, i64, { i64, i64, i64 } }
++  %field = getelementptr { i64, i64, { i64, i64, i64 } }, ptr %root, i64 0, i32 2, i32 2
++  br label %next
++next:
++  call void @reader(ptr %root)
++  ret void
++}
++define void @reader(ptr %p) {
++entry:
++  %q = getelementptr { i64, i64, { i64, i64, i64 } }, ptr %p, i32 0, i32 0
++  %v = load i64, ptr %q
++  ret void
++}
++define void @writer(ptr %p) {
++entry:
++  %q = getelementptr { i64, i64, { i64, i64, i64 } }, ptr %p, i64 0, i32 2, i32 2
++  br label %write
++write:
++  store i64 0, ptr %q
++  ret void
++}
++"#).unwrap();
++    // Keep the parsed calls intact even if Emitter::new inlines leaf helpers.
++    let mut e = Emitter::new(ir.clone()).with_bda_device_pointers();
++    e.ir = ir;
++    let mut insts = Vec::new();
++    let view = TypedValue { ty: LlType::Ptr(2), value: LlValue::Local("view".into()) };
++    e.result_id("view", &view.ty).unwrap();
++    e.pointer_storage.insert("view".into(), StorageClass::UniformConstant);
++    e.pointer_pointees.insert("view".into(), LlType::Int(32));
++    let slot = TypedValue { ty: LlType::Ptr(0), value: LlValue::Local("slot".into()) };
++    e.emit_alloca_typed("slot".into(), &LlType::Int(64), &mut insts).unwrap();
++    (e, slot, view, insts)
++}
++
++#[test]
++fn w18_vfx_b_entry_descriptor_readonly_helper_reload() {
++    let (mut e, _, view, mut insts) = w18_descriptor_slot();
++    let entry = e.ir.functions.iter().find(|f| f.name == "entry").unwrap();
++    let tir = crate::native::tir::build_from_blocks(&entry.blocks).unwrap();
++    e.non_entry_mutated_allocas = e.non_entry_writes(&tir);
++    assert!(!e.non_entry_mutated_allocas.contains("%root"));
++    let writer_fn = e.ir.functions.iter().find(|f| f.name == "writer").unwrap();
++    let mutated = crate::native::tir::build_from_blocks(&writer_fn.blocks).unwrap();
++    assert!(e.non_entry_writes(&mutated).contains("%p"));
++    e.begin_local_field_block(0);
++    for inst in &tir.blocks[0].insts {
++        e.emit_body_inst(inst, &mut insts).unwrap();
++    }
++    let field = TypedValue { ty: LlType::Ptr(0), value: LlValue::Local("%field".into()) };
++    let word = LlType::Int(64);
++    assert!(e.emit_pointer_to_local_field_store(&view, &field, &word, &mut insts).unwrap());
++    let key = e.local_pointer_field_key(&field).unwrap().unwrap();
++    assert_eq!(key.root, e.values["%root"].0);
++    assert_eq!(key.indices, vec![2, 2]);
++    assert!(e.entry_local_descriptor_fields.contains(&key));
++    e.begin_local_field_block(1);
++    let call = tir.blocks[1].insts[0].call().as_deref().unwrap();
++    e.invalidate_local_call_fields(call).unwrap();
++    e.begin_local_field_block(2);
++    e.bda_forward_addresses.insert("reload".into());
++    let result = e.result_id("reload", &view.ty).unwrap();
++    assert!(e.emit_pointer_from_local_field_load(
++        "reload", result, &view.ty, &field, &word, &mut insts,
++    ).unwrap());
++    assert!(insts.iter().any(|i| i.class.opcode == Op::CopyObject
++        && i.result_id == Some(result) && i.operands == vec![Operand::IdRef(e.values["view"].0)]));
++    assert!(!e.bda_direct_addresses.contains_key("reload"));
++
++    let mut writer = (*call).clone();
++    writer.callee = "writer".into();
++    e.invalidate_local_call_fields(&writer).unwrap();
++    assert!(!e.local_pointer_fields.contains_key(&key));
++    assert!(!e.entry_local_descriptor_fields.contains(&key));
++    assert!(e.descriptor_zero_local_fields.contains(&key));
++}
++
++#[test]
++fn w18_vfx_b_inline_forwarded_root_overwrite() {
++    let (mut e, slot, view, mut insts) = w18_descriptor_slot();
++    let word = LlType::Int(64);
++    assert!(e.emit_pointer_to_local_field_store(&view, &slot, &word, &mut insts).unwrap());
++    let key = e.local_pointer_field_key(&slot).unwrap().unwrap();
++    e.bind_inline_parameter("param", slot.clone(), &mut insts).unwrap();
++    assert_ne!(e.values["param"].0, key.root);
++    let param = TypedValue { ty: slot.ty.clone(), value: LlValue::Local("param".into()) };
++    e.pointer_forward_values.insert("forward".into(), param.clone());
++    let forward = TypedValue { ty: slot.ty.clone(), value: LlValue::Local("forward".into()) };
++    assert_eq!(e.local_pointer_field_key(&forward).unwrap().as_ref(), Some(&key));
++    e.emit_store_resolved(TypedValue { ty: word, value: LlValue::Int(0) },
++        param, Some(8), &mut insts).unwrap();
++    assert!(!e.local_pointer_fields.contains_key(&key));
++    assert!(!e.entry_local_descriptor_fields.contains(&key));
++    assert!(!e.descriptor_zero_local_fields.contains(&key));
++}
++
++#[test]
++fn w18_vfx_b_narrow_overwrite_keeps_placeholder() {
++    for index in [0, 1] {
++        let (mut e, slot, view, mut insts) = w18_descriptor_slot();
++        let word = LlType::Int(64);
++        e.begin_local_field_block(0);
++        assert!(e.emit_pointer_to_local_field_store(&view, &slot, &word, &mut insts).unwrap());
++        let key = e.local_pointer_field_key(&slot).unwrap().unwrap();
++        e.begin_local_field_block(index);
++        e.emit_store_resolved(TypedValue { ty: LlType::Int(32), value: LlValue::Int(0) },
++            slot.clone(), Some(4), &mut insts).unwrap();
++        assert!(!e.local_pointer_fields.contains_key(&key));
++        assert!(!e.entry_local_descriptor_fields.contains(&key));
++        assert!(e.descriptor_zero_local_fields.contains(&key));
++        assert!(!e.same_block_overwritten_zero_fields.contains(&key));
++        e.bda_forward_addresses.insert("narrow".into());
++        let result = e.result_id("narrow", &view.ty).unwrap();
++        let err = e.emit_pointer_from_local_field_load(
++            "narrow", result, &view.ty, &slot, &word, &mut insts,
++        ).unwrap_err();
++        assert!(err.contains("descriptor placeholder"));
++    }
++}
++
++#[cfg(test)]
++fn w18_reuse_after_load(source: &str) -> Result<bool, String> {
++    let (mut e, slot, view, mut insts) = w18_descriptor_slot();
++    let word = LlType::Int(64);
++    let ir = crate::native::ir::LlModule::parse(source).unwrap();
++    let tir = crate::native::tir::build_from_blocks(&ir.functions[0].blocks).unwrap();
++    e.index_local_field_blocks(&tir);
++    e.begin_local_field_block(0);
++    e.current_block = Some(tir.blocks[0].label.clone());
++    let device = TypedValue { ty: view.ty.clone(), value: LlValue::Local("device".into()) };
++    let address = e.const_signed_int(64, 4096).unwrap();
++    e.bda_direct_addresses.insert("device".into(), address);
++    e.pointer_storage.insert("device".into(), StorageClass::PhysicalStorageBuffer);
++    assert!(e.emit_pointer_to_local_field_store(&device, &slot, &word, &mut insts).unwrap());
++    let load = tir.blocks.len() - 2;
++    e.begin_local_field_block(load);
++    e.current_block = Some(tir.blocks[load].label.clone());
++    e.bda_forward_addresses.insert("head".into());
++    let head = e.result_id("head", &view.ty).unwrap();
++    assert!(e.emit_pointer_from_local_field_load(
++        "head", head, &view.ty, &slot, &word, &mut insts,
++    ).unwrap());
++    assert!(e.bda_direct_addresses.contains_key("head"));
++    e.begin_local_field_block(load + 1);
++    e.current_block = Some(tir.blocks[load + 1].label.clone());
++    let start = insts.len();
++    let store = e.emit_pointer_to_local_field_store(&view, &slot, &word, &mut insts);
++    if store.is_err() {
++        assert_eq!(insts.len(), start);
++    }
++    store
++}
++
++#[test]
++fn w18_vfx_b_straight_line_descriptor_reuse() {
++    assert!(w18_reuse_after_load(r#"
++define void @entry() {
++block0:
++  br label %block1
++block1:
++  ret void
++}
++"#).unwrap());
++}
++
++#[test]
++fn w18_vfx_b_loop_back_edge_placeholder_rejected() {
++    let err = w18_reuse_after_load(r#"
++define void @entry() {
++entry:
++  br label %block_header
++block_header:
++  br label %block_latch
++block_latch:
++  br label %block_header
++}
++"#).unwrap_err();
++    assert_eq!(err, "local descriptor placeholder store can flow into an earlier BDA load across a control-flow back-edge");
++}
++
++#[test]
++fn w18_vfx_b_non_entry_overwrite_is_block_local() {
++    let (mut e, slot, view, mut insts) = w18_descriptor_slot();
++    let word = LlType::Int(64);
++    e.begin_local_field_block(0);
++    assert!(e.emit_pointer_to_local_field_store(&view, &slot, &word, &mut insts).unwrap());
++    e.begin_local_field_block(1);
++    e.emit_store_resolved(TypedValue { ty: word.clone(), value: LlValue::Int(0) },
++        slot.clone(), Some(8), &mut insts).unwrap();
++    e.bda_forward_addresses.insert("same".into());
++    let same = e.result_id("same", &view.ty).unwrap();
++    assert!(e.emit_pointer_from_local_field_load(
++        "same", same, &view.ty, &slot, &word, &mut insts,
++    ).unwrap());
++    assert!(e.bda_direct_addresses.contains_key("same"));
++    e.begin_local_field_block(2);
++    e.bda_forward_addresses.insert("sibling".into());
++    let sibling = e.result_id("sibling", &view.ty).unwrap();
++    let err = e.emit_pointer_from_local_field_load(
++        "sibling", sibling, &view.ty, &slot, &word, &mut insts,
++    ).unwrap_err();
++    assert!(err.contains("descriptor placeholder"));
++    assert!(!e.bda_direct_addresses.contains_key("sibling"));
++}
++
++#[test]
++fn w18_vfx_b_non_entry_descriptor_reload_rejected() {
++    let (mut e, slot, view, mut insts) = w18_descriptor_slot();
++    e.begin_local_field_block(1);
++    let word = LlType::Int(64);
++    assert!(e.emit_pointer_to_local_field_store(&view, &slot, &word, &mut insts).unwrap());
++    e.begin_local_field_block(2);
++    e.bda_forward_addresses.insert("unsafe_reload".into());
++    let result = e.result_id("unsafe_reload", &view.ty).unwrap();
++    let start = insts.len();
++    let err = e.emit_pointer_from_local_field_load(
++        "unsafe_reload", result, &view.ty, &slot, &word, &mut insts,
++    ).unwrap_err();
++    assert!(err.contains("descriptor placeholder"));
++    assert_eq!(insts.len(), start);
++    assert!(!e.bda_direct_addresses.contains_key("unsafe_reload"));
++}
+diff --git a/translator/translator/src/native/emitter/body/reinterpret_pointer.rs b/translator/translator/src/native/emitter/body/reinterpret_pointer.rs
+--- a/translator/translator/src/native/emitter/body/reinterpret_pointer.rs
++++ b/translator/translator/src/native/emitter/body/reinterpret_pointer.rs
+@@ -233,6 +233,27 @@
+             return Ok(false);
+         };
+ 
++        // Replace the previous binding even for null, undef and direct BDA
++        // addresses. Other pointer-table users still need the new value.
++        self.local_pointer_fields.remove(&key);
++        self.entry_local_descriptor_fields.remove(&key);
++        let placeholder = self.bda_device_pointers && self.is_proven_descriptor_pointer(object);
++        if placeholder {
++            let overlaps = |field: &LocalPointerField| field.root == key.root
++                && (field.indices.starts_with(&key.indices) || key.indices.starts_with(&field.indices));
++            if self.current_block.as_deref().is_some_and(|cur_block| {
++                self.bda_forwarded_local_fields.iter().any(|(field, load_blocks)| {
++                    overlaps(field) && load_blocks.iter().any(|load_block| {
++                        self.can_reach_block(cur_block, load_block)
++                    })
++                })
++            }) {
++                return Err("local descriptor placeholder store can flow into an earlier BDA load across a control-flow back-edge".into());
++            }
++            self.same_block_overwritten_zero_fields.retain(|field| !overlaps(field));
++        } else {
++            self.record_local_overwrite(&key);
++        }
+         let ptr_id = self.value_id(&ptr.value, &ptr.ty)?;
+         if self.bda_device_pointers && *pointee == LlType::Int(64) {
+             if let LlValue::Local(object_name) = &object.value {
+@@ -283,6 +304,14 @@
+             None,
+             vec![Operand::IdRef(ptr_id), Operand::IdRef(zero)],
+         ));
++        if placeholder {
++            self.descriptor_zero_local_fields.insert(key.clone());
++            if self.in_entry_block && !self.non_entry_mutated_allocas.iter().any(|name| {
++                self.values.get(name).is_some_and(|(id, _)| *id == key.root)
++            }) {
++                self.entry_local_descriptor_fields.insert(key.clone());
++            }
++        }
+         self.local_pointer_fields.insert(key, object.clone());
+         Ok(true)
+     }
+@@ -309,13 +338,43 @@
+             && matches!(result_ty, LlType::Ptr(0))
+             && self.bda_pointer_tables.contains(result_name)
+             && !self.local_pointer_fields.contains_key(&key);
+-        if pointer_table || self.bda_forwards_local_pointer_field(result_name, result_ty) {
++        if self.local_field_needs_address(&key, result_name, result_ty, pointer_table)? {
+             let pointer = self.value_id_in(&ptr.value, &ptr.ty, instructions)?;
+             self.emit_bda_address_from_field(result_name, pointer, instructions)?;
++            if let Some(block) = &self.current_block {
++                self.bda_forwarded_local_fields.entry(key).or_default().insert(block.clone());
++            }
+             return Ok(true);
+         }
+         self.emit_pointer_from_local_field_key(result_name, result, result_ty, &key, instructions)?;
+         Ok(true)
++    }
++
++    pub(in crate::native::emitter) fn record_local_overwrite(&mut self, key: &LocalPointerField) {
++        if self.in_entry_block {
++            self.descriptor_zero_local_fields.remove(key);
++        } else if self.descriptor_zero_local_fields.contains(key) {
++            self.same_block_overwritten_zero_fields.insert(key.clone());
++        }
++    }
++
++    pub(in crate::native::emitter) fn local_field_needs_address(
++        &self,
++        key: &LocalPointerField,
++        result_name: &str,
++        result_ty: &LlType,
++        pointer_table: bool,
++    ) -> Result<bool, String> {
++        if self.local_pointer_fields.get(key).is_some_and(|obj| self.is_proven_descriptor_pointer(obj)) {
++            return Ok(false);
++        }
++        if self.descriptor_zero_local_fields.iter().any(|field| field.root == key.root
++            && (field.indices.starts_with(&key.indices) || key.indices.starts_with(&field.indices))
++            && !self.same_block_overwritten_zero_fields.contains(field))
++        {
++            return Err(format!("native emitter: ambiguous descriptor placeholder at {key:?}"));
++        }
++        Ok(pointer_table || self.bda_forwards_local_pointer_field(result_name, result_ty))
+     }
+ 
+     pub(in crate::native::emitter) fn bda_forwards_local_pointer_field(
+@@ -375,7 +434,7 @@
+             .get(key)
+             .cloned()
+             .filter(|stored| {
+-                if !self
++                if self.is_proven_descriptor_pointer(stored) || !self
+                     .ir
+                     .preinlined_helper_pointer_loads
+                     .contains(result_name)
+@@ -1552,36 +1611,69 @@
+         Ok(true)
+     }
+ 
++    fn local_pointer_source<'a>(&'a self, mut ptr: &'a TypedValue) -> Result<&'a TypedValue, String> {
++        for _ in 0..=self.pointer_forward_values.len() {
++            let LlValue::Local(name) = &ptr.value else { return Ok(ptr) };
++            let Some(next) = self.pointer_forward_values.get(name) else { return Ok(ptr) };
++            ptr = next;
++        }
++        Err("native emitter: cyclic local pointer forwarding".into())
++    }
++
++    pub(in crate::native::emitter) fn resolve_local_pointer_root(
++        &self,
++        ptr: &TypedValue,
++    ) -> Result<Option<Word>, String> {
++        let ptr = self.local_pointer_source(ptr)?;
++        if let LlValue::Gep(gep) = &ptr.value {
++            return self.resolve_local_pointer_root(&gep.base);
++        }
++        let LlValue::Local(name) = &ptr.value else { return Ok(None) };
++        if !matches!(self.pointer_storage.get(name),
++            Some(StorageClass::Function | StorageClass::Private))
++        {
++            return Ok(None);
++        }
++        let Some(mut root) = self.gep_provenance.get(name).map(|gep| gep.root)
++            .or_else(|| self.values.get(name).map(|(id, _)| *id))
++        else { return Ok(None) };
++
++        // Inline parameter IDs are substituted only after the whole function
++        // has been emitted. Resolve those chains now, including GEP bases.
++        for _ in 0..=self.inline_parameter_substitutions.len() + self.pointer_forward_values.len() {
++            if let Some((_, actual)) = self.inline_parameter_substitutions.iter()
++                .find(|(placeholder, _)| *placeholder == root)
++            {
++                root = *actual;
++                continue;
++            }
++            if let Some(source) = self.pointer_forward_values.iter().find_map(|(alias, source)| {
++                self.values.get(alias).is_some_and(|(id, _)| *id == root).then_some(source)
++            }) {
++                let LlValue::Local(source) = &source.value else { return Ok(None) };
++                let Some(id) = self.gep_provenance.get(source).map(|gep| gep.root)
++                    .or_else(|| self.values.get(source).map(|(id, _)| *id))
++                else { return Ok(None) };
++                if id != root {
++                    root = id;
++                    continue;
++                }
++            }
++            return Ok(Some(root));
++        }
++        Err("native emitter: cyclic local pointer root".into())
++    }
++
+     pub(in crate::native::emitter) fn local_pointer_field_key(
+         &self,
+         ptr: &TypedValue,
+     ) -> Result<Option<LocalPointerField>, String> {
+-        let LlValue::Local(name) = &ptr.value else {
+-            return Ok(None);
+-        };
+-        let LlType::Ptr(addrspace) = self.resolve_type(&ptr.ty)? else {
+-            return Err(format!(
+-                "native emitter: local pointer field key for non-pointer {:?}",
+-                ptr.ty
+-            ));
+-        };
+-        let storage = self.pointer_storage_for(&ptr.value, addrspace)?;
+-        if !matches!(storage, StorageClass::Function | StorageClass::Private) {
+-            return Ok(None);
+-        }
++        let Some(root) = self.resolve_local_pointer_root(ptr)? else { return Ok(None) };
++        let ptr = self.local_pointer_source(ptr)?;
++        let LlValue::Local(name) = &ptr.value else { return Ok(None) };
+         let Some(provenance) = self.gep_provenance.get(name) else {
+-            if storage == StorageClass::Function
+-                && self
+-                    .pointer_pointees
+-                    .get(name)
+-                    .is_some_and(local_pointer_field_pointee)
+-            {
+-                return Ok(self.values.get(name).map(|(root, _)| LocalPointerField {
+-                    root: *root,
+-                    indices: Vec::new(),
+-                }));
+-            }
+-            return Ok(None);
++            return Ok(self.pointer_pointees.get(name).is_some_and(local_pointer_field_pointee)
++                .then(|| LocalPointerField { root, indices: Vec::new() }));
+         };
+         let Some(mut indices) = provenance
+             .indices
+@@ -1594,10 +1686,7 @@
+         if indices.len() > 1 && indices.first() == Some(&0) {
+             indices.remove(0);
+         }
+-        Ok(Some(LocalPointerField {
+-            root: provenance.root,
+-            indices,
+-        }))
++        Ok(Some(LocalPointerField { root, indices }))
+     }
+ 
+     pub(in crate::native::emitter) fn local_pointer_dynamic_field_index(
+diff --git a/translator/translator/src/native/emitter/body/vector_store.rs b/translator/translator/src/native/emitter/body/vector_store.rs
+--- a/translator/translator/src/native/emitter/body/vector_store.rs
++++ b/translator/translator/src/native/emitter/body/vector_store.rs
+@@ -1010,22 +1010,25 @@
+             }
+         };
+         let key = LocalPointerField {
+-            root: ptr,
++            root: self.resolve_local_pointer_root(ptr_value)?.unwrap_or(ptr),
+             indices: access_path.clone(),
+         };
+         let pointer_table = self.bda_device_pointers
+             && matches!(result_ty, LlType::Ptr(0))
+             && self.bda_pointer_tables.contains(result_name)
+             && !self.local_pointer_fields.contains_key(&key);
+-        if pointer_table || self.bda_forwards_local_pointer_field(result_name, result_ty) {
++        if self.local_field_needs_address(&key, result_name, result_ty, pointer_table)? {
+             let field_ptr = self.emit_aggregate_field_pointer(
+                 storage,
+                 &LlType::Int(64),
+                 ptr,
+                 &access_path,
+                 instructions,
+             )?;
+             self.emit_bda_address_from_field(result_name, field_ptr, instructions)?;
++            if let Some(block) = &self.current_block {
++                self.bda_forwarded_local_fields.entry(key).or_default().insert(block.clone());
++            }
+             return Ok(true);
+         }
+         if storage == StorageClass::Function
+diff --git a/translator/translator/src/passes/emitted_inline/mod.rs b/translator/translator/src/passes/emitted_inline/mod.rs
+index 568dbb7..b45ce8d 100644
+--- a/translator/translator/src/passes/emitted_inline/mod.rs
++++ b/translator/translator/src/passes/emitted_inline/mod.rs
+@@ -1074,24 +1074,50 @@ fn inline_one_call(
+         else {
+             continue;
+         };
+-        if let Some(source) = ctx
+-            .emit_sidecar
+-            .aggregate_pointer_values
+-            .iter()
+-            .find(|fact| fact.aggregate == root && fact.indices == path)
+-            .map(|fact| fact.source)
+-        {
+-            remap.insert(result, source);
++        if let Some(&(storage, pointee)) = instruction.result_type.and_then(|t| pointer_types.get(&t)) {
++            let recorded = ctx.emit_sidecar.aggregate_pointer_values.iter()
++                .find(|fact| fact.aggregate == root && fact.indices == path)
++                .map(|fact| fact.source);
++            let source = recorded.or_else(|| resolve_inserted_object(root, &path, &definitions));
++            let compatible = source.and_then(|id| definitions.get(&id)?.result_type)
++                .and_then(|ty| pointer_types.get(&ty))
++                .is_some_and(|&(actual, target)| {
++                    // Opaque AIR pointers may have a placeholder pointee. Only a
++                    // recorded descriptor used as a chain base can change views.
++                    actual == storage && (target == pointee || (recorded.is_some()
++                        && storage == StorageClass::UniformConstant
++                        && callee.blocks.iter().flat_map(|b| &b.instructions).all(|inst| {
++                            inst.operands.iter().enumerate().all(|(index, operand)| {
++                                operand != &Operand::IdRef(result)
++                                    || (index == 0 && is_member_access_chain(inst.class.opcode))
++                            })
++                        })))
++                });
++            let Some(id) = source.filter(|_| compatible) else {
++                // An unused AIR pointer projection of a loaded address needs
++                // no substitution. Keep rejecting constants and every live use.
++                if recorded.is_none()
++                    && source.and_then(|id| definitions.get(&id)).is_some_and(|def| {
++                        def.class.opcode == Op::Load
++                            && def.result_type.and_then(|ty| definitions.get(&ty)).is_some_and(|ty| {
++                                ty.class.opcode == Op::TypeInt
++                                    && ty.operands.first() == Some(&Operand::LiteralBit32(64))
++                            })
++                    })
++                    && !ctx.emit_sidecar.referenced_ids().contains(&result)
++                    && !callee.blocks.iter().flat_map(|b| &b.instructions)
++                        .any(|i| i.operands.contains(&Operand::IdRef(result)))
++                {
++                    elided_aggregate_extracts.insert(result);
++                    continue;
++                }
++                return Err(format!("aggregate pointer provenance unavailable for %{root} {path:?}"));
++            };
++            remap.insert(result, id);
+             elided_aggregate_extracts.insert(result);
+             continue;
+         }
+-        let result_is_pointer = instruction
+-            .result_type
+-            .and_then(|ty| definitions.get(&ty))
+-            .is_some_and(|definition| definition.class.opcode == Op::TypePointer);
+-        if result_is_pointer
+-            || aggregate_path_type(root, &path, &definitions) == instruction.result_type
+-        {
++        if aggregate_path_type(root, &path, &definitions) == instruction.result_type {
+             if let Some(object) = resolve_inserted_object(root, &path, &definitions) {
+                 remap.insert(result, object);
+                 elided_aggregate_extracts.insert(result);
+diff --git a/translator/translator/src/passes/emitted_inline/tests.rs b/translator/translator/src/passes/emitted_inline/tests.rs
+index 5318493..93555aa 100644
+--- a/translator/translator/src/passes/emitted_inline/tests.rs
++++ b/translator/translator/src/passes/emitted_inline/tests.rs
+@@ -1696,3 +1696,52 @@ fn byte_view_struct_offset_uses_source_vector_allocation_stride() {
+ 
+     assert_eq!(struct_member_byte_offset(&ctx, &defs, 3, 1), Some(8));
+ }
++
++#[test]
++fn w18_vfx_b_aggregate_view() {
++    use Operand::{IdRef as Id, LiteralBit32 as Lit};
++    for recorded in [false, true] {
++        let mut entry = mkfunc(10, 1, 11, vec![
++            Instruction::new(Op::CompositeInsert, Some(4), Some(14),
++                vec![Id(7), Id(8), Lit(0)]),
++            Instruction::new(Op::FunctionCall, Some(1), Some(15), vec![Id(20), Id(14), Id(13)]),
++            Instruction::new(Op::Return, None, None, vec![]),
++        ]);
++        entry.parameters.push(Instruction::new(Op::FunctionParameter, Some(3), Some(12), vec![]));
++        entry.parameters.push(Instruction::new(Op::FunctionParameter, Some(2), Some(13), vec![]));
++        let mut helper = mkfunc(20, 1, 21, vec![
++            Instruction::new(Op::CompositeExtract, Some(5), Some(24), vec![Id(22), Lit(0)]),
++            Instruction::new(Op::InBoundsAccessChain, Some(5), Some(25), vec![Id(24), Id(23)]),
++            Instruction::new(Op::Return, None, None, vec![]),
++        ]);
++        helper.parameters.push(Instruction::new(Op::FunctionParameter, Some(4), Some(22), vec![]));
++        helper.parameters.push(Instruction::new(Op::FunctionParameter, Some(2), Some(23), vec![]));
++        let mut m = module_with(vec![entry, helper]);
++        let uc = Operand::StorageClass(StorageClass::UniformConstant);
++        m.types_global_values = vec![
++            type_inst(Op::TypeVoid, 1, vec![]),
++            type_inst(Op::TypeInt, 2, vec![Lit(64), Lit(0)]),
++            type_inst(Op::TypePointer, 3, vec![uc.clone(), Id(6)]),
++            type_inst(Op::TypeStruct, 4, vec![Id(2)]),
++            type_inst(Op::TypePointer, 5, vec![uc, Id(2)]),
++            type_inst(Op::TypeRuntimeArray, 6, vec![Id(2)]),
++            Instruction::new(Op::Constant, Some(2), Some(7), vec![Lit(0), Lit(0)]),
++            Instruction::new(Op::Undef, Some(4), Some(8), vec![]),
++        ];
++        let mut ctx = Ctx::new(m);
++        if recorded {
++            ctx.emit_sidecar.aggregate_pointer_values.push(crate::emit_sidecar::AggregatePointerValue {
++                aggregate: 14, source: 12, indices: vec![0],
++            });
++        }
++        let outcome = inline_helpers(&mut ctx, 0);
++        if recorded {
++            outcome.unwrap();
++            let chain = ctx.module.functions[0].blocks[0].instructions.iter()
++                .find(|i| i.class.opcode == Op::InBoundsAccessChain).unwrap();
++            assert_eq!(chain.operands, vec![Id(12), Id(13)]);
++        } else {
++            assert!(outcome.unwrap_err().contains("aggregate pointer provenance"));
++        }
++    }
++}

@@ -1,0 +1,129 @@
+diff --git a/translator/translator/src/emit_sidecar.rs b/translator/translator/src/emit_sidecar.rs
+index 98c0594..e5e1d3c 100644
+--- a/translator/translator/src/emit_sidecar.rs
++++ b/translator/translator/src/emit_sidecar.rs
+@@ -409,6 +409,16 @@ impl EmitSidecar {
+             })
+             .collect::<Vec<_>>();
+         self.local_pointer_dynamic_field_loads.extend(clones);
++        let clones = self.device_handle_heap_loads.iter()
++            .filter_map(|fact| {
++                Some(DeviceHandleHeapLoad {
++                    id: *remap.get(&fact.id)?,
++                    slot: *remap.get(&fact.slot)?,
++                    sampler: fact.sampler,
++                })
++            })
++            .collect::<Vec<_>>();
++        self.device_handle_heap_loads.extend(clones);
+         let clones = self
+             .aggregate_pointer_values
+             .iter()
+diff --git a/translator/translator/src/passes/emitted_inline/mod.rs b/translator/translator/src/passes/emitted_inline/mod.rs
+index b45ce8d..3332f11 100644
+--- a/translator/translator/src/passes/emitted_inline/mod.rs
++++ b/translator/translator/src/passes/emitted_inline/mod.rs
+@@ -1125,6 +1125,26 @@ fn inline_one_call(
+         }
+     }
+ 
++    // These handles have no defining instruction. A local slot definition
++    // and a local use distinguish them from globals and incoming parameters.
++    let mut local_handles = Vec::new();
++    if !ctx.emit_sidecar.device_handle_heap_loads.is_empty() {
++        let body = callee.blocks.iter().flat_map(|b| &b.instructions);
++        let slots = body.clone().filter_map(|i| i.result_id).collect::<HashSet<_>>();
++        let uses = body.flat_map(|i| &i.operands).filter_map(|op| match op {
++            Operand::IdRef(id) => Some(*id),
++            _ => None,
++        }).collect::<HashSet<_>>();
++        for fact in &ctx.emit_sidecar.device_handle_heap_loads {
++            if slots.contains(&fact.slot) && uses.contains(&fact.id)
++                && !definitions.contains_key(&fact.id)
++                && !ctx.new_globals.iter().any(|g| g.result_id == Some(fact.id))
++            {
++                local_handles.push((fact.id, fact.slot));
++            }
++        }
++    }
++
+     let callee_params = callee
+         .parameters
+         .iter()
+@@ -1185,6 +1205,11 @@ fn inline_one_call(
+             }
+         }
+     }
++    for (handle, slot) in local_handles {
++        if remap.contains_key(&slot) {
++            fresh_for(handle, ctx, &mut remap);
++        }
++    }
+     clone_inlined_value_decorations(ctx, &cloned_results);
+     ctx.emit_sidecar.clone_inlined_facts(&remap);
+     ctx.emit_sidecar
+diff --git a/translator/translator/src/passes/emitted_inline/tests.rs b/translator/translator/src/passes/emitted_inline/tests.rs
+index 93555aa..a0e9dfa 100644
+--- a/translator/translator/src/passes/emitted_inline/tests.rs
++++ b/translator/translator/src/passes/emitted_inline/tests.rs
+@@ -1745,3 +1745,60 @@ fn w18_vfx_b_aggregate_view() {
+         }
+     }
+ }
++
++#[test]
++fn w18_vfx_c_device_slot_clone() {
++    use crate::emit_sidecar::DeviceHandleHeapLoad;
++    use Operand::IdRef as Id;
++    let call = |id, args| Instruction::new(Op::FunctionCall, Some(1), Some(id), args);
++    let ret = || Instruction::new(Op::Return, None, None, vec![]);
++    let entry = mkfunc(10, 1, 11, vec![
++        call(12, vec![Id(20), Id(41)]), call(13, vec![Id(20), Id(42)]), ret(),
++    ]);
++    let mut helper = mkfunc(20, 1, 21, vec![
++        Instruction::new(Op::BitwiseAnd, Some(2), Some(23), vec![Id(22), Id(43)]),
++        call(26, vec![Id(30), Id(24), Id(25)]),
++        call(27, vec![Id(30), Id(24), Id(25)]), ret(),
++    ]);
++    helper.parameters.push(Instruction::new(Op::FunctionParameter, Some(2), Some(22), vec![]));
++    let mut m = module_with(vec![entry, helper]);
++    m.debug_names.push(Instruction::new(Op::Name, None, None,
++        vec![Id(30), Operand::LiteralString("air.sample_texture_2d.v4f32".into())]));
++    let mut ctx = Ctx::new(m);
++    ctx.emit_sidecar.device_handle_heap_loads.extend([
++        DeviceHandleHeapLoad { id: 24, slot: 23, sampler: false },
++        DeviceHandleHeapLoad { id: 25, slot: 23, sampler: true },
++    ]);
++    inline_helpers(&mut ctx, 0).unwrap();
++    assert_eq!(ctx.module.functions.len(), 1);
++    let body = &ctx.module.functions[0].blocks[0].instructions;
++    let mut slots = Vec::new();
++    let mut handles = HashSet::new();
++    for i in body {
++        assert!(!i.operands.iter().any(|o| matches!(o, Operand::IdRef(20..=27))));
++        match i.class.opcode {
++            Op::BitwiseAnd => {
++                assert_eq!(i.operands[0], Id(41 + slots.len() as Word));
++                slots.push(i.result_id.unwrap());
++            }
++            Op::FunctionCall => {
++                for (index, sampler) in [(1, false), (2, true)] {
++                    let fact = ctx.emit_sidecar.device_handle_heap_loads.iter()
++                        .find(|f| Id(f.id) == i.operands[index]).unwrap();
++                    assert_eq!(fact.sampler, sampler);
++                    assert_eq!(Some(&fact.slot), slots.last());
++                    handles.insert(fact.id);
++                }
++            }
++            _ => {}
++        }
++    }
++    assert_eq!(handles.len(), 4);
++    assert_eq!(slots.len(), 2);
++    assert_ne!(slots[0], slots[1]);
++    crate::passes::resources::materialize_texture_array_loads(&mut ctx, 0);
++    let chains = ctx.module.functions[0].blocks[0].instructions.iter()
++        .filter(|i| i.class.opcode == Op::AccessChain)
++        .map(|i| i.operands[1].clone()).collect::<Vec<_>>();
++    assert_eq!(chains, vec![Id(slots[0]), Id(slots[0]), Id(slots[1]), Id(slots[1])]);
++}
