@@ -13,10 +13,11 @@ permissions:
 
 jobs:
   translator:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 25
     env:
       ARCH: x86_64-apple-darwin
+      HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -148,6 +149,7 @@ jobs:
           install_name_tool -id "@rpath/$lib" "$lib"
           codesign -f -s - "$lib"
           codesign --verify --strict "$lib"
+          lipo -info "$lib" | grep -q "x86_64"
           nm -gUj "$lib" | grep -Fx _nvmtl_translate
           cp "$lib" libnvmtl_translate.dylib
           python3 - <<'PY'
