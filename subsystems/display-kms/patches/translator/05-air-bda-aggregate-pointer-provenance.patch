@@ -75,7 +75,7 @@ index f2b3dca..8e0d07d 100644
          &mut self,
          call: &LlCall,
 diff --git a/translator/translator/src/native/emitter/body/core_inst.rs b/translator/translator/src/native/emitter/body/core_inst.rs
-index 71e139a..d61c3aa 100644
+index 71e139a..967f87d 100644
 --- a/translator/translator/src/native/emitter/body/core_inst.rs
 +++ b/translator/translator/src/native/emitter/body/core_inst.rs
 @@ -734,6 +734,43 @@ impl Emitter {
@@ -217,7 +217,7 @@ index 71e139a..d61c3aa 100644
          if self.emit_mtl_force_not_checked_load_call(&call, &name, instructions)? {
              return Ok(());
          }
-@@ -2655,3 +2702,334 @@ impl Emitter {
+@@ -2655,3 +2702,362 @@ impl Emitter {
          hints.insert(last, merged);
      }
  }
@@ -552,22 +552,67 @@ index 71e139a..d61c3aa 100644
 +    assert_eq!(insts.len(), start);
 +    assert!(!e.bda_direct_addresses.contains_key("unsafe_reload"));
 +}
++
++#[test]
++fn w18_vfx_b_inline_alias_non_descriptor_roundtrip() {
++    let (mut e, slot, view, mut insts) = w18_descriptor_slot();
++    let word = LlType::Int(64);
++    e.begin_local_field_block(0);
++    assert!(e.emit_pointer_to_local_field_store(&view, &slot, &word, &mut insts).unwrap());
++    let canonical = e.local_pointer_field_key(&slot).unwrap().unwrap();
++    e.bind_inline_parameter("param", slot.clone(), &mut insts).unwrap();
++    let param = TypedValue { ty: slot.ty.clone(), value: LlValue::Local("param".into()) };
++    let raw = e.raw_local_pointer_field_key(&param).unwrap().unwrap();
++    assert_ne!(raw.root, canonical.root);
++    e.emit_alloca_typed("tbl".into(), &word, &mut insts).unwrap();
++    let tbl = TypedValue { ty: LlType::Ptr(0), value: LlValue::Local("tbl".into()) };
++    assert!(e.emit_pointer_to_local_field_store(&tbl, &param, &word, &mut insts).unwrap());
++    assert!(!e.local_pointer_fields.contains_key(&canonical));
++    assert!(!e.descriptor_zero_local_fields.contains(&canonical));
++    assert!(e.local_pointer_fields.contains_key(&raw));
++    e.bda_pointer_tables.insert("reload_tbl".into());
++    let reload = e.result_id("reload_tbl", &LlType::Ptr(0)).unwrap();
++    let start = insts.len();
++    assert!(e.emit_pointer_from_local_field_load(
++        "reload_tbl", reload, &LlType::Ptr(0), &param, &word, &mut insts,
++    ).unwrap());
++    assert!(!e.bda_direct_addresses.contains_key("reload_tbl"));
++    assert!(!insts[start..].iter().any(|i| i.class.opcode == Op::Load));
++    assert_eq!(e.pointer_forward_values.get("reload_tbl"), Some(&tbl));
++}
 diff --git a/translator/translator/src/native/emitter/body/reinterpret_pointer.rs b/translator/translator/src/native/emitter/body/reinterpret_pointer.rs
-index 0b8e741..46ae7f3 100644
+index 0b8e741..ed6d970 100644
 --- a/translator/translator/src/native/emitter/body/reinterpret_pointer.rs
 +++ b/translator/translator/src/native/emitter/body/reinterpret_pointer.rs
-@@ -233,6 +233,27 @@ impl Emitter {
+@@ -229,10 +229,43 @@ impl Emitter {
+         if !local_pointer_field_pointee(pointee) || !matches!(object_ty, LlType::Ptr(_)) {
+             return Ok(false);
+         }
+-        let Some(key) = self.local_pointer_field_key(ptr)? else {
++        let raw_key = self.raw_local_pointer_field_key(ptr)?;
++        let canonical_key = self.local_pointer_field_key(ptr)?;
++        let Some(canonical_key) = canonical_key.or_else(|| raw_key.clone()) else {
++            return Ok(false);
++        };
++        let placeholder = self.bda_device_pointers && self.is_proven_descriptor_pointer(object);
++        let Some(store_key) = (if placeholder { Some(canonical_key.clone()) } else { raw_key.clone() }) else {
++            self.local_pointer_fields.remove(&canonical_key);
++            self.entry_local_descriptor_fields.remove(&canonical_key);
++            self.record_local_overwrite(&canonical_key);
              return Ok(false);
          };
  
-+        // Replace the previous binding even for null, undef and direct BDA
-+        // addresses. Other pointer-table users still need the new value.
-+        self.local_pointer_fields.remove(&key);
-+        self.entry_local_descriptor_fields.remove(&key);
-+        let placeholder = self.bda_device_pointers && self.is_proven_descriptor_pointer(object);
++        // Replace previous bindings on both canonical and raw keys so aliases
++        // cannot observe stale values across descriptor/non-descriptor writes.
++        self.local_pointer_fields.remove(&canonical_key);
++        if let Some(raw_key) = &raw_key {
++            self.local_pointer_fields.remove(raw_key);
++        }
++        self.entry_local_descriptor_fields.remove(&canonical_key);
 +        if placeholder {
-+            let overlaps = |field: &LocalPointerField| field.root == key.root
-+                && (field.indices.starts_with(&key.indices) || key.indices.starts_with(&field.indices));
++            let overlaps = |field: &LocalPointerField| field.root == canonical_key.root
++                && (field.indices.starts_with(&canonical_key.indices)
++                    || canonical_key.indices.starts_with(&field.indices));
 +            if self.current_block.as_deref().is_some_and(|cur_block| {
 +                self.bda_forwarded_local_fields.iter().any(|(field, load_blocks)| {
 +                    overlaps(field) && load_blocks.iter().any(|load_block| {
@@ -579,27 +624,60 @@ index 0b8e741..46ae7f3 100644
 +            }
 +            self.same_block_overwritten_zero_fields.retain(|field| !overlaps(field));
 +        } else {
-+            self.record_local_overwrite(&key);
++            self.record_local_overwrite(&canonical_key);
 +        }
          let ptr_id = self.value_id(&ptr.value, &ptr.ty)?;
          if self.bda_device_pointers && *pointee == LlType::Int(64) {
              if let LlValue::Local(object_name) = &object.value {
-@@ -283,6 +304,14 @@ impl Emitter {
+@@ -241,8 +274,8 @@ impl Emitter {
+                         crate::emit_sidecar::LocalPointerFieldStore {
+                             id: address,
+                             source: address,
+-                            root: key.root,
+-                            indices: key.indices.clone(),
++                            root: store_key.root,
++                            indices: store_key.indices.clone(),
+                         },
+                     );
+                     instructions.push(Self::inst(
+@@ -251,7 +284,7 @@ impl Emitter {
+                         None,
+                         vec![Operand::IdRef(ptr_id), Operand::IdRef(address)],
+                     ));
+-                    self.local_pointer_fields.insert(key, object.clone());
++                    self.local_pointer_fields.insert(store_key, object.clone());
+                     return Ok(true);
+                 }
+             }
+@@ -273,8 +306,8 @@ impl Emitter {
+             crate::emit_sidecar::LocalPointerFieldStore {
+                 id: zero,
+                 source,
+-                root: key.root,
+-                indices: key.indices.clone(),
++                root: store_key.root,
++                indices: store_key.indices.clone(),
+             },
+         );
+         instructions.push(Self::inst(
+@@ -283,7 +316,15 @@ impl Emitter {
              None,
              vec![Operand::IdRef(ptr_id), Operand::IdRef(zero)],
          ));
+-        self.local_pointer_fields.insert(key, object.clone());
 +        if placeholder {
-+            self.descriptor_zero_local_fields.insert(key.clone());
++            self.descriptor_zero_local_fields.insert(canonical_key.clone());
 +            if self.in_entry_block && !self.non_entry_mutated_allocas.iter().any(|name| {
-+                self.values.get(name).is_some_and(|(id, _)| *id == key.root)
++                self.values.get(name).is_some_and(|(id, _)| *id == canonical_key.root)
 +            }) {
-+                self.entry_local_descriptor_fields.insert(key.clone());
++                self.entry_local_descriptor_fields.insert(canonical_key);
 +            }
 +        }
-         self.local_pointer_fields.insert(key, object.clone());
++        self.local_pointer_fields.insert(store_key, object.clone());
          Ok(true)
      }
-@@ -302,22 +331,87 @@ impl Emitter {
+ 
+@@ -302,22 +343,87 @@ impl Emitter {
          if !local_pointer_field_pointee(pointee) {
              return Ok(false);
          }
@@ -691,7 +769,7 @@ index 0b8e741..46ae7f3 100644
      pub(in crate::native::emitter) fn bda_forwards_local_pointer_field(
          &self,
          result_name: &str,
-@@ -375,7 +469,7 @@ impl Emitter {
+@@ -375,7 +481,7 @@ impl Emitter {
              .get(key)
              .cloned()
              .filter(|stored| {
@@ -700,7 +778,7 @@ index 0b8e741..46ae7f3 100644
                      .ir
                      .preinlined_helper_pointer_loads
                      .contains(result_name)
-@@ -1552,7 +1646,62 @@ impl Emitter {
+@@ -1552,7 +1658,62 @@ impl Emitter {
          Ok(true)
      }
  
@@ -764,7 +842,7 @@ index 0b8e741..46ae7f3 100644
          &self,
          ptr: &TypedValue,
      ) -> Result<Option<LocalPointerField>, String> {
-@@ -1600,6 +1749,34 @@ impl Emitter {
+@@ -1600,6 +1761,34 @@ impl Emitter {
          }))
      }
  
