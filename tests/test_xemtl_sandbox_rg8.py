@@ -43,6 +43,93 @@ class SandboxRG8(unittest.TestCase):
         self.assertIn("if (enabled && !spvData) spvData = nvmtl_spvcache_read(leaf, spvp", SOURCE)
         self.assertIn("if (fcCacheOn) hit = nvmtl_spvcache_read(memoKey, path", SOURCE)
 
+    def test_atomic_stores(self):
+        writer = function("nvmtl_cache_write_atomic")
+        self.assertIn("O_EXCL | O_NOFOLLOW | O_CLOEXEC", writer)
+        self.assertNotIn("fsync", writer)
+        self.assertNotIn("O_TRUNC", SOURCE)
+        # The translator's scratch input is unrelated to persistent caches.
+        self.assertNotIn("writeToFile:", SOURCE.replace("[air writeToFile:inp atomically:NO]", ""))
+        for data, path in (("spvData", "spvp"), ("out", "p"), ("[NSData dataWithBytes:&r length:sizeof r]", "rp"),
+                           ("d", "path"), ("result", "path"), ("data", "path")):
+            self.assertIn(f"nvmtl_cache_write_atomic({data}, {path})", SOURCE)
+        for text in ("memoryIR", "ll"):
+            self.assertIn(f"nvmtl_cache_write_string_atomic({text}, cache)", SOURCE)
+        self.assertIn("return nvmtl_cache_write_atomic(data, path);", function("nvmtl_fcwarm_write_atomic"))
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires Darwin sandbox")
+    def test_webkit_syscalls(self):
+        import platform
+        profile = Path("/System/Library/Frameworks/WebKit.framework/Versions/A/Resources/com.apple.WebKit.GPUProcess.sb")
+        if int(platform.mac_ver()[0].split(".")[0]) >= 26:
+            sb = profile.read_text()
+            start = sb.index("(when (defined? 'syscall-unix)")
+            block = sb[start:sb.index("\n(when ", start + 1)]
+        else:
+            # macOS 15 CI has a different WebKit profile.
+            block = """(deny syscall-unix)
+(allow syscall-unix (syscall-number
+    SYS_exit SYS_getuid SYS_geteuid SYS_getgid SYS_issetugid SYS_getpid
+    SYS_open SYS_openat SYS_open_nocancel SYS_close SYS_close_nocancel
+    SYS_mkdir SYS_mkdirat SYS_faccessat SYS_access SYS_rename SYS_unlink
+    SYS_fstat64 SYS_fstatat64 SYS_stat64 SYS_lstat64 SYS_readlink SYS_getattrlist
+    SYS_fcntl SYS_fcntl_nocancel SYS_read SYS_read_nocancel SYS_write SYS_write_nocancel
+    SYS_mmap SYS_munmap SYS_mprotect SYS_madvise SYS_thread_selfid
+    SYS_ulock_wait SYS_ulock_wake SYS_gettimeofday SYS_getentropy))"""
+        guard = (ROOT / SLICE).with_name("10-xemtl-vk-pipeline-cache.patch").read_text()
+        guard = re.search(r"^\+static BOOL nvmtl_disk_cache_disallowed.*?^\+}", guard, re.M | re.S).group()
+        functions = "\n".join(function(n) for n in (
+            "nvmtl_is_shared_ro_path", "nvmtl_scoped_cache", "nvmtl_cache_write_atomic",
+            "nvmtl_cache_write_string_atomic", "nvmtl_spvcache_file", "nvmtl_cache_valid", "nvmtl_spvcache_read"))
+        exercise("""
+#import <Foundation/Foundation.h>
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sandbox.h>
+#include <stdatomic.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#define getprogname() "com.apple.WebKit.GPU"
+#define NVMTL_SHARED_RO_ROOT "/shared"
+static NSString *nvmtl_shared_root(void) { return @NVMTL_SHARED_RO_ROOT; }
+static NSString *nvmtl_shared_ro_sibling(NSString *leaf, NSString *sub) { return nil; }
+static _Atomic unsigned long gSpvRoHits;
+""" + re.sub(r"^\+", "", guard, flags=re.M) + "\n" + functions + """
+int main(void) { @autoreleasepool {
+    char cwd[PATH_MAX];
+    assert(getcwd(cwd, sizeof cwd));
+    NSString *root = @(cwd);
+    NSString *c = [root stringByAppendingString:@"/C/com.apple.WebKit.GPU+client"];
+    NSString *t = [root stringByAppendingString:@"/T/com.apple.WebKit.GPU+client"];
+    assert(!mkdir("C", 0700) && !mkdir("T", 0700));
+    assert(!mkdir(c.fileSystemRepresentation, 0700) && !mkdir(t.fileSystemRepresentation, 0700));
+    assert(!setenv("TMPDIR", t.fileSystemRepresentation, 1));
+    int fd = open("probe", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    assert(fd >= 0 && !fsync(fd) && getegid() != (gid_t)-1);
+    char *err = NULL;
+    if (sandbox_init(""" + json.dumps("(version 1)(allow default)\n" + block) + """, 0, &err)) {
+        fprintf(stderr, "%s\\n", err);
+        return 1;
+    }
+    errno = 0;
+    assert(getegid() == (gid_t)-1 && errno == EPERM);
+    errno = 0;
+    assert(fsync(fd) == -1 && errno == EPERM);
+    close(fd);
+    assert(!nvmtl_disk_cache_disallowed());
+    NSString *dir = nvmtl_scoped_cache(@"spvcache");
+    assert([dir isEqual:[c stringByAppendingString:@"/xemtl/spvcache"]]);
+    NSString *leaf = @"key.fragment.tag.c3.spv", *path = [dir stringByAppendingPathComponent:leaf];
+    uint32_t words[] = {0x07230203, 0x10000, 0, 8, 0, (5u<<16)|15, 4, 1, 0x6e69616d, 0, (1u<<16)|56};
+    NSData *data = [NSData dataWithBytes:words length:sizeof words];
+    assert(nvmtl_cache_write_string_atomic(@"old", path));
+    assert(nvmtl_cache_write_atomic(data, path));
+    BOOL shared = YES;
+    assert([nvmtl_spvcache_read(leaf, path, &shared) isEqual:data] && !shared);
+}}
+""", objc=True)
+
     def test_scoped_webkit_cache(self):
         # Public C/T roots have no client suffix. Only TMPDIR supplies it.
         self.assertIn('dir = nvmtl_scoped_cache(@"aircache");', SOURCE)

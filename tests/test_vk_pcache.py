@@ -248,13 +248,14 @@ int main(void) {
         run_native("vkpc_files", src, "c", FLAGS)
 
     def test_process_guards(self):
-        src = headers("assert.h string.h sys/types.h") + r"""
+        src = headers("assert.h string.h sys/types.h errno.h stdatomic.h") + r"""
 typedef int BOOL; enum { NO, YES }; typedef enum { PC_OFF, PC_WS, PC_TEST } pc_scope;
 static struct identity { uid_t u, eu; gid_t g, eg; int changed; const char *name; } id;
 #define getuid() id.u
 #define geteuid() id.eu
 #define getgid() id.g
-#define getegid() id.eg
+static int calls, failure;
+#define getegid() (++calls, errno = failure, id.eg)
 #define issetugid() id.changed
 #define getprogname() id.name
 static const char *test_force;
@@ -277,6 +278,23 @@ int main(void) {
     assert(pc_get_scope() == PC_OFF); id = (struct identity){501,501,20,20,0,"app"}; test_force = "10";
     assert(pc_get_scope() == PC_OFF); test_force = NULL; assert(pc_get_scope() == PC_OFF);
     id.name = NULL; assert(!nvmtl_disk_cache_disallowed());
+    test_force = "1";
+    id = (struct identity){501,501,20,(gid_t)-1,0,"com.apple.WebKit.GPU"};
+    errno = EBUSY;
+    assert(nvmtl_disk_cache_disallowed() && errno == EBUSY);
+    assert(pc_get_scope() == PC_OFF && errno == EBUSY);
+    failure = EPERM;
+    calls = 0;
+    id.changed = 1;
+    assert(nvmtl_disk_cache_disallowed() && pc_get_scope() == PC_OFF);
+    id.changed = 0; id.eu = 502;
+    assert(nvmtl_disk_cache_disallowed() && pc_get_scope() == PC_OFF && !calls);
+    id.eu = 501;
+    assert(!nvmtl_disk_cache_disallowed() && errno == EBUSY && calls == 1);
+    assert(!nvmtl_disk_cache_disallowed() && errno == EBUSY && calls == 1);
+    assert(pc_get_scope() == PC_TEST && errno == EBUSY && calls == 2);
+    id = (struct identity){0,88,0,(gid_t)-1,1,ws};
+    assert(nvmtl_disk_cache_disallowed() && pc_get_scope() == PC_OFF);
 }
 """
         run_native("vkpc_scope", src, "c", FLAGS)
