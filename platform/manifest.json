@@ -213,7 +213,8 @@
       "subsystems/display-kms/patches/slices/41-xemtl-protected-ccs-scanout.patch",
       "subsystems/display-kms/patches/slices/45-xemtl-sandbox-and-rg8-srgb.patch",
       "subsystems/display-kms/patches/slices/46-xemtl-lazy-device-and-reclaim.patch",
-      "subsystems/display-kms/patches/slices/47-iosurface-app-write-sync.patch"
+      "subsystems/display-kms/patches/slices/47-iosurface-app-write-sync.patch",
+      "subsystems/display-kms/patches/slices/48-xemtl-mps-correctness-and-qos.patch"
     ],
     "kms_translator": [
       "subsystems/display-kms/patches/translator/01-air-inline-splat.patch",

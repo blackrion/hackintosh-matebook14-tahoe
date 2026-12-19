@@ -21,7 +21,7 @@ SLICES = Path("subsystems/display-kms/patches/slices")
 ROUTES = {
     "kms_core": (stack.CORE_INCLUDES, [1, 2, 3, 4, 5, 14, 15, 16, 25, 28, 32, 37, 42, 43, 44, 47]),
     "kms_drm": (stack.DRM_INCLUDES, [3]),
-    "kms_plugin": (stack.PLUGIN_INCLUDES, [1, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 29, 30, 31, 33, 34, 35, 36, 38, 39, 40, 41, 45, 46, 47]),
+    "kms_plugin": (stack.PLUGIN_INCLUDES, [1, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 29, 30, 31, 33, 34, 35, 36, 38, 39, 40, 41, 45, 46, 47, 48]),
 }
 
 def additions(name, directory=SLICES, markers="+"):
@@ -36,6 +36,15 @@ def section(code, start, end):
     return code[i:code.index(end, i)]
 
 class PatchSlices(unittest.TestCase):
+    def test_mps_presubmit_and_heap_aliasing(self):
+        code = patched("48-xemtl-mps-correctness-and-qos.patch")
+        self.assertIn("nvmtl_managed_snapshot(&dirty) || nvmtl_zero_flush() || nvmtl_managed_flush(dirty)", code)
+        self.assertIn("nvmtl_qos_take(&g_utility, 16, 240)", code)
+        barrier = section(code, "void nvmtl_vk_cmd_barrier_c2c", "VkMemoryBarrier mb")
+        self.assertIn("nvmtl_vk_vendor() == 0x8086", barrier)
+        self.assertIn("nvmtl_vk_cmd_barrier(c);", barrier)
+        self.assertIn("ici->flags |= VK_IMAGE_CREATE_ALIAS_BIT;", code)
+
     def test_late_frame_floor_expires(self):
         code = patched("14-kernel-flip-timeout.patch")
         streak = section(code, "static int gIopXeBoostStreak", "struct NVXeFlipMapping")
@@ -1363,7 +1372,7 @@ int main(void) {
     def test_order_and_routing(self):
         manifest = stack.load_manifest()
         files = sorted(p.relative_to(REPO) for p in (REPO / SLICES).glob("*.patch"))
-        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 48)))
+        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 49)))
         docs = (REPO / SLICES.parent / "README.md").read_text()
         self.assertEqual([line for line in docs.splitlines() if line.startswith("| `")],
                          slice_index.render(manifest["patches"]).splitlines()[2:])

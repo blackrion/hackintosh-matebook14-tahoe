@@ -51,6 +51,7 @@
 | `45-xemtl-sandbox-and-rg8-srgb` | plugin |
 | `46-xemtl-lazy-device-and-reclaim` | plugin |
 | `47-iosurface-app-write-sync` | core, plugin |
+| `48-xemtl-mps-correctness-and-qos` | plugin |
 
 Slice 44 keeps brightness on AppleBacklightDisplay and the existing i915
 backlight path. It publishes paired parameters and native property-change

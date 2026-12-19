@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import re
+import subprocess
+import tempfile
+from pathlib import Path
 import unittest
 
 from _native import run_native, headers, WARN, ARC
@@ -474,18 +477,25 @@ int main(void) {
     return run_native("kms_sleep_gate", src, "c", ["-std=c11", "-pthread", "-O2", *WARN])
 
 def test_runtime_qos() -> str:
-    patch = "08-xemtl-safety-video-qos.patch"
-    files = {name: patch_source(patch, "plugin/" + name) for name in ("NVMTLQoS.h", "NVMTLQoS.m")}
+    # Replay the QoS files through the current slice, including the queue priority gate.
+    with tempfile.TemporaryDirectory() as tmp:
+        patches = [next(SLICES.glob(f"{n:02d}-*.patch")) for n in (8, 38, 45, 48)]
+        subprocess.run(["git", "apply", "--include=plugin/NVMTLQoS.*", *patches], cwd=tmp, check=True)
+        files = {name: (Path(tmp) / "plugin" / name).read_text() for name in ("NVMTLQoS.h", "NVMTLQoS.m")}
     src = headers("assert.h stdio.h stdlib.h sys/resource.h pthread/qos.h time.h") + r"""
 #include "NVMTLQoS.h"
 static uint64_t now = 1; static int queries, bg; static qos_class_t test_qos = QOS_CLASS_DEFAULT;
-static int priority(int which, id_t who) {
+static int fake_priority(int which, id_t who) {
     assert(which == PRIO_DARWIN_PROCESS && !who); ++queries; return bg ? PRIO_DARWIN_BG : 0;
 }
 static uint64_t uptime(clockid_t id) { assert(id == CLOCK_UPTIME_RAW); return now; }
-#define getpriority priority
+#define getpriority fake_priority
 #define clock_gettime_nsec_np uptime
 #define qos_class_self() test_qos
+#include <unistd.h>
+static unsigned sleeps;
+static int delay(useconds_t us) { ++sleeps; now += us * 1000ull; return 0; }
+#define usleep delay
 #import "NVMTLQoS.m"
 int main(void) {
     assert(nvmtl_qos_classify_runtime("WindowServer", QOS_CLASS_BACKGROUND, 1) == NVMTL_QOS_WS);
@@ -500,13 +510,25 @@ int main(void) {
         assert(nvmtl_qos_classify_runtime(app, QOS_CLASS_BACKGROUND, 0) == NVMTL_QOS_BACKGROUND);
         assert(nvmtl_qos_classify_runtime(app, QOS_CLASS_DEFAULT, 0) == NVMTL_QOS_FOREGROUND);
     }
-    setprogname("Safari"); nvmtl_qos_bucket *b = &g_bucket[NVMTL_QOS_BACKGROUND]; nvmtl_qos_commit_gate();
+    setprogname("Safari"); nvmtl_qos_bucket *b = &g_background; nvmtl_qos_commit_gate();
     bg = 1; now += 249999999; nvmtl_qos_commit_gate();
     assert(queries == 1 && !b->last_ns); now++; nvmtl_qos_commit_gate();
     assert(queries == 2 && b->last_ns == now); bg = 0; now += 250000000;
     nvmtl_qos_commit_gate(); assert(queries == 3 && b->last_ns < now); test_qos = QOS_CLASS_BACKGROUND;
     nvmtl_qos_commit_gate(); assert(queries == 3 && b->last_ns == now); test_qos = QOS_CLASS_USER_INTERACTIVE;
     ++now; nvmtl_qos_commit_gate(); assert(queries == 3 && b->last_ns < now);
+    assert(nvmtl_qos_classify("app", 0) == NVMTL_QOS_FOREGROUND);
+    assert(nvmtl_qos_classify("WindowServer", 0) == NVMTL_QOS_WS);
+    assert(nvmtl_qos_classify("photoanalysisd", 0) == NVMTL_QOS_BACKGROUND);
+    test_qos = QOS_CLASS_UTILITY;
+    for (int i = 0; i < 16; ++i) nvmtl_qos_commit_gate();
+    assert(!sleeps);
+    uint64_t start = now;
+    nvmtl_qos_commit_gate();
+    assert(sleeps == 1 && now - start >= 4166666 && now - start < 5000000);
+    test_qos = QOS_CLASS_DEFAULT;
+    nvmtl_qos_commit_gate();
+    assert(sleeps == 1);
     puts("PASS: Darwin QoS classes, process cache, commit throttling and recovery"); return 0;
 }
 """
