@@ -21,6 +21,108 @@ FLAGS = ["-std=gnu11", *WARN]
 
 
 class LazyReclaim(unittest.TestCase):
+    def test_device_access(self):
+        probe = section("static int nvmtl_vk_probe_device_access(void)", "@implementation XeMTLDevice")
+        self.assertNotRegex(probe, r"\bopen\s*\(")
+        self.assertNotIn("IOConnectCall", probe)
+        self.assertNotRegex(probe, r"\b(?:20|21)\b")
+        guard = section("    if (!nvmtl_process_is_allowed())", "        [self nvmtlProbeGPUPass];")
+        provider = section("static io_service_t g_nmx_accel;", "/* a process that starts Vulkan")
+        self.assertLess(guard.index("nvmtl_vk_probe_device_access()"),
+                        guard.index("nvmtl_vk_set_accelerator(port)"))
+        self.assertLess(CODE.index(guard), CODE.index("gNVMTLMainDevice = self"))
+        run_native("lazy_access", headers("assert.h pthread.h stdbool.h stdint.h string.h unistd.h") + r"""
+typedef int io_service_t, io_connect_t, kern_return_t;
+#define mach_port_t unsigned int
+enum { KERN_SUCCESS, IO_OBJECT_NULL = 0, kIOMainPortDefault = 0, FLMH_BOARD_VENDOR_ID = 0x8086 };
+enum { OK, DENIED, EMPTY, NO_SERVICE, ERROR_CONN, EAGER_FAIL };
+static int mode, services, clients, opens, reads, retains, readable, marker;
+static const char *nv, *xe;
+static const char *env_lookup(const char *key) {
+    if (!strcmp(key, "NVMTL_SANDBOX_XGDR")) return nv;
+    if (!strcmp(key, "XEMTL_SANDBOX_XGDR")) return xe;
+    assert(!strcmp(key, "XEMTL_EAGER_VK"));
+    return mode == EAGER_FAIL ? "1" : NULL;
+}
+static int check_access(const char *path, int flags) {
+    if (!strcmp(path, "/dev/dri/renderD128")) {
+        assert(flags == R_OK);
+        ++reads;
+        return readable ? 0 : -1;
+    }
+    assert(flags == F_OK);
+    if (!strcmp(path, "/Library/GPUBundles/nvmtl/enable-sandbox-xgdr")) return marker == 1 ? 0 : -1;
+    assert(!strcmp(path, "/Library/GPUBundles/xemtl/enable-sandbox-xgdr"));
+    return marker == 2 ? 0 : -1;
+}
+#define getenv env_lookup
+#define getprogname() "ordinary"
+#define access check_access
+#define mach_task_self() 1
+#define IOServiceMatching(name) (!strcmp(name, "NMXAccel"))
+#define IOServiceGetMatchingService(port, match) (assert(match), mode == NO_SERVICE ? 0 : ++services)
+static int IOServiceOpen(int svc, int task, unsigned type, int *conn) {
+    assert(svc == 1 && task == 1 && type == 0x58474452u);
+    ++opens;
+    if (mode != DENIED && mode != EMPTY) *conn = ++clients;
+    return mode == DENIED || mode == ERROR_CONN ? (int)0xe00002e2u : 0;
+}
+#define IOServiceClose(conn) do { assert((conn) == 1 && clients == 1); --clients; } while (0)
+#define IOObjectRelease(svc) do { assert((svc) == 1 && services == 1); --services; } while (0)
+#define IOObjectConformsTo(port, name) (!strcmp(name, "NMXAccel"))
+#define IOObjectRetain(port) (assert((port) == 7), ++retains, KERN_SUCCESS)
+#define nvmtl_pci_vendor_of(port) FLMH_BOARD_VENDOR_ID
+static pthread_mutex_t g_provider_lock = PTHREAD_MUTEX_INITIALIZER;
+""" + probe + provider + """
+#define nil 0
+#define nvlog(...) ((void)0)
+#define nvmtl_process_is_allowed() 1
+#define nvmtl_vk_vendor() FLMH_BOARD_VENDOR_ID
+#define nvmtl_vk_working_set() 0
+#define nvmtl_install_hw_resource_pools(dev) ((void)0)
+#define nvmtl_vk_ensure_ready() (mode == EAGER_FAIL)
+static int init_device(int port) {
+""" + guard + """
+    }
+    return 1;
+}
+static void check(int scenario, int expect, int expected_opens, int expected_reads) {
+    mode = scenario;
+    opens = reads = retains = g_nmx_accel = 0;
+    assert(init_device(7) == expect);
+    assert(opens == expected_opens && reads == expected_reads);
+    assert(!services && !clients);
+    assert(retains == expect && g_nmx_accel == (expect ? 7 : 0));
+}
+int main(void) {
+    nv = "1";
+    readable = 1;
+    check(OK, 1, 1, 0);
+    check(DENIED, 0, 1, 0);
+    check(ERROR_CONN, 0, 1, 0);
+    check(EMPTY, 0, 1, 0);
+    check(NO_SERVICE, 0, 0, 0);
+    check(EAGER_FAIL, 0, 0, 0);
+    nv = NULL;
+    xe = "1";
+    check(OK, 1, 1, 0);
+    xe = NULL;
+    for (marker = 1; marker <= 2; ++marker) check(OK, 1, 1, 0);
+    marker = 0;
+    check(OK, 1, 0, 1);
+    readable = 0;
+    check(OK, 0, 0, 1);
+    marker = 1;
+    nv = "0";
+    xe = "1";
+    check(OK, 0, 0, 1);
+    g_nmx_accel = 42;
+    nv = "1";
+    mode = DENIED;
+    assert(!init_device(7) && g_nmx_accel == 42 && !retains && !services && !clients);
+}
+""", "c", FLAGS)
+
     def test_startup(self):
         start = section("static pthread_mutex_t g_start_lock", "int nvmtl_vk_init(void) {")
         harness = COMMON + r"""
