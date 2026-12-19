@@ -51,13 +51,18 @@ def _check_policy_stages(path: pathlib.Path) -> None:
             assert not errors, errors
             assert summary == f"{len(rules)} rules"
 
+    phase3a = ["-VTDecoderXPCService", "-VTEncoderXPCService", "-SecurityAgent"]
+    phase3a_retired = ["-iconservicesagent", "-iconservicesd", "-Dock", "-alma-ocr", "-photoanalysisd"]
+    required_by_stage = {
+        "legacy": core, "phase1": core, "phase2": core, "phase3a": phase3a, "phase3": [],
+    }
     for stage, denies in [("legacy", browser + group_b + last), ("phase1", group_b + last),
-                          ("phase2", last), ("phase3", [])]:
+                          ("phase2", last), ("phase3a", phase3a), ("phase3", [])]:
         rules = denies + armed + ["*"]
         check(stage, rules)
         check(stage, rules[:-1], "Missing catch-all")
         check(stage, rules + ["*"], "Duplicate catch-all")
-        for rule in armed + (core if stage != "phase3" else []):
+        for rule in armed + required_by_stage[stage]:
             check(stage, [r for r in rules if r != rule], rule)
         for bad, error in [("!*", "Wildcard"), ("-Foo?", "Wildcard"), ("-WindowServer", "Conflicting"),
                            ("-Test ", "trailing whitespace"), ("-Test#x", "inline"),
@@ -70,6 +75,8 @@ def _check_policy_stages(path: pathlib.Path) -> None:
         check("phase1", [rule] + last + tail, "retired browser")
     for rule in browser + group_b:
         check("phase2", [rule] + last + tail, "unexpected deny")
+    for rule in phase3a_retired + ["Dock", "!Dock", "+Dock"]:
+        check("phase3a", [rule] + phase3a + tail, "unexpected rule")
     for rule in ["-Dock", "Dock", "!Dock", "+Dock", " -Dock"]:
         check("phase3", [rule] + tail, "unexpected rule")
     check("phase3", ["!Terminal"] + tail, "duplicate rule")
@@ -266,10 +273,10 @@ def main() -> int:
         late_deny.write_text(good_allow.read_text() + "-LateDaemon\n", encoding="utf-8")
         _expect_fail(ci.check_nvmtl_allow(late_deny)[0], "after catch-all wildcard", "deny after *")
 
-        no_dock = tmp / "nodock-allow.txt"
-        no_dock.write_text(good_allow.read_text().replace("-Dock\n", ""), encoding="utf-8")
-        _expect_fail(ci.check_nvmtl_allow(no_dock)[0], "-Dock", "missing -Dock")
-        _expect_fail(ci.check_nvmtl_allow(good_allow, live_path=no_dock)[0], "differs", "live allow drift")
+        no_sec = tmp / "nosec-allow.txt"
+        no_sec.write_text(good_allow.read_text().replace("-SecurityAgent\n", ""), encoding="utf-8")
+        _expect_fail(ci.check_nvmtl_allow(no_sec)[0], "-SecurityAgent", "missing -SecurityAgent")
+        _expect_fail(ci.check_nvmtl_allow(good_allow, live_path=no_sec)[0], "differs", "live allow drift")
 
         # AuxKC exact 4 WTL kexts passes; missing XeGfxDisplay or XeGfx in /Library/Extensions or AuxKC rejected
         ext_ok = tmp / "ExtOK"

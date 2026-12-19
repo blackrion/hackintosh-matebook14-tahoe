@@ -70,8 +70,10 @@ NVMTL_CORE_DENY = ("-VTDecoderXPCService", "-VTEncoderXPCService", "-iconservice
 NVMTL_REQ_DENY = NVMTL_BROWSER_DENY + NVMTL_CORE_DENY
 # Bound phase2 by the final eight so renamed or new denies cannot replace retired B entries.
 NVMTL_PHASE2_DENY = NVMTL_CORE_DENY + ("-SecurityAgent", "-alma-ocr", "-photoanalysisd")
+# Bound phase3a by the final three (VT* + SecurityAgent) after retiring Vision/VFX/Dock five.
+NVMTL_PHASE3A_DENY = ("-VTDecoderXPCService", "-VTEncoderXPCService", "-SecurityAgent")
 NVMTL_STAGE_REQUIRED = {"legacy": NVMTL_REQ_DENY, "phase1": NVMTL_CORE_DENY,
-                        "phase2": NVMTL_CORE_DENY, "phase3": ()}
+                        "phase2": NVMTL_CORE_DENY, "phase3a": NVMTL_PHASE3A_DENY, "phase3": ()}
 NVMTL_REQ_ALLOW = ("!WindowServer", "!loginwindow", "!Terminal", "!WallpaperAgent",
                    "!WallpaperImageExtension", "!WallpaperVideoExtension")
 AUXKC_EXPECTED_WTL = {f"org.watchthelight.XeGfx{name}" for name in ("Accel", "AGDC", "Display", "IntelFB")}
@@ -444,6 +446,8 @@ def check_nvmtl_allow(allow_path: pathlib.Path, live_path: pathlib.Path | None =
             errors.append(f"{allow_path}:{lno}: phase1 retired browser rule {stripped!r}")
         if stage == "phase2" and stripped.startswith("-") and stripped not in NVMTL_PHASE2_DENY:
             errors.append(f"{allow_path}:{lno}: phase2 unexpected deny {stripped!r}")
+        if stage == "phase3a" and stripped not in NVMTL_PHASE3A_DENY and stripped not in NVMTL_REQ_ALLOW:
+            errors.append(f"{allow_path}:{lno}: phase3a unexpected rule {stripped!r}")
         if stage == "phase3" and stripped not in NVMTL_REQ_ALLOW:
             errors.append(f"{allow_path}:{lno}: phase3 unexpected rule {stripped!r}")
         if target in seen_targets and seen_targets[target] == stripped:

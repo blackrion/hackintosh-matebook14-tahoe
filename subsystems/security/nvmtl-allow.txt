@@ -1,16 +1,12 @@
-# policy-stage: phase2
+# policy-stage: phase3a
 # Intel GPU (XeGfx) Metal plugin policy (HUAWEI MateBook 14 2024 FLMH-XX-PCB)
-# Phase 2 (42 -> 8): Browser 3 + B-group 31 retired via pipe-free libdrm, MAP_ANON ANV state table,
-# Slice 45 RO sandbox + RG8 sRGB, Slice 46 lazy VkDevice + reclaim, and Slice 47 zero-lock IOSurface sync.
-# Remaining 8 special-domain entries await Phase 3 isolated sign-off; 6 armed boot-guard + '*' preserved.
+# Phase 3A (8 -> 3): Vision/MPS (alma-ocr, photoanalysisd) retired via Slice 48 (Managed zero-fill race,
+# ANV heap-alias barrier, Utility QoS) and VFX/Icon/Dock (iconservicesagent, iconservicesd, Dock) retired
+# via translator patches 04-06 (182/182 VFX fragments, 0 spirv-val errors).
+# Remaining 3 entries (VTDecoderXPCService, VTEncoderXPCService, SecurityAgent) await isolated sign-off.
 -VTDecoderXPCService
 -VTEncoderXPCService
--iconservicesagent
--iconservicesd
--Dock
 -SecurityAgent
--alma-ocr
--photoanalysisd
 !WindowServer
 !loginwindow
 !Terminal
