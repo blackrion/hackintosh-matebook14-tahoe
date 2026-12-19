@@ -1,12 +1,9 @@
-# policy-stage: phase3a
+# policy-stage: phase3
 # Intel GPU (XeGfx) Metal plugin policy (HUAWEI MateBook 14 2024 FLMH-XX-PCB)
-# Phase 3A (8 -> 3): Vision/MPS (alma-ocr, photoanalysisd) retired via Slice 48 (Managed zero-fill race,
-# ANV heap-alias barrier, Utility QoS) and VFX/Icon/Dock (iconservicesagent, iconservicesd, Dock) retired
-# via translator patches 04-06 (182/182 VFX fragments, 0 spirv-val errors).
-# Remaining 3 entries (VTDecoderXPCService, VTEncoderXPCService, SecurityAgent) await isolated sign-off.
--VTDecoderXPCService
--VTEncoderXPCService
--SecurityAgent
+# Phase 3 (3 -> 0): retire VTDecoderXPCService, VTEncoderXPCService and SecurityAgent.
+# Slice 08 skips decoder registration in the encoder service and vice versa.
+# Verified: VFX 182/182 fragments, RenderBox 78/78 and read-only shared spvcache.
+# Reboot validation pending for the new driver, cold login and lock/unlock.
 !WindowServer
 !loginwindow
 !Terminal

@@ -36,6 +36,15 @@ def section(code, start, end):
     return code[i:code.index(end, i)]
 
 class PatchSlices(unittest.TestCase):
+    def test_vt_xpc_registration_guards(self):
+        code = patched("08-xemtl-safety-video-qos.patch")
+        for role, opposite in (("dec", "Encoder"), ("enc", "Decoder")):
+            with self.subTest(role=role):
+                body = section(code, f"static void xemtl_intelxe_{role}_register(void)",
+                               f'if (getenv("XEMTL_NO_VIDEO{role.upper()}"))')
+                self.assertIn('if (!me || !strcmp(me, "WindowServer") || '
+                              f'!strcmp(me, "VT{opposite}XPCService")) return;', body)
+
     def test_mps_presubmit_and_heap_aliasing(self):
         code = patched("48-xemtl-mps-correctness-and-qos.patch")
         self.assertIn("nvmtl_managed_snapshot(&dirty) || nvmtl_zero_flush() || nvmtl_managed_flush(dirty)", code)

@@ -273,10 +273,10 @@ def main() -> int:
         late_deny.write_text(good_allow.read_text() + "-LateDaemon\n", encoding="utf-8")
         _expect_fail(ci.check_nvmtl_allow(late_deny)[0], "after catch-all wildcard", "deny after *")
 
-        no_sec = tmp / "nosec-allow.txt"
-        no_sec.write_text(good_allow.read_text().replace("-SecurityAgent\n", ""), encoding="utf-8")
-        _expect_fail(ci.check_nvmtl_allow(no_sec)[0], "-SecurityAgent", "missing -SecurityAgent")
-        _expect_fail(ci.check_nvmtl_allow(good_allow, live_path=no_sec)[0], "differs", "live allow drift")
+        no_ws = tmp / "no-ws-allow.txt"
+        no_ws.write_text(good_allow.read_text().replace("!WindowServer\n", ""), encoding="utf-8")
+        _expect_fail(ci.check_nvmtl_allow(no_ws)[0], "!WindowServer", "missing !WindowServer")
+        _expect_fail(ci.check_nvmtl_allow(good_allow, live_path=no_ws)[0], "differs", "live allow drift")
 
         # AuxKC exact 4 WTL kexts passes; missing XeGfxDisplay or XeGfx in /Library/Extensions or AuxKC rejected
         ext_ok = tmp / "ExtOK"

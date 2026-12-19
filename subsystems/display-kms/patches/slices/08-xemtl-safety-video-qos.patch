@@ -429,7 +429,7 @@ diff --git a/plugin/XeMTLDevice.m b/plugin/XeMTLDevice.m
 index 3218bcf..6200404 100644
 --- a/plugin/XeMTLDevice.m
 +++ b/plugin/XeMTLDevice.m
-@@ -514,6 +514,17 @@ static bool xemtl_intelxe_media_gt_ready(void)
+@@ -514,12 +514,23 @@ static bool xemtl_intelxe_media_gt_ready(void)
      return ready;
  }
  
@@ -447,6 +447,13 @@ index 3218bcf..6200404 100644
  static void xemtl_intelxe_dec_register(void)
  {
      static dispatch_once_t once;
+     dispatch_once(&once, ^{
+         const char *me = getprogname();
+-        if (!me || !strcmp(me, "WindowServer")) return;
++        if (!me || !strcmp(me, "WindowServer") || !strcmp(me, "VTEncoderXPCService")) return;
+         if (getenv("XEMTL_NO_VIDEODEC")) {
+             nvlog("intelxe-vt: XEMTL_NO_VIDEODEC set - not registering in %s", me);
+             return;
 @@ -554,6 +565,7 @@ static void xemtl_intelxe_dec_register(void)
              { 'hev1', "IntelXeHEVCDec_CreateInstance", @"io.github.yusufklncc.intelxe.videodecoder.hevc", "HEV1" },
              { 'vp09', "IntelXeVP9Dec_CreateInstance",  @"io.github.yusufklncc.intelxe.videodecoder.vp9",  "VP9"  },
@@ -481,7 +488,7 @@ index 3218bcf..6200404 100644
 +    static dispatch_once_t once;
 +    dispatch_once(&once, ^{
 +        const char *me = getprogname();
-+        if (!me || !strcmp(me, "WindowServer")) return;
++        if (!me || !strcmp(me, "WindowServer") || !strcmp(me, "VTDecoderXPCService")) return;
 +        if (getenv("XEMTL_NO_VIDEOENC")) {
 +            nvlog("intelxe-venc: XEMTL_NO_VIDEOENC set - not registering in %s", me);
 +            return;

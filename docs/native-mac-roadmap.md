@@ -22,7 +22,7 @@
 
 | 日常问题 | 目前证据 | 还要查什么 |
 |---|---|---|
-| 同一页面在不同应用里是否一样流畅 | W9-2 只读审计已完成 42 条[仓库策略](../subsystems/security/nvmtl-allow.txt)全项追溯：`1Password`、`ChatGPT` Chromium/Electron GPU 子进程已直连 `XeMTLDriver + ANV`。Wave 11–12 联合包已通过离线与隔离实机验证，生产仍拒绝 42 项 | 机主确认后实装，再按专项 E 的场景逐阶段签收 42 → 39 → 8 → 0 |
+| 同一页面在不同应用里是否一样流畅 | W9-2 只读审计已完成 42 条[仓库策略](../subsystems/security/nvmtl-allow.txt)全项追溯：`1Password`、`ChatGPT` Chromium/Electron GPU 子进程已直连 `XeMTLDriver + ANV`。Wave 11–12 联合包已通过离线与隔离实机验证，Wave 19 仓库策略已到 `phase3`（0 deny） | 新驱动部署重启后按专项 E 验收 VT 编解码、冷登录与锁屏解锁 |
 | 窗口动画偶尔拖沓 | 离线重烘焙已扩展支持 `--fcwarm`，共享 `spvcache` 由 607 条补齐至 **1,235 条**（`fc1: 0 → 314`、`refl1: 306 → 620`，覆盖此前重启后 WindowServer 31/31 次 2.9–5.6 s 慢编译键，615 份 SPIR-V 全过 `spirv-val`），并修复 `XeMTLDriver.bundle` 整包严格封签（`-67056`） | 重启复验 WindowServer 冷启 `fc cache` 命中与分段静置首动、运动中停顿 |
 | 静止后第一帧、夜览与指针 | 本机升频阈值 5800 µs、保持 250 ms，升频和硬件调色均有累计记录；切片 44 已修复切分辨率后 CoreDisplay 连续旧线性亮度回写（`disp.brightness` 实机 `Pass`，`0.78→0.48→0.48→0.78`）。光标请求计数本次为 0 | 逐次核对触发与画面、延迟、功耗。计数不能证明效果，单次零值不能证明硬件缺失 |
 | 多窗口与长时间使用 | 共享表面和延迟释放已有[资源回放](../tests/test_resource_contract.py)（36/36），`gpu.mtlfeat` 实机 `22 ok / 0 bad`（含 Metal 光追）；W10-3 已量化单进程持页账本与 `RG8 sRGB` 缺陷 | 推进惰性设备拉起、内存压力回收与 `RG8 sRGB` 修复，并验多输入与异常退出 |
@@ -133,6 +133,8 @@
 **Wave 12**　#126（切片 46）把 `VkDevice` 创建推迟到首次使用，加入内存压力和空闲 10 秒回收，以及线程本地暂存区（TLS staging）租约。#127 缩小 Mesa ANV Darwin 初始池并导出 `anv_xemtl_trim_bo_cache`。全栈联合包隔离实测中，31 进程只枚举设备的持页增量从估算基线 440.2 降至实测 0.00 MiB，10 进程绘制一帧后的持页增量从 243.17 降至回收后 99.78 MiB。
 
 **Wave 14–18（Phase 1 → Phase 2 → Phase 3A 上线）**　#128 为 `check_invariants.py` 补齐黑名单分阶段退役门禁；#129（切片 47）实现普通应用零 `IOSurfaceLock` 设备缓存发布同步，Safari 与 B 组 31 项顺利切至 `phase2`（42 → 8）。Wave 18 经 #134（切片 48，修复 Managed 零填充竞态、`MTLHeap` 别名缓存刷新与持续 `QOS_CLASS_UTILITY` 限流）与 #135（翻译器 04–06，VFX `default.metallib` 全量 182/182 片元、0 `spirv-val` 错、0 回归，附独立 `macos-15` 云端构建）实装重启复验通过后，将策略切至 `# policy-stage: phase3a`（**8 → 3**，退役 `alma-ocr`、`photoanalysisd`、`iconservicesagent`、`iconservicesd`、`Dock`，保留六条武装规则、`*` 与末 3 项 `VTDecoderXPCService`、`VTEncoderXPCService`、`SecurityAgent` 单独验收）。
+
+**Wave 19（Phase 3，仓库策略 3 → 0）**　切片 08 在解码服务中跳过编码器注册，在编码服务中跳过解码器注册。结合已有的 VFX 182/182 片元、RenderBox 78/78 与只读共享 `spvcache` 验证，[nvmtl-allow.txt](../subsystems/security/nvmtl-allow.txt) 切至 `# policy-stage: phase3`，移除上述最后三条拒绝规则，保留六条武装规则与兜底 `*`。新驱动部署并重启后，仍需验证两个 VT 服务的实际编解码及 `SecurityAgent` 冷登录、锁屏和解锁。
 
 **第一周按 P0 排查。** 在相同任务中分开记录应用生成内容、WindowServer 合成、视频编解码和最终画面。每行证据包含应用版本、实际工作进程、策略命中、插件加载、硬件执行或回退原因、用户操作结果。缺执行证据时填未知。应用委托系统完成工作时，依据实际输出与体验验收。
 
