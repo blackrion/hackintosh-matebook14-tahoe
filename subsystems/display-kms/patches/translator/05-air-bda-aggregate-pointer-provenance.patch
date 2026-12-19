@@ -1,35 +1,5 @@
-diff --git a/translator/translator/src/native/emitter/mod.rs b/translator/translator/src/native/emitter/mod.rs
---- a/translator/translator/src/native/emitter/mod.rs
-+++ b/translator/translator/src/native/emitter/mod.rs
-@@ -67,6 +67,13 @@
-     vector_word_roots: HashMap<Word, VectorWordRoot>,
-     vector_word_pointers: HashMap<String, VectorWordPointer>,
-     local_pointer_fields: HashMap<LocalPointerField, TypedValue>,
-+    entry_local_descriptor_fields: HashSet<LocalPointerField>,
-+    descriptor_zero_local_fields: HashSet<LocalPointerField>,
-+    bda_forwarded_local_fields: HashMap<LocalPointerField, HashSet<String>>,
-+    block_succs: HashMap<String, Vec<String>>,
-+    same_block_overwritten_zero_fields: HashSet<LocalPointerField>,
-+    non_entry_mutated_allocas: HashSet<String>,
-+    in_entry_block: bool,
-     pointer_forward_values: HashMap<String, TypedValue>,
-     raw_memcpy_shadows: HashMap<String, Vec<(u64, Word)>>,
-     imageblock_data_scratch: Option<(Word, LlType)>,
-@@ -378,6 +385,13 @@
-             vector_word_roots: HashMap::new(),
-             vector_word_pointers: HashMap::new(),
-             local_pointer_fields: HashMap::new(),
-+            entry_local_descriptor_fields: HashSet::new(),
-+            descriptor_zero_local_fields: HashSet::new(),
-+            bda_forwarded_local_fields: HashMap::new(),
-+            block_succs: HashMap::new(),
-+            same_block_overwritten_zero_fields: HashSet::new(),
-+            non_entry_mutated_allocas: HashSet::new(),
-+            in_entry_block: true,
-             pointer_forward_values: HashMap::new(),
-             raw_memcpy_shadows: HashMap::new(),
-             imageblock_data_scratch: None,
 diff --git a/translator/translator/src/native/emitter/body/calls.rs b/translator/translator/src/native/emitter/body/calls.rs
+index f2b3dca..8e0d07d 100644
 --- a/translator/translator/src/native/emitter/body/calls.rs
 +++ b/translator/translator/src/native/emitter/body/calls.rs
 @@ -1,6 +1,71 @@
@@ -104,127 +74,11 @@ diff --git a/translator/translator/src/native/emitter/body/calls.rs b/translator
      pub(in crate::native::emitter) fn emit_mtl_force_not_checked_load_call(
          &mut self,
          call: &LlCall,
-diff --git a/translator/translator/src/native/emitter/functions.rs b/translator/translator/src/native/emitter/functions.rs
---- a/translator/translator/src/native/emitter/functions.rs
-+++ b/translator/translator/src/native/emitter/functions.rs
-@@ -364,6 +364,85 @@
- }
- 
- impl Emitter {
-+    pub(in crate::native::emitter) fn index_local_field_blocks(&mut self, tir: &TirFunction) {
-+        for block in &tir.blocks {
-+            let targets = block.terminator.successors().into_iter().map(str::to_owned).collect();
-+            self.block_succs.insert(block.label.clone(), targets);
-+        }
-+    }
-+
-+    pub(in crate::native::emitter) fn can_reach_block(&self, from: &str, target: &str) -> bool {
-+        let mut queue = std::collections::VecDeque::from([from]);
-+        let mut seen = HashSet::from([from]);
-+        while let Some(block) = queue.pop_front() {
-+            for next in self.block_succs.get(block).into_iter().flatten() {
-+                if next == target {
-+                    return true;
-+                }
-+                if seen.insert(next.as_str()) {
-+                    queue.push_back(next.as_str());
-+                }
-+            }
-+        }
-+        false
-+    }
-+
-+    // Seed writes outside the entry, then walk SSA definitions backwards
-+    // (including entry GEPs). This also handles out-of-order blocks and phis.
-+    pub(in crate::native::emitter) fn non_entry_writes(&self, tir: &TirFunction) -> HashSet<String> {
-+        let mut writes = HashSet::new();
-+        for inst in tir.blocks.iter().skip(1).flat_map(|block| &block.insts) {
-+            if inst.void_call_line().as_deref().is_some_and(is_ignored_call_line) {
-+                continue;
-+            }
-+            if let Some(call) = inst.call().as_deref() {
-+                // Use the same rewritten operands as emission after SSA renaming.
-+                let operands = self.tir_inst_typed_operands(inst);
-+                let args = operands.as_deref().filter(|args| args.len() == call.args.len())
-+                    .unwrap_or(&call.args);
-+                for (index, arg) in args.iter().enumerate() {
-+                    if matches!(arg.ty, LlType::Ptr(_)) && !self.readonly_local_argument(call, index) {
-+                        match &arg.value {
-+                            LlValue::Local(name) => { writes.insert(name.clone()); }
-+                            LlValue::Gep(_) => inst.visit_uses(|name| { writes.insert(name.into()); }),
-+                            _ => {}
-+                        }
-+                    }
-+                }
-+            } else if matches!(inst.opcode.as_str(), "store" | "atomicrmw" | "cmpxchg" | "call" | "tail") {
-+                // Include pointers escaping as the stored value as well.
-+                inst.visit_uses(|name| { writes.insert(name.to_string()); });
-+            }
-+        }
-+        loop {
-+            let before = writes.len();
-+            for inst in tir.blocks.iter().rev().flat_map(|block| block.insts.iter().rev()) {
-+                if inst.result.as_ref().is_some_and(|name| writes.contains(name))
-+                    && matches!(inst.opcode.as_str(), "getelementptr" | "bitcast" | "addrspacecast"
-+                        | "phi" | "select" | "freeze" | "metal2vulkan.inline_parameter")
-+                {
-+                    inst.visit_uses(|name| { writes.insert(name.to_string()); });
-+                }
-+            }
-+            if writes.len() == before {
-+                return writes;
-+            }
-+        }
-+    }
-+
-+    pub(in crate::native::emitter) fn begin_local_field_block(&mut self, index: usize) {
-+        self.in_entry_block = index == 0;
-+        if self.bda_device_pointers && !self.in_entry_block {
-+            self.same_block_overwritten_zero_fields.clear();
-+            let mut fields = std::mem::take(&mut self.local_pointer_fields);
-+            fields.retain(|key, value| {
-+                self.entry_local_descriptor_fields.contains(key)
-+                    || !self.is_proven_descriptor_pointer(value)
-+            });
-+            self.local_pointer_fields = fields;
-+        }
-+    }
-+
-     pub(super) fn emit_function(&mut self, f: &LlFunction) -> Result<(), String> {
-         let _plan_cache = crate::native::cfg::PlanCacheScope::enter();
-         self.values.clear();
-@@ -390,6 +469,13 @@
-         self.vector_word_roots.clear();
-         self.vector_word_pointers.clear();
-         self.local_pointer_fields.clear();
-+        self.entry_local_descriptor_fields.clear();
-+        self.descriptor_zero_local_fields.clear();
-+        self.bda_forwarded_local_fields.clear();
-+        self.block_succs.clear();
-+        self.same_block_overwritten_zero_fields.clear();
-+        self.non_entry_mutated_allocas.clear();
-+        self.in_entry_block = true;
-         self.pointer_forward_values.clear();
-         self.raw_memcpy_shadows.clear();
-         self.dynamic_pointer_tables.clear();
-@@ -1446,8 +1532,13 @@
-             let id = self.fresh();
-             self.block_labels.insert(block.name.clone(), id);
-         }
-+        if self.bda_device_pointers {
-+            self.index_local_field_blocks(&tir);
-+            self.non_entry_mutated_allocas = self.non_entry_writes(&tir);
-+        }
-         let mut blocks = Vec::with_capacity(body_blocks.len());
-         for (block_idx, body_block) in body_blocks.iter().enumerate() {
-+            self.begin_local_field_block(block_idx);
-             self.current_block = Some(body_block.name.clone());
-             let label = *self
-                 .block_labels
 diff --git a/translator/translator/src/native/emitter/body/core_inst.rs b/translator/translator/src/native/emitter/body/core_inst.rs
+index 71e139a..d61c3aa 100644
 --- a/translator/translator/src/native/emitter/body/core_inst.rs
 +++ b/translator/translator/src/native/emitter/body/core_inst.rs
-@@ -734,6 +734,43 @@
+@@ -734,6 +734,43 @@ impl Emitter {
          Ok(())
      }
  
@@ -268,7 +122,7 @@ diff --git a/translator/translator/src/native/emitter/body/core_inst.rs b/transl
      pub(in crate::native::emitter) fn emit_insertvalue_typed(
          &mut self,
          composite: TypedValue,
-@@ -765,18 +802,7 @@
+@@ -765,18 +802,7 @@ impl Emitter {
                  }
              }
          }
@@ -288,7 +142,7 @@ diff --git a/translator/translator/src/native/emitter/body/core_inst.rs b/transl
          if !pointer_values.is_empty() {
              self.aggregate_pointer_values
                  .insert(name.clone(), pointer_values);
-@@ -873,19 +899,7 @@
+@@ -873,19 +899,7 @@ impl Emitter {
                      })
                      .collect::<HashMap<_, _>>();
                  if !nested.is_empty() {
@@ -309,7 +163,7 @@ diff --git a/translator/translator/src/native/emitter/body/core_inst.rs b/transl
                      self.aggregate_pointer_values.insert(name.clone(), nested);
                  }
              }
-@@ -1489,6 +1503,37 @@
+@@ -1489,6 +1503,37 @@ impl Emitter {
          align: Option<u64>,
          instructions: &mut Vec<Instruction>,
      ) -> Result<(), String> {
@@ -347,7 +201,7 @@ diff --git a/translator/translator/src/native/emitter/body/core_inst.rs b/transl
          if let LlValue::Local(ptr_name) = &ptr.value {
              if let Some(padding) = self.workgroup_padding_byte_pointers.get(ptr_name).cloned() {
                  let object_ty = self.resolve_type(&object.ty)?;
-@@ -1687,6 +1730,7 @@
+@@ -1687,6 +1732,7 @@ impl Emitter {
          line: &str,
          instructions: &mut Vec<Instruction>,
      ) -> Result<(), String> {
@@ -355,7 +209,7 @@ diff --git a/translator/translator/src/native/emitter/body/core_inst.rs b/transl
          if self.emit_zero_memset(&call, instructions)? {
              return Ok(());
          }
-@@ -1742,6 +1780,7 @@
+@@ -1742,6 +1788,7 @@ impl Emitter {
          call: LlCall,
          instructions: &mut Vec<Instruction>,
      ) -> Result<(), String> {
@@ -363,7 +217,7 @@ diff --git a/translator/translator/src/native/emitter/body/core_inst.rs b/transl
          if self.emit_mtl_force_not_checked_load_call(&call, &name, instructions)? {
              return Ok(());
          }
-@@ -2655,3 +2694,334 @@
+@@ -2655,3 +2702,334 @@ impl Emitter {
          hints.insert(last, merged);
      }
  }
@@ -699,9 +553,10 @@ diff --git a/translator/translator/src/native/emitter/body/core_inst.rs b/transl
 +    assert!(!e.bda_direct_addresses.contains_key("unsafe_reload"));
 +}
 diff --git a/translator/translator/src/native/emitter/body/reinterpret_pointer.rs b/translator/translator/src/native/emitter/body/reinterpret_pointer.rs
+index 0b8e741..46ae7f3 100644
 --- a/translator/translator/src/native/emitter/body/reinterpret_pointer.rs
 +++ b/translator/translator/src/native/emitter/body/reinterpret_pointer.rs
-@@ -233,6 +233,27 @@
+@@ -233,6 +233,27 @@ impl Emitter {
              return Ok(false);
          };
  
@@ -729,7 +584,7 @@ diff --git a/translator/translator/src/native/emitter/body/reinterpret_pointer.r
          let ptr_id = self.value_id(&ptr.value, &ptr.ty)?;
          if self.bda_device_pointers && *pointee == LlType::Int(64) {
              if let LlValue::Local(object_name) = &object.value {
-@@ -283,6 +304,14 @@
+@@ -283,6 +304,14 @@ impl Emitter {
              None,
              vec![Operand::IdRef(ptr_id), Operand::IdRef(zero)],
          ));
@@ -744,21 +599,69 @@ diff --git a/translator/translator/src/native/emitter/body/reinterpret_pointer.r
          self.local_pointer_fields.insert(key, object.clone());
          Ok(true)
      }
-@@ -309,13 +338,43 @@
+@@ -302,22 +331,87 @@ impl Emitter {
+         if !local_pointer_field_pointee(pointee) {
+             return Ok(false);
+         }
+-        let Some(key) = self.local_pointer_field_key(ptr)? else {
++        let raw_key = self.raw_local_pointer_field_key(ptr)?;
++        let canonical_key = self.local_pointer_field_key(ptr)?;
++        let Some(canonical_key) = canonical_key.or_else(|| raw_key.clone()) else {
+             return Ok(false);
+         };
++        let has_descriptor = self
++            .local_pointer_fields
++            .get(&canonical_key)
++            .is_some_and(|obj| self.is_proven_descriptor_pointer(obj));
++        let Some(raw_key) = raw_key else {
++            if !self.bda_device_pointers
++                || (!has_descriptor && !self.overlaps_descriptor_zero_field(&canonical_key))
++            {
++                return Ok(false);
++            }
++            self.local_field_needs_address(&canonical_key, result_name, result_ty, false)?;
++            self.emit_pointer_from_local_field_key(
++                result_name,
++                result,
++                result_ty,
++                &canonical_key,
++                instructions,
++            )?;
++            return Ok(true);
++        };
+         let pointer_table = self.bda_device_pointers
              && matches!(result_ty, LlType::Ptr(0))
              && self.bda_pointer_tables.contains(result_name)
-             && !self.local_pointer_fields.contains_key(&key);
+-            && !self.local_pointer_fields.contains_key(&key);
 -        if pointer_table || self.bda_forwards_local_pointer_field(result_name, result_ty) {
-+        if self.local_field_needs_address(&key, result_name, result_ty, pointer_table)? {
++            && !self.local_pointer_fields.contains_key(&raw_key);
++        if self.local_field_needs_address(&canonical_key, result_name, result_ty, pointer_table)? {
              let pointer = self.value_id_in(&ptr.value, &ptr.ty, instructions)?;
              self.emit_bda_address_from_field(result_name, pointer, instructions)?;
 +            if let Some(block) = &self.current_block {
-+                self.bda_forwarded_local_fields.entry(key).or_default().insert(block.clone());
++                self.bda_forwarded_local_fields
++                    .entry(canonical_key)
++                    .or_default()
++                    .insert(block.clone());
 +            }
              return Ok(true);
          }
-         self.emit_pointer_from_local_field_key(result_name, result, result_ty, &key, instructions)?;
+-        self.emit_pointer_from_local_field_key(result_name, result, result_ty, &key, instructions)?;
++        let load_key = if has_descriptor { &canonical_key } else { &raw_key };
++        self.emit_pointer_from_local_field_key(result_name, result, result_ty, load_key, instructions)?;
          Ok(true)
+     }
+ 
++    pub(in crate::native::emitter) fn overlaps_descriptor_zero_field(
++        &self,
++        key: &LocalPointerField,
++    ) -> bool {
++        self.descriptor_zero_local_fields.iter().any(|field| {
++            field.root == key.root
++                && (field.indices.starts_with(&key.indices)
++                    || key.indices.starts_with(&field.indices))
++                && !self.same_block_overwritten_zero_fields.contains(field)
++        })
 +    }
 +
 +    pub(in crate::native::emitter) fn record_local_overwrite(&mut self, key: &LocalPointerField) {
@@ -779,17 +682,16 @@ diff --git a/translator/translator/src/native/emitter/body/reinterpret_pointer.r
 +        if self.local_pointer_fields.get(key).is_some_and(|obj| self.is_proven_descriptor_pointer(obj)) {
 +            return Ok(false);
 +        }
-+        if self.descriptor_zero_local_fields.iter().any(|field| field.root == key.root
-+            && (field.indices.starts_with(&key.indices) || key.indices.starts_with(&field.indices))
-+            && !self.same_block_overwritten_zero_fields.contains(field))
-+        {
++        if self.overlaps_descriptor_zero_field(key) {
 +            return Err(format!("native emitter: ambiguous descriptor placeholder at {key:?}"));
 +        }
 +        Ok(pointer_table || self.bda_forwards_local_pointer_field(result_name, result_ty))
-     }
- 
++    }
++
      pub(in crate::native::emitter) fn bda_forwards_local_pointer_field(
-@@ -375,7 +434,7 @@
+         &self,
+         result_name: &str,
+@@ -375,7 +469,7 @@ impl Emitter {
              .get(key)
              .cloned()
              .filter(|stored| {
@@ -798,10 +700,11 @@ diff --git a/translator/translator/src/native/emitter/body/reinterpret_pointer.r
                      .ir
                      .preinlined_helper_pointer_loads
                      .contains(result_name)
-@@ -1552,36 +1611,74 @@
+@@ -1552,7 +1646,62 @@ impl Emitter {
          Ok(true)
      }
  
+-    pub(in crate::native::emitter) fn local_pointer_field_key(
 +    fn local_pointer_source<'a>(&'a self, mut ptr: &'a TypedValue) -> Result<&'a TypedValue, String> {
 +        for _ in 0..=self.pointer_forward_values.len() {
 +            let LlValue::Local(name) = &ptr.value else { return Ok(ptr) };
@@ -857,90 +760,257 @@ diff --git a/translator/translator/src/native/emitter/body/reinterpret_pointer.r
 +        Err("native emitter: cyclic local pointer root".into())
 +    }
 +
-     pub(in crate::native::emitter) fn local_pointer_field_key(
++    pub(in crate::native::emitter) fn raw_local_pointer_field_key(
          &self,
          ptr: &TypedValue,
      ) -> Result<Option<LocalPointerField>, String> {
--        let LlValue::Local(name) = &ptr.value else {
--            return Ok(None);
--        };
--        let LlType::Ptr(addrspace) = self.resolve_type(&ptr.ty)? else {
--            return Err(format!(
--                "native emitter: local pointer field key for non-pointer {:?}",
--                ptr.ty
--            ));
--        };
--        let storage = self.pointer_storage_for(&ptr.value, addrspace)?;
--        if !matches!(storage, StorageClass::Function | StorageClass::Private) {
--            return Ok(None);
--        }
+@@ -1600,6 +1749,34 @@ impl Emitter {
+         }))
+     }
+ 
++    pub(in crate::native::emitter) fn local_pointer_field_key(
++        &self,
++        ptr: &TypedValue,
++    ) -> Result<Option<LocalPointerField>, String> {
 +        let Some(root) = self.resolve_local_pointer_root(ptr)? else { return Ok(None) };
 +        let ptr = self.local_pointer_source(ptr)?;
 +        let LlValue::Local(name) = &ptr.value else { return Ok(None) };
 +        let LlType::Ptr(addrspace) = self.resolve_type(&ptr.ty)? else { return Ok(None) };
 +        let storage = self.pointer_storage_for(&ptr.value, addrspace)?;
-         let Some(provenance) = self.gep_provenance.get(name) else {
--            if storage == StorageClass::Function
--                && self
--                    .pointer_pointees
--                    .get(name)
--                    .is_some_and(local_pointer_field_pointee)
--            {
--                return Ok(self.values.get(name).map(|(root, _)| LocalPointerField {
--                    root: *root,
--                    indices: Vec::new(),
--                }));
--            }
--            return Ok(None);
++        let Some(provenance) = self.gep_provenance.get(name) else {
 +            return Ok((storage == StorageClass::Function
 +                && self.pointer_pointees.get(name).is_some_and(local_pointer_field_pointee))
 +                .then(|| LocalPointerField { root, indices: Vec::new() }));
-         };
-         let Some(mut indices) = provenance
-             .indices
-@@ -1594,10 +1686,7 @@
-         if indices.len() > 1 && indices.first() == Some(&0) {
-             indices.remove(0);
-         }
--        Ok(Some(LocalPointerField {
--            root: provenance.root,
--            indices,
--        }))
++        };
++        let Some(mut indices) = provenance
++            .indices
++            .iter()
++            .map(|idx| const_index(Some(idx)))
++            .collect::<Option<Vec<_>>>()
++        else {
++            return Ok(None);
++        };
++        if indices.len() > 1 && indices.first() == Some(&0) {
++            indices.remove(0);
++        }
 +        Ok(Some(LocalPointerField { root, indices }))
-     }
- 
++    }
++
      pub(in crate::native::emitter) fn local_pointer_dynamic_field_index(
+         &self,
+         ptr: &TypedValue,
 diff --git a/translator/translator/src/native/emitter/body/vector_store.rs b/translator/translator/src/native/emitter/body/vector_store.rs
+index ec15cf0..e38dac2 100644
 --- a/translator/translator/src/native/emitter/body/vector_store.rs
 +++ b/translator/translator/src/native/emitter/body/vector_store.rs
-@@ -1010,22 +1010,25 @@
+@@ -1009,15 +1009,19 @@ impl Emitter {
+                 ))
              }
          };
-         let key = LocalPointerField {
--            root: ptr,
-+            root: self.resolve_local_pointer_root(ptr_value)?.unwrap_or(ptr),
+-        let key = LocalPointerField {
++        let raw_key = LocalPointerField {
+             root: ptr,
              indices: access_path.clone(),
          };
++        let canonical_key = LocalPointerField {
++            root: self.resolve_local_pointer_root(ptr_value)?.unwrap_or(ptr),
++            indices: access_path.clone(),
++        };
          let pointer_table = self.bda_device_pointers
              && matches!(result_ty, LlType::Ptr(0))
              && self.bda_pointer_tables.contains(result_name)
-             && !self.local_pointer_fields.contains_key(&key);
+-            && !self.local_pointer_fields.contains_key(&key);
 -        if pointer_table || self.bda_forwards_local_pointer_field(result_name, result_ty) {
-+        if self.local_field_needs_address(&key, result_name, result_ty, pointer_table)? {
++            && !self.local_pointer_fields.contains_key(&raw_key);
++        if self.local_field_needs_address(&canonical_key, result_name, result_ty, pointer_table)? {
              let field_ptr = self.emit_aggregate_field_pointer(
                  storage,
                  &LlType::Int(64),
-                 ptr,
-                 &access_path,
+@@ -1026,17 +1030,32 @@ impl Emitter {
                  instructions,
              )?;
              self.emit_bda_address_from_field(result_name, field_ptr, instructions)?;
 +            if let Some(block) = &self.current_block {
-+                self.bda_forwarded_local_fields.entry(key).or_default().insert(block.clone());
++                self.bda_forwarded_local_fields
++                    .entry(canonical_key)
++                    .or_default()
++                    .insert(block.clone());
 +            }
              return Ok(true);
          }
++        let load_key = if self
++            .local_pointer_fields
++            .get(&canonical_key)
++            .is_some_and(|obj| self.is_proven_descriptor_pointer(obj))
++        {
++            &canonical_key
++        } else {
++            &raw_key
++        };
          if storage == StorageClass::Function
+             || (storage == StorageClass::Private && type_contains_pointer(pointee))
+-            || self.local_pointer_fields.contains_key(&key)
++            || self.local_pointer_fields.contains_key(load_key)
+         {
+             self.emit_pointer_from_local_field_key(
+                 result_name,
+                 result,
+                 result_ty,
+-                &key,
++                load_key,
+                 instructions,
+             )?;
+             return Ok(true);
+diff --git a/translator/translator/src/native/emitter/functions.rs b/translator/translator/src/native/emitter/functions.rs
+index 62acf4d..9005485 100644
+--- a/translator/translator/src/native/emitter/functions.rs
++++ b/translator/translator/src/native/emitter/functions.rs
+@@ -364,6 +364,85 @@ pub(in crate::native) fn opaque_resource_pointer_values_by_function(
+ }
+ 
+ impl Emitter {
++    pub(in crate::native::emitter) fn index_local_field_blocks(&mut self, tir: &TirFunction) {
++        for block in &tir.blocks {
++            let targets = block.terminator.successors().into_iter().map(str::to_owned).collect();
++            self.block_succs.insert(block.label.clone(), targets);
++        }
++    }
++
++    pub(in crate::native::emitter) fn can_reach_block(&self, from: &str, target: &str) -> bool {
++        let mut queue = std::collections::VecDeque::from([from]);
++        let mut seen = HashSet::from([from]);
++        while let Some(block) = queue.pop_front() {
++            for next in self.block_succs.get(block).into_iter().flatten() {
++                if next == target {
++                    return true;
++                }
++                if seen.insert(next.as_str()) {
++                    queue.push_back(next.as_str());
++                }
++            }
++        }
++        false
++    }
++
++    // Seed writes outside the entry, then walk SSA definitions backwards
++    // (including entry GEPs). This also handles out-of-order blocks and phis.
++    pub(in crate::native::emitter) fn non_entry_writes(&self, tir: &TirFunction) -> HashSet<String> {
++        let mut writes = HashSet::new();
++        for inst in tir.blocks.iter().skip(1).flat_map(|block| &block.insts) {
++            if inst.void_call_line().as_deref().is_some_and(is_ignored_call_line) {
++                continue;
++            }
++            if let Some(call) = inst.call().as_deref() {
++                // Use the same rewritten operands as emission after SSA renaming.
++                let operands = self.tir_inst_typed_operands(inst);
++                let args = operands.as_deref().filter(|args| args.len() == call.args.len())
++                    .unwrap_or(&call.args);
++                for (index, arg) in args.iter().enumerate() {
++                    if matches!(arg.ty, LlType::Ptr(_)) && !self.readonly_local_argument(call, index) {
++                        match &arg.value {
++                            LlValue::Local(name) => { writes.insert(name.clone()); }
++                            LlValue::Gep(_) => inst.visit_uses(|name| { writes.insert(name.into()); }),
++                            _ => {}
++                        }
++                    }
++                }
++            } else if matches!(inst.opcode.as_str(), "store" | "atomicrmw" | "cmpxchg" | "call" | "tail") {
++                // Include pointers escaping as the stored value as well.
++                inst.visit_uses(|name| { writes.insert(name.to_string()); });
++            }
++        }
++        loop {
++            let before = writes.len();
++            for inst in tir.blocks.iter().rev().flat_map(|block| block.insts.iter().rev()) {
++                if inst.result.as_ref().is_some_and(|name| writes.contains(name))
++                    && matches!(inst.opcode.as_str(), "getelementptr" | "bitcast" | "addrspacecast"
++                        | "phi" | "select" | "freeze" | "metal2vulkan.inline_parameter")
++                {
++                    inst.visit_uses(|name| { writes.insert(name.to_string()); });
++                }
++            }
++            if writes.len() == before {
++                return writes;
++            }
++        }
++    }
++
++    pub(in crate::native::emitter) fn begin_local_field_block(&mut self, index: usize) {
++        self.in_entry_block = index == 0;
++        if self.bda_device_pointers && !self.in_entry_block {
++            self.same_block_overwritten_zero_fields.clear();
++            let mut fields = std::mem::take(&mut self.local_pointer_fields);
++            fields.retain(|key, value| {
++                self.entry_local_descriptor_fields.contains(key)
++                    || !self.is_proven_descriptor_pointer(value)
++            });
++            self.local_pointer_fields = fields;
++        }
++    }
++
+     pub(super) fn emit_function(&mut self, f: &LlFunction) -> Result<(), String> {
+         let _plan_cache = crate::native::cfg::PlanCacheScope::enter();
+         self.values.clear();
+@@ -390,6 +469,13 @@ impl Emitter {
+         self.vector_word_roots.clear();
+         self.vector_word_pointers.clear();
+         self.local_pointer_fields.clear();
++        self.entry_local_descriptor_fields.clear();
++        self.descriptor_zero_local_fields.clear();
++        self.bda_forwarded_local_fields.clear();
++        self.block_succs.clear();
++        self.same_block_overwritten_zero_fields.clear();
++        self.non_entry_mutated_allocas.clear();
++        self.in_entry_block = true;
+         self.pointer_forward_values.clear();
+         self.raw_memcpy_shadows.clear();
+         self.dynamic_pointer_tables.clear();
+@@ -1446,8 +1532,13 @@ impl Emitter {
+             let id = self.fresh();
+             self.block_labels.insert(block.name.clone(), id);
+         }
++        if self.bda_device_pointers {
++            self.index_local_field_blocks(&tir);
++            self.non_entry_mutated_allocas = self.non_entry_writes(&tir);
++        }
+         let mut blocks = Vec::with_capacity(body_blocks.len());
+         for (block_idx, body_block) in body_blocks.iter().enumerate() {
++            self.begin_local_field_block(block_idx);
+             self.current_block = Some(body_block.name.clone());
+             let label = *self
+                 .block_labels
+diff --git a/translator/translator/src/native/emitter/mod.rs b/translator/translator/src/native/emitter/mod.rs
+index 65023be..5a2094d 100644
+--- a/translator/translator/src/native/emitter/mod.rs
++++ b/translator/translator/src/native/emitter/mod.rs
+@@ -67,6 +67,13 @@ pub(super) struct Emitter {
+     vector_word_roots: HashMap<Word, VectorWordRoot>,
+     vector_word_pointers: HashMap<String, VectorWordPointer>,
+     local_pointer_fields: HashMap<LocalPointerField, TypedValue>,
++    entry_local_descriptor_fields: HashSet<LocalPointerField>,
++    descriptor_zero_local_fields: HashSet<LocalPointerField>,
++    bda_forwarded_local_fields: HashMap<LocalPointerField, HashSet<String>>,
++    block_succs: HashMap<String, Vec<String>>,
++    same_block_overwritten_zero_fields: HashSet<LocalPointerField>,
++    non_entry_mutated_allocas: HashSet<String>,
++    in_entry_block: bool,
+     pointer_forward_values: HashMap<String, TypedValue>,
+     raw_memcpy_shadows: HashMap<String, Vec<(u64, Word)>>,
+     imageblock_data_scratch: Option<(Word, LlType)>,
+@@ -378,6 +385,13 @@ impl Emitter {
+             vector_word_roots: HashMap::new(),
+             vector_word_pointers: HashMap::new(),
+             local_pointer_fields: HashMap::new(),
++            entry_local_descriptor_fields: HashSet::new(),
++            descriptor_zero_local_fields: HashSet::new(),
++            bda_forwarded_local_fields: HashMap::new(),
++            block_succs: HashMap::new(),
++            same_block_overwritten_zero_fields: HashSet::new(),
++            non_entry_mutated_allocas: HashSet::new(),
++            in_entry_block: true,
+             pointer_forward_values: HashMap::new(),
+             raw_memcpy_shadows: HashMap::new(),
+             imageblock_data_scratch: None,
 diff --git a/translator/translator/src/passes/emitted_inline/mod.rs b/translator/translator/src/passes/emitted_inline/mod.rs
 index 568dbb7..b45ce8d 100644
 --- a/translator/translator/src/passes/emitted_inline/mod.rs
