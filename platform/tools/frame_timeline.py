@@ -11,7 +11,35 @@ import sys
 from typing import Sequence
 
 OVER_50MS_US = 50_000
+HITCH_GOOD_MS_PER_S = 5.0
+HITCH_WARN_MS_PER_S = 10.0
 _HEADER_RE = re.compile(r"frames\s+(\d+)\s+\(us\)")
+
+
+def hitch_time_ratio(intervals_us: Sequence[int], hz: float) -> tuple[float | None, str]:
+    """Apple WWDC20 10077 Hitch Time Ratio (ms/s) over continuous frame intervals."""
+    if not intervals_us or not math.isfinite(hz) or hz <= 0.0:
+        return None, "n/a"
+    budget = 1e6 / hz
+    limit = 1.5 * budget
+    total_us = 0.0
+    hitch_us = 0.0
+    for dt in intervals_us:
+        if dt <= 0:
+            continue
+        total_us += dt
+        if dt > limit:
+            hitch_us += dt - budget
+    if total_us <= 0.0:
+        return None, "n/a"
+    ratio = (hitch_us / total_us) * 1000.0
+    if ratio < HITCH_GOOD_MS_PER_S:
+        grade = "good"
+    elif ratio < HITCH_WARN_MS_PER_S:
+        grade = "warning"
+    else:
+        grade = "critical"
+    return ratio, grade
 
 
 def _is_valid_row(row: object) -> bool:
@@ -232,12 +260,15 @@ def driver_delta(before: str, after: str, hz: float, *, queue_start=-1, queue_en
         return (f"{name} n={len(values)} p50_us={_nearest_rank(values, 50)} "
                 f"p95_us={_nearest_rank(values, 95)} max_us={values[-1]} over_budget_pct={pct:.1f}")
 
+    hitch_ratio, hitch_grade = hitch_time_ratio(latches, hz)
+    hitch_text = (f"hitch_proxy_ms_per_s={hitch_ratio:.2f} hitch_grade={hitch_grade}"
+                  if hitch_ratio is not None else "hitch_proxy_ms_per_s=n/a hitch_grade=n/a")
     failures = " ".join(f"{k}={v if v is not None else 'n/a'}" for k, v in _failure_gaps(rows).items())
     return " | ".join([f"kept={kept}/{delta} truncated={lost} malformed={malformed} "
                        f"boundary_uncertain={uncertain} {drain}",
                        column("enqueue_gap", gaps, 1.5 * budget),
                        column("composite pop->mark", marks, budget),
-                       column("latch_proxy", latches, 1.5 * budget), failures])
+                       column("latch_proxy", latches, 1.5 * budget), hitch_text, failures])
 
 
 def poll_stats(duration_us, polls, settled=True):

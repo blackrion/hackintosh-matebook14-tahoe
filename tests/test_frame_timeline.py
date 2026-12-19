@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 from _paths import REPO, run_cases
-from frame_timeline import driver_delta, poll_stats, parse_tl_lines, summarize_rows, summarize_tl
+from frame_timeline import driver_delta, hitch_time_ratio, poll_stats, parse_tl_lines, summarize_rows, summarize_tl
 
 
 # Real deferred flips in us. The repeated row on the next read supplies
@@ -232,6 +232,23 @@ def test_sampler_to_bench_report_without_window():
     for bad in (lines[:-1], [json.dumps(dict(sample, phase="steady", invalid=True))] + lines[1:],
                 lines[:-1] + [json.dumps(dict(sample, phase="restore", settled=False))]):
         assert subprocess.run(cmd, input="\n".join(bad), text=True, capture_output=True).returncode == 1
+
+
+def test_hitch_time_ratio_thresholds():
+    # Steady 120 Hz (8333 us budget): 0 ms/s -> good.
+    ratio, grade = hitch_time_ratio([8333] * 120, 120.0)
+    assert ratio == 0.0 and grade == "good"
+    # Single 1-frame miss (16667 us) over 2 s -> ~4.17 ms/s -> good (< 5 ms/s).
+    ratio, grade = hitch_time_ratio([8333] * 238 + [16667], 120.0)
+    assert ratio is not None and 4.0 < ratio < 5.0 and grade == "good"
+    # Single 1-frame miss over 1 s -> ~8.33 ms/s -> warning (5..10 ms/s).
+    ratio, grade = hitch_time_ratio([8333] * 118 + [16667], 120.0)
+    assert ratio is not None and 5.0 <= ratio < 10.0 and grade == "warning"
+    # Repeated misses -> critical (>= 10 ms/s).
+    ratio, grade = hitch_time_ratio([8333] * 20 + [25000] * 3, 120.0)
+    assert ratio is not None and ratio >= 10.0 and grade == "critical"
+    assert hitch_time_ratio([], 120.0) == (None, "n/a")
+    assert hitch_time_ratio([8333], 0.0) == (None, "n/a")
 
 
 if __name__ == "__main__":
