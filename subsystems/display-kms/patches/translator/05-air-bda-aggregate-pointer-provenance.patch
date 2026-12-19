@@ -1,8 +1,8 @@
 diff --git a/translator/translator/src/native/emitter/body/calls.rs b/translator/translator/src/native/emitter/body/calls.rs
-index f2b3dca..8e0d07d 100644
+index f2b3dca..555d2f4 100644
 --- a/translator/translator/src/native/emitter/body/calls.rs
 +++ b/translator/translator/src/native/emitter/body/calls.rs
-@@ -1,6 +1,71 @@
+@@ -1,6 +1,74 @@
  use super::*;
  
  impl Emitter {
@@ -57,7 +57,10 @@ index f2b3dca..8e0d07d 100644
 +        for (index, arg) in call.args.iter().enumerate() {
 +            let Some(root) = self.resolve_local_pointer_root(arg)? else { continue };
 +            let drop_keys: Vec<_> = self.local_pointer_fields.iter()
-+                .filter(|(key, val)| key.root == root && self.is_proven_descriptor_pointer(val))
++                .filter(|(key, val)| {
++                    self.resolve_root_word(key.root).ok().flatten().unwrap_or(key.root) == root
++                        && (self.is_proven_descriptor_pointer(val) || key.root != root)
++                })
 +                .map(|(key, _)| key.clone())
 +                .collect();
 +            if !drop_keys.is_empty() && !self.readonly_local_argument(call, index) {
@@ -75,7 +78,7 @@ index f2b3dca..8e0d07d 100644
          &mut self,
          call: &LlCall,
 diff --git a/translator/translator/src/native/emitter/body/core_inst.rs b/translator/translator/src/native/emitter/body/core_inst.rs
-index 71e139a..967f87d 100644
+index 71e139a..2eef1e1 100644
 --- a/translator/translator/src/native/emitter/body/core_inst.rs
 +++ b/translator/translator/src/native/emitter/body/core_inst.rs
 @@ -734,6 +734,43 @@ impl Emitter {
@@ -163,7 +166,7 @@ index 71e139a..967f87d 100644
                      self.aggregate_pointer_values.insert(name.clone(), nested);
                  }
              }
-@@ -1489,6 +1503,37 @@ impl Emitter {
+@@ -1489,6 +1503,44 @@ impl Emitter {
          align: Option<u64>,
          instructions: &mut Vec<Instruction>,
      ) -> Result<(), String> {
@@ -175,18 +178,25 @@ index 71e139a..967f87d 100644
 +            if let Some(root) = self.resolve_local_pointer_root(&ptr)? {
 +                let key = self.local_pointer_field_key(&ptr)?;
 +                let unaffected = |field: &LocalPointerField| {
-+                    field.root != root || key.as_ref().is_some_and(|k| {
++                    let field_root = self.resolve_root_word(field.root).ok().flatten().unwrap_or(field.root);
++                    field_root != root || key.as_ref().is_some_and(|k| {
 +                        !field.indices.starts_with(&k.indices) && !k.indices.starts_with(&field.indices)
 +                    })
 +                };
 +                let drop_keys: Vec<_> = self.local_pointer_fields.iter()
-+                    .filter(|(field, val)| !unaffected(field) && self.is_proven_descriptor_pointer(val))
++                    .filter(|(field, val)| {
++                        !unaffected(field) && (self.is_proven_descriptor_pointer(val) || field.root != root)
++                    })
 +                    .map(|(field, _)| field.clone())
 +                    .collect();
 +                for field in &drop_keys {
 +                    self.local_pointer_fields.remove(field);
 +                }
-+                self.entry_local_descriptor_fields.retain(unaffected);
++                self.entry_local_descriptor_fields.retain(|field| {
++                    field.root != root || key.as_ref().is_some_and(|k| {
++                        !field.indices.starts_with(&k.indices) && !k.indices.starts_with(&field.indices)
++                    })
++                });
 +                // A narrow store preserves part of the placeholder. A dynamic
 +                // index invalidates bindings but cannot prove which slot changed.
 +                if let Some(key) = key {
@@ -201,7 +211,7 @@ index 71e139a..967f87d 100644
          if let LlValue::Local(ptr_name) = &ptr.value {
              if let Some(padding) = self.workgroup_padding_byte_pointers.get(ptr_name).cloned() {
                  let object_ty = self.resolve_type(&object.ty)?;
-@@ -1687,6 +1732,7 @@ impl Emitter {
+@@ -1687,6 +1739,7 @@ impl Emitter {
          line: &str,
          instructions: &mut Vec<Instruction>,
      ) -> Result<(), String> {
@@ -209,7 +219,7 @@ index 71e139a..967f87d 100644
          if self.emit_zero_memset(&call, instructions)? {
              return Ok(());
          }
-@@ -1742,6 +1788,7 @@ impl Emitter {
+@@ -1742,6 +1795,7 @@ impl Emitter {
          call: LlCall,
          instructions: &mut Vec<Instruction>,
      ) -> Result<(), String> {
@@ -217,7 +227,7 @@ index 71e139a..967f87d 100644
          if self.emit_mtl_force_not_checked_load_call(&call, &name, instructions)? {
              return Ok(());
          }
-@@ -2655,3 +2702,362 @@ impl Emitter {
+@@ -2655,3 +2709,380 @@ impl Emitter {
          hints.insert(last, merged);
      }
  }
@@ -579,12 +589,30 @@ index 71e139a..967f87d 100644
 +    assert!(!e.bda_direct_addresses.contains_key("reload_tbl"));
 +    assert!(!insts[start..].iter().any(|i| i.class.opcode == Op::Load));
 +    assert_eq!(e.pointer_forward_values.get("reload_tbl"), Some(&tbl));
++
++    // Cross-alias read through canonical slot must also see tbl, not load zero as BDA.
++    e.bda_pointer_tables.insert("reload_slot".into());
++    let reload_slot = e.result_id("reload_slot", &LlType::Ptr(0)).unwrap();
++    let start = insts.len();
++    assert!(e.emit_pointer_from_local_field_load(
++        "reload_slot", reload_slot, &LlType::Ptr(0), &slot, &word, &mut insts,
++    ).unwrap());
++    assert!(!e.bda_direct_addresses.contains_key("reload_slot"));
++    assert!(!insts[start..].iter().any(|i| i.class.opcode == Op::Load));
++    assert_eq!(e.pointer_forward_values.get("reload_slot"), Some(&tbl));
++
++    // Reverse overwrite via canonical slot must invalidate stale alias binding on param.
++    e.emit_alloca_typed("tbl2".into(), &word, &mut insts).unwrap();
++    let tbl2 = TypedValue { ty: LlType::Ptr(0), value: LlValue::Local("tbl2".into()) };
++    assert!(e.emit_pointer_to_local_field_store(&tbl2, &slot, &word, &mut insts).unwrap());
++    assert!(!e.local_pointer_fields.contains_key(&raw));
++    assert_eq!(e.local_pointer_fields.get(&canonical), Some(&tbl2));
 +}
 diff --git a/translator/translator/src/native/emitter/body/reinterpret_pointer.rs b/translator/translator/src/native/emitter/body/reinterpret_pointer.rs
-index 0b8e741..ed6d970 100644
+index 0b8e741..5053a26 100644
 --- a/translator/translator/src/native/emitter/body/reinterpret_pointer.rs
 +++ b/translator/translator/src/native/emitter/body/reinterpret_pointer.rs
-@@ -229,10 +229,43 @@ impl Emitter {
+@@ -229,10 +229,50 @@ impl Emitter {
          if !local_pointer_field_pointee(pointee) || !matches!(object_ty, LlType::Ptr(_)) {
              return Ok(false);
          }
@@ -595,18 +623,25 @@ index 0b8e741..ed6d970 100644
 +            return Ok(false);
 +        };
 +        let placeholder = self.bda_device_pointers && self.is_proven_descriptor_pointer(object);
++        let drop_keys: Vec<_> = self.local_pointer_fields.keys()
++            .filter(|field| {
++                self.resolve_root_word(field.root).ok().flatten().unwrap_or(field.root) == canonical_key.root
++                    && field.indices == canonical_key.indices
++            })
++            .cloned()
++            .collect();
 +        let Some(store_key) = (if placeholder { Some(canonical_key.clone()) } else { raw_key.clone() }) else {
-+            self.local_pointer_fields.remove(&canonical_key);
++            for field in &drop_keys {
++                self.local_pointer_fields.remove(field);
++            }
 +            self.entry_local_descriptor_fields.remove(&canonical_key);
 +            self.record_local_overwrite(&canonical_key);
              return Ok(false);
          };
  
-+        // Replace previous bindings on both canonical and raw keys so aliases
-+        // cannot observe stale values across descriptor/non-descriptor writes.
-+        self.local_pointer_fields.remove(&canonical_key);
-+        if let Some(raw_key) = &raw_key {
-+            self.local_pointer_fields.remove(raw_key);
++        // Replace previous bindings across every alias of this canonical slot.
++        for field in &drop_keys {
++            self.local_pointer_fields.remove(field);
 +        }
 +        self.entry_local_descriptor_fields.remove(&canonical_key);
 +        if placeholder {
@@ -629,7 +664,7 @@ index 0b8e741..ed6d970 100644
          let ptr_id = self.value_id(&ptr.value, &ptr.ty)?;
          if self.bda_device_pointers && *pointee == LlType::Int(64) {
              if let LlValue::Local(object_name) = &object.value {
-@@ -241,8 +274,8 @@ impl Emitter {
+@@ -241,8 +281,8 @@ impl Emitter {
                          crate::emit_sidecar::LocalPointerFieldStore {
                              id: address,
                              source: address,
@@ -640,16 +675,19 @@ index 0b8e741..ed6d970 100644
                          },
                      );
                      instructions.push(Self::inst(
-@@ -251,7 +284,7 @@ impl Emitter {
+@@ -251,7 +291,10 @@ impl Emitter {
                          None,
                          vec![Operand::IdRef(ptr_id), Operand::IdRef(address)],
                      ));
 -                    self.local_pointer_fields.insert(key, object.clone());
++                    if canonical_key != store_key {
++                        self.local_pointer_fields.insert(canonical_key, object.clone());
++                    }
 +                    self.local_pointer_fields.insert(store_key, object.clone());
                      return Ok(true);
                  }
              }
-@@ -273,8 +306,8 @@ impl Emitter {
+@@ -273,8 +316,8 @@ impl Emitter {
              crate::emit_sidecar::LocalPointerFieldStore {
                  id: zero,
                  source,
@@ -660,7 +698,7 @@ index 0b8e741..ed6d970 100644
              },
          );
          instructions.push(Self::inst(
-@@ -283,7 +316,15 @@ impl Emitter {
+@@ -283,7 +326,17 @@ impl Emitter {
              None,
              vec![Operand::IdRef(ptr_id), Operand::IdRef(zero)],
          ));
@@ -670,14 +708,16 @@ index 0b8e741..ed6d970 100644
 +            if self.in_entry_block && !self.non_entry_mutated_allocas.iter().any(|name| {
 +                self.values.get(name).is_some_and(|(id, _)| *id == canonical_key.root)
 +            }) {
-+                self.entry_local_descriptor_fields.insert(canonical_key);
++                self.entry_local_descriptor_fields.insert(canonical_key.clone());
 +            }
++        } else if canonical_key != store_key {
++            self.local_pointer_fields.insert(canonical_key, object.clone());
 +        }
 +        self.local_pointer_fields.insert(store_key, object.clone());
          Ok(true)
      }
  
-@@ -302,22 +343,87 @@ impl Emitter {
+@@ -302,22 +355,87 @@ impl Emitter {
          if !local_pointer_field_pointee(pointee) {
              return Ok(false);
          }
@@ -769,7 +809,7 @@ index 0b8e741..ed6d970 100644
      pub(in crate::native::emitter) fn bda_forwards_local_pointer_field(
          &self,
          result_name: &str,
-@@ -375,7 +481,7 @@ impl Emitter {
+@@ -375,7 +493,7 @@ impl Emitter {
              .get(key)
              .cloned()
              .filter(|stored| {
@@ -778,7 +818,7 @@ index 0b8e741..ed6d970 100644
                      .ir
                      .preinlined_helper_pointer_loads
                      .contains(result_name)
-@@ -1552,7 +1658,62 @@ impl Emitter {
+@@ -1552,7 +1670,68 @@ impl Emitter {
          Ok(true)
      }
  
@@ -792,26 +832,10 @@ index 0b8e741..ed6d970 100644
 +        Err("native emitter: cyclic local pointer forwarding".into())
 +    }
 +
-+    pub(in crate::native::emitter) fn resolve_local_pointer_root(
++    pub(in crate::native::emitter) fn resolve_root_word(
 +        &self,
-+        ptr: &TypedValue,
++        mut root: Word,
 +    ) -> Result<Option<Word>, String> {
-+        let ptr = self.local_pointer_source(ptr)?;
-+        if let LlValue::Gep(gep) = &ptr.value {
-+            return self.resolve_local_pointer_root(&gep.base);
-+        }
-+        let LlValue::Local(name) = &ptr.value else { return Ok(None) };
-+        let LlType::Ptr(addrspace) = self.resolve_type(&ptr.ty)? else {
-+            return Ok(None);
-+        };
-+        let storage = self.pointer_storage_for(&ptr.value, addrspace)?;
-+        if !matches!(storage, StorageClass::Function | StorageClass::Private) {
-+            return Ok(None);
-+        }
-+        let Some(mut root) = self.gep_provenance.get(name).map(|gep| gep.root)
-+            .or_else(|| self.values.get(name).map(|(id, _)| *id))
-+        else { return Ok(None) };
-+
 +        // Inline parameter IDs are substituted only after the whole function
 +        // has been emitted. Resolve those chains now, including GEP bases.
 +        for _ in 0..=self.inline_parameter_substitutions.len() + self.pointer_forward_values.len() {
@@ -838,11 +862,33 @@ index 0b8e741..ed6d970 100644
 +        Err("native emitter: cyclic local pointer root".into())
 +    }
 +
++    pub(in crate::native::emitter) fn resolve_local_pointer_root(
++        &self,
++        ptr: &TypedValue,
++    ) -> Result<Option<Word>, String> {
++        let ptr = self.local_pointer_source(ptr)?;
++        if let LlValue::Gep(gep) = &ptr.value {
++            return self.resolve_local_pointer_root(&gep.base);
++        }
++        let LlValue::Local(name) = &ptr.value else { return Ok(None) };
++        let LlType::Ptr(addrspace) = self.resolve_type(&ptr.ty)? else {
++            return Ok(None);
++        };
++        let storage = self.pointer_storage_for(&ptr.value, addrspace)?;
++        if !matches!(storage, StorageClass::Function | StorageClass::Private) {
++            return Ok(None);
++        }
++        let Some(root) = self.gep_provenance.get(name).map(|gep| gep.root)
++            .or_else(|| self.values.get(name).map(|(id, _)| *id))
++        else { return Ok(None) };
++        self.resolve_root_word(root)
++    }
++
 +    pub(in crate::native::emitter) fn raw_local_pointer_field_key(
          &self,
          ptr: &TypedValue,
      ) -> Result<Option<LocalPointerField>, String> {
-@@ -1600,6 +1761,34 @@ impl Emitter {
+@@ -1600,6 +1779,34 @@ impl Emitter {
          }))
      }
  
