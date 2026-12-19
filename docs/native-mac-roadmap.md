@@ -132,7 +132,7 @@
 
 **Wave 12**　#126（切片 46）把 `VkDevice` 创建推迟到首次使用，加入内存压力和空闲 10 秒回收，以及线程本地暂存区（TLS staging）租约。#127 缩小 Mesa ANV Darwin 初始池并导出 `anv_xemtl_trim_bo_cache`。全栈联合包隔离实测中，31 进程只枚举设备的持页增量从估算基线 440.2 降至实测 0.00 MiB，10 进程绘制一帧后的持页增量从 243.17 降至回收后 99.78 MiB。
 
-#124–127 均已合入 `main`。联合包已通过离线与隔离实机验证，未改 `/Library`。机主确认并实装后，先验收 Safari 和两个 WebKit 进程，再分批验收 B 组 31 项，最后逐项验收余下八项，认证服务放在最后。每次签收都要保留六条武装规则和末尾唯一的 `*`。
+**Wave 14（Phase 1 实机签收 & Phase 2 上线）**　#128 为 `check_invariants.py` 补齐黑名单分阶段退役门禁；实机解锁 Safari 暴露出 QuartzCore 仅等 `waitUntilScheduled` 即调 `IOSurfaceLock(ReadOnly)` 导致普通应用读回旧帧（CG 10/12 错、Metal Scheduled 30/30 错），#129（切片 47）在 `XeGfxAccel` 内核与 `XeMTLDriver` 插件间实现零 `IOSurfaceLock` 的原生设备缓存发布同步（规避 Tahoe 25G342 `0x918b`/`0x9338` 死锁）。实装重启后实测 Metal `Scheduled` 0/30 错、CG 0/12 错；真签名 Safari 与 `com.apple.WebKit.GPU` 均建真实 DRM 客户端，WebGL2 与 Canvas 2D 红绿蓝及连续 10 帧即时 `getImageData()` 10/10 全对、`kill -9` GPU 进程自动重建无残留。随后将策略切至 `# policy-stage: phase2`（**42 → 8**，退役浏览器 3 项 + B 组 31 项，保留六条武装规则与末尾 `*`），重拉 `TextInputMenuAgent` 确认仅载轻壳零 DRM 客户端，待冷启复测全部 B 组常驻进程与 Wired 内存后推进 Phase 3（8 → 0）。
 
 **第一周按 P0 排查。** 在相同任务中分开记录应用生成内容、WindowServer 合成、视频编解码和最终画面。每行证据包含应用版本、实际工作进程、策略命中、插件加载、硬件执行或回退原因、用户操作结果。缺执行证据时填未知。应用委托系统完成工作时，依据实际输出与体验验收。
 
