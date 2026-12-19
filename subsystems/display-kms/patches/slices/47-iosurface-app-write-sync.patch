@@ -1,0 +1,477 @@
+diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
+index e9b1ed6..144e6fb 100644
+--- a/kexts/NVRM/accel/nvrm-accel.cpp
++++ b/kexts/NVRM/accel/nvrm-accel.cpp
+@@ -367,8 +367,16 @@ static IOReturn nvXeCcsUnregister(unsigned int sid, unsigned int token, void *cl
+ // at commit, ready once the GPU finished the composite -- so the deferred flip waits for this frame's own composite
+ // (nvSurfWaitReady) and WindowServer itself never waits.  Surface 0 is the plugin's probe.  Only WindowServer's marks
+ // are taken, so no other process can hold a flip.
++#include <kern/task_ref.h>
++struct NVXeAppOwner { bool enabled, closed; };
++static bool nvXeAppInit();
++static IOReturn nvXeAppRetire(NVXeAppOwner *, uint64_t);
++static IOReturn nvXeAppSyncSelector(NVXeAppOwner *, task_t, IOExternalMethodArguments *);
++
+ class IOAccelXeGfxDRMClient : public IOUserClient {
+     OSDeclareDefaultStructors(IOAccelXeGfxDRMClient)
++    NVXeAppOwner fApp = {};
++    task_t fOwnerTask = nullptr;
+     NVSurfOwner fMarks = {};
+     IOLock *fDrmLock = nullptr;
+     IOService *fRes = nullptr;
+@@ -416,6 +424,10 @@ class IOAccelXeGfxDRMClient : public IOUserClient {
+ public:
+     bool initWithTask(task_t owningTask, void *securityToken, UInt32 type) APPLE_KEXT_OVERRIDE {
+         if (!IOUserClient::initWithTask(owningTask, securityToken, type)) return false;
++        if (!owningTask) return false;
++        task_reference(owningTask);
++        fOwnerTask = owningTask;
++        fApp.enabled = nvXeAppInit();
+         return ensureDrmInit();
+     }
+     bool start(IOService *provider) APPLE_KEXT_OVERRIDE {
+@@ -423,6 +435,8 @@ public:
+         return ensureDrmInit();
+     }
+     void free() APPLE_KEXT_OVERRIDE {
++        nvXeAppRetire(&fApp, 0);
++        if (fOwnerTask) { task_deallocate(fOwnerTask); fOwnerTask = nullptr; }
+         nvSurfClose(&fMarks);
+         nvXePoDropClient(this);
+         nvXeCcsDropClient(this);
+@@ -431,10 +445,11 @@ public:
+         if (fDrmLock) { IOLockFree(fDrmLock); fDrmLock = nullptr; }
+         IOUserClient::free();
+     }
+-    IOReturn clientClose() APPLE_KEXT_OVERRIDE { nvSurfClose(&fMarks); nvXePoDropClient(this); nvXeCcsDropClient(this); dropRemoteDrmMinors(); terminate(); return kIOReturnSuccess; }
++    IOReturn clientClose() APPLE_KEXT_OVERRIDE { nvXeAppRetire(&fApp, 0); nvSurfClose(&fMarks); nvXePoDropClient(this); nvXeCcsDropClient(this); dropRemoteDrmMinors(); terminate(); return kIOReturnSuccess; }
+     IOReturn externalMethod(uint32_t sel, IOExternalMethodArguments *a, IOExternalMethodDispatch *,
+                             OSObject *, void *) APPLE_KEXT_OVERRIDE {
+         static IOService *res;
++        if (sel == 22) return nvXeAppSyncSelector(&fApp, fOwnerTask, a);
+         if (sel == 20) {
+             // App-sandbox renderD open: allocates a per-open DRM instance minor without /dev/dri access.
+             if (a->scalarInputCount != 0 || a->scalarOutputCount != 2) return kIOReturnBadArgument;
+@@ -5968,6 +5983,136 @@ static unsigned int nvXeDcAccelId(void *surf)
+     if (!said) { said = true; ALOG("page-off: no family cache on surface yet; device caches carry +0x178's ID %u", off); }
+     return off ? off : NVXE_DC_ACCEL_ID;
+ }
++// App Write Sync, selector 22. The key lives for the accelerator lifetime.
++// Each occupied slot owns one cache reference. The cache retains the surface.
++// No callback context points into a slot or a user client.
++extern "C" OSObject *_ZN13IOSurfaceRoot17userClientForTaskEP4task(void *, task_t);
++extern "C" OSObject *_ZNK23IOSurfaceRootUserClient19retainSurfaceClientEj(void *, unsigned);
++
++struct NVXeAppWrite {
++    NVXeAppOwner *owner;
++    OSObject *cache;
++    uint64_t seq;
++};
++static NVXeAppWrite gXeAppSync[256];
++static uint64_t gXeAppSeq;
++static IOLock *gXeAppSyncLock;
++static IORegistryEntry *gXeAppDcKey;
++
++static bool nvXeAppInit()
++{
++    if (!gXeAppSyncLock) {
++        IOLock *lock = IOLockAlloc();
++        if (!lock) return false;
++        if (!OSCompareAndSwapPtr(nullptr, lock, (void *volatile *)&gXeAppSyncLock)) IOLockFree(lock);
++    }
++    if (!gXeAppDcKey) {
++        IORegistryEntry *key = OSTypeAlloc(IORegistryEntry);
++        if (!key || !key->init()) { if (key) key->release(); return false; }
++        if (!OSCompareAndSwapPtr(nullptr, key, (void *volatile *)&gXeAppDcKey)) key->release();
++    }
++    return true;
++}
++
++static void nvXeAppSyncControl(void *key, void *cache, unsigned op, unsigned long long, unsigned long long)
++{
++    if (op != 0 || !cache || key != gXeAppDcKey) return;
++    // 25G342: synchronize_device_caches retained cache and dropped +0x50.
++    uint64_t deadline;
++    clock_interval_to_deadline(500, kMillisecondScale, &deadline);
++    IOLockLock(gXeAppSyncLock);
++    const uint64_t targetSeq = gXeAppSeq;
++    for (;;) {
++        bool pending = false;
++        for (const auto &w : gXeAppSync)
++            if (w.cache == cache && w.seq <= targetSeq) { pending = true; break; }
++        if (!pending || IOLockSleepDeadline(gXeAppSyncLock, cache, deadline, THREAD_UNINT) != THREAD_AWAKENED) break;
++    }
++    IOLockUnlock(gXeAppSyncLock);
++}
++
++// Exact owner and sequence for done/cancel. Zero is internal close only.
++// Drop references outside the table lock: cache release can take +0x50.
++static IOReturn nvXeAppRetire(NVXeAppOwner *owner, uint64_t seq)
++{
++    if (!owner->enabled) return kIOReturnUnsupported;
++    IOLockLock(gXeAppSyncLock);
++    if (!seq) owner->closed = true;
++    for (auto &w : gXeAppSync) {
++        if (w.owner != owner || (seq && w.seq != seq)) continue;
++        OSObject *cache = w.cache;
++        w = {};
++        IOLockWakeup(gXeAppSyncLock, cache, false);
++        IOLockUnlock(gXeAppSyncLock);
++        cache->release();
++        if (seq) return kIOReturnSuccess;
++        IOLockLock(gXeAppSyncLock);
++    }
++    IOLockUnlock(gXeAppSyncLock);
++    return seq ? kIOReturnNotFound : kIOReturnSuccess;
++}
++
++static bool nvXeAppUnlocked(const char *surf)
++{
++    return !*(const volatile uint32_t *)(surf + 0x228) && !*(const volatile uint32_t *)(surf + 0x22c);
++}
++
++static IOReturn nvXeAppBegin(NVXeAppOwner *owner, task_t task, unsigned id, uint64_t *token)
++{
++    void *root = nvXeSurfRoot();
++    OSObject *uc = root ? _ZN13IOSurfaceRoot17userClientForTaskEP4task(root, task) : nullptr;
++    if (!uc) return kIOReturnNotPermitted;
++    // 25G342: retainSurfaceClient locks the task's map and retains its entry.
++    // Use that entry directly, never find_surface's global/creator exceptions.
++    OSObject *sc = _ZNK23IOSurfaceRootUserClient19retainSurfaceClientEj(uc, id);
++    uc->release();
++    if (!sc) return kIOReturnNotPermitted;
++    char *surf = *(char **)((char *)sc + 0x40);
++    if (!surf || *(const unsigned *)(surf + 0x10) != id || !nvXeAppUnlocked(surf)) {
++        sc->release();
++        return kIOReturnBusy;
++    }
++    OSObject *cache = (OSObject *)_ZN9IOSurface25deviceCacheForAcceleratorEPvjj(surf, gXeAppDcKey, 0x58474150u, 0);
++    IOReturn rc = kIOReturnNoResources;
++    if (cache) {
++        IOLockLock(gXeAppSyncLock);
++        if (!owner->closed && gXeAppSeq != UINT64_MAX) for (auto &w : gXeAppSync) {
++            if (w.owner) continue;
++            rc = kIOReturnBusy;
++            if (!nvXeAppUnlocked(surf)) break;
++            _ZN20IOSurfaceDeviceCache14setControlFuncEPvPFvS0_PS_jyyE(cache, gXeAppDcKey, nvXeAppSyncControl);
++            // setCurrent takes +0x50 and advances both seeds. Another cache
++            // can silently win. A page-off racing this check waits on our lock.
++            _ZN20IOSurfaceDeviceCache10setCurrentEv(cache);
++            if (*(void *volatile *)(surf + 0x38) != cache || !nvXeAppUnlocked(surf)) break;
++            w = {owner, cache, ++gXeAppSeq};
++            *token = w.seq;
++            rc = kIOReturnSuccess;
++            break;
++        }
++        IOLockUnlock(gXeAppSyncLock);
++        if (rc != kIOReturnSuccess) cache->release();
++    }
++    sc->release();
++    return rc;
++}
++
++static __attribute__((noinline)) IOReturn nvXeAppSyncSelector(NVXeAppOwner *owner, task_t task,
++                                                             IOExternalMethodArguments *a)
++{
++    if (!task || task != current_task()) return kIOReturnNotPermitted;
++    if (!owner->enabled) return kIOReturnUnsupported;
++    if (!a || a->scalarInputCount != 2 || a->scalarOutputCount != 1) return kIOReturnBadArgument;
++    const uint64_t op = a->scalarInput[0], value = a->scalarInput[1];
++    a->scalarOutput[0] = 0;
++    if (!op && !value) { a->scalarOutput[0] = 1; return kIOReturnSuccess; }
++    if (!value) return kIOReturnBadArgument;
++    if (op == 1 && value <= UINT32_MAX) return nvXeAppBegin(owner, task, (unsigned)value, a->scalarOutput);
++    if (op == 2 || op == 3) return nvXeAppRetire(owner, value);
++    return kIOReturnBadArgument;
++}
++// End App Write Sync
++
+ static int nvXePoCurrent(unsigned int id, task_t task, void *client)
+ {
+     if (!nvXePoInit()) return 0;
+diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
+index bb6380e..6c8b3ed 100644
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -10,6 +10,8 @@ @interface XeMTLSubmissionPart : NSObject {
+ @public
+     nvk_cmdbuf commands;
+     NSSet *resources, *surfaces;
++    NSMutableDictionary<NSNumber *, NSNumber *> *appTokens;
++    NSSet<NSNumber *> *appLegacy; // non-nil for fallback, empty for lock-free fallback
+     NSMutableSet *blitMips;
+     NSArray *scratch;
+     id waitEvent, signalEvent;
+@@ -28,6 +30,135 @@ @interface XeMTLSubmissionPart : NSObject {
+     BOOL copyInputsPrepared, hasHostCopies;
+ }
+ @end
++// Ordinary app writes only. Preflight the whole CB before the first begin:
++// neither a fallback sibling nor a later part may take a surface lock while
++// this command buffer holds a token. Each part owns one token per surface.
++static int nvmtl_app_available(void);
++static uint64_t app_surf_begin(uint32_t);
++static int app_surf_done(uint64_t);
++static void app_surf_cancel(uint64_t);
++
++static BOOL nvmtl_app_prepare(XeMTLTexture *r)
++{
++    if (r->_hostImg) return YES;
++    @synchronized (nvmtl_surface_sync(r)) {
++        if (![r nvmtlSurfaceCopyable] || !r->_i.w || r->_i.bw > 1 || r->_i.bh > 1 ||
++            r->_i.layers > 1 || !r->_i.bpp ||
++            IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane) % r->_i.bpp ||
++            nvmtl_host_off_sentinel() || !nvmtl_vk_surface_host_on()) return NO;
++        // nvmtlSurfaceCopyable validates both mapped addresses and the last byte.
++        if (!r->_hostState)
++            r->_hostState = nvmtl_vk_surface_host_get(r->_surf, &r->_hostBuf) ? -1 : 1;
++        return r->_hostState == 1;
++    }
++}
++
++// Serialize admission and rollback, never GPU work, waits or surface locks.
++// Count each part once per ID, even across aliases and command queues.
++static NSCountedSet *nvmtl_app_legacy;
++static void nvmtl_app_release_legacy(XeMTLSubmissionPart *p)
++{
++    if (!p->appLegacy) return;
++    @synchronized ([XeMTLSubmissionPart class]) {
++        for (NSNumber *sid in p->appLegacy) [nvmtl_app_legacy removeObject:sid];
++        p->appLegacy = nil;
++    }
++}
++
++static void nvmtl_app_abort(XeMTLCommandBuffer *cb)
++{
++    for (XeMTLSubmissionPart *p in cb->_parts) {
++        if (![p isKindOfClass:[XeMTLSubmissionPart class]]) continue;
++        for (NSNumber *token in p->appTokens.allValues) app_surf_cancel(token.unsignedLongLongValue);
++        p->appTokens = nil;
++        nvmtl_app_release_legacy(p);
++    }
++}
++
++static void nvmtl_app_mark_pending(XeMTLCommandBuffer *cb)
++{
++    const char *name = getprogname();
++    if (!name || !strcmp(name, "WindowServer") || cb->_protAssociated) return;
++    BOOL fallback = NO, hasWait = NO, external = NO, any = NO;
++    for (XeMTLSubmissionPart *p in cb->_parts) {
++        if (p->waitEvent) hasWait = YES;
++        for (XeMTLTexture *t in p->surfaces) {
++            XeMTLTexture *r = t->_parent ?: t;
++            if (!r->_surf || r->_po || nvmtl_prot_is_protected(r)) return;
++            if (!any && !nvmtl_app_available()) return; // legacy kernel, leave scheduling unchanged
++            any = YES;
++            if (!r->_isDrawable) external = YES;
++            if (!nvmtl_app_prepare(r)) fallback = YES;
++        }
++    }
++    if (!any) return;
++    @synchronized ([XeMTLSubmissionPart class]) {
++        if (!fallback) for (XeMTLSubmissionPart *p in cb->_parts) {
++            for (XeMTLTexture *t in p->surfaces) {
++                XeMTLTexture *r = t->_parent ?: t;
++                NSNumber *sid = @(IOSurfaceGetID(r->_surf));
++                if (p->appTokens[sid]) continue;
++                if ([nvmtl_app_legacy containsObject:sid]) { fallback = YES; break; }
++                uint64_t token = app_surf_begin(sid.unsignedIntValue);
++                if (!token) { fallback = YES; break; }
++                if (!p->appTokens) p->appTokens = [NSMutableDictionary new];
++                p->appTokens[sid] = @(token);
++            }
++            if (fallback) break;
++        }
++        if (fallback) {
++            nvmtl_app_abort(cb);
++            if (!nvmtl_app_legacy) nvmtl_app_legacy = [NSCountedSet new];
++            for (XeMTLSubmissionPart *p in cb->_parts) {
++                if (!p->surfaces.count) continue;
++                NSMutableSet *ids = [NSMutableSet new];
++                for (XeMTLTexture *t in p->surfaces) {
++                    XeMTLTexture *r = t->_parent ?: t;
++                    if (!r->_hostImg && r->_hostState != 1)
++                        [ids addObject:@(IOSurfaceGetID(r->_surf))];
++                }
++                for (NSNumber *sid in ids) [nvmtl_app_legacy addObject:sid];
++                p->appLegacy = ids;
++            }
++        }
++    }
++    if (fallback) {
++        // Never stall a producer needed to satisfy an event dependency.
++        if (external && !hasWait) cb->_scheduleAfterPublish = YES;
++    }
++}
++
++// Fence has landed. The surface-in monitor can itself be held across a CPU
++// lock, so do not acquire it here. Keep the immutable host import alive via
++// part->surfaces. Only token holders had their seed advanced at admission.
++static int nvmtl_app_publish(XeMTLSubmissionPart *part)
++{
++    for (XeMTLTexture *t in part->surfaces) {
++        XeMTLTexture *r = t->_parent ?: t;
++        if (nvmtl_prot_is_protected(r)) return -1;
++        if (r->_hostImg) continue;
++        if (r->_hostState != 1) {
++            if (![part->appLegacy containsObject:@(IOSurfaceGetID(r->_surf))] ||
++                ![t nvmtlSurfaceOut]) return -1;
++            continue;
++        }
++        size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
++        int rc = nvmtl_surface_host_xfer(r, row, 0);
++        if (rc) {
++            nvlog("app sync: surface %u host transfer failed (%d)", IOSurfaceGetID(r->_surf), rc);
++            return rc;
++        }
++    }
++    for (NSNumber *sid in part->appTokens.allKeys) {
++        if (!app_surf_done(part->appTokens[sid].unsignedLongLongValue)) return -1;
++        [part->appTokens removeObjectForKey:sid];
++    }
++    part->appTokens = nil;
++    nvmtl_app_release_legacy(part);
++    return 0;
++}
++// End ordinary app writes
++
+ // <wtl> §37.19: the surface imports of every texture this part holds; then the list is complete (ANV leaves the other
+ // marked imports out of this part's execbuffer)
+ static inline BOOL nvmtl_xres_decl_one(nvk_cmdbuf *cmd, __unsafe_unretained id o, Class cTex, Class cBuf)
+@@ -1016,6 +1147,7 @@ - (BOOL)nvmtlFinishExecution:(NSError *)error {
+             [nvmtl_quarantined_parts addObject:p];
+         }
+     }
++    nvmtl_app_abort(self); // includes failed begins and uncertain submissions
+     // Resolve the first error before taking the completion lock below.
+     if (_protPending.count) {
+         if (!error && !self.error) nvmtl_prot_error(_protPending.allValues.firstObject[0], self, "missing-retirement");
+@@ -1446,6 +1578,9 @@ - (BOOL)nvmtlAdvancePart {
+         const unsigned long long k = atomic_fetch_add(&gSkipEmpty, 1);
+         if (!k || ((k + 1) & 0xFFF) == 0) nvlog("commit: %llu empty submission parts NOT submitted (no encoder, no resources) - each WAS a full submit + wait", k + 1);
+     }
++    if ((part->appTokens || part->appLegacy) && !part->commands.cb && !ahead)
++        return [self nvmtlFinishExecution:[NSError errorWithDomain:MTLCommandBufferErrorDomain
++            code:MTLCommandBufferErrorInternal userInfo:nil]];
+     if (part->commands.cb || ahead) {
+         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+         int result;
+@@ -1517,6 +1652,8 @@ - (BOOL)nvmtlAdvancePart {
+                 result = nvmtl_submit_sync(self, part);
+             }
+         }
++        const BOOL appWrite = part->appTokens != nil || part->appLegacy != nil;
++        if (!result && appWrite) result = nvmtl_app_publish(part);
+         if (result == -2 && !part->aheadFailed) { // failed begins are handled in nvmtlFinishExecution
+             _uncertainSubmission = YES;
+             if (!nvmtl_quarantined_parts) nvmtl_quarantined_parts = [NSMutableArray new];
+@@ -1530,7 +1667,8 @@ - (BOOL)nvmtlAdvancePart {
+             // Land first, then publish outside the holds lock. Only the
+             // publication result can make the surface readable.
+             NSMutableArray *settled = [NSMutableArray new];
+-            for (XeMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) if (![texture nvmtlSurfaceOut]) published = NO;
++            if (!appWrite) for (XeMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled))
++                if (![texture nvmtlSurfaceOut]) published = NO;
+             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
+             for (XeMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
+         }
+@@ -1583,6 +1721,8 @@ - (void)nvmtlSubmitWithEvents {
+     if (self.error) nvmtl_fail_signals(self);
+     BOOL flushAppSurf = NO;
+     BOOL syncAppSurf = NO;
++    // Admit only after dependency validation, still outside the class lock.
++    if (!self.error) nvmtl_app_mark_pending(self);
+     @synchronized ([XeMTLCommandBuffer class]) {
+         _commitMarking = NO;
+         if (!self.error) nvmtl_surface_register_writes(self);
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 60df570..669e08e 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -2993,6 +2993,86 @@ static int nvmtl_write_capable(unsigned selector)
+     atomic_fetch_or(&supported, bit);
+     return 1;
+ }
++// Selector 22 is independent of the display and protected-content ABIs.
++static _Atomic int nvmtl_app_disabled;
++static uint64_t nvmtl_app_call(uint64_t op, uint64_t value)
++{
++    uint64_t in[] = {op, value}, out = 0;
++    uint32_t count = 1;
++    kern_return_t kr = IOConnectCallScalarMethod(g_mark_conn, 22, in, 2, &out, &count);
++    if (kr == kIOReturnBadArgument || kr == kIOReturnUnsupported) {
++        if (!atomic_exchange(&nvmtl_app_disabled, 1))
++            nvlog("app sync: selector 22 unavailable (0x%x), legacy publication", kr);
++    }
++    return !kr && count == 1 ? out : 0;
++}
++static int nvmtl_app_available(void)
++{
++    static dispatch_once_t once;
++    static int supported;
++    dispatch_once(&once, ^{
++        supported = nvmtl_mark_conn() && nvmtl_app_call(0, 0) == 1;
++    });
++    return supported && !atomic_load(&nvmtl_app_disabled);
++}
++static int nvmtl_app_retire(uint64_t op, uint64_t token)
++{
++    const uint64_t in[] = {op, token};
++    for (int i = 0; i < 3; ++i) {
++        uint64_t out = 0;
++        uint32_t count = 1;
++        kern_return_t kr = IOConnectCallScalarMethod(g_mark_conn, 22, in, 2, &out, &count);
++        if ((!kr && count == 1 && !out) || (op == 3 && kr == kIOReturnNotFound)) return 1;
++        if (kr != kIOReturnBusy && kr != kIOReturnNoMemory) break;
++    }
++    nvlog("app sync: retirement failed op=%llu", (unsigned long long)op);
++    return 0;
++}
++// Reserve one cancellation slot per successful begin, including in-flight
++// writes. Match the kernel table bound so persistent failures cannot overflow.
++static pthread_mutex_t nvmtl_app_mutex = PTHREAD_MUTEX_INITIALIZER;
++static uint64_t nvmtl_app_deferred[256];
++static unsigned nvmtl_app_used, nvmtl_app_pending;
++static void nvmtl_app_drain_locked(void)
++{
++    unsigned keep = 0;
++    for (unsigned i = 0; i < nvmtl_app_pending; ++i) {
++        uint64_t token = nvmtl_app_deferred[i];
++        if (nvmtl_app_retire(3, token)) --nvmtl_app_used;
++        else nvmtl_app_deferred[keep++] = token;
++    }
++    nvmtl_app_pending = keep;
++}
++static uint64_t app_surf_begin(uint32_t sid)
++{
++    if (!sid || !nvmtl_app_available()) return 0;
++    pthread_mutex_lock(&nvmtl_app_mutex);
++    nvmtl_app_drain_locked();
++    uint64_t token = nvmtl_app_used < sizeof(nvmtl_app_deferred)/sizeof(uint64_t)
++        ? nvmtl_app_call(1, sid) : 0;
++    if (token) ++nvmtl_app_used;
++    pthread_mutex_unlock(&nvmtl_app_mutex);
++    return token;
++}
++static int app_surf_done(uint64_t token)
++{
++    pthread_mutex_lock(&nvmtl_app_mutex);
++    nvmtl_app_drain_locked();
++    int ok = nvmtl_app_retire(2, token);
++    if (ok) --nvmtl_app_used; // on failure abort still owns the reservation
++    pthread_mutex_unlock(&nvmtl_app_mutex);
++    return ok;
++}
++static void app_surf_cancel(uint64_t token)
++{
++    pthread_mutex_lock(&nvmtl_app_mutex);
++    nvmtl_app_drain_locked();
++    if (nvmtl_app_retire(3, token)) --nvmtl_app_used;
++    else nvmtl_app_deferred[nvmtl_app_pending++] = token;
++    pthread_mutex_unlock(&nvmtl_app_mutex);
++}
++// End selector 22
++
+ uint64_t nvmtl_vk_write_begin(uint32_t sid, int tile4)
+ {
+     if (!sid || !nvmtl_mark_conn()) return 0;
