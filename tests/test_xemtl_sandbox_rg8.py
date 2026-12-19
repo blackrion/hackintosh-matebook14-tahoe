@@ -43,6 +43,62 @@ class SandboxRG8(unittest.TestCase):
         self.assertIn("if (enabled && !spvData) spvData = nvmtl_spvcache_read(leaf, spvp", SOURCE)
         self.assertIn("if (fcCacheOn) hit = nvmtl_spvcache_read(memoKey, path", SOURCE)
 
+    def test_scoped_webkit_cache(self):
+        # Public C/T roots have no client suffix. Only TMPDIR supplies it.
+        self.assertIn('dir = nvmtl_scoped_cache(@"aircache");', SOURCE)
+        self.assertIn('dir = nvmtl_scoped_cache(@"spvcache");', SOURCE)
+        exercise("""
+#import <Foundation/Foundation.h>
+#include <assert.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#define getprogname() "com.apple.WebKit.GPU"
+#define NVMTL_SHARED_RO_ROOT "/Library/GPUBundles/xemtl"
+static NSString *shared;
+static NSString *nvmtl_shared_root(void) { return shared; }
+""" + function("nvmtl_is_shared_ro_path") + "\n" + function("nvmtl_scoped_cache") + """
+int main(void) { @autoreleasepool {
+    char cwd[PATH_MAX];
+    assert(getcwd(cwd, sizeof cwd));
+    NSString *root = @(cwd);
+    NSString *c = [root stringByAppendingString:@"/C/com.apple.WebKit.GPU+client"];
+    NSString *t = [root stringByAppendingString:@"/T/com.apple.WebKit.GPU+client"];
+    shared = @NVMTL_SHARED_RO_ROOT;
+    assert(!mkdir("C", 0700) && !mkdir("T", 0700));
+    assert(!mkdir(c.fileSystemRepresentation, 0700) && !mkdir(t.fileSystemRepresentation, 0700));
+    setenv("TMPDIR", [t stringByAppendingString:@"/"].fileSystemRepresentation, 1);
+    NSString *spv = [c stringByAppendingString:@"/xemtl/spvcache"];
+    NSString *fallback = [t stringByAppendingString:@"/xemtl/spvcache"];
+    assert([nvmtl_scoped_cache(@"aircache") isEqual:[c stringByAppendingString:@"/xemtl/aircache"]]);
+    assert([nvmtl_scoped_cache(@"spvcache") isEqual:spv]);
+    struct stat st;
+    assert(!lstat(spv.fileSystemRepresentation, &st) && (st.st_mode & 0777) == 0700);
+    assert(access(fallback.fileSystemRepresentation, F_OK) && errno == ENOENT);
+    shared = c.stringByResolvingSymlinksInPath;
+    assert([nvmtl_scoped_cache(@"spvcache") isEqual:fallback]);
+    shared = @NVMTL_SHARED_RO_ROOT;
+    assert(!chmod(spv.fileSystemRepresentation, 0770));
+    assert([nvmtl_scoped_cache(@"spvcache") isEqual:fallback]);
+    assert(!chmod(t.fileSystemRepresentation, 0500));
+    assert(!nvmtl_scoped_cache(@"spvcache"));
+    assert(!chmod(t.fileSystemRepresentation, 0700));
+    assert(!chmod(fallback.fileSystemRepresentation, 0702));
+    assert(!nvmtl_scoped_cache(@"spvcache"));
+    assert(!chmod(spv.fileSystemRepresentation, 0700));
+    NSString *mid = spv.stringByDeletingLastPathComponent;
+    assert(!rename(mid.fileSystemRepresentation, "real"));
+    assert(!symlink("../../real", mid.fileSystemRepresentation));
+    assert(!nvmtl_scoped_cache(@"spvcache"));
+    assert(!unlink(mid.fileSystemRepresentation));
+    assert(!chmod(c.fileSystemRepresentation, 0770));
+    assert(!nvmtl_scoped_cache(@"spvcache"));
+    assert(access(mid.fileSystemRepresentation, F_OK) && errno == ENOENT);
+    setenv("TMPDIR", "T/com.apple.WebKit.GPU+client", 1);
+    assert(!nvmtl_scoped_cache(@"aircache"));
+}}
+""", objc=True)
+
     def test_storage_and_external_boundary(self):
         self.assertRegex(SOURCE, r"case MTLPixelFormatRG8Unorm_sRGB:\s+\*vk = VK_FORMAT_R8G8B8A8_SRGB")
         self.assertRegex(SOURCE, r"iosurface:\(IOSurfaceRef\)surf plane:\(NSUInteger\)plane \{\s+"

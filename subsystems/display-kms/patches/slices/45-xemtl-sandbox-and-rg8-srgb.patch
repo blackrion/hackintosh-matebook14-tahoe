@@ -13,10 +13,10 @@ index f8031c6..6cfc9ec 100644
          static const char *const kApple_[] = { "_MTLFunctionInternal", "_MTLFunction", "_MTLLibrary",
                                                 "_MTLDevice", "_MTLCommandQueue", "_MTLCommandBuffer", NULL };
 diff --git a/plugin/NVMTLLibraryLoad.m b/plugin/NVMTLLibraryLoad.m
-index d0bcaf7..062b22d 100644
+index d0bcaf7..7017baa 100644
 --- a/plugin/NVMTLLibraryLoad.m
 +++ b/plugin/NVMTLLibraryLoad.m
-@@ -146,39 +146,50 @@ static int nvmtl_xlate_ready(void) {
+@@ -146,39 +146,87 @@ static int nvmtl_xlate_ready(void) {
  
  static _Atomic unsigned long gAirHit, gAirMiss, gAirStored;
  
@@ -24,6 +24,12 @@ index d0bcaf7..062b22d 100644
 -    if (!d.length) return NO;
 -    const char *ds = d.fileSystemRepresentation;
 -    if (!ds) return NO;
+-    struct stat st;
+-    if (stat(ds, &st) == 0 && S_ISDIR(st.st_mode)) {
+-        /* Skip write-create probe when directory already exists but is not writable (avoids sandbox deny noise). */
+-        if (access(ds, W_OK) != 0) return NO;
+-    } else {
+-        [[NSFileManager defaultManager] createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
 +#define NVMTL_SHARED_RO_ROOT "/Library/GPUBundles/xemtl"
 +// The RO tree follows the loaded bundle, never HOME, cwd or a search path.
 +// A staged copy must have a private, same-owner sibling. Installed bundles
@@ -56,16 +62,41 @@ index d0bcaf7..062b22d 100644
 +        if ([path hasPrefix:[root stringByAppendingString:@"/"]] || [path isEqualToString:root]) return YES;
 +    return NO;
 +}
-+static BOOL nvmtl_cache_prepare_dir(NSString *d) {
-+    if (!d.isAbsolutePath || nvmtl_is_shared_ro_path(d.stringByResolvingSymlinksInPath) ||
-+        !nvmtl_writable_dir(d)) return NO;
-     struct stat st;
--    if (stat(ds, &st) == 0 && S_ISDIR(st.st_mode)) {
--        /* Skip write-create probe when directory already exists but is not writable (avoids sandbox deny noise). */
--        if (access(ds, W_OK) != 0) return NO;
--    } else {
--        [[NSFileManager defaultManager] createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
--    }
++// WebKit can leave confstr and NSTemporaryDirectory at the user-wide roots.
++// TMPDIR names the granted T/<service>+<client>. Its persistent peer is
++// C/<service>+<client>. Never create either grant or traverse a symlink.
++static NSString *nvmtl_scoped_cache(NSString *leaf) {
++    const char *env = getenv("TMPDIR"), *prog = getprogname();
++    if (!env || !prog || !*prog) return nil;
++    NSString *tmp = @(env);
++    if (!tmp.isAbsolutePath || [tmp.pathComponents containsObject:@".."]) return nil;
++    if ([tmp hasPrefix:@"/var/"]) tmp = [@"/private" stringByAppendingString:tmp];
++    NSString *scope = tmp.lastPathComponent, *parent = tmp.stringByDeletingLastPathComponent;
++    if (![parent.lastPathComponent isEqualToString:@"T"] ||
++        ![scope hasPrefix:[@(prog) stringByAppendingString:@"+"]]) return nil;
++    NSString *cache = [[parent.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"C"]
++                        stringByAppendingPathComponent:scope];
++    for (NSString *base in @[cache, tmp]) {
++        if (nvmtl_is_shared_ro_path(base.stringByResolvingSymlinksInPath)) continue;
++        int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC;
++        int fd = open(base.fileSystemRepresentation, flags);
++        if (fd < 0) continue;
++        NSString *path = base;
++        for (NSString *part in @[@"xemtl", leaf, @""]) {
++            struct stat st;
++            if (fstat(fd, &st) || st.st_uid != geteuid() || (st.st_mode & 0022) ||
++                faccessat(fd, ".", W_OK | X_OK, 0)) break;
++            if (!part.length) { close(fd); return path; }
++            const char *name = part.fileSystemRepresentation;
++            if (mkdirat(fd, name, 0700) && errno != EEXIST) break;
++            int child = openat(fd, name, flags);
++            if (child < 0) break;
++            close(fd);
++            fd = child;
++            path = [path stringByAppendingPathComponent:part];
++        }
++        close(fd);
+     }
 -    char p1[PATH_MAX], p2[PATH_MAX];
 -    if (snprintf(p1, sizeof p1, "%s/.xemtl-wprobe-%d.tmp", ds, getpid()) >= (int)sizeof p1 ||
 -        snprintf(p2, sizeof p2, "%s/.xemtl-wprobe-%d", ds, getpid()) >= (int)sizeof p2)
@@ -79,6 +110,12 @@ index d0bcaf7..062b22d 100644
 -    if (rename(p1, p2) != 0) { unlink(p1); return NO; }
 -    unlink(p2);
 -    return YES;
++    return nil;
++}
++static BOOL nvmtl_cache_prepare_dir(NSString *d) {
++    if (!d.isAbsolutePath || nvmtl_is_shared_ro_path(d.stringByResolvingSymlinksInPath) ||
++        !nvmtl_writable_dir(d)) return NO;
++    struct stat st;
 +    if (lstat(d.fileSystemRepresentation, &st) &&
 +        ![[NSFileManager defaultManager] createDirectoryAtPath:d withIntermediateDirectories:YES
 +                       attributes:@{NSFilePosixPermissions:@0700} error:nil]) return NO;
@@ -96,7 +133,7 @@ index d0bcaf7..062b22d 100644
      char utd[PATH_MAX];
      const size_t tn = confstr(_CS_DARWIN_USER_TEMP_DIR, utd, sizeof utd);
      if (tn > 0 && tn <= sizeof utd) {
-@@ -192,11 +203,6 @@ static BOOL nvmtl_cache_probe_dir(NSString *d) {
+@@ -192,11 +240,6 @@ static BOOL nvmtl_cache_probe_dir(NSString *d) {
      }
      return list;
  }
@@ -108,7 +145,7 @@ index d0bcaf7..062b22d 100644
  static void nvmtl_safe_utimes(NSString *path) {
      if (!path.length || nvmtl_is_shared_ro_path(path)) return;
      utimes(path.fileSystemRepresentation, NULL);
-@@ -205,24 +211,70 @@ static void nvmtl_safe_utimes(NSString *path) {
+@@ -205,24 +248,70 @@ static void nvmtl_safe_utimes(NSString *path) {
      if (!path.length || nvmtl_is_shared_ro_path(path)) return nil;
      NSString *leaf = path.lastPathComponent;
      if (!leaf.length) return nil;
@@ -192,13 +229,15 @@ index d0bcaf7..062b22d 100644
      return hit;
  }
  static BOOL nvmtl_spvcache_exists(NSString *path) {
-@@ -250,28 +302,25 @@ static BOOL nvmtl_disk_cache_disallowed(void) {
+@@ -250,28 +339,27 @@ static BOOL nvmtl_disk_cache_disallowed(void) {
      static NSString *dir; static dispatch_once_t once;
      dispatch_once(&once, ^{
          const char *e = getenv("XEMTL_AIRCACHE");
 -        if (e) { dir = @(e); return; }
 -        if (nvmtl_cache_probe_dir(@NVMTL_AIRCACHE_DIR)) { dir = @NVMTL_AIRCACHE_DIR; return; }
 +        if (e) { if (nvmtl_cache_prepare_dir(@(e))) dir = @(e); return; }
++        dir = nvmtl_scoped_cache(@"aircache");
++        if (dir) return;
          NSArray *c = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
          NSString *base = c.count ? c[0] : NSTemporaryDirectory();
          NSString *cand = [base stringByAppendingPathComponent:@"xemtl/aircache"];
@@ -226,7 +265,7 @@ index d0bcaf7..062b22d 100644
      });
      return dir;
  }
-@@ -392,16 +441,6 @@ static void nvmtl_spvcache_trim_async(NSString *dir) {
+@@ -392,16 +480,6 @@ static void nvmtl_spvcache_trim_async(NSString *dir) {
      });
  }
  
@@ -243,7 +282,18 @@ index d0bcaf7..062b22d 100644
  // A cache entry's name carries the build of the translator that made it, so after a driver update none of the older
  // entries can ever be found again: they are dead weight, and the first login after an update pays to translate
  // everything from scratch while they sit there. The folder is swept once per process, on a background queue, so no
-@@ -458,24 +497,29 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
+@@ -447,6 +525,10 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
+     if (nvmtl_disk_cache_disallowed()) return nil;
+     static NSString *dir; static dispatch_once_t once;
+     dispatch_once(&once, ^{
++        if (!getenv("XEMTL_AIRCACHE")) {
++            dir = nvmtl_scoped_cache(@"spvcache");
++            if (dir) return;
++        }
+         NSString *ad = nvmtl_aircache_dir();
+         if (!ad) return;
+         NSString *beside = [[ad stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"spvcache"];
+@@ -458,24 +540,29 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
          { char ucd[PATH_MAX]; const size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, ucd, sizeof ucd);
            const char *prog = getprogname();
            if (n > 0 && n <= sizeof ucd && prog && *prog) own = [[@(ucd) stringByAppendingPathComponent:@(prog)] stringByAppendingPathComponent:@"xemtl/spvcache"]; }
@@ -278,7 +328,7 @@ index d0bcaf7..062b22d 100644
      NSString *d = nvmtl_spvcache_dir();
      if (!d) return nil;
      // Sweep the folder clear of other builds' entries once, here rather than where the folder is chosen: a process
-@@ -490,10 +534,8 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
+@@ -490,10 +577,8 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
              if ([chosen getFileSystemRepresentation:dirc maxLength:sizeof dirc]) nvmtl_spvcache_drop_stale(dirc);
          });
      });
@@ -290,7 +340,7 @@ index d0bcaf7..062b22d 100644
  }
  static NSString *nvmtl_spvcache_path(NSData *air, NSString *stage) {
      unsigned char h[CC_SHA256_DIGEST_LENGTH];
-@@ -677,18 +719,6 @@ uint32_t nvmtl_air_text_flags(NSString *ll) {
+@@ -677,18 +762,6 @@ uint32_t nvmtl_air_text_flags(NSString *ll) {
      return nvmtl_spvcache_path_digest(h, stage);
  }
  // <wtl>
@@ -309,7 +359,7 @@ index d0bcaf7..062b22d 100644
  // </wtl>
  /* Cache-file contents kept in memory, by file name. The name is the content digest plus the translator tag, so an entry is the
   * answer for that exact input and translator; it is dropped by NSCache under memory pressure. */
-@@ -698,21 +728,69 @@ static BOOL nvmtl_is_spirv(NSData *d) {
+@@ -698,21 +771,69 @@ static BOOL nvmtl_is_spirv(NSData *d) {
      memcpy(&magic, d.bytes, 4);
      return magic == 0x07230203;
  }
@@ -386,7 +436,7 @@ index d0bcaf7..062b22d 100644
              nvmtl_air_unroll_wanted(air) ? @"u2.ll" : @"ll"];
  }
  
-@@ -923,8 +1001,9 @@ static BOOL nvmtl_air_unroll_wanted(NSData *air) {
+@@ -923,8 +1044,9 @@ static BOOL nvmtl_air_unroll_wanted(NSData *air) {
  }
  
  static NSString *nvmtl_air_to_text(NSData *air) {
@@ -398,7 +448,7 @@ index d0bcaf7..062b22d 100644
      if (hit.length) { gAirHit++; return nvmtl_air_text_made(hit); }   // <wtl>
      gAirMiss++;
      NSString *memoryIR = nvmtl_air_in_memory(air);
-@@ -934,6 +1013,7 @@ static BOOL nvmtl_air_unroll_wanted(NSData *air) {
+@@ -934,6 +1056,7 @@ static BOOL nvmtl_air_unroll_wanted(NSData *air) {
      }
  
      NSString *dir = NSTemporaryDirectory();
@@ -406,7 +456,7 @@ index d0bcaf7..062b22d 100644
      NSString *inp = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"nvmtl-%d-%p.air", getpid(), air]];
      NSString *outp = [inp stringByAppendingPathExtension:@"ll"];
      if (![air writeToFile:inp atomically:NO]) { nvlog("library: cannot write %s", inp.UTF8String); return nil; }
-@@ -1148,12 +1228,15 @@ static BOOL nvmtl_entry_of(NSString *ll, NSString **name, NSString **stage) {
+@@ -1148,12 +1271,15 @@ static BOOL nvmtl_entry_of(NSString *ll, NSString **name, NSString **stage) {
          // The base key hashes bitcode, not the rewritten text. Keep the
          // translator tag stable so the stale-file sweep preserves W3 entries.
          NSString *keyStage = nvmtl_call_cache_stage(stage, objc_getAssociatedObject(ll, NVMTL_CALLS_KEY) != nil);
@@ -427,7 +477,7 @@ index d0bcaf7..062b22d 100644
          else {
              gSpvMiss++;
              if (xlate(ll.UTF8String, stage.UTF8String, &spv, &spvn, err, sizeof err) != 0) {
-@@ -1170,6 +1253,7 @@ static BOOL nvmtl_entry_of(NSString *ll, NSString **name, NSString **stage) {
+@@ -1170,6 +1296,7 @@ static BOOL nvmtl_entry_of(NSString *ll, NSString **name, NSString **stage) {
                          (size_t)spvData.length, werr.localizedDescription.UTF8String ?: "?");
                } }
          }
@@ -435,7 +485,7 @@ index d0bcaf7..062b22d 100644
          if (spv && xlate_free) xlate_free(spv, spvn);
          { double ms = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6;
            nvtrace("XLATE %s %s %zu B %.1f ms %s", name.UTF8String, stage.UTF8String, (size_t)spvData.length, ms, hit ? "hit" : "miss"); }
-@@ -1243,12 +1327,10 @@ static BOOL nvmtl_entry_of(NSString *ll, NSString **name, NSString **stage) {
+@@ -1243,12 +1370,10 @@ static BOOL nvmtl_entry_of(NSString *ll, NSString **name, NSString **stage) {
      return (out.count || visible) ? [out copy] : nil;
  }
  
@@ -450,7 +500,7 @@ index d0bcaf7..062b22d 100644
  }
  static _Atomic unsigned long gLazyLibs, gLazyNames, gLazyForced, gLazyFail;
  @interface XeMTLLazyAirs : NSDictionary { NSDictionary *_slot; NSArray *_blob; NSMutableArray *_text; os_unfair_lock _lk; }
-@@ -1325,10 +1407,11 @@ - (id)objectForKey:(id)key {
+@@ -1325,10 +1450,11 @@ - (id)objectForKey:(id)key {
      return [out copy];
  }
  static NSDictionary *nvmtl_index_metallib_disk(NSData *lib, NSData *key, NSDictionary **stageOut, NSDictionary **airOut) {
@@ -465,7 +515,7 @@ index d0bcaf7..062b22d 100644
          if (ro) d = [NSData dataWithContentsOfFile:ro];
      }
      if (d) {
-@@ -1341,7 +1424,7 @@ - (id)objectForKey:(id)key {
+@@ -1341,7 +1467,7 @@ - (id)objectForKey:(id)key {
              if (stageOut) *stageOut = st; if (airOut) *airOut = ai;
              return fns;
          }
@@ -474,7 +524,7 @@ index d0bcaf7..062b22d 100644
      }
      NSMutableArray *rec = [NSMutableArray new]; NSDictionary *st = nil, *ai = nil;
      NSDictionary *fns = nvmtl_index_metallib_uncached(lib, &st, &ai, rec);
-@@ -1495,7 +1578,7 @@ int nvmtl_stat_same(const struct stat *a, const struct stat *b) {
+@@ -1495,7 +1621,7 @@ int nvmtl_stat_same(const struct stat *a, const struct stat *b) {
      const char *v = getenv("XEMTL_LINK_DUMP");
      if (!v || !*v) return nil;
      NSString *root = (v[0] == '/') ? [NSString stringWithUTF8String:v] : @"/tmp";
@@ -483,7 +533,7 @@ index d0bcaf7..062b22d 100644
  }
  // Set by a caller that defers a function needing linked visible functions to pipeline creation. On that path a
  // first specialization that stops at an unlinked call is expected, and logging it as a failure put a false
-@@ -1934,7 +2017,7 @@ static void nvmtl_fcwarm_kick(NSString *ll, XeMTLAirDigest *ad, NSString *mine)
+@@ -1934,7 +2060,7 @@ static void nvmtl_fcwarm_kick(NSString *ll, XeMTLAirDigest *ad, NSString *mine)
      NSString *llCopy = [ll copy];
      unsigned queued = 0;
      for (NSData *key in keys) {
@@ -492,7 +542,7 @@ index d0bcaf7..062b22d 100644
          if (!path || [path isEqualToString:mine] || nvmtl_spvcache_exists(path)) continue;
          NSString *stage = nil; NSMutableData *packed = nil; size_t n = 0;
          if (!nvmtl_fcwarm_unpack(key, &stage, &packed, &n)) continue;
-@@ -1981,7 +2064,7 @@ static void nvmtl_fcwarm_kick(NSString *ll, XeMTLAirDigest *ad, NSString *mine)
+@@ -1981,7 +2107,7 @@ static void nvmtl_fcwarm_kick(NSString *ll, XeMTLAirDigest *ad, NSString *mine)
                      for (size_t k = 0; k < n; k++) pay[k] = bytes[k];
                      NSString *e = nil;
                      BOOL reused = NO;
@@ -501,7 +551,7 @@ index d0bcaf7..062b22d 100644
                      if (spv && nvmtl_is_spirv(spv)) {
                          if (!reused && nvmtl_fcwarm_write_atomic(spv, path)) gFcStored++;
                          os_unfair_lock_lock(&gFcWarmLock);
-@@ -2048,18 +2131,17 @@ static void nvmtl_fcwarm_kick(NSString *ll, XeMTLAirDigest *ad, NSString *mine)
+@@ -2048,18 +2174,17 @@ static void nvmtl_fcwarm_kick(NSString *ll, XeMTLAirDigest *ad, NSString *mine)
      NSData *json = [NSJSONSerialization dataWithJSONObject:config options:NSJSONWritingSortedKeys error:NULL];
      XeMTLAirDigest *airDigest = nvmtl_air_state(ll);
      if (!json || !airDigest) return nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
@@ -525,7 +575,7 @@ index d0bcaf7..062b22d 100644
      }
      // </wtl>
      uint32_t magic = 0;
-@@ -2068,7 +2150,7 @@ static void nvmtl_fcwarm_kick(NSString *ll, XeMTLAirDigest *ad, NSString *mine)
+@@ -2068,7 +2193,7 @@ static void nvmtl_fcwarm_kick(NSString *ll, XeMTLAirDigest *ad, NSString *mine)
          if (magic == 0x07230203) {
              gFcHit++; if (!fcFromShared) nvmtl_cache_touch(path);
              [nvmtl_memo() setObject:hit forKey:memoKey cost:hit.length];   // <wtl>
@@ -534,7 +584,7 @@ index d0bcaf7..062b22d 100644
              nvlog("fc cache: HIT %s %lu B %.1f ms [%lu hit, %lu miss, %lu stored]", name.UTF8String,
                    (unsigned long)hit.length, (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6,
                    gFcHit, gFcMiss, gFcStored);
-@@ -2079,7 +2161,7 @@ static void nvmtl_fcwarm_kick(NSString *ll, XeMTLAirDigest *ad, NSString *mine)
+@@ -2079,7 +2204,7 @@ static void nvmtl_fcwarm_kick(NSString *ll, XeMTLAirDigest *ad, NSString *mine)
      NSData *result = fcCacheOn && memoKey
          ? nvmtl_fc_translate_once(memoKey, ll, stage, idx, sizes, payloads, n, err, &reused)
          : nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
@@ -543,7 +593,7 @@ index d0bcaf7..062b22d 100644
      gFcMiss++;
      const uint64_t elapsed_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0;
      if (result && fcCacheOn && path && nvmtl_fcwarm_on() &&
-@@ -2090,7 +2172,7 @@ static void nvmtl_fcwarm_kick(NSString *ll, XeMTLAirDigest *ad, NSString *mine)
+@@ -2090,7 +2215,7 @@ static void nvmtl_fcwarm_kick(NSString *ll, XeMTLAirDigest *ad, NSString *mine)
              NSData *stored = [result copy]; NSString *file = [path copy];
              nvmtl_cache_io(^{ if (nvmtl_fcwarm_write_atomic(stored, file)) gFcStored++; });
          }
@@ -552,7 +602,7 @@ index d0bcaf7..062b22d 100644
          nvlog("fc cache: miss %s %lu B %.1f ms [%lu hit, %lu miss, %lu stored]", name.UTF8String,
                (unsigned long)result.length, elapsed_ns / 1e6,
                gFcHit, gFcMiss, gFcStored);
-@@ -2141,16 +2223,16 @@ static int nvmtl_reflect_air(XeMTLFunction *function, NSString *ll, NSString *st
+@@ -2141,16 +2266,16 @@ static int nvmtl_reflect_air(XeMTLFunction *function, NSString *ll, NSString *st
      NSDictionary *config = @{ @"stage": stage ?: @"", @"fc": fc, @"fcx": @(xlate_refl_fc != NULL) };
      NSData *json = [NSJSONSerialization isValidJSONObject:config]
                   ? [NSJSONSerialization dataWithJSONObject:config options:NSJSONWritingSortedKeys error:NULL] : nil;
@@ -574,7 +624,7 @@ index d0bcaf7..062b22d 100644
          id obj = hit.length ? [NSJSONSerialization JSONObjectWithData:hit options:0 error:NULL] : nil;
          if ([obj isKindOfClass:[NSDictionary class]] && [(NSDictionary *)obj count]) {
              unsigned long hn = ++gRfHit; if (!rfFromShared) nvmtl_safe_utimes(path);
-@@ -2191,14 +2273,19 @@ static int nvmtl_reflect_air(XeMTLFunction *function, NSString *ll, NSString *st
+@@ -2191,14 +2316,19 @@ static int nvmtl_reflect_air(XeMTLFunction *function, NSString *ll, NSString *st
          [key appendBytes:&idx[q] length:sizeof idx[q]]; [key appendBytes:&sizes[q] length:sizeof sizes[q]];
          if (sizes[q] && payloads[q]) [key appendBytes:payloads[q] length:sizes[q]]; }
      free(ord);
@@ -596,7 +646,7 @@ index d0bcaf7..062b22d 100644
              unsigned long hn = ++gLkHit; if (!lkFromShared) nvmtl_safe_utimes(path);
              if (!(hn & (hn - 1))) nvlog("link cache: HIT %lu B %.2f ms [%lu hit, %lu miss, %lu stored]", (unsigned long)hit.length,
                                          (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6, hn, (unsigned long)gLkMiss, (unsigned long)gLkStored);
-@@ -2207,6 +2294,7 @@ static int nvmtl_reflect_air(XeMTLFunction *function, NSString *ll, NSString *st
+@@ -2207,6 +2337,7 @@ static int nvmtl_reflect_air(XeMTLFunction *function, NSString *ll, NSString *st
      }
      unsigned long mn = ++gLkMiss;
      NSData *result = nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
@@ -604,7 +654,7 @@ index d0bcaf7..062b22d 100644
      if (result && path && [result writeToFile:path atomically:YES]) gLkStored++;
      if (!(mn & (mn - 1))) nvlog("link cache: miss %lu B %.2f ms [%lu hit, %lu miss, %lu stored]", (unsigned long)result.length,
                                  (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6, (unsigned long)gLkHit, mn, (unsigned long)gLkStored);
-@@ -2627,12 +2715,11 @@ static void nvmtl_air_argbuf_walk(NSDictionary *nodes, NSString *node, NSUIntege
+@@ -2627,12 +2758,11 @@ static void nvmtl_air_argbuf_walk(NSDictionary *nodes, NSString *node, NSUIntege
      NSData *json=[NSJSONSerialization dataWithJSONObject:config options:NSJSONWritingSortedKeys error:NULL];
      XeMTLAirDigest *airDigest=nvmtl_air_state(fn->_air);
      if(!json || !airDigest)return nvmtl_translate_variant_uncached(fn,states,tgLen,err);
@@ -621,7 +671,7 @@ index d0bcaf7..062b22d 100644
      if(hit.length>=20 && hit.length%4==0){memcpy(&magic,hit.bytes,4);if(magic==0x07230203){[nvmtl_memo() setObject:hit forKey:memoKey cost:hit.length];nvlog("variant cache: hit %s",fn->_fname.UTF8String);return hit;}}
      NSData *result=nvmtl_translate_variant_uncached(fn,states,tgLen,err);
      if(result){if(nvmtl_is_spirv(result))[nvmtl_memo() setObject:result forKey:memoKey cost:result.length];BOOL stored=path&&[result writeToFile:path atomically:YES];nvlog("variant cache: miss %s stored=%d",fn->_fname.UTF8String,stored);}
-@@ -2652,12 +2739,13 @@ static void nvmtl_air_argbuf_walk(NSDictionary *nodes, NSString *node, NSUIntege
+@@ -2652,12 +2782,13 @@ static void nvmtl_air_argbuf_walk(NSDictionary *nodes, NSString *node, NSUIntege
      // makes one for each icon it draws, in a fresh process per app). Kept like the compute variants.
      NSData *tail=[NSJSONSerialization dataWithJSONObject:@{@"stage":fn->_stage ?: @"",@"entry":fn->_fname ?: @"",@"key":s ?: @""} options:NSJSONWritingSortedKeys error:NULL];
      XeMTLAirDigest *airDigest=nvmtl_air_state(fn->_air);
