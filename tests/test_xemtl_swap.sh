@@ -301,13 +301,19 @@ cp "$s/lib1" "$fallback/$nv"
 # Only substitute a validator for success paths if the real tool is absent.
 export XEMTL_SPIRV_VAL="$(command -v spirv-val || echo /usr/bin/true)"
 fixture() {
-  python3 -B - "$pkg" "$xe" "$1" <<'PY'
+  python3 -B - "$pkg" "$xe" "$1" "${2:-}" <<'PY'
 import json, sys
 from pathlib import Path
 from test_spvcache_rebake import SHADER, companion_fixture, spv
-p, lib, mode = Path(sys.argv[1]), *sys.argv[2:]
+p, lib, mode = Path(sys.argv[1]), *sys.argv[2:4]
 blob = {"header": SHADER[:20], "short": SHADER[:-4]}.get(mode, SHADER)
 digest = companion_fixture(p / "spvcache", spv.sha((p / lib).read_bytes()), blob)
+if mode == "refused":
+    manifest = p / "spvcache" / spv.MANIFEST
+    cache_doc = json.loads(manifest.read_bytes())
+    cache_doc.update(format="spvcache-v2", pairs={}, refused=[sys.argv[4]])
+    manifest.write_text(json.dumps(cache_doc))
+    digest = spv.sha(manifest.read_bytes())
 if mode != "stray":
     path = p / "XeMTLDriver.sha256.json"
     doc = json.loads(path.read_bytes())
@@ -331,6 +337,38 @@ fixture valid
 XEMTL_SPIRV_VAL="$s/missing" refuse_cache "spirv-val unavailable"
 XEMTL_SPIRV_VAL=/usr/bin/false refuse_cache "spirv-val rejected"
 echo "PASS: six-entry compatibility / unbound cache / matching malformed cache / required validator"
+
+# A missing sandbox FC variant must be visible even without a companion.
+cache="$fallback/spvcache"
+mkdir "$cache"
+old_hash="$(shasum -a 256 < "$mac/$xe" | cut -d' ' -f1)"
+new_hash="$(shasum -a 256 < "$pkg/$xe" | cut -d' ' -f1)"
+target=("$pkg/spvcache/"*.spv)
+old_fc="$cache/$old_hash.fc1.sha256-$old_hash-u2-is1.c3.spv"
+new_fc="$cache/$old_hash.fc1.sha256-$new_hash-u2-is1.c3.spv"
+cp "${target[0]}" "$old_fc"
+PATH="$s:$PATH" bash ../subsystems/graphics-metal/xemtl-swap.sh install "$pkg/XeMTLDriver" > "$s/out"
+grep -Fq 'missing 1 .fc1. entries. Run spvcache_rebake.py carry-over' "$s/out" || fail "missing FC warning"
+[ ! -e "$new_fc" ] || fail "implicit carry-over"
+swap rollback
+fixture refused "${new_fc##*/}"
+PATH="$s:$PATH" bash ../subsystems/graphics-metal/xemtl-swap.sh install "$pkg/XeMTLDriver" --carry-over > "$s/out"
+grep -Fq '"skipped_refused": 1' "$s/out" || fail "missing refusal count"
+[ -f "$old_fc" ] && [ ! -e "$new_fc" ] || fail "refused FC carried over or original lost"
+swap rollback
+fixture valid
+echo "$new_fc" > "$XEMTL_GPUBUNDLES/cache_target"
+inject cache_mismatch install "$pkg/XeMTLDriver" --carry-over
+[ ! -e "$new_fc" ] || fail "partial FC publication"
+cmp "$s/old-driver" "$live"
+mkdir "$s/carry-loose"
+cp "$pkg/XeMTLDriver" "$pkg/$xe" "$s/carry-loose/"
+swap install "$s/carry-loose/XeMTLDriver" --carry-over
+cmp "$old_fc" "$new_fc"
+[ "$(stat -f %Lp "$new_fc")" = 644 ] || fail "FC mode"
+swap rollback
+mv "$cache" "$s/carried"
+echo "PASS: FC warning / transactional carry-over / loose translator"
 
 # Two independently signed translator images, each run against the same AIR.
 # No privileged actions, even when a real translator is available.
@@ -411,7 +449,7 @@ PY
   swap install "$candidate" --fcwarm "$next/.fcwarm.v1" 2>/dev/null && fail "ignored missing AIR"
   swap install "$candidate" --corpus "$next/air" --fcwarm "$next/.fcwarm.v1" --compare "$cache" 2>/dev/null &&
     fail "accepted wrong reference generation"
-  swap install "$candidate" --corpus "$next/air" --fcwarm "$next/.fcwarm.v1" --compare "$next/spvcache"
+  swap install "$candidate" --corpus "$next/air" --fcwarm "$next/.fcwarm.v1" --fcwarm "$next/.fcwarm.v1" --compare "$next/spvcache"
   check_cache previous
   check_cache next
   sealed

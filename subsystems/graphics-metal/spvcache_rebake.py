@@ -24,8 +24,9 @@ import time
 MANIFEST = "spvcache.sha256.json"
 HEX = r"[0-9a-f]{64}"
 AIR = re.compile(rf"({HEX})(\.u2)?\.ll")
-ENTRY = re.compile(rf"({HEX})\.(vertex|fragment|kernel|fc1|refl1)(-call1)?\."
-                   rf"(sha256-{HEX}(?:-u2)?-is1)\.c3\.spv")
+KINDS = "vertex|fragment|kernel|fc1|refl1"
+SUFFIX = rf"(-call1)?\.(sha256-{HEX}(?:-u2)?-is1)\.c3\.spv"
+ENTRY = re.compile(rf"({HEX})\.({KINDS}){SUFFIX}")
 STAGES = ("vertex", "fragment", "kernel")
 MARKER = re.compile(r'(?m)^[ \t]*tail call void asm sideeffect "", ""\(\) #(\d+), !srcloc !\d+(?=[ \t]*(?:;|$))')
 
@@ -99,11 +100,14 @@ def config(data):
     return json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("/", r"\/").encode()
 
 
-def warm_records(path):
+def warm_records(paths):
     records = defaultdict(list)
-    if path is None:
+    seen = set()
+    if paths is None:
         return records
-    for line in regular(path).splitlines():
+    if isinstance(paths, Path):
+        paths = [paths]
+    for line in (line for path in paths for line in regular(path).splitlines()):
         key, encoded = line.split(b" ")
         require(re.fullmatch(HEX, key.decode("ascii")), "invalid AIR prefix hash")
         raw = base64.b64decode(encoded, validate=True)
@@ -119,7 +123,9 @@ def warm_records(path):
         ordered = dict(sorted(fc.items(), key=lambda pair: int(pair[0])))
         require(raw == config(dict(constants=ordered, entry=item["entry"], stage=item["stage"])),
                 "noncanonical FC config")
-        records[key.decode()].append((item, raw))
+        if (key, raw) not in seen:
+            seen.add((key, raw))
+            records[key.decode()].append((item, raw))
     return records
 
 
@@ -338,6 +344,17 @@ def prepare_install(folder, digest, receipt, cache, merged, *, corpus=None, fcwa
     doc = verify(folder, digest, validator, receipt)
     coverage(doc, corpus, fcwarm, reference)
     files = doc["files"]
+    stage_cache(cache, merged, files)
+    for name in files:
+        dest = merged / name
+        with dest.open("xb") as f:
+            f.write(regular(folder / name))
+        permissions(dest, 0o644)
+    check_installed(merged, files)
+    return files, set(doc.get("refused", []))
+
+
+def stage_cache(cache, merged, files):
     merged.mkdir()
     permissions(merged, 0o755)
     if cache.exists() or cache.is_symlink():
@@ -348,13 +365,92 @@ def prepare_install(folder, digest, receipt, cache, merged, *, corpus=None, fcwa
             require(stat.S_ISREG(old.lstat().st_mode), "unexpected live cache object")
             if old.name not in files:
                 os.link(old, merged / old.name, follow_symlinks=False)
-    for name in files:
-        dest = merged / name
-        with dest.open("xb") as f:
-            f.write(regular(folder / name))
-        permissions(dest, 0o644)
-    check_installed(merged, files)
-    return files
+
+
+# Shared runtime entries include variant1, outside the signed companion schema.
+SHARED_ENTRY = re.compile(rf"({HEX})\.({KINDS}|variant1){SUFFIX}")
+
+
+def generation(cache, old, new):
+    directory(cache)
+    require(old != new and all(re.fullmatch(HEX, h) for h in (old, new)), "invalid translator hashes")
+    for src in cache.iterdir():
+        match = SHARED_ENTRY.fullmatch(src.name)
+        if match and match[4].startswith("sha256-" + old):
+            yield src, cache / src.name.replace("sha256-" + old, "sha256-" + new)
+
+
+def carry_over_entries(cache, old, new, *, validator=None, refused=frozenset(),
+                       files=None, summary=None):
+    stats = summary if summary is not None else {}
+    stats.update(overlap_same=0, overlap_diff=0, promoted_spv=0, promoted_meta=0,
+                 rejected=0, skipped=0, skipped_refused=0)
+    # The suffix is fixed (.c3.spv). Keep the kind and -call1 in the key.
+    blocked = {name.partition(".sha256-")[0] for name in refused}
+    validator = validator or find_validator()
+
+    def checked(path):
+        data = regular(path)
+        require(".refl1" in path.name or validator, "spirv-val unavailable")
+        validate(path.name, data, validator)
+        return data
+
+    pending = []
+    for src, dst in generation(cache, old, new):
+        if dst.exists() or dst.is_symlink():
+            try:
+                data = checked(src)
+                other = regular(dst)
+                same = data == other
+                stats["overlap_same" if same else "overlap_diff"] += 1
+                if not same:
+                    validate(dst.name, other, validator)
+            except Exception:
+                stats["rejected"] += 1
+                raise
+            stats["skipped"] += 1
+        elif src.name.partition(".sha256-")[0] in blocked:
+            stats["skipped_refused"] += 1
+            stats["skipped"] += 1
+        else:
+            pending.append((src, dst))
+    require(not stats["overlap_diff"],
+            "translator overlap differs, rebake with complete --corpus + --fcwarm")
+    if not pending:
+        return stats
+    staged = {}
+    # Validate the entire batch before publishing any name. Link is atomic
+    # and fails on EEXIST, including a dangling symlink created mid-flight.
+    with tempfile.TemporaryDirectory(dir=cache) as tmp:
+        for src, dst in pending:
+            try:
+                data = checked(src)
+                copy = Path(tmp) / dst.name
+                if sys.platform == "darwin" and subprocess.run(
+                        ["/bin/cp", "-cP", src, copy], capture_output=True).returncode == 0:
+                    require(regular(copy) == data, "clone changed during carry-over")
+                else:
+                    copy.unlink(missing_ok=True)
+                    copy.write_bytes(data)
+                permissions(copy, 0o644)
+                staged[dst] = dict(sha256=sha(data))
+            except Exception:
+                stats["rejected"] += 1
+                raise
+        published = []
+        try:
+            for dst in staged:
+                os.link(Path(tmp) / dst.name, dst, follow_symlinks=False)
+                published.append(dst)
+        except BaseException:
+            for dst in published:
+                dst.unlink()
+            raise
+    for dst, row in staged.items():
+        stats["promoted_meta" if ".refl1" in dst.name else "promoted_spv"] += 1
+        if files is not None:
+            files[dst.name] = row
+    return stats
 
 
 def atomic(path, data):
@@ -451,11 +547,39 @@ def compare(folder, doc):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("bake", "verify"))
+    if sys.argv[1:2] == ["carry-over"]:
+        parser.add_argument("--cache", type=Path, required=True)
+        parser.add_argument("--old-sha256", required=True)
+        parser.add_argument("--new-sha256", required=True)
+        parser.add_argument("--manifest", type=Path, help="optional spvcache.sha256.json providing refused keys")
+        parser.add_argument("--validator")
+        args = parser.parse_args(sys.argv[2:])
+        refused = set()
+        if args.manifest is not None:
+            doc = strict_json(regular(args.manifest))
+            require(isinstance(doc, dict)
+                    and doc.get("tag") in (tag(args.new_sha256, True), tag(args.new_sha256, False))
+                    and ((doc.get("format") == "spvcache-v1" and set(doc) == {"format", "tag", "files"})
+                         or (doc.get("format") == "spvcache-v2" and
+                             set(doc) == {"format", "tag", "files", "pairs", "refused"})),
+                    "invalid manifest or translator tag")
+            raw_refused = doc.get("refused", [])
+            require(isinstance(raw_refused, list)
+                    and all(isinstance(x, str) and ENTRY.fullmatch(x) for x in raw_refused),
+                    "invalid manifest refused list")
+            refused = set(raw_refused)
+        stats = {}
+        try:
+            carry_over_entries(args.cache, args.old_sha256, args.new_sha256,
+                               validator=args.validator, refused=refused, summary=stats)
+        finally:
+            print(json.dumps(stats))
+        return
+    parser.add_argument("mode", choices=("bake", "verify", "carry-over"))
     parser.add_argument("--translator", type=Path, required=True)
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--corpus", type=Path, help="trusted aircache directory")
-    parser.add_argument("--fcwarm", type=Path, help="explicit .fcwarm.v1 records")
+    parser.add_argument("--fcwarm", action="append", type=Path, help="explicit .fcwarm.v1 records")
     parser.add_argument("--compare", type=Path, help="compare verified output to a read-only spvcache")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()

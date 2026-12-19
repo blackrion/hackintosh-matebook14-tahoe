@@ -4,7 +4,7 @@
 # The new CDHash is only trusted after NMTrustList.kext is rebuilt into the AuxKC AND the Mac restarts: until then any
 # process that newly loads Metal would be refused the plugin.  So swap right before you restart, then restart at once.
 #
-#   sudo bash subsystems/graphics-metal/xemtl-swap.sh install <XeMTLDriver Mach-O> [--corpus AIR --fcwarm RECORDS] [--compare CACHE]
+#   sudo bash subsystems/graphics-metal/xemtl-swap.sh install <XeMTLDriver Mach-O> [--corpus AIR --fcwarm RECORDS] [--compare CACHE] [--carry-over]
 #   sudo bash subsystems/graphics-metal/xemtl-swap.sh rollback                       put the newest backup back, sync NMTrust
 #   bash subsystems/graphics-metal/xemtl-swap.sh status                              live file SHA-256 and the backups kept
 #
@@ -69,7 +69,8 @@ gb = Path(sys.argv[1]).resolve()
 keep, tools, action = int(sys.argv[2]), Path(sys.argv[3]).resolve(), sys.argv[4]
 parser = argparse.ArgumentParser()
 parser.add_argument("--corpus", type=Path)
-parser.add_argument("--fcwarm", type=Path)
+parser.add_argument("--fcwarm", type=Path, action="append")
+parser.add_argument("--carry-over", action="store_true")
 parser.add_argument("--compare", type=Path)
 inputs = parser.parse_args(sys.argv[6:])
 sync = tools / "../security/nmtrust-sync.sh"
@@ -235,15 +236,41 @@ def run(work):
     cache = gb / "xemtl/spvcache"
     merged = work / "spvcache"
     cache_files = {}
-    require(companion_spec or not any(vars(inputs).values()), "cache checks require a companion")
+    refused = set()
+    require(companion_spec or not (inputs.corpus or inputs.fcwarm or inputs.compare),
+            "cache checks require a companion")
+    old = next((before[k] for k in (xe, nv, *external) if before[k]), None)
+    new = hashes.get(xe)
+    changed = action == "install" and old and new and old != new
+    missing = 0
+    if companion_spec or (changed and cache.is_dir() and not cache.is_symlink()):
+        helper = runpy.run_path(str(tools / "spvcache_rebake.py"))
     if companion_spec:
         companion, cache_hash = companion_spec
         require(xe in hashes, "companion needs a packaged translator")
         # Use the operator's validator and our own helper, never load the candidate.
-        helper = runpy.run_path(str(tools / "spvcache_rebake.py"))
-        cache_files = helper["prepare_install"](companion, hashes[xe], cache_hash, cache, merged,
-                                                corpus=inputs.corpus, fcwarm=inputs.fcwarm,
-                                                reference=inputs.compare)
+        cache_files, refused = helper["prepare_install"](
+            companion, hashes[xe], cache_hash, cache, merged,
+            corpus=inputs.corpus, fcwarm=inputs.fcwarm, reference=inputs.compare)
+    if changed and (cache.exists() or cache.is_symlink()):
+        target = merged if companion_spec else cache
+        if inputs.carry_over:
+            require(not cache.is_symlink() and cache.is_dir(), "unsafe shared cache")
+            if next(helper["generation"](target, old, new), None):
+                if not companion_spec:
+                    helper["stage_cache"](cache, merged, {})
+                stats = helper["carry_over_entries"](merged, old, new, files=cache_files, refused=refused)
+                helper["check_installed"](merged, cache_files)
+                print(json.dumps(stats))
+        elif target.is_dir() and not target.is_symlink():
+            try:
+                blocked = {n.partition(".sha256-")[0] for n in refused}
+                missing = sum(".fc1." in src.name and not dst.is_file()
+                              and src.name.partition(".sha256-")[0] not in blocked
+                              for src, dst in helper["generation"](target, old, new))
+            except OSError as exc:
+                print(f"warning: cannot count missing FC entries: {exc}", file=sys.stderr)
+    if cache_files:
         cache_before = {name: digest(cache / name) for name in cache_files}
     if action == "install" and xe in files:
         for key, path in paths.items():
@@ -340,6 +367,11 @@ def run(work):
     marker.unlink()
     if action == "install":
         print(f"installed {after[driver][:12]}, backup {backup}")
+        if missing:
+            hint = (f"spvcache_rebake.py carry-over --cache {cache} --old-sha256 {old} --new-sha256 {new}")
+            if companion_spec:
+                hint += f" --manifest {companion_spec[0] / 'spvcache.sha256.json'}"
+            print(f"WARNING: missing {missing} .fc1. entries. Run {hint}")
         for old in backups[:max(0, len(backups) + 1 - keep)]:
             old.unlink()
             side = bk / (old.name + ".files")
@@ -389,7 +421,7 @@ cmd_status() {
 }
 
 case "${1:-}" in
-  install)  [ $# -ge 2 ] || die "usage: install <XeMTLDriver Mach-O> [--corpus AIR --fcwarm RECORDS] [--compare CACHE]"; transaction "$@" ;;
+  install)  [ $# -ge 2 ] || die "usage: install <XeMTLDriver Mach-O> [--corpus AIR --fcwarm RECORDS] [--compare CACHE] [--carry-over]"; transaction "$@" ;;
   rollback) transaction rollback ;;
   status)   cmd_status ;;
   *)        sed -n '/^#   sudo/,/^#   bash/p' "$0" | sed 's/^#   //'; exit 2 ;;
