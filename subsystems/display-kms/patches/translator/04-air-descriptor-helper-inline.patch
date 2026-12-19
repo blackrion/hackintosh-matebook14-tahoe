@@ -1,8 +1,8 @@
 diff --git a/translator/translator/src/native/emit_tiers.rs b/translator/translator/src/native/emit_tiers.rs
-index 37df265..e51d33c 100644
+index 37df265..105b52a 100644
 --- a/translator/translator/src/native/emit_tiers.rs
 +++ b/translator/translator/src/native/emit_tiers.rs
-@@ -947,3 +947,50 @@ fn mark_entry_buffer_params_raw(
+@@ -947,3 +947,79 @@ fn mark_entry_buffer_params_raw(
          .collect::<Vec<_>>();
      parsed.raw_buffer_params.extend(keys);
  }
@@ -52,6 +52,35 @@ index 37df265..e51d33c 100644
 +        }
 +    }
 +    panic!("descriptor forwarding did not converge");
++}
++
++#[test]
++fn w18_vfx_a_phi_folded_descriptor_call_site() {
++    let source = r#"
++%View = type { i64, <2 x float> }
++define <2 x float> @frag(ptr addrspace(2) %view, i1 %cond) {
++entry:
++  br i1 %cond, label %a, label %b
++a:
++  br label %join
++b:
++  br label %join
++join:
++  %merged = phi ptr addrspace(2) [ %view, %a ], [ %view, %b ]
++  %color = call <2 x float> @forward(ptr addrspace(2) %merged)
++  ret <2 x float> %color
++}
++define internal <2 x float> @forward(ptr addrspace(2) %p) {
++entry:
++  %field = getelementptr inbounds %View, ptr addrspace(2) %p, i64 0, i32 1
++  %r = load <2 x float>, ptr addrspace(2) %field, align 8
++  ret <2 x float> %r
++}
++"#;
++    let sites = HashSet::from([("forward".to_string(), "%view".to_string())]);
++    let inlined = inline::inline_cursor_call_sites(source, &sites)
++        .expect("phi-folded descriptor argument must still inline refused callee");
++    assert!(!inlined.contains("call <2 x float> @forward("));
 +}
 diff --git a/translator/translator/src/native/emitter/body/calls.rs b/translator/translator/src/native/emitter/body/calls.rs
 index 7acb77d..f2b3dca 100644
@@ -200,3 +229,27 @@ index ea75a49..62acf4d 100644
                      return self.type_id(&LlType::Int(64));
                  }
                  if *addrspace == 3 {
+diff --git a/translator/translator/src/native/inline.rs b/translator/translator/src/native/inline.rs
+index 09234f4..8d200d0 100644
+--- a/translator/translator/src/native/inline.rs
++++ b/translator/translator/src/native/inline.rs
+@@ -180,7 +180,10 @@ pub(super) fn inline_cursor_call_sites(
+     let mut changed = false;
+     for (callee, argument) in ordered {
+         let targets = HashSet::from([format!("@{}", callee.trim_start_matches('@'))]);
+-        if let Some(inlined) = try_inline(&source, Some((&targets, argument.as_str(), None))) {
++        let inlined = try_inline(&source, Some((&targets, argument.as_str(), None)))
++            .filter(|next| next != &source)
++            .or_else(|| try_inline(&source, Some((&targets, "", None))));
++        if let Some(inlined) = inlined {
+             changed |= inlined != source;
+             source = inlined;
+         }
+@@ -1026,6 +1029,7 @@ fn find_inlinable_call(
+     internal: &HashMap<String, (DefSig, Vec<String>)>,
+     selected_pointer: Option<&str>,
+ ) -> Option<usize> {
++    let selected_pointer = selected_pointer.filter(|selected| !selected.is_empty());
+     for (i, line) in body.iter().enumerate() {
+         if let Some(c) = parse_call(line) {
+             if internal.contains_key(&c.callee)
