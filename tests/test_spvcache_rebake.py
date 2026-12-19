@@ -84,6 +84,20 @@ class Vectors(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        self.validator = spv.find_validator()
+        if not self.validator:
+            vtmp = tempfile.TemporaryDirectory()
+            self.addCleanup(vtmp.cleanup)
+            fake = Path(vtmp.name) / "spirv-val"
+            fake.write_text(
+                f"#!{sys.executable}\n"
+                "import struct, sys\n"
+                "d = sys.stdin.buffer.read()\n"
+                "ok = len(d) >= 20 and len(d) % 4 == 0 and struct.unpack('<5I', d[:20])[0] == 0x07230203 and struct.unpack('<5I', d[:20])[3] > 0\n"
+                "sys.exit(0 if ok else 1)\n"
+            )
+            fake.chmod(0o755)
+            self.validator = str(fake)
 
     def test_multiple_warm(self):
         _, first = corpus(self.root)
@@ -95,9 +109,11 @@ class Vectors(unittest.TestCase):
         self.assertEqual([len(rows) for rows in records.values()], [2])
 
     def carry(self, *options):
-        return subprocess.run([sys.executable, "-B", TOOL, "carry-over", "--cache", self.root,
-                               "--old-sha256", "a"*64, "--new-sha256", "b"*64, *options],
-                              capture_output=True, text=True)
+        args = [sys.executable, "-B", TOOL, "carry-over", "--cache", self.root,
+                "--old-sha256", "a"*64, "--new-sha256", "b"*64]
+        if "--validator" not in options:
+            args.extend(["--validator", self.validator])
+        return subprocess.run([*args, *options], capture_output=True, text=True)
 
     def pair(self, kind):
         return [self.root / f"{spv.sha(LL)}.{kind}.{spv.tag(c*64, True)}.c3.spv" for c in "ab"]
@@ -160,7 +176,7 @@ class Vectors(unittest.TestCase):
             refused.add((src, dst)[index].name)
         src, dst = self.pair("fc1-call1")
         src.write_bytes(SHADER)
-        stats = spv.carry_over_entries(self.root, "a"*64, "b"*64, refused=refused)
+        stats = spv.carry_over_entries(self.root, "a"*64, "b"*64, validator=self.validator, refused=refused)
         self.assertEqual(stats["skipped_refused"], 2)
         self.assertFalse(self.pair("fc1")[1].exists())
         self.assertFalse(self.pair("refl1-call1")[1].exists())
@@ -170,7 +186,7 @@ class Vectors(unittest.TestCase):
         r_src.write_bytes(b'{"v":1}')
         r_dst.write_bytes(b'{"v":2}')
         with self.assertRaisesRegex(ValueError, "overlap differs"):
-            spv.carry_over_entries(self.root, "a"*64, "b"*64, refused={r_dst.name})
+            spv.carry_over_entries(self.root, "a"*64, "b"*64, validator=self.validator, refused={r_dst.name})
         r_src.unlink()
         r_dst.unlink()
         # CLI --manifest accepts real spvcache-v1 and spvcache-v2 manifests and respects refused keys.
@@ -210,7 +226,7 @@ class Vectors(unittest.TestCase):
         src, dst = self.pair("fc1")
         # Zero ID bound passes structural checks but fails spirv-val.
         src.write_bytes(SHADER[:12] + bytes(4) + SHADER[16:])
-        result = self.carry("--validator", spv.find_validator())
+        result = self.carry("--validator", self.validator)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("spirv-val rejected", result.stderr)
         self.assertFalse(new.exists() or dst.exists())
