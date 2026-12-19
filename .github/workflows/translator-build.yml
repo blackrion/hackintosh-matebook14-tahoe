@@ -21,9 +21,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Prepare Rust
+      - name: Prepare Rust and SPIR-V validator
         run: |
           set -euo pipefail
+          if ! command -v spirv-val >/dev/null 2>&1; then
+            brew install spirv-tools
+          fi
+          spirv-val --version
           if ! command -v rustup || ! cargo --version || ! rustc --version; then
             curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
             source "$HOME/.cargo/env"
