@@ -18,7 +18,7 @@ WRITE_AT, KNOWN_OFF, SCAN = 0x168, 0x1190, 0x4000
 
 def math_test() -> None:
     print(run_native("hybridpm_math", (BASE / "test_hwp_math.c").read_text(), "c", ["-std=c11", *WARN],
-                     {"hwp_math.h": (BASE / "hwp_math.h").read_text()}))
+                     {"hwp_math.h": (BASE / "hwp_math.h").read_text(), "smc_math.h": (BASE / "smc_math.h").read_text()}))
 
 def hot_path_test() -> None:
     code = (BASE / "FLMHHybridPM.cpp").read_text(encoding="utf-8")
@@ -140,8 +140,66 @@ def builder_and_pl1_rmw_test() -> None:
     assert "mackernelsdk_hybridpm" in entry.get("upstreams", [])
     print("PASS: FLMHHybridPM manifest registration, codesign fail-closed and PL1 RMW restore")
 
+def smc_sensors_test() -> None:
+    import json
+    math = r'''
+#include <assert.h>
+#include <stdio.h>
+#include "smc_math.h"
+int main(void) {
+    int valid = 0;
+    assert(flmh_smc_gt_temp(0, 100, &valid) == 0 && !valid);
+    assert(flmh_smc_gt_temp(0x80A00000u, 100, &valid) == 68 && valid);
+    assert(flmh_smc_gt_temp(0x80FF0000u, 100, &valid) == 0 && valid);
+    assert(flmh_smc_rapl_delta(0, 0xffffffffu) == 1);
+    assert(flmh_smc_rapl_mw(1000, 10, 1000000000ULL) == 977);
+    assert(flmh_smc_rapl_mw(1, 0, 1000000000ULL) == 0);
+    assert(flmh_smc_rapl_mw(1, 10, 49999999ULL) == 0);
+    assert(flmh_smc_rapl_mw(1, 10, 15000000001ULL) == 0);
+    assert(flmh_smc_rapl_mw(0xffffffffu, 1, 50000000ULL) == 250000);
+    assert(flmh_smc_sp78(200) == 32512 && flmh_smc_sp96(1000) == 64);
+    assert(flmh_smc_fpe2(5500) == 22000 && flmh_smc_flt_mw(1000) == 0x3f800000u);
+    assert(flmh_smc_flt_u32(0) == 0u && flmh_smc_flt_u32(1) == 0x3f800000u);
+    assert(flmh_smc_flt_u32(4260) == 0x45852000u && flmh_smc_flt_u32(5500) == 0x45abe000u);
+    assert(flmh_smc_flt_u32(99999) == flmh_smc_flt_u32(16383));
+    puts("PASS: SMC temperature, RAPL, fixed-point, fan and IEEE float boundaries");
+}
+'''
+    print(run_native("hybridpm_smc_math", math, "c", ["-std=c11", *WARN],
+                     {"smc_math.h": (BASE / "smc_math.h").read_text(encoding="utf-8")}))
+    cpp = (BASE / "FLMHSmcSensors.cpp").read_text(encoding="utf-8")
+    plist_text = subprocess.check_output(["plutil", "-convert", "json", "-o", "-", str(BASE / "Info.plist")], text=True)
+    plist = json.loads(plist_text)
+    assert "com.flmh.FLMHSmcSensors" in plist["IOKitPersonalities"]
+    assert plist["IOKitPersonalities"]["com.flmh.FLMHSmcSensors"]["IOResourceMatch"] == "ACPI"
+    assert plist["OSBundleLibraries"]["as.vit9696.VirtualSMC"] == "1.0.0"
+    assert plist["OSBundleLibraries"]["com.apple.iokit.IOPCIFamily"] == "1.0.0"
+    assert "withPhysicalAddress" in cpp and "withAddressRange" not in cpp
+    assert "mp_rendezvous" not in cpp and "readAccess()" in cpp
+    assert all(token in cpp for token in ("kPollIdle", "kPollArmed", "kPollSleeping", "kPollStopped"))
+    assert "gPollState" in cpp and "gSleeping" not in cpp and "gPollArmed" not in cpp
+    assert cpp.count("thread_call_cancel_wait") >= 2
+    assert "gLastActiveSeq" in cpp and "gLastActiveNs" in cpp and "gLastFanNs" in cpp
+    assert "now - gLastActiveNs < 5000000000ULL" in cpp
+    assert "now - gLastFanNs >= 2000000000ULL" in cpp
+    assert "gVsmcSubmitted ? 1 : 0" in cpp and "(unsigned long long)s.mchbar" in cpp
+    # Wait-free snapshot (no seqlock spin under IOSimpleLock) and permanent VirtualSMC lifecycle.
+    assert "for (;;)" not in cpp and "gSnapSeq" not in cpp
+    assert "this->retain();" in cpp and "thread_call_free(" not in cpp
+    assert "thread_call_allocate_with_options(" in cpp and "THREAD_CALL_OPTIONS_ONCE" in cpp
+    read_body = cpp.split("SMC_RESULT readAccess()", 1)[1].split("};", 1)[0]
+    assert "evaluateObject" not in read_body and "IOSleep" not in read_body and "IOLock" not in read_body
+    import re
+    registered_keys = re.findall(r'addKey\("([A-Za-z0-9]{4})"', cpp)
+    assert len(registered_keys) == len(set(registered_keys)), f"duplicate SMC keys: {registered_keys}"
+    for key in ("TCGC", "TG0D", "TG0P", "TGDD", "PCPG", "PCGC", "PCGM", "PC0G", "PG0R", "TC0D", "TC0E", "TC0F", "TC0P", "PCPC", "PC0C", "PC0R", "PCAM", "PCPT", "PCPR", "PCTR", "FNum", "F0Ac", "F1Ac", "F0ID", "F1ID"):
+        assert key in registered_keys, key
+    assert 'addKey("F0Ac", SmcKeyTypeFloat, 5, 4)' in cpp and 'addKey("TGDD", SmcKeyTypeSp78, 0, 2)' in cpp
+    print("PASS: VirtualSMC personality, physical mapping, wait-free cache and nonblocking readAccess guards")
+
 if __name__ == "__main__":
     math_test()
+    smc_sensors_test()
     hot_path_test()
     perf_script_test()
     builder_and_pl1_rmw_test()

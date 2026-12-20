@@ -1,5 +1,11 @@
 # FLMHHybridPM：让 Meteor Lake 大核跑到真实睿频
 
+## 0.5.0 VirtualSMC 传感器
+
+0.5.0 新增原生 VirtualSMC 传感器插件，发布 Meteor Lake CPU Package 与 GT 温度、Package/IA/GT RAPL 功耗，以及华为 WMI1 双风扇转速。采样按 SMC 读取需求唤醒，睡眠时停采样，WMI 查询至少间隔 2 秒，`readAccess()` 只做原子快照和整数编码。
+
+`-flmhsmcoff` 只关闭传感器人格，`-flmhpmoff` 会同时关闭整个插件。`debug.flmhpm.smc` 输出最近一次 GT 原始值、温度、毫瓦功耗和缓存的双风扇转速。构建脚本支持第 4 个 VirtualSMC SDK 参数，也支持 `VSMC_SDK` 环境变量或相邻 SDK 自动探测。
+
 **问题（2026-12-10 实测）**：macOS 的 XCPM 早于 Intel 大小核，写 `IA32_HWP_REQUEST` 时按 100 MHz 一档算；Meteor Lake 大核的 HWP 一档只有 80 MHz（Linux `intel_pstate` 的 hybrid scaling factor）。所以 125H 大核标称 4.5 GHz，实测单线程只有 **3.37 GHz**，全核约 3.6 GHz。
 
 **做法**：Lilu 插件 route XCPM 写本核 HWP 请求的静态函数（`_xcpm_enable_pstate_ctrs + 0x1190`，26.7.1 `25G241` 与本机 26.7.3 `25G342` 逐字节相同；其它版本会在 0x4000 范围内找唯一匹配，找不到就不动，`route=3`）。插件读取核心和包级请求中实际生效的上限，按 `highest / turbo_max` 换算大核性能档位。125H 上满档由 45 映射到 57，电池限频时 26 映射到 33，保留 XCPM 的限频意图。换算规则见 [hwp_math.h](hwp_math.h)。

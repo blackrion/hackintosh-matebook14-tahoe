@@ -1,6 +1,7 @@
 // Host test for hwp_math.h: cc -std=c11 test_hwp_math.c && ./a.out
 #include <stdio.h>
 #include "hwp_math.h"
+#include "smc_math.h"
 static int fails;
 static void eq(const char *what, uint64_t got, uint64_t want) {
     if (got != want) { printf("FAIL %s: got 0x%llx want 0x%llx\n", what, (unsigned long long)got, (unsigned long long)want); fails++; }
@@ -127,7 +128,20 @@ int main(void) {
        flmh_hwp_rescale_scaled(req_pkg_valid_min30, pkg_therm, 57, 45, 1, 48, -1),
        (req_pkg_valid_min30 & ~0xFFFF00ULL) | (30ULL << 8) | (30ULL << 16) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES);
 
+    // SMC sensor arithmetic boundaries, kept in the same host-only executable.
+    int valid = 0;
+    eq("gt invalid", flmh_smc_gt_temp(0, 100, &valid), 0); eq("gt invalid flag", valid, 0);
+    eq("gt decode", flmh_smc_gt_temp(0x80A00000u, 100, &valid), 68); eq("gt valid flag", valid, 1);
+    eq("gt clamp", flmh_smc_gt_temp(0x80FF0000u, 100, &valid), 0);
+    eq("rapl wrap", flmh_smc_rapl_delta(0, 0xffffffffu), 1);
+    eq("rapl power", flmh_smc_rapl_mw(1000, 10, 1000000000ULL), 977);
+    eq("rapl bad shift", flmh_smc_rapl_mw(1, 0, 1000000000ULL), 0);
+    eq("rapl short", flmh_smc_rapl_mw(1, 10, 49999999ULL), 0);
+    eq("rapl long", flmh_smc_rapl_mw(1, 10, 15000000001ULL), 0);
+    eq("rapl cap", flmh_smc_rapl_mw(0xffffffffu, 1, 50000000ULL), 250000);
+    eq("sp78 clamp", flmh_smc_sp78(200), 32512); eq("sp96", flmh_smc_sp96(1000), 64);
+    eq("fpe2", flmh_smc_fpe2(5500), 22000); eq("flt 1W", flmh_smc_flt_mw(1000), 0x3f800000u);
     if (fails) return 1;
-    printf("PASS: hwp_math (45 cases)\n");
+    printf("PASS: hwp_math and smc_math boundaries\n");
     return 0;
 }

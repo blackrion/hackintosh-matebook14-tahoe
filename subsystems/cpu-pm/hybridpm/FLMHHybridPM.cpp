@@ -27,6 +27,8 @@
 #include <sys/sysctl.h>
 #include "hwp_math.h"
 
+extern struct sysctl_oid sysctl__debug_flmhpm_smc;
+
 static inline uint64_t rdmsr64(uint32_t m) { uint32_t lo, hi; asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(m)); return ((uint64_t)hi << 32) | lo; }
 static inline void wrmsr64(uint32_t m, uint64_t v) { asm volatile("wrmsr" : : "c"(m), "a"((uint32_t)v), "d"((uint32_t)(v >> 32))); }
 extern "C" int rdmsr_carefully(uint32_t msr, uint32_t *lo, uint32_t *hi);
@@ -510,23 +512,35 @@ static size_t extractAcpiBytes(OSObject *obj, uint8_t *out, size_t cap)
 static int evalHuaweiWmiCmd(IOACPIPlatformDevice *wmi, const char *method, uint64_t cmd,
                             uint8_t *outBytes, size_t *outLen, char *desc, size_t descCap)
 {
-    OSObject *p[3];
+    if (!wmi || !method || !outBytes || !outLen) return -1;
+    OSObject *p[3] = {nullptr, nullptr, nullptr};
     p[0] = OSNumber::withNumber(0ULL, 32);
     p[1] = OSNumber::withNumber(1ULL, 32);
     uint8_t argBuf[32] = {0};
     for (int i = 0; i < 8; i++) argBuf[i] = (uint8_t)((cmd >> (i * 8)) & 0xFFu);
     p[2] = OSData::withBytes(argBuf, sizeof(argBuf));
+    if (!p[0] || !p[1] || !p[2]) {
+        OSSafeReleaseNULL(p[0]);
+        OSSafeReleaseNULL(p[1]);
+        OSSafeReleaseNULL(p[2]);
+        *outLen = 0;
+        return -1;
+    }
     OSObject *res = nullptr;
     IOReturn rc = wmi->evaluateObject(method, &res, p, 3);
-    p[2]->release();
+    OSSafeReleaseNULL(p[2]);
     if (rc != kIOReturnSuccess || !res) {
         OSSafeReleaseNULL(res);
         p[2] = OSNumber::withNumber(cmd, 64);
-        rc = wmi->evaluateObject(method, &res, p, 3);
-        p[2]->release();
+        if (p[2]) {
+            rc = wmi->evaluateObject(method, &res, p, 3);
+            OSSafeReleaseNULL(p[2]);
+        } else {
+            rc = kIOReturnNoMemory;
+        }
     }
-    p[0]->release();
-    p[1]->release();
+    OSSafeReleaseNULL(p[0]);
+    OSSafeReleaseNULL(p[1]);
     if (desc && descCap) {
         char tmp[128];
         fmtAcpiObj(res, tmp, sizeof(tmp));
@@ -536,6 +550,24 @@ static int evalHuaweiWmiCmd(IOACPIPlatformDevice *wmi, const char *method, uint6
     *outLen = got;
     OSSafeReleaseNULL(res);
     return (rc == kIOReturnSuccess && got > 0) ? 0 : -1;
+}
+
+extern "C" bool flmhReadWmiFans(uint32_t *fan0, uint32_t *fan1)
+{
+    if (!fan0 || !fan1) return false;
+    IOACPIPlatformDevice *wmi = findAcpiDev("WMI1", "PNP0C14");
+    if (!wmi || wmi->validateObject("WMAA") != kIOReturnSuccess) { if (wmi) wmi->release(); return false; }
+    uint32_t r0 = 0, r1 = 0;
+    bool good = true;
+    for (unsigned i = 0; i < 2; i++) {
+        uint8_t out[32] = {0}; size_t len = sizeof(out);
+        if (evalHuaweiWmiCmd(wmi, "WMAA", i ? 0x010802ULL : 0x000802ULL, out, &len, nullptr, 0) != 0 || len < 3 || out[0] != 0) { good = false; break; }
+        uint32_t rpm = (uint32_t)out[1] | ((uint32_t)out[2] << 8);
+        if (i) r1 = rpm; else r0 = rpm;
+    }
+    wmi->release();
+    if (good) { *fan0 = r0; *fan1 = r1; }
+    return good;
 }
 
 static int sysctlWmiProbe SYSCTL_HANDLER_ARGS
@@ -875,6 +907,7 @@ static void onPatcherLoad(void *, KernelPatcher &patcher)
     sysctl_register_oid(&sysctl__debug_flmhpm_bat_limit);
     sysctl_register_oid(&sysctl__debug_flmhpm_wmi_call);
     sysctl_register_oid(&sysctl__debug_flmhpm_wmi_last);
+    sysctl_register_oid(&sysctl__debug_flmhpm_smc);
 
     uint64_t dl = 0;
     if (thread_call_t t = thread_call_allocate(applyProfile, nullptr)) {
@@ -917,4 +950,4 @@ PluginConfiguration ADDPR(config) {
 // The kernel (and OpenCore's injector) only take a kext with a _kmod_info symbol; Xcode generates it, this build does not.
 extern "C" kern_return_t FLMHHybridPM_kern_start(kmod_info_t *, void *);
 extern "C" kern_return_t FLMHHybridPM_kern_stop(kmod_info_t *, void *);
-extern "C" { KMOD_EXPLICIT_DECL(com.flmh.FLMHHybridPM, "0.4.0", FLMHHybridPM_kern_start, FLMHHybridPM_kern_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.flmh.FLMHHybridPM, "0.5.0", FLMHHybridPM_kern_start, FLMHHybridPM_kern_stop) }
