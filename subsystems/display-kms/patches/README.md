@@ -94,7 +94,7 @@ and 64-bit `Alloc/In use system memory`. Live validation on Tahoe 25G342
 (2026-12-20) reported `Intel Arc Graphics`, `Total Number of Cores: 7`,
 `VRAM (Dynamic, Max): 16384 MB`, `Metal Support: Metal 3`, live utilization
 (`21% -> 70%`) and clock (`1800 MHz`) under Metal load, with
-`debug.xegfx_irq_max_us = 3 µs`. Run `python3 -B tests/test_gpu_telemetry.py`.
+`debug.xegfx_irq_max_us = 3 µs`.
 
 Slice 51 starts application descriptor refills at 8 sets and grows to 64
 for long command buffers. WindowServer keeps 64 and `XEMTL_DESC_BATCH`
