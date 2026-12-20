@@ -19,9 +19,9 @@ import upstream_canary as canary
 CPP_FLAGS = ["-std=c++17", "-Wall", "-Werror"]
 SLICES = Path("subsystems/display-kms/patches/slices")
 ROUTES = {
-    "kms_core": (stack.CORE_INCLUDES, [1, 2, 3, 4, 5, 14, 15, 16, 25, 28, 32, 37, 42, 43, 44, 47, 49]),
+    "kms_core": (stack.CORE_INCLUDES, [1, 2, 3, 4, 5, 14, 15, 16, 25, 28, 32, 37, 42, 43, 44, 47, 49, 54]),
     "kms_drm": (stack.DRM_INCLUDES, [3]),
-    "kms_plugin": (stack.PLUGIN_INCLUDES, [1, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 29, 30, 31, 33, 34, 35, 36, 38, 39, 40, 41, 45, 46, 47, 48, 50, 51, 52, 53]),
+    "kms_plugin": (stack.PLUGIN_INCLUDES, [1, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 29, 30, 31, 33, 34, 35, 36, 38, 39, 40, 41, 45, 46, 47, 48, 50, 51, 52, 53, 55]),
 }
 
 def additions(name, directory=SLICES, markers="+"):
@@ -1404,7 +1404,7 @@ int main(void) {
     def test_order_and_routing(self):
         manifest = stack.load_manifest()
         files = sorted(p.relative_to(REPO) for p in (REPO / SLICES).glob("*.patch"))
-        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 54)))
+        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 56)))
         docs = (REPO / SLICES.parent / "README.md").read_text()
         self.assertEqual([line for line in docs.splitlines() if line.startswith("| `")],
                          slice_index.render(manifest["patches"]).splitlines()[2:])

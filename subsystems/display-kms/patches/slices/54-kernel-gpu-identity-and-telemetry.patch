@@ -1,0 +1,424 @@
+diff --git a/gpu/xegfx/shim/include/xg_i915.h b/gpu/xegfx/shim/include/xg_i915.h
+index 08424fb..accc089 100644
+--- a/gpu/xegfx/shim/include/xg_i915.h
++++ b/gpu/xegfx/shim/include/xg_i915.h
+@@ -58,6 +58,19 @@ int xg_i915_reserve_bootfb(unsigned long long offset, unsigned long long size);
+ int xg_i915_idle(void);
+ int xg_i915_gt_text(char *out, int max);
+ int xg_i915_gt_act_mhz(void);
++#define XG_GPU_TELEMETRY_VERSION 1u
++struct xg_gpu_telemetry {
++    uint32_t version, size;
++    uint32_t xe_core_count, eu_total, vram_total_mb;
++    uint32_t gt_act_mhz, gt_req_mhz, gt_rp0_mhz, gt_rpn_mhz;
++    uint64_t rc6_us, mc6_us, wall_ns;
++};
++typedef int (*xg_gpu_telemetry_snapshot_fn)(struct xg_gpu_telemetry *out);
++struct xg_gpu_telemetry_kapi {
++    uint32_t version, size;
++    xg_gpu_telemetry_snapshot_fn snapshot;
++};
++int xg_i915_gpu_telemetry_snapshot(struct xg_gpu_telemetry *out);
+ int xg_i915_gt_min_mhz(int set_mhz);
+ int xg_i915_gt_max_mhz(void);
+ void *xg_i915_flip_snapshot(void);
+diff --git a/gpu/xkpi/src/i915/xg_i915_exec.c b/gpu/xkpi/src/i915/xg_i915_exec.c
+index 8eaf609..ee167ca 100644
+--- a/gpu/xkpi/src/i915/xg_i915_exec.c
++++ b/gpu/xkpi/src/i915/xg_i915_exec.c
+@@ -24,6 +24,8 @@
+ #include "gt/intel_gt_regs.h"
+ #include "gt/intel_rc6.h"
+ #include "gt/intel_rps.h"
++#include "gt/intel_sseu.h"
++#include "intel_runtime_pm.h"
+ #include "gt/intel_timeline.h"
+ #include "display/intel_dmc_regs.h"
+ #include "display/intel_display_power.h"
+@@ -658,3 +659,85 @@ xg_i915_pm_diag_text(char *out, int max)
+ 	pci_dev_put(pdev);
+ 	return (off);
+ }
++
++
++/* Versioned, read-only telemetry for XeGfxAccel.  This path deliberately samples only the
++ * existing i915 readers and keeps a 20 ms cache so registry/statistics queries never turn into
++ * a high-frequency MMIO workload. */
++static struct xg_gpu_telemetry xg_gpu_telemetry_cache;
++static u64 xg_gpu_telemetry_sample_ns;
++static atomic_t xg_gpu_telemetry_lock = ATOMIC_INIT(0);
++
++static bool
++xg_gpu_telemetry_try_lock(void)
++{
++    return atomic_cmpxchg(&xg_gpu_telemetry_lock, 0, 1) == 0;
++}
++
++static void
++xg_gpu_telemetry_unlock(void)
++{
++    atomic_set(&xg_gpu_telemetry_lock, 0);
++}
++
++int
++xg_i915_gpu_telemetry_snapshot(struct xg_gpu_telemetry *out)
++{
++    struct pci_dev *pdev = NULL;
++    struct drm_i915_private *i915;
++    struct intel_gt *gt;
++    struct intel_rps *rps;
++    intel_wakeref_t wakeref;
++    u64 now = ktime_get_ns();
++    u32 cores, eus;
++    int rc = -ENODEV;
++
++    if (!out || out->size < sizeof(*out))
++        return -EINVAL;
++    if (!xg_gpu_telemetry_try_lock())
++        return -EAGAIN;
++    if (xg_gpu_telemetry_sample_ns && now - xg_gpu_telemetry_sample_ns < 20000000ULL) {
++        *out = xg_gpu_telemetry_cache;
++        xg_gpu_telemetry_unlock();
++        return 0;
++    }
++    i915 = xg_i915_find(&pdev);
++    if (!i915 || !pdev || !i915->drm.dev) {
++        if (xg_gpu_telemetry_sample_ns) *out = xg_gpu_telemetry_cache;
++        xg_gpu_telemetry_unlock();
++        if (pdev) pci_dev_put(pdev);
++        return rc;
++    }
++    wakeref = intel_runtime_pm_get_if_in_use(&i915->runtime_pm);
++    if (!wakeref || pci_get_powerstate(pdev->dev.bsddev) != 0) {
++        if (wakeref) intel_runtime_pm_put(&i915->runtime_pm, wakeref);
++        if (xg_gpu_telemetry_sample_ns) *out = xg_gpu_telemetry_cache;
++        xg_gpu_telemetry_unlock();
++        pci_dev_put(pdev);
++        return rc;
++    }
++    gt = to_gt(i915);
++    rps = &gt->rps;
++    cores = intel_sseu_subslice_total(&gt->info.sseu);
++    eus = gt->info.sseu.eu_total;
++    if (!cores) cores = 0;
++    if (!eus) eus = 0;
++    bzero(out, sizeof(*out));
++    out->version = XG_GPU_TELEMETRY_VERSION;
++    out->size = sizeof(*out);
++    out->xe_core_count = cores;
++    out->eu_total = eus;
++    out->gt_act_mhz = intel_rps_read_actual_frequency(rps);
++    out->gt_req_mhz = intel_rps_get_requested_frequency(rps);
++    out->gt_rp0_mhz = intel_rps_get_rp0_frequency(rps);
++    out->gt_rpn_mhz = intel_rps_get_rpn_frequency(rps);
++    out->rc6_us = intel_rc6_residency_us(&gt->rc6, INTEL_RC6_RES_RC6);
++    out->mc6_us = i915->media_gt ? intel_rc6_residency_us(&i915->media_gt->rc6, INTEL_RC6_RES_RC6) : 0;
++    out->wall_ns = now;
++    intel_runtime_pm_put(&i915->runtime_pm, wakeref);
++    xg_gpu_telemetry_cache = *out;
++    xg_gpu_telemetry_sample_ns = now;
++    xg_gpu_telemetry_unlock();
++    pci_dev_put(pdev);
++    return 0;
++}
+
+diff --git a/gpu/xegfx/shim/src/xnu/xg_kext.cpp b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+index 43ac913..89dafbc 100644
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+@@ -871,6 +871,45 @@ xg_put(OSDictionary *d, const char *k, uint64_t v, int bits = 32)
+ 	}
+ }
+ 
++static const char *
++xg_gpu_model(uint16_t device)
++{
++    switch (device) {
++    case 0x7d55: case 0x7d51: case 0x7dd5: case 0x7d45: case 0x7d40:
++        return "Intel Arc Graphics";
++    default:
++        return "Intel Xe Graphics";
++    }
++}
++
++static uint32_t
++xg_xnu_uma_mb(void)
++{
++    extern uint64_t max_mem;
++    uint64_t bytes = max_mem;
++    if (!bytes) return 1536;
++    uint64_t half = bytes / 2, cap = bytes * 3 / 4;
++    uint64_t mb = half / (1024 * 1024), capmb = cap / (1024 * 1024);
++    if (mb < 1536) mb = 1536;
++    if (mb > capmb) mb = capmb;
++    return (uint32_t)mb;
++}
++
++static volatile int gTelemetryReady = 0;
++
++static int
++xg_gpu_telemetry_kapi_snapshot(struct xg_gpu_telemetry *out)
++{
++    if (!gTelemetryReady) return -EAGAIN;
++    int rc = xg_i915_gpu_telemetry_snapshot(out);
++    if (rc == 0 && out) out->vram_total_mb = xg_xnu_uma_mb();
++    return rc;
++}
++
++static struct xg_gpu_telemetry_kapi gXeGfxTelemetryKapi = {
++    XG_GPU_TELEMETRY_VERSION, sizeof(struct xg_gpu_telemetry_kapi), xg_gpu_telemetry_kapi_snapshot
++};
++
+ static IOPCIDevice *
+ xg_find_pci(uint16_t vendor, uint8_t cls, uint8_t sub)
+ {
+@@ -1460,7 +1475,17 @@ xg_probe(void)
+ 		goto out;
+ 	}
+ 	xg_progress = 21;
+-	xg_put(d, "device-id", gpu->configRead16(kIOPCIConfigDeviceID), 16);
++    {
++        const uint16_t gpu_device = gpu->configRead16(kIOPCIConfigDeviceID);
++        if (!gpu->getProperty("model")) {
++            const char *model = xg_gpu_model(gpu_device);
++            if (OSData *md = OSData::withBytes(model, (unsigned)strlen(model) + 1)) {
++                gpu->setProperty("model", md);
++                md->release();
++            }
++        }
++        xg_put(d, "device-id", gpu_device, 16);
++    }
+ 	xg_put(d, "revision", gpu->configRead8(kIOPCIConfigRevisionID), 8);
+ 	xg_put(d, "subsystem", gpu->configRead32(kIOPCIConfigSubSystemVendorID));
+ 	xg_put(d, "command", gpu->configRead16(kIOPCIConfigCommand), 16);
+@@ -1782,7 +1819,32 @@ xg_gt_check(void)
+ 
+ 	if (rc == 1 && st.wedged)
+ 		rc = -5;
+-	else if (rc == 1 && (st.guc_status != 10 || !st.guc_submission))
++	/* Stage 2 runs before LinuxKPI/i915 binds. Only arm and publish telemetry KAPI once
++	 * stage 5 confirms i915 GT is live so lkpi_pci_get_device is never called early. */
++	if (rc == 1) {
++		gTelemetryReady = 1;
++		struct xg_gpu_telemetry tele = {};
++		tele.size = sizeof(tele);
++		if (xg_gpu_telemetry_kapi_snapshot(&tele) == 0) {
++			if (d) {
++				xg_put(d, "xe_cores", tele.xe_core_count);
++				xg_put(d, "eu_total", tele.eu_total);
++				xg_put(d, "vram_total_mb", tele.vram_total_mb);
++			}
++			IOPCIDevice *gpu = xg_find_pci(0x8086, 0x03, 0x00);
++			if (gpu) {
++				if (tele.xe_core_count > 0 && !gpu->getProperty("gpu-core-count"))
++					gpu->setProperty("gpu-core-count", (unsigned long long)tele.xe_core_count, 32);
++				if (OSData *kd = OSData::withBytes(&gXeGfxTelemetryKapi, sizeof(gXeGfxTelemetryKapi))) {
++					gpu->setProperty("XeGfxTelemetryKapi", kd);
++					kd->release();
++				}
++				gpu->setProperty("XeGfxTelemetryKapiVersion", (unsigned long long)XG_GPU_TELEMETRY_VERSION, 32);
++				OSSafeReleaseNULL(gpu);
++			}
++		}
++	}
++	if (rc == 1 && (st.guc_status != 10 || !st.guc_submission))
+ 		rc = -62;	/* 10 is INTEL_UC_FIRMWARE_RUNNING */
+ 	if (d) {
+ 		xg_put(d, "gts", st.gts, 8);
+diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
+index 144e6fb..c4ac2cf 100644
+--- a/kexts/NVRM/accel/nvrm-accel.cpp
++++ b/kexts/NVRM/accel/nvrm-accel.cpp
+@@ -30,6 +30,10 @@
+ #include "IOAccelLegacyDisplayMachine.h"
+ #include "IOAccelTask.h"
+ #include "IOAccelMemoryMap.h"
++#include "iofam/IOAccelStatistics2.h"
++#ifdef NMX_XEGFX
++#include "../../../gpu/xegfx/shim/include/xg_i915.h"
++#endif
+ #include "../nvrm_gpuva_abi.h"
+ class NVMemoryMap;
+ static unsigned long long nvAccelGpuVaAlloc(IOAccelMemoryMap *map,
+@@ -85,6 +89,120 @@ static inline uint32_t nvXeRd(uint32_t off)
+     if (b && e) { b(a, 2); const uint32_t v = *a; e(); return v; }
+     return *a;
+ }
++#ifdef NMX_XEGFX
++static bool
++nvXeTelemetry(IOPCIDevice *pci, struct xg_gpu_telemetry *out)
++{
++    OSData *d = pci ? OSDynamicCast(OSData, pci->getProperty("XeGfxTelemetryKapi")) : nullptr;
++    const struct xg_gpu_telemetry_kapi *k = d && d->getLength() >= sizeof(*k)
++        ? (const struct xg_gpu_telemetry_kapi *)d->getBytesNoCopy() : nullptr;
++    if (!k || k->version != XG_GPU_TELEMETRY_VERSION || k->size < sizeof(*k) || !k->snapshot)
++        return false;
++    bzero(out, sizeof(*out));
++    out->version = XG_GPU_TELEMETRY_VERSION;
++    out->size = sizeof(*out);
++    return k->snapshot(out) == 0 && out->version == XG_GPU_TELEMETRY_VERSION && out->size >= sizeof(*out);
++}
++
++static uint32_t
++nvXeUmaVramMB(void)
++{
++    extern uint64_t max_mem;
++    uint64_t bytes = max_mem;
++    if (!bytes) return 1536;
++    uint64_t half = bytes / 2, cap = bytes * 3 / 4;
++    uint64_t mb = half / (1024 * 1024), capmb = cap / (1024 * 1024);
++    if (mb < 1536) mb = 1536;
++    if (mb > capmb) mb = capmb;
++    return (uint32_t)mb;
++}
++
++class NMXAccelStatistics : public IOAccelStatistics2 {
++    OSDeclareDefaultStructors(NMXAccelStatistics)
++    IOPCIDevice *fPCI = nullptr;
++    IOLock *fStatsLock = nullptr;
++    bool fHasPrev = false;
++    uint64_t fPrevWall = 0, fPrevRC6 = 0, fBusy = 0, fTime = 0;
++    uint32_t fUtil = 0, fActMhz = 0;
++    bool sampleTelemetryLocked(struct xg_gpu_telemetry *out) {
++        struct xg_gpu_telemetry t = {};
++        t.size = sizeof(t);
++        if (!nvXeTelemetry(fPCI, &t)) return false;
++        if (!fHasPrev) {
++            fPrevWall = t.wall_ns;
++            fPrevRC6 = t.rc6_us;
++            fHasPrev = true;
++        } else if (t.wall_ns > fPrevWall) {
++            uint64_t dw = t.wall_ns - fPrevWall;
++            if (dw >= 1000000ULL) {
++                uint64_t dr = t.rc6_us >= fPrevRC6 ? (t.rc6_us - fPrevRC6) * 1000ULL : 0;
++                if (dr > dw) dr = dw;
++                uint64_t db = dw - dr;
++                fBusy += db;
++                fTime += dw;
++                __uint128_t scaled = ((__uint128_t)db * 100ULL) / dw;
++                fUtil = scaled > 100 ? 100 : (uint32_t)scaled;
++                fPrevWall = t.wall_ns;
++                fPrevRC6 = t.rc6_us;
++            }
++        }
++        fActMhz = t.gt_act_mhz;
++        if (out) *out = t;
++        return true;
++    }
++public:
++    bool init(IOGraphicsAccelerator2 *accel) APPLE_KEXT_OVERRIDE {
++        if (!IOAccelStatistics2::init(accel)) return false;
++        fStatsLock = IOLockAlloc();
++        if (!fStatsLock) return false;
++        IOService *svc = accel ? OSDynamicCast(IOService, accel) : nullptr;
++        fPCI = svc ? OSDynamicCast(IOPCIDevice, svc->getProvider()) : nullptr;
++        if (fPCI) fPCI->retain();
++        return true;
++    }
++    void free() APPLE_KEXT_OVERRIDE {
++        if (fPCI) { fPCI->release(); fPCI = nullptr; }
++        if (fStatsLock) { IOLockFree(fStatsLock); fStatsLock = nullptr; }
++        IOAccelStatistics2::free();
++    }
++    IOReturn setupChannels() APPLE_KEXT_OVERRIDE {
++        IOReturn r = IOAccelStatistics2::setupChannels();
++        if (r == kIOReturnSuccess) {
++            addChannel("Overall GPU Busy", 0xfa0ULL);
++            addChannel("Overall GPU total time", 0xfa1ULL);
++        }
++        return r;
++    }
++    IOReturn updateReport(IOReportChannelList *channels, uint32_t action, void *result, void *destination) APPLE_KEXT_OVERRIDE {
++        if (fStatsLock && IOLockTryLock(fStatsLock)) {
++            if (sampleTelemetryLocked(nullptr)) {
++                setChannelValue(0xfa0ULL, fBusy);
++                setChannelValue(0xfa1ULL, fTime);
++            }
++            IOLockUnlock(fStatsLock);
++        }
++        return IOAccelStatistics2::updateReport(channels, action, result, destination);
++    }
++    void writePerformanceStats(OSDictionary *dict, bool reset) APPLE_KEXT_OVERRIDE {
++        IOAccelStatistics2::writePerformanceStats(dict, reset);
++        if (!dict || !fStatsLock || !IOLockTryLock(fStatsLock)) return;
++        struct xg_gpu_telemetry t = {};
++        bool ok = sampleTelemetryLocked(&t);
++        uint32_t util = fUtil;
++        uint32_t mhz = ok ? t.gt_act_mhz : fActMhz;
++        IOLockUnlock(fStatsLock);
++        const uint64_t alloc = gCntVmAllocBytes > 0 ? (uint64_t)gCntVmAllocBytes : 0;
++        const uint64_t freed = gCntVmDeallocBytes > 0 ? (uint64_t)gCntVmDeallocBytes : 0;
++        const uint64_t inuse = alloc > freed ? alloc - freed : 0;
++        const uint64_t vals[] = { util, util, mhz, alloc, inuse };
++        const char *keys[] = { "Device Utilization %", "Device Utilization % at cur p-state", "Core Clock(MHz)", "Alloc system memory", "In use system memory" };
++        const int bits[] = { 32, 32, 32, 64, 64 };
++        for (unsigned i = 0; i < 5; i++) if (OSNumber *n = OSNumber::withNumber(vals[i], bits[i])) { dict->setObject(keys[i], n); n->release(); }
++    }
++};
++OSDefineMetaClassAndStructors(NMXAccelStatistics, IOAccelStatistics2)
++#endif
++
+ static void nvaccelInstallSysctl(void);
+ #ifdef NMX_XEGFX
+ extern SInt64 gCntPipeInit;
+@@ -794,6 +909,9 @@ public:
+     OSObject *newVidMemory() APPLE_KEXT_OVERRIDE { NVVidMemory *m = OSTypeAlloc(NVVidMemory); ALOG("newVidMemory -> %p", m); return m; }
+     OSObject *newResource() APPLE_KEXT_OVERRIDE { NVResource *r = OSTypeAlloc(NVResource); OSAddAtomic64(1, &gCntResNew); ALOG("newResource -> %p", r); return r; }
+     OSObject *newMemoryMap() APPLE_KEXT_OVERRIDE { NVMemoryMap *m = OSTypeAlloc(NVMemoryMap); ALOG("newMemoryMap -> %p", m); return m; }
++#ifdef NMX_XEGFX
++    OSObject *newStatistics() APPLE_KEXT_OVERRIDE { return OSTypeAlloc(NMXAccelStatistics); }
++#endif
+ 
+     NVDisplayMachine *fDM = nullptr;
+     IOPCIDevice *fPCI = nullptr;
+@@ -1486,6 +1604,14 @@ public:
+                    "IOService::attach starts sleeping)", n, (unsigned)NV_CARRIERS); }
+             enableFromHook("start");
+             fPCI = OSDynamicCast(IOPCIDevice, provider);
++#ifdef NMX_XEGFX
++            uint32_t vram_mb = 0;
++            struct xg_gpu_telemetry tele = {};
++            tele.size = sizeof(tele);
++            if (fPCI && nvXeTelemetry(fPCI, &tele)) vram_mb = tele.vram_total_mb;
++            if (!vram_mb) vram_mb = nvXeUmaVramMB();
++            if (vram_mb) setProperty("VRAM,totalMB", (unsigned long long)vram_mb, 32);
++#endif
+ #ifdef NMX_XEGFX
+             // vblank sync: the display pipe's frame counter lives in BAR0 (display 14 register offsets, the same
+             // snapshot AGDC reads).  A read-only uncached map is enough and stays mapped for the boot.
+diff --git a/kexts/NVRM/accel/iofam/IOAccelStatistics2.h b/kexts/NVRM/accel/iofam/IOAccelStatistics2.h
+new file mode 100644
+index 0000000..8bde2b6
+--- /dev/null
++++ b/kexts/NVRM/accel/iofam/IOAccelStatistics2.h
+@@ -0,0 +1,30 @@
++#ifndef NMX_IOACCELSTATISTICS2_H
++#define NMX_IOACCELSTATISTICS2_H
++#include <libkern/c++/OSObject.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
++#include <IOKit/IOReportTypes.h>
++class IOGraphicsAccelerator2;
++class IOAccelStatistics2 : public OSObject {
++    OSDeclareDefaultStructors(IOAccelStatistics2)
++private:
++    uint8_t _pad[0x68 - sizeof(OSObject)];
++public:
++    void addChannel(const char *name, uint64_t channel_id);
++    void setChannelValue(uint64_t channel_id, uint64_t value);
++    virtual bool init(IOGraphicsAccelerator2 *accel);
++    virtual void writePerformanceStats(OSDictionary *dict, bool reset);
++    virtual void writeInternalStats(OSDictionary *dict, bool reset);
++    virtual IOReturn setupIOReporters(void);
++    virtual IOReturn setupChannels(void);
++    virtual IOReturn configureReport(IOReportChannelList *channels, uint32_t action, void *result, void *destination);
++    virtual IOReturn updateReport(IOReportChannelList *channels, uint32_t action, void *result, void *destination);
++    virtual void _RESERVEDIOAccelStatistics0(void);
++    virtual void _RESERVEDIOAccelStatistics1(void);
++    virtual void _RESERVEDIOAccelStatistics2(void);
++    virtual void _RESERVEDIOAccelStatistics3(void);
++    virtual void _RESERVEDIOAccelStatistics4(void);
++    virtual void _RESERVEDIOAccelStatistics5(void);
++};
++static_assert(sizeof(IOAccelStatistics2) == 0x68, "IOAccelStatistics2 ABI size drift");
++#endif

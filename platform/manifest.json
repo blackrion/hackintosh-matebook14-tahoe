@@ -172,7 +172,8 @@
       "subsystems/display-kms/patches/slices/43-kernel-tc2-probe.patch",
       "subsystems/display-kms/patches/slices/44-kernel-backlight.patch",
       "subsystems/display-kms/patches/slices/47-iosurface-app-write-sync.patch",
-      "subsystems/display-kms/patches/slices/49-kernel-rcu-grace-period.patch"
+      "subsystems/display-kms/patches/slices/49-kernel-rcu-grace-period.patch",
+      "subsystems/display-kms/patches/slices/54-kernel-gpu-identity-and-telemetry.patch"
     ],
     "kms_drm": [
       "subsystems/display-kms/patches/kernel/xegfx-drm-shmem-multipage.patch",
@@ -219,7 +220,8 @@
       "subsystems/display-kms/patches/slices/50-xemtl-async-library-and-functions.patch",
       "subsystems/display-kms/patches/slices/51-xemtl-adaptive-descriptor-batches.patch",
       "subsystems/display-kms/patches/slices/52-xemtl-compact-first-allocations.patch",
-      "subsystems/display-kms/patches/slices/53-xemtl-partial-clear-and-witness.patch"
+      "subsystems/display-kms/patches/slices/53-xemtl-partial-clear-and-witness.patch",
+      "subsystems/display-kms/patches/slices/55-xemtl-gpu-metadata.patch"
     ],
     "kms_translator": [
       "subsystems/display-kms/patches/translator/01-air-inline-splat.patch",

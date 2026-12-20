@@ -57,6 +57,8 @@
 | `51-xemtl-adaptive-descriptor-batches` | plugin |
 | `52-xemtl-compact-first-allocations` | plugin |
 | `53-xemtl-partial-clear-and-witness` | plugin |
+| `54-kernel-gpu-identity-and-telemetry` | core |
+| `55-xemtl-gpu-metadata` | plugin |
 
 Slice 53 preserves attachment contents for explicit Metal renderTargetWidth/Height clears by using a LOAD render pass and vkCmdClearAttachments over the requested rectangle. Implicit multiple-attachment size differences retain the existing fullclear compatibility path. The completion witness invalidates non-coherent mappings before host reads and rejects a numbered witness unless its fill is recorded in the command buffer that enters the fence submit.
 
@@ -67,6 +69,32 @@ checks each page's capacity at both descriptor fast paths. WindowServer's
 default full tier and the idle and memory-pressure triggers are unchanged.
 Run `tests/test_resource_contract.py` with the offline pins for page rollover,
 recycled pages in reverse order and allocation failure.
+
+Slice 55 aligns `XeMTLDevice` metadata with native macOS conventions while
+preserving WindowServer's SkyLight-safe neutral name (`Xe Graphics (XeMTL)`)
+and `XEMTL_WS_RAW_NAME` / `XEMTL_RAW_DEVICE_NAME` overrides. Ordinary apps
+receive the normalized `Intel Arc Graphics` name so `SPDisplaysReporter`
+matches the Metal device and reports `Metal 3`. On Intel UMA,
+`recommendedMaxWorkingSetSize` follows `IOAccelerator`'s `VRAM,totalMB`
+(falling back to `hw.memsize / 2`), `gpuCoreCount` reads `gpu-core-count`
+from IORegistry, `architecture` drops the `nvk_` prefix (`intel_arc_mtl`),
+and `currentAllocatedSize` uses atomic 64-bit CAS-saturated accounting.
+Build and run `metal_gpu_params` via `tests/test_metal_probe_build.py`.
+
+Slice 54 publishes hardware-derived GPU identity (`model` and SSEU
+`gpu-core-count`) on `GFX0` and a versioned, 20 ms-throttled, runtime-PM
+wakeref-guarded read-only telemetry KAPI (`XeGfxTelemetryKapi`) only after
+stage 5 confirms i915 GT is live (stage 2 never touches LinuxKPI).
+`XeGfxAccel` publishes `VRAM,totalMB` (leaving `XeGfxDisplay`'s
+`IOFBMemorySize` untouched as the scanout aperture) and subclasses native
+`IOAccelStatistics2` (`0x68` ABI verified against Tahoe 25G342 KDK) to
+provide IOReport channels `0xfa0` (`Overall GPU Busy`) and `0xfa1`
+(`Overall GPU total time`) plus `Device Utilization %`, `Core Clock(MHz)`,
+and 64-bit `Alloc/In use system memory`. Live validation on Tahoe 25G342
+(2026-12-20) reported `Intel Arc Graphics`, `Total Number of Cores: 7`,
+`VRAM (Dynamic, Max): 16384 MB`, `Metal Support: Metal 3`, live utilization
+(`21% -> 70%`) and clock (`1800 MHz`) under Metal load, with
+`debug.xegfx_irq_max_us = 3 µs`. Run `python3 -B tests/test_gpu_telemetry.py`.
 
 Slice 51 starts application descriptor refills at 8 sets and grows to 64
 for long command buffers. WindowServer keeps 64 and `XEMTL_DESC_BATCH`

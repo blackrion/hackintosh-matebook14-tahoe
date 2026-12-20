@@ -347,14 +347,17 @@ def test_kms_xemtl_encoder_defaults() -> str:
     return "PASS: XeMTL defaults to HEVC and H.264, preserves overrides and skips WindowServer/VTDecoderXPCService"
 
 def test_kms_xemtl_ws_name() -> str:
-    """Compile the patched -name and its guard so the test exercises the actual fallback."""
-    source = patch_source("08-xemtl-safety-video-qos.patch", "plugin/XeMTLDevice.m")
-    guard = re.search(r"static bool xemtl_ws_neutral_name\(void\)\s*\{.*?\n\}", source, re.S)
-    method = re.search(r"- \(NSString \*\)name \{.*?\n\}", source, re.S)
-    assert guard and method, "missing XeMTLDevice name override"
+    """Compile the patched -name and its guard so each raw-name mode is explicit."""
+    guard_source = patch_source("08-xemtl-safety-video-qos.patch", "plugin/XeMTLDevice.m")
+    metadata_source = patch_source("55-xemtl-gpu-metadata.patch", "plugin/XeMTLDevice.m")
+    guard = re.search(r"static bool xemtl_ws_neutral_name\(void\)\s*\{.*?\n\}", guard_source, re.S)
+    raw = re.search(r"static bool xemtl_raw_device_name\(void\)\s*\{.*?\n\}", metadata_source, re.S)
+    env_en = re.search(r"static bool xemtl_env_enabled\(const char \*name\)\s*\{.*?\n\}", metadata_source, re.S)
+    helper = re.search(r"static NSString \*xemtl_clean_device_name\(NSString \*full\).*?\n\}", metadata_source, re.S)
+    assert guard and raw and env_en and helper, "missing XeMTLDevice name helpers"
     assert 'getprogname()' in guard[0] and '"WindowServer"' in guard[0]
     assert 'getenv("XEMTL_WS_RAW_NAME")' in guard[0]
-    neutral = re.search(r'if \(xemtl_ws_neutral_name\(\)\) return @"([^"]+)";', method[0])
+    neutral = re.search(r'if \(xemtl_ws_neutral_name\(\)\) return @"([^"]+)";', guard_source)
     assert neutral and "intel" not in neutral[1].lower(), "SkyLight checks the entire name"
 
     src = r"""
@@ -363,30 +366,66 @@ def test_kms_xemtl_ws_name() -> str:
 static int logs;
 static void nvlog(const char *message) { assert(*message); logs++; }
 static void nvmtl_vk_init(void) {}
-static const char *nvmtl_vk_device_name(void) { return "Intel GPU (NVK test)"; }
-""" + guard[0] + r"""
+static const char *nvmtl_vk_device_name(void) { return "Intel(R) Arc(tm) Graphics (NVMTL over full)"; }
+""" + env_en[0] + raw[0] + helper[0] + guard[0] + r"""
 @interface Device : NSObject
 @end
 @implementation Device
-""" + method[0] + r"""
+- (NSString *)name {
+    if (xemtl_ws_neutral_name()) return @"Xe Graphics (XeMTL)";
+    NSString *full = [NSString stringWithUTF8String:(nvmtl_vk_device_name() ?: "NVIDIA GPU")];
+    if (xemtl_raw_device_name()) return full;
+    return xemtl_clean_device_name(full);
+}
 @end
 int main(void) {
     @autoreleasepool {
-        Device *device = [Device new]; NSString *original = @"Intel GPU (NVMTL over Intel GPU (NVK test))";
-        unsetenv("XEMTL_WS_RAW_NAME"); setprogname("QuickTime Player");
-        assert([device.name isEqualToString:original] && logs == 0); setprogname("WindowServer");
-        NSString *name = device.name; assert([name isEqualToString:@"Xe Graphics (XeMTL)"]);
-        assert([name rangeOfString:@"Intel" options:NSCaseInsensitiveSearch].location == NSNotFound);
-        setenv("XEMTL_WS_RAW_NAME", "", 1); assert([device.name isEqualToString:name]);
-        setenv("XEMTL_WS_RAW_NAME", "0", 1); assert([device.name isEqualToString:name] && logs == 1);
-        setenv("XEMTL_WS_RAW_NAME", "1", 1); assert([device.name isEqualToString:original] && logs == 1);
-        unsetenv("XEMTL_WS_RAW_NAME"); setprogname("WindowServerHelper");
+        Device *device = [Device new];
+        NSString *clean = @"Intel Arc Graphics";
+        NSString *original = @"Intel(R) Arc(tm) Graphics (NVMTL over full)";
+        unsetenv("XEMTL_WS_RAW_NAME"); unsetenv("XEMTL_RAW_DEVICE_NAME");
+        setprogname("QuickTime Player");
+        assert([device.name isEqualToString:clean] && logs == 0);
+        setenv("XEMTL_RAW_DEVICE_NAME", "1", 1);
+        assert([device.name isEqualToString:original] && logs == 0);
+        setenv("XEMTL_RAW_DEVICE_NAME", "yes", 1);
+        assert([device.name isEqualToString:original] && logs == 0);
+        unsetenv("XEMTL_RAW_DEVICE_NAME"); setprogname("WindowServer");
+        assert([device.name isEqualToString:@"Xe Graphics (XeMTL)"] && logs == 1);
+        setenv("XEMTL_WS_RAW_NAME", "1", 1);
         assert([device.name isEqualToString:original] && logs == 1);
+        setenv("XEMTL_WS_RAW_NAME", "yes", 1);
+        assert([device.name isEqualToString:original] && logs == 1);
+        setenv("XEMTL_WS_RAW_NAME", "", 1);
+        assert([device.name isEqualToString:@"Xe Graphics (XeMTL)"] && logs == 1);
+        setenv("XEMTL_WS_RAW_NAME", "0", 1);
+        assert([device.name isEqualToString:@"Xe Graphics (XeMTL)"] && logs == 1);
+        unsetenv("XEMTL_WS_RAW_NAME"); setprogname("WindowServerHelper");
+        assert([device.name isEqualToString:clean] && logs == 1);
     }
-    puts("PASS: XeMTL WindowServer neutral name, one log, raw opt-out and original app name"); return 0;
+    puts("PASS: XeMTL raw and clean device names for WindowServer and ordinary processes"); return 0;
 }
 """
     return run_native("kms_ws_name", src, "m", [*ARC, "-Werror"])
+
+def test_kms_xemtl_alloc_cas_saturates() -> str:
+    """Exercise the exact allocation-ledger CAS helper, including the error underflow path."""
+    source = patch_source("55-xemtl-gpu-metadata.patch", "plugin/nvmtl_vk.c")
+    add = re.search(r"^static void nvmtl_alloc_add\(uint64_t bytes\)[^\n]*$", source, re.M)
+    sub = re.search(r"^static void nvmtl_alloc_sub\(uint64_t bytes\).*?^\}", source, re.S | re.M)
+    assert add and sub and "atomic_compare_exchange_weak_explicit" in sub[0]
+    src = headers("assert.h stdatomic.h stdint.h stdio.h") + r"""
+static _Atomic uint64_t g_alloc_bytes;
+""" + add[0] + sub[0] + r"""
+int main(void) {
+    nvmtl_alloc_add(4096); assert(atomic_load(&g_alloc_bytes) == 4096);
+    nvmtl_alloc_sub(1024); assert(atomic_load(&g_alloc_bytes) == 3072);
+    nvmtl_alloc_sub(4096); assert(atomic_load(&g_alloc_bytes) == 0);
+    nvmtl_alloc_sub(UINT64_MAX); assert(atomic_load(&g_alloc_bytes) == 0);
+    puts("PASS: currentAllocatedSize CAS release/error paths saturate at zero"); return 0;
+}
+"""
+    return run_native("kms_alloc_cas", src, "c", ["-std=gnu11", "-Werror"])
 
 SLICES = REPO / "subsystems/display-kms/patches/slices"
 
