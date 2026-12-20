@@ -89,8 +89,11 @@ Pinned readers still enter CK epochs. Writers wait for the same grace period
 without masking interrupts under the thread lock or emulating CPU migration.
 The caller's interrupt state is preserved. No timeout permits early reclamation.
 With the offline pins and `XEGFX_SRC` pointing at the build dependencies,
-run `python3 -B tests/test_xegfx_rcu.py`. This is an offline regression only.
-The CPU 0 incident remains open and stackshot triggers remain prohibited.
+run `python3 -B tests/test_xegfx_rcu.py`. Live validation on Tahoe 25G342
+(2026-12-20) reduced `debug.xegfx_irq_max_us` from `9708 µs` under boot load
+to `3–8 µs` and passed 1,101 full-core `spindump` stackshots (including 10 s
+under 31 concurrent Metal/DRM/RCU churn iterations) plus `fs_usage` with zero
+panics; stackshot diagnostic tools are now permitted.
 
 Slice 44 keeps brightness on AppleBacklightDisplay and the existing i915
 backlight path. It publishes paired parameters and native property-change

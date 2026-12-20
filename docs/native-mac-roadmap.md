@@ -18,7 +18,7 @@
 
 ### 12 月 19–20 日进度
 
-[本机分项验收记录](../platform/reports/2026-12-19-native-experience.md)覆盖异步编译、ANV 资源分配、播放器首帧、内核 RCU 宽限期与电池温度补充表。**2026-12-20 实机冷启签收**：切片 50–52 与干净两遍链接的 Mesa ANV 经两路约 8 小时 0 错误过夜压测后完成配对实装与重启验收（线上稀疏描述符 `256/256`、异步编译调用返回 `0.388 ms`、`native_parity --with-vt` 图形/音频/像素转换全绿）；外置 U 盘两轮冷启实测通过后，已按 Tier 1 规程（写前 APFS 快照 + 独立 U 盘全量 EFI 备份核验）将[切片 49](../subsystems/display-kms/patches/slices/49-kernel-rcu-grace-period.patch)（实机冷启 `debug.xegfx_irq_max_us` 由 `584–9708 µs` 压至 **`3 µs`**）与[电池温度补充表](../subsystems/acpi/sources/SSDT-BTMP.dsl)（`AppleSmartBattery.Temperature` 由写死 `2931` 变为真实 EC `B0TM` 动态读数 `3058 → 3065/3067`，0 ACPI/EC 错）正式落盘至内盘 `OC_ESP` 并转正进参考配置。直接 VT 首调、合盖长睡、外屏与 CPU 0 诊断禁令（`spindump`/`stackshot`/`fs_usage`）仍保持独立未解禁状态。
+[本机分项验收记录](../platform/reports/2026-12-19-native-experience.md)覆盖异步编译、ANV 资源分配、播放器首帧、内核 RCU 宽限期与电池温度补充表。**2026-12-20 实机冷启签收**：切片 50–52 与干净两遍链接的 Mesa ANV 经两路约 8 小时 0 错误过夜压测后完成配对实装与重启验收（线上稀疏描述符 `256/256`、异步编译调用返回 `0.388 ms`、`native_parity --with-vt` 图形/音频/像素转换全绿）；外置 U 盘两轮冷启实测通过后，已按 Tier 1 规程（写前 APFS 快照 + 独立 U 盘全量 EFI 备份核验）将[切片 49](../subsystems/display-kms/patches/slices/49-kernel-rcu-grace-period.patch)（实机冷启 `debug.xegfx_irq_max_us` 由 `584–9708 µs` 压至 **`3–8 µs`**）与[电池温度补充表](../subsystems/acpi/sources/SSDT-BTMP.dsl)（`AppleSmartBattery.Temperature` 由写死 `2931` 变为真实 EC `B0TM` 动态读数 `3058 → 3065/3067`，0 ACPI/EC 错）正式落盘至内盘 `OC_ESP` 并转正进参考配置。随后在机主授权下完成切片 49 三阶高压受控验证（101 次 `spindump 1s` + 31 轮并发 GPU/DRM/RCU 销毁配 1,000 次 `spindump 10s` + 5 秒 `fs_usage` 全绿，0 panic、`irq_max = 8 µs`），正式解除 `spindump`/`stackshot`/`fs_usage` 禁令。直接 VT 首调、合盖长睡与外屏仍保持独立待闭环状态。
 
 ### 12 月 18 日起点
 
@@ -31,7 +31,7 @@
 | 静止后第一帧、夜览与指针 | 本机升频阈值 5800 µs、保持 250 ms，升频和硬件调色均有累计记录；切片 44 已修复切分辨率后 CoreDisplay 连续旧线性亮度回写（`disp.brightness` 实机 `Pass`，`0.78→0.48→0.48→0.78`）。光标请求计数本次为 0 | 逐次核对触发与画面、延迟、功耗。计数不能证明效果，单次零值不能证明硬件缺失 |
 | 多窗口与长时间使用 | 共享表面和延迟释放已有[资源回放](../tests/test_resource_contract.py)（37/37），`gpu.mtlfeat` 实机 `22 ok / 0 bad`（含 Metal 光追）；W10-3 已量化单进程持页账本与 `RG8 sRGB` 缺陷 | 切片 45–48 已覆盖 RG8 sRGB、惰性初始化、回收和 MPS。切片 50–52 及 ANV 配对候选已做隔离实测，继续验证长期占用、并发与异常退出 |
 | 视频第一次打开 | 已实机验证 AV1 GPU 胶片颗粒合成（1080p `276.8 fps` / 4K `109.0 fps`，`5,016/5,016` 逐像素对齐 `libdav1d`）、H.264 B 帧与默认硬编（`encode_hw_h264 111 fps`、`avplay 4/4` 零黑帧），以及 UU 远程长 GOP HEVC POC 越界与逐帧 QP/`DataRateLimits` 硬限码修复（6 尺寸 `5.22–5.25 Mbps` ≤ 983 KB/s、`2,040/2,040` 软解 0 错）。W9-1 反汇编证实 `25G342` 纯冷启 `-12906` 源于首轮先复制候选数组再触发 Metal 注册，且 `CoreMedia` 强制 Apple 静态验签；已新增双轨验收 [verify_vt_cold.py](../subsystems/media/verify_vt_cold.py)（宿主直注与 Metal 预热均 5/5 60/60） | 已验证系统像素转换可缩短后续同缓存首播。继续解决直接 VT 冷建，补齐真实 UU 远程与播放器全屏连续验收 |
-| 合盖与恢复 | U 盘六轮短睡有历史记录。本轮 `pmset -g` 已见 `SleepDisabled=1`；切片 42 实机已将 XeGfx 关中断最大延迟压至 `584 µs`；W9-3 18/18 帧 KDK 符号化纠正旧判断——普通 `stackshot` 第二轮仍可能发普通可屏蔽 IPI，首要嫌疑仍为关中断阻塞（并发现 `VoodooPS2Controller` 无上限中断循环） | 保持禁睡与 stackshot 禁令，后续在独立 U 盘用每核 `debugger_ipi_time` 取证闭环 CPU 0，并完成救援演练与长睡能耗验证 |
+| 合盖与恢复 | U 盘六轮短睡有历史记录。切片 49 已将 XeGfx 关中断延迟由 `584–9708 µs` 压至 `3–8 µs`，并在 2026-12-20 经 1,101 次全核 Stackshot（含 31 轮并发 GPU/RCU 回收压力）与 `fs_usage` 三阶实测全绿，正式解禁诊断工具 | 保持长睡验收前日常禁睡，推进电池 S0ix 过夜长睡（30m → 2h → 8h）与 `OC-GOLDEN` 救援演练，跨多轮冷启/睡醒巩固 CPU 0 至 `M7` |
 | 连接与通话 | 外屏已有默认关闭的 TC2 只读诊断探针（切片 43）与本地编通的 Phase 2 原型；实机 UVC 摄像头已核验正常解出 148 帧 1080p30（`vid.webcam` 失败定位为测试脚本主线程阻塞）。AirDrop 未支持，蓝牙扫描和 Wi-Fi 协商已有记录 | 外屏出图、原生应用通话预览、跨设备接力和并发稳定性仍须实测 |
 
 **架构决策**　保留 [i915 / LinuxKPI、Mesa ANV、XeMTL 和原生 WindowServer](../platform/architecture.md)。优先修应用、图形插件、内核与显示之间的交接。根因跨层时一起修改，迁移完成后删除重复状态和旧绕路。新服务不进入逐帧必经路径。仅当最小反例证明现有后端无法满足目标时，才另开替换原型。
@@ -271,4 +271,4 @@ python3 -B tests/test_tc2_probe.py
 
 **每次交付只需一份记录**　问题与复现步骤、改动及原因、构建与实际加载身份、验证命令和退出码、离线结果、本机前后数据、原生对照、未覆盖风险及回退版本。原始日志、视频和身份信息留在本机，仓库只记脱敏结论。用 `./flmh docs` 和 `python3 -B tests/test_quality_matrix.py` 检查文档与矩阵格式。
 
-**实机边界**　遵循 [AGENTS.md](../AGENTS.md)。CPU 0 NMI 解决前禁止 stackshot 触发器，包括 spindump、fs_usage，不主动触发 NMI。禁止动 Windows EFI、破坏系统封印、运行时写 NVRAM 或自动重启。部署另行授权，按恢复手册核验新增 APFS 快照和对应备份。启动层先独立 U 盘单变量验证，写内置 EFI 前另核独立 FAT32 备份，不与用户态换装混在同次重启。长睡验收前保持日常禁睡。任何候选不得靠关闭动画、降低刷新率或音质、停止后台工作来达标。
+**实机边界**　遵循 [AGENTS.md](../AGENTS.md)。禁止动 Windows EFI、破坏系统封印、运行时写 NVRAM 或自动重启。部署另行授权，按恢复手册核验新增 APFS 快照和对应备份。启动层先独立 U 盘单变量验证，写内置 EFI 前另核独立 FAT32 备份，不与用户态换装混在同次重启。长睡验收前保持日常禁睡。任何候选不得靠关闭动画、降低刷新率或音质、停止后台工作来达标。

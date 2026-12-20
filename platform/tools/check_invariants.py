@@ -80,8 +80,6 @@ AUXKC_EXPECTED_WTL = {f"org.watchthelight.XeGfx{name}" for name in ("Accel", "AG
 
 HOME_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])/" + "User" + r"s/[A-Za-z0-9._-]+")
 DANGER_DISK0S1_RE = re.compile(r"\bdisk0s1\b")
-DANGER_NMI_SAMPLE_RE = re.compile(r"\b(?:spindump|stackshot|fs_usage)\b")
-DANGER_SPINDUMP_RE = DANGER_NMI_SAMPLE_RE
 
 PUBLIC_ZERO_SMBIOS = {
     "MLB": "00000000000000000",
@@ -808,7 +806,7 @@ def check_repo(repo_root: pathlib.Path, max_kexts: int = 28) -> tuple[list[str],
                    rel.startswith(("subsystems/wireless/", "subsystems/display-kms/", "subsystems/input/", "subsystems/cpu-pm/"))
                    and _might_have_builder_forbidden(text))
         danger = (suf in DANGER_EXTS and not p.name.startswith("test_") and p.name != "check_invariants.py"
-                  and any(tok in text for tok in ("disk0s1", "spindump", "stackshot", "fs_usage")))
+                  and "disk0s1" in text)
         privacy = suf in PRIVACY_EXTS and _might_have_privacy_issue(text)
         home = suf in PATH_EXTS and _HOME_PATH_LITERAL in text
         if not (builder or danger or privacy or home):
@@ -829,8 +827,6 @@ def check_repo(repo_root: pathlib.Path, max_kexts: int = 28) -> tuple[list[str],
                     _check_builder_line(code, loc, errors)
                 if danger and DANGER_DISK0S1_RE.search(code):
                     errors.append(f"{loc}: executable reference to Windows ESP disk0s1 forbidden")
-                if danger and (match := DANGER_NMI_SAMPLE_RE.search(code)):
-                    errors.append(f"{loc}: {match[0]} forbidden (triggers CPU0 NMI panic on FLMH)")
 
     _check_patches_git_format(patch_files, errors)
     return errors, f"efi/reference + manifest + nvmtl-allow + wifi-patch + {lf_n} LF files OK"

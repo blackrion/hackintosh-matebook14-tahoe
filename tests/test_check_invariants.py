@@ -306,12 +306,12 @@ def main() -> int:
         fake_repo = repo_fixture("fake")
         (fake_repo / "platform/tools").mkdir(parents=True)
         (fake_repo / "platform/tools/bad.sh").write_text(
-            "#!/bin/bash\n# comment about disk0s1 and spindump is fine\ndiskutil mount disk0s1\nspindump 1\necho /Us" + "ers/alice\n", encoding="utf-8")
+            "#!/bin/bash\n# comment about disk0s1 is fine\ndiskutil mount disk0s1\necho /Us" + "ers/alice\n", encoding="utf-8")
         (fake_repo / "subsystems/wireless/patches/tahoe-ax201.patch").write_text(
             "+int getTxQueueSize() { return 256; }\n+idx = ring->cur % ring_count;\n", encoding="utf-8")
         (fake_repo / "BTLEAdvFixup-0.9.9-Tahoe.zip").write_bytes(b"x")
         r_errs, _ = ci.check_repo(fake_repo)
-        for error in ("disk0s1", "spindump", "hardcoded user path", "ring->cur % ring_count",
+        for error in ("disk0s1", "hardcoded user path", "ring->cur % ring_count",
                       "getTxQueueSize()=256", "BTLEAdvFixup-0.9.9-Tahoe.zip"):
             _expect_fail(r_errs, error, "repo")
         fake_vendor = tmp / "vendor"
@@ -337,10 +337,9 @@ def main() -> int:
         ci._check_patch_hacks(nvmtl_patch, nv_errs)
         _expect_fail(nv_errs, "_optShadow", "excluded NVMTL experiment in patch")
         nmi_repo = repo_fixture("nmi")
-        (nmi_repo / "bad_nmi.sh").write_text("#!/bin/sh\nstackshot -f /tmp/x\nfs_usage -w\n", encoding="utf-8")
+        (nmi_repo / "diag_ok.sh").write_text("#!/bin/sh\nspindump -notarget 1\nfs_usage -w\n", encoding="utf-8")
         nmi_errs, _ = ci.check_repo(nmi_repo)
-        _expect_fail(nmi_errs, "stackshot forbidden", "stackshot in shell script")
-        _expect_fail(nmi_errs, "fs_usage forbidden", "fs_usage in shell script")
+        assert not nmi_errs, f"spindump/fs_usage should be permitted after Slice 49 verification: {nmi_errs}"
 
         for name in ("rule.mdc", "hook.json", "note.txt"):
             (nmi_repo / name).write_text("local /Us" + "ers/alice/file")

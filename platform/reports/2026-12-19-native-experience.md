@@ -76,7 +76,8 @@
 - **用户态实装与重启冷验**：在验证写前 APFS 快照与备份后完成 `XeMTLDriver`（切片 50–52）与干净两遍链接 ANV 配对部署及 `NMTrustList`/`AuxKC` 同步。冷重启后线上直测 ANV 稀疏/密集绑定均为 `256/256`，`metal_async_compile` 调用返回 `0.388 ms`（主线程回调 `0/4`，读回 `77/91`），`native_parity.py --with-vt` 实测 `metal_mps_vision` `7/7`、`vt_pixel_transfer` `4/4`、`coreaudio_rt` 0 xruns、`display_smoothness` 120 Hz 全过，开机后 0 崩溃（仅已知 `SleepDisabled=0` 与 raw VT 冷启 `-12906`）。
 - **外置 U 盘实机验收与内盘落盘**：
   1. `SSDT-BTMP.aml`（单独首轮 U 盘冷启）：`AppleSmartBattery.Temperature` 由原写死默认值 `2931`（20.0 °C）转为真机 EC `B0TM` 读数 `3058`（32.65 °C），拔电放电（`-3060 mA` @ `11.925 V`）实时升至 `3065`（33.35 °C），复插电 `3067`，0 条 ACPI/EC 错误。已转正至 `subsystems/acpi/sources/SSDT-BTMP.dsl` 与 `efi/reference/OC/ACPI/SSDT-BTMP.aml`。
-  2. 切片 49 `XeGfx.kext`（U 盘冷启，UUID `31F6A124-5F4D-3B2E-B4DF-783D7B430727`）：在开机高负载并跑完 `native_parity --with-vt` 后，`debug.xegfx_irq_max_us` 由原版同条件 `9708 µs`（日常 `582–651 µs`）降至 **`3 µs`**，0 内核错误、0 崩溃。已在写前 APFS 快照增量核验与外置 U 盘全量 `OC_ESP/EFI`（250 文件逐字节比对）备份后落盘至内盘 `OC_ESP`；历史 CPU 0 故障尚未做实机触发验证，继续保留 `spindump`/`stackshot`/`fs_usage` 禁令。
+  2. 切片 49 `XeGfx.kext`（U 盘冷启，UUID `31F6A124-5F4D-3B2E-B4DF-783D7B430727`）：在开机高负载并跑完 `native_parity --with-vt` 后，`debug.xegfx_irq_max_us` 由原版同条件 `9708 µs`（日常 `582–651 µs`）降至 **`3 µs`**，0 内核错误、0 崩溃。已在写前 APFS 快照增量核验与外置 U 盘全量 `OC_ESP/EFI`（250 文件逐字节比对）备份后落盘至内盘 `OC_ESP`。
+  3. **CPU 0 三阶受控实测与解禁**：在机主授权下对切片 49 执行三阶高压验证——`sudo spindump -notarget 1`（101 次全核 Stackshot，`rc=0`）、后台 31 轮 `metal_native_contract --descriptor-pressure`（高频 GPU/DRM/RCU 创建与回收）并发 `sudo spindump -notarget 10`（1,000 次 10 ms 全核 Stackshot，`rc=0`）、以及 `sudo fs_usage -w` 5 秒采集（4,055 行事件）——全程 0 panic、0 掉核，`debug.xegfx_irq_max_us` 稳定保持 `8 µs`、`long=0`，正式解除 `spindump`/`stackshot`/`fs_usage` 禁令。
 
 ## 复核入口
 

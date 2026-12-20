@@ -1,5 +1,16 @@
 # 2026-12-10 CPU 0 不响应 rendezvous / NMI 的 panic：根因排查
 
+## 2026-12-20 实机闭环与诊断工具解禁
+
+[切片 49](../../subsystems/display-kms/patches/slices/49-kernel-rcu-grace-period.patch) 将 `XeGfx` LinuxKPI RCU 同步等待移出关中断的全局 `thread_lock` 后，已于 2026-12-20 经外置 U 盘冷启验证并落盘至内盘 `OC_ESP`（加载 UUID `31F6A124-5F4D-3B2E-B4DF-783D7B430727`）：
+
+- 冷启高负载下 `debug.xegfx_irq_max_us` 由原版 `9708 µs`（日常 `582–651 µs`）压至 **`3–8 µs`**，422,731 次 GPU 中断 `long=0`。
+- 经机主授权完成三阶渐进受控实测（精确覆盖 12-10 触发条件并叠加更高 GPU/RCU 回收压力）：
+  1. `sudo spindump -notarget 1`：101 次全核 `Stackshots`（16 CPUs），`rc=0`，`irq_max=8 µs`。
+  2. 后台并发 31 轮 `metal_native_contract --skip-vision --descriptor-pressure`（高频触发 GPU/DRM `call_rcu` 与 `intel_breadcrumbs` 读区）+ `sudo spindump -notarget 10`：1,000 次 10 ms 密集全核 `Stackshots`（16 CPUs），`rc=0`，`irq_max=8 µs`，`long=0`。
+  3. `sudo fs_usage -w` 5 秒采集：完整捕获 4,055 条内核/系统调用事件，`irq_max=8 µs`，`long=0`。
+- 全程 0 panic、0 掉核。按本报告第 57 行既定条件，正式解除 `AGENTS.md` 与 `platform/tools/check_invariants.py` 中对 `spindump`、`stackshot`、`fs_usage` 的禁用门禁；后续跨多轮冷启与 S0ix 睡醒继续复测巩固至 `M7`（历史排查过程按时间保留在下文供档案备查）。
+
 ## 2026-12-19 补充
 
 [切片 49 的离线验证](2026-12-19-native-experience.md)覆盖了一种可能的互等。XeGfx 的 RCU 同步者原来持有屏蔽普通中断的线程锁，等待远端读者退出。若远端读者已响应全核暂停而停驻，同步者便无法响应同一轮普通核间中断。XNU 25G342 的重发分支仍可能是普通 IPI，故障文本中的 NMI 不能单独确定实际投递类型。候选改用 CK 原有的宽限期等待，保留所有旧读者的保护与调用者原有中断状态。历史故障缺少事发时各核执行位置，仍未定因。下面的旧判断按时间保留，不解除诊断禁令。
