@@ -68,7 +68,15 @@
 
 - 独立进程在 512 轮跨队列、堆纹理复用和数值读回期间调用驱动自己的回收测试入口。共处理 168 次警告和 168 次严重压力请求，未触发全系统内存压力，未观察到错误结果。这是回收路径验证，不能当作物理内存耗尽测试。
 - 配对操作会核对候选和已安装 libdrm 的身份，备份及回退包含 ANV。读取旧 AuxKC 清单失败时中止，若写入新集合后 Preboot 同步失败，错误会传给换装脚本，以便恢复原文件并重新同步。没有改变内核信任条件。
-- [电池温度只读实验](../../subsystems/acpi/sources/lab/README.md)在解释器中用项目 DSDT 与 SSDT-BAT0 回放 8 组输入。未启用或写入引导，实际单位和更新频率待确认。
+- [电池温度补充表](../../subsystems/acpi/sources/SSDT-BTMP.dsl)在解释器中用项目 DSDT 与 SSDT-BAT0 回放 8 组输入（后于 2026-12-20 经外置 U 盘冷启实测转正，见下方补录）。
+
+## 2026-12-20 过夜压测、实装冷启与 U 盘验证补录
+
+- **过夜双路压测（0 错误）**：切片 51（约 8.2 小时，1,960 轮 / 10,166 次检查）与切片 52（约 8.1 小时，1,932 轮 / 10,022 次检查）均以 0 错误完成；每轮静置 15 秒触发空闲回收后的首个任务耗时由中位 `10.96 ms`（P95 `15.82 ms` / Max `52.77 ms`）降至 `6.15 ms`（P95 `11.42 ms` / Max `23.80 ms`），GPU 已分配计数全程恒定 `0.258 MiB`。
+- **用户态实装与重启冷验**：在验证写前 APFS 快照与备份后完成 `XeMTLDriver`（切片 50–52）与干净两遍链接 ANV 配对部署及 `NMTrustList`/`AuxKC` 同步。冷重启后线上直测 ANV 稀疏/密集绑定均为 `256/256`，`metal_async_compile` 调用返回 `0.388 ms`（主线程回调 `0/4`，读回 `77/91`），`native_parity.py --with-vt` 实测 `metal_mps_vision` `7/7`、`vt_pixel_transfer` `4/4`、`coreaudio_rt` 0 xruns、`display_smoothness` 120 Hz 全过，开机后 0 崩溃（仅已知 `SleepDisabled=0` 与 raw VT 冷启 `-12906`）。
+- **外置 U 盘实机验收与内盘落盘**：
+  1. `SSDT-BTMP.aml`（单独首轮 U 盘冷启）：`AppleSmartBattery.Temperature` 由原写死默认值 `2931`（20.0 °C）转为真机 EC `B0TM` 读数 `3058`（32.65 °C），拔电放电（`-3060 mA` @ `11.925 V`）实时升至 `3065`（33.35 °C），复插电 `3067`，0 条 ACPI/EC 错误。已转正至 `subsystems/acpi/sources/SSDT-BTMP.dsl` 与 `efi/reference/OC/ACPI/SSDT-BTMP.aml`。
+  2. 切片 49 `XeGfx.kext`（U 盘冷启，UUID `31F6A124-5F4D-3B2E-B4DF-783D7B430727`）：在开机高负载并跑完 `native_parity --with-vt` 后，`debug.xegfx_irq_max_us` 由原版同条件 `9708 µs`（日常 `582–651 µs`）降至 **`3 µs`**，0 内核错误、0 崩溃。已在写前 APFS 快照增量核验与外置 U 盘全量 `OC_ESP/EFI`（250 文件逐字节比对）备份后落盘至内盘 `OC_ESP`；历史 CPU 0 故障尚未做实机触发验证，继续保留 `spindump`/`stackshot`/`fs_usage` 禁令。
 
 ## 复核入口
 

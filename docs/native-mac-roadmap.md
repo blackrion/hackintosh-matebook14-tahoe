@@ -1,6 +1,6 @@
 # MateBook 14 原生 Mac 体验开发计划
 
-2026-12-19 修订 · FLMH-XX-PCB · Core Ultra 5 125H / Arc Xe-LPG · Tahoe 26.7.3（25G342）
+2026-12-20 修订 · FLMH-XX-PCB · Core Ultra 5 125H / Arc Xe-LPG · Tahoe 26.7.3（25G342）
 
 **最终目标是一天的工作不需要为适配层改变习惯。** 开机就能点，手指滑动时内容跟着走。编译、听歌和浏览网页能同时进行。视频第一次打开就正常，合盖后放心带走，第二天开盖接着做。连续使用无需重启、预热、切换设置或手工恢复设备。
 
@@ -16,9 +16,9 @@
 | Grok | 以操作跟手、首次播放、放心合盖排优先级 | 按真实任务验收，首响应、运动中停顿与收尾分开 |
 | Gemini | 逐进程查加速路径，核查显示控制器可以分担的工作 | 将上游补丁、性能数字和可能根因列为待验证线索。相同仓库记录只算一份证据 |
 
-### 12 月 19 日进度
+### 12 月 19–20 日进度
 
-[本机分项验收记录](../platform/reports/2026-12-19-native-experience.md)覆盖异步编译、ANV 资源分配、播放器首帧和内核宽限期。下一步先验收配对用户态版本的冷启、长时间占用与真实应用操作，再决定是否继续改提交路径。直接 VT 首调、合盖长睡、外屏和 CPU 0 保持独立未通过状态。内核候选只留作独立 U 盘试验。[电池温度实验表](../subsystems/acpi/sources/lab/README.md)已完成解释器回放，实际传感器单位和更新频率待核，未加入引导。
+[本机分项验收记录](../platform/reports/2026-12-19-native-experience.md)覆盖异步编译、ANV 资源分配、播放器首帧、内核 RCU 宽限期与电池温度补充表。**2026-12-20 实机冷启签收**：切片 50–52 与干净两遍链接的 Mesa ANV 经两路约 8 小时 0 错误过夜压测后完成配对实装与重启验收（线上稀疏描述符 `256/256`、异步编译调用返回 `0.388 ms`、`native_parity --with-vt` 图形/音频/像素转换全绿）；外置 U 盘两轮冷启实测通过后，已按 Tier 1 规程（写前 APFS 快照 + 独立 U 盘全量 EFI 备份核验）将[切片 49](../subsystems/display-kms/patches/slices/49-kernel-rcu-grace-period.patch)（实机冷启 `debug.xegfx_irq_max_us` 由 `584–9708 µs` 压至 **`3 µs`**）与[电池温度补充表](../subsystems/acpi/sources/SSDT-BTMP.dsl)（`AppleSmartBattery.Temperature` 由写死 `2931` 变为真实 EC `B0TM` 动态读数 `3058 → 3065/3067`，0 ACPI/EC 错）正式落盘至内盘 `OC_ESP` 并转正进参考配置。直接 VT 首调、合盖长睡、外屏与 CPU 0 诊断禁令（`spindump`/`stackshot`/`fs_usage`）仍保持独立未解禁状态。
 
 ### 12 月 18 日起点
 

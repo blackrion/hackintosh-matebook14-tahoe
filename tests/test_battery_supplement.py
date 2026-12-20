@@ -9,15 +9,24 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-TABLE = ROOT / "subsystems/acpi/sources/lab/SSDT-BTMP.dsl"
+TABLE = ROOT / "subsystems/acpi/sources/SSDT-BTMP.dsl"
+AML = ROOT / "efi/reference/OC/ACPI/SSDT-BTMP.aml"
 OC = ROOT / "efi/reference/OC"
 EC = r"\_SB.PC00.LPCB.HWEC"
 
 
 class BatterySupplement(unittest.TestCase):
-    def test_stays_optional(self):
+    def test_promoted_in_reference_config(self):
         config = plistlib.loads((OC / "config.plist").read_bytes())
-        self.assertNotIn("SSDT-BTMP.aml", [item["Path"] for item in config["ACPI"]["Add"]])
+        entries = config["ACPI"]["Add"]
+        paths = [item["Path"] for item in entries]
+        self.assertIn("SSDT-BAT0.aml", paths)
+        self.assertIn("SSDT-BTMP.aml", paths)
+        bat_idx = paths.index("SSDT-BAT0.aml")
+        btmp_idx = paths.index("SSDT-BTMP.aml")
+        self.assertGreater(btmp_idx, bat_idx, "SSDT-BTMP.aml must load after SSDT-BAT0.aml")
+        self.assertIs(entries[btmp_idx]["Enabled"], True)
+        self.assertTrue(AML.is_file(), f"Missing compiled {AML}")
         text = TABLE.read_text()
         self.assertIn("Field (ECRB, ByteAcc, NoLock, Preserve)", text)
         self.assertNotIn("OperationRegion (", text)
@@ -27,7 +36,9 @@ class BatterySupplement(unittest.TestCase):
     def test_oem_fields(self):
         with tempfile.TemporaryDirectory(prefix="flmh-battery-") as tmp:
             out = Path(tmp)
-            subprocess.run(["iasl", "-we", "-p", out / "lab", TABLE], cwd=tmp, check=True, timeout=15)
+            subprocess.run(["iasl", "-we", "-p", out / "btmp", TABLE], cwd=tmp, check=True, timeout=15)
+            compiled = (out / "btmp.aml").read_bytes()
+            self.assertEqual(compiled, AML.read_bytes(), "efi/reference/OC/ACPI/SSDT-BTMP.aml is out of sync with DSL")
             q = f"execute {EC}.BAT0.CBIS;execute {EC}.BAT0.CBSS"
             for ready, status, raw, expected in (
                 (1, 3, 3018, 3018), (1, 2, 2927, 2927), (0, 3, 3000, 0), (1, 1, 3000, 0),
@@ -43,7 +54,7 @@ class BatterySupplement(unittest.TestCase):
                                 f"osi install Darwin;{q};osi remove Darwin;{q}")
                     result = subprocess.run(
                         ["acpiexec", "-di", "-fi", init, "-b", commands,
-                         OC / "ACPI/DSDT-FLMH-SCOPE.aml", OC / "ACPI/SSDT-BAT0.aml", out / "lab.aml"],
+                         OC / "ACPI/DSDT-FLMH-SCOPE.aml", OC / "ACPI/SSDT-BAT0.aml", AML],
                         cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                         text=True, errors="replace", check=True, timeout=20,
                     ).stdout

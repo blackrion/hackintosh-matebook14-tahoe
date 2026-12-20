@@ -1,6 +1,6 @@
-// FLMH-XX-PCB lab only. Load after SSDT-BAT0. No EC writes, timer or
-// charging policy. VirtualSMC 1.3.8 CBIS bits 16 and 23 select SMBus
-// temperature only, without publishing an additional SMC sensor key.
+// FLMH-XX-PCB read-only battery temperature supplement. Load after SSDT-BAT0.
+// No EC writes, timer or charging policy. VirtualSMC 1.3.8 CBIS bits 16 and 23
+// select SMBus temperature only, without publishing an additional SMC sensor key.
 DefinitionBlock ("", "SSDT", 2, "FLMH", "BTMPLAB", 0x00000001)
 {
     External (_SB_.PC00.LPCB.HWEC, DeviceObj)

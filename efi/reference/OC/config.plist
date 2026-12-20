@@ -72,6 +72,14 @@
 			</dict>
 			<dict>
 				<key>Comment</key>
+				<string>Darwin-only read-only BAT0 temperature supplement via HWEC.ECRB B0TM (VirtualSMC 1.3.8 CBIS/CBSS)</string>
+				<key>Enabled</key>
+				<true/>
+				<key>Path</key>
+				<string>SSDT-BTMP.aml</string>
+			</dict>
+			<dict>
+				<key>Comment</key>
 				<string>Hide FTSC1000 I2C1 touchscreen under Darwin only</string>
 				<key>Enabled</key>
 				<true/>
