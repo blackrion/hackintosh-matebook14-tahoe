@@ -55,7 +55,7 @@ diff --git a/translator/wrapper/src/lib.rs b/translator/wrapper/src/lib.rs
 +    } else { None };
 +    match translate_one_as_written_with_refl(ll, st, refl.as_ref()) {
 +        Ok(spv) => {
-+            let json = if want_refl { refl.and_then(|r| serde_json::to_vec(r).ok()) } else { None };
++            let json = if want_refl { refl.as_ref().and_then(|r| serde_json::to_vec(r).ok()) } else { None };
 +            Ok((spv, json))
 +        }
 +        Err(e) if e.contains("sampler operand is a pointer") || e.contains("pointer placeholder")
@@ -96,11 +96,11 @@ diff --git a/translator/wrapper/src/lib.rs b/translator/wrapper/src/lib.rs
 +            specialized.as_ref(),
 +            &metal2vulkan::linked_functions::LinkedFunctionLinkage::default(),
 +        ) {
-+            Ok(v) => v,
++            Ok(v) => std::borrow::Cow::Owned(v),
 +            Err(e) => { set_err(&format!("visible function reference: {e}")); return -1; }
 +        }
 +    } else { specialized };
-+    match translate_one_with_refl_inner(specialized.as_str(), st, false).map(|(spv, _)| spv) {
++    match translate_one_with_refl_inner(specialized.as_ref(), st, false).map(|(spv, _)| spv) {
          Ok(spv) => {
              let mut b = spv.into_boxed_slice();
              unsafe { *out = b.as_mut_ptr(); *out_len = b.len(); }
@@ -167,16 +167,16 @@ diff --git a/translator/wrapper/src/lib.rs b/translator/wrapper/src/lib.rs
 +    let specialized = match metal2vulkan::specialize_air_function_constants(text, &values) { Ok(v) => v, Err(e) => { set_err(&format!("AIR specialization: {e}")); return -1; } };
 +    let specialized = if specialized.contains(".MTL_VISIBLE_FN_REF") {
 +        match metal2vulkan::linked_functions::specialize_visible_function_references(specialized.as_ref(), &metal2vulkan::linked_functions::LinkedFunctionLinkage::default()) {
-+            Ok(v) => v, Err(e) => { set_err(&format!("visible function reference: {e}")); return -1; }
++            Ok(v) => std::borrow::Cow::Owned(v), Err(e) => { set_err(&format!("visible function reference: {e}")); return -1; }
 +        }
 +    } else { specialized };
-+    match translate_one_with_refl_inner(specialized.as_str(), st, !refl_out.is_null() && !refl_len.is_null()) {
++    match translate_one_with_refl_inner(specialized.as_ref(), st, !refl_out.is_null() && !refl_len.is_null()) {
 +        Ok((spv, refl)) => {
 +            write_bytes(out, out_len, spv);
 +            if !refl_out.is_null() && !refl_len.is_null() { if let Some(json) = refl { write_bytes(refl_out, refl_len, json); } }
 +            0
 +        }
-+        Err(e) => { dump_failed(specialized.as_str(), st, &e); set_err(&e); -1 }
++        Err(e) => { dump_failed(specialized.as_ref(), st, &e); set_err(&e); -1 }
 +    }
 +}
  #[no_mangle]
