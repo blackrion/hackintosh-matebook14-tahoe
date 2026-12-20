@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import subprocess
 import sys
@@ -249,15 +250,21 @@ def _run(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(cmd, 124, "", f"timeout after {timeout}s")
 
 
-def _ensure_probe(name: str, frameworks: tuple[str, ...]) -> Path:
+def _probe_arch(override: str | None = None) -> str:
+    raw = (override or os.environ.get("FLMH_PROBE_ARCH") or platform.machine() or "x86_64").strip()
+    return "arm64" if raw in ("arm64", "aarch64") else "x86_64"
+
+
+def _ensure_probe(name: str, frameworks: tuple[str, ...], arch: str | None = None) -> Path:
     src = REPO / "tests" / f"{name}.m"
+    target_arch = _probe_arch(arch)
     digest = hashlib.sha256(src.read_bytes()).hexdigest()[:12]
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(CACHE_DIR, 0o700)
-    binary = CACHE_DIR / f"{name}-{digest}"
+    binary = CACHE_DIR / f"{name}-{target_arch}-{digest}"
     if binary.is_file() and os.access(binary, os.X_OK):
         return binary
-    cmd = ["xcrun", "clang", "-arch", "x86_64", "-O2", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
+    cmd = ["xcrun", "clang", "-arch", target_arch, "-O2", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
            str(src)]
     for fw in frameworks:
         cmd.extend(["-framework", fw])
@@ -370,7 +377,8 @@ def check_display_smoothness(with_bench: bool = False) -> dict[str, Any]:
     incomplete = (not hz or irq_us is None or disp_cp.returncode != 0 or
                   (with_bench and (not steady_hitch or len(grades) != 7 or any(g != "good" for g in grades))))
     summary = (f"{mode_line}; irq_max={irq_us}us; "
-               f"live_tl_latch_p95={stats['latch_p95_us']}us failed={stats['failed_rows']}")
+               f"live_tl_mark_p95={stats['mark_p95_us']}us idle_frame_gap_p95={stats['latch_p95_us']}us "
+               f"failed={stats['failed_rows']}")
     if steady_hitch:
         summary += f"; steady {steady_hitch}; good segments={grades.count('good')}/7"
     else:
@@ -519,9 +527,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--with-bench", action="store_true", help="run smooth.sh bench continuous animation")
     parser.add_argument("--skip-vision", action="store_true", help="skip Vision OCR inside Metal probe")
     parser.add_argument("--audio-seconds", type=float, default=3.0, help="CoreAudio probe duration (default 3s)")
+    parser.add_argument("--arch", choices=("x86_64", "arm64"), help="override probe clang architecture (default: host arch)")
     parser.add_argument("--json", dest="json_path", type=Path, help="write sanitized JSON report to path")
     parser.add_argument("--no-external", action="store_true", help="omit companion external checklist")
     args = parser.parse_args(argv)
+    if args.arch:
+        os.environ["FLMH_PROBE_ARCH"] = args.arch
 
     results = [
         check_identity_trust(),

@@ -155,5 +155,17 @@ def test_vt_first_use_and_transfer():
         assert np.check_vt_transfer(True)["status"] == "FAIL"
 
 
+def test_probe_arch_selection():
+    with patch.dict("os.environ", {}, clear=True):
+        with patch.object(np.platform, "machine", return_value="arm64"):
+            assert np._probe_arch() == "arm64"
+        with patch.object(np.platform, "machine", return_value="x86_64"):
+            assert np._probe_arch() == "x86_64"
+        assert np._probe_arch("arm64") == "arm64"
+        assert np._probe_arch("x86_64") == "x86_64"
+    with patch.dict("os.environ", {"FLMH_PROBE_ARCH": "arm64"}, clear=True):
+        assert np._probe_arch() == "arm64"
+
+
 if __name__ == "__main__":
     run_cases(globals())

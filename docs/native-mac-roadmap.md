@@ -18,7 +18,7 @@
 
 ### 12 月 19–20 日进度
 
-[本机分项验收记录](../platform/reports/2026-12-19-native-experience.md)覆盖异步编译、ANV 资源分配、播放器首帧、内核 RCU 宽限期与电池温度补充表。**2026-12-20 实机冷启签收**：切片 50–52 与干净两遍链接的 Mesa ANV 经两路约 8 小时 0 错误过夜压测后完成配对实装与重启验收（线上稀疏描述符 `256/256`、异步编译调用返回 `0.388 ms`、`native_parity --with-vt` 图形/音频/像素转换全绿）；外置 U 盘两轮冷启实测通过后，已按 Tier 1 规程（写前 APFS 快照 + 独立 U 盘全量 EFI 备份核验）将[切片 49](../subsystems/display-kms/patches/slices/49-kernel-rcu-grace-period.patch)（实机冷启 `debug.xegfx_irq_max_us` 由 `584–9708 µs` 压至 **`3–8 µs`**）与[电池温度补充表](../subsystems/acpi/sources/SSDT-BTMP.dsl)（`AppleSmartBattery.Temperature` 由写死 `2931` 变为真实 EC `B0TM` 动态读数 `3058 → 3065/3067`，0 ACPI/EC 错）正式落盘至内盘 `OC_ESP` 并转正进参考配置。随后在机主授权下完成切片 49 三阶高压受控验证（101 次 `spindump 1s` + 31 轮并发 GPU/DRM/RCU 销毁配 1,000 次 `spindump 10s` + 5 秒 `fs_usage` 全绿，0 panic、`irq_max = 8 µs`），正式解除 `spindump`/`stackshot`/`fs_usage` 禁令。直接 VT 首调、合盖长睡与外屏仍保持独立待闭环状态。
+[本机分项验收记录](../platform/reports/2026-12-19-native-experience.md)覆盖异步编译、ANV 资源分配、播放器首帧、内核 RCU 宽限期与电池温度补充表。**2026-12-20 实机签收更新**：① 切片 50–52 与 ANV 配对更新、切片 49（中断压至 `3–8 µs`，三阶高压 1,101 次 Stackshot + `fs_usage` 正式解禁诊断工具）与 `SSDT-BTMP` 全部落盘签收；② 切片 53–55 与 `FLMHHybridPM 0.5.0` 完成实装重启，实机对齐原生 `Intel Arc Graphics` / 7 核 / 16384 MB / `Metal 3`、`IOReport` GPU 利用率及 VirtualSMC 温度/功耗/双风扇传感器（`vsmc=1`，`gt=51 °C / pkg=54 °C / 3240+3120 rpm`）；③ 经机主授权解除本机 `SleepDisabled` 后完成 3.37 h 纯电池合盖实测（16 轮 0 panic/0 EC 误醒，`PC10 99%`，`SLP_S0 94.5%`，开盖 `1.250 s`，`irq_max=6 µs`，接收器安静后 117 min 纯深睡掉电 `~0.5%/h`）；④ 裸进程 VT 冷启（`-12906/-12908`）已由 `25G342` 反汇编（`CoreMedia` `figRegistryAddResultItem` `anchor apple` 静态验签）定性为系统签名硬边界，不以放宽验签换分；⑤ 热态基线实测 `empty_cb=0.030 ms`、`CoreImage 1080p blur=1.35 ms`、`Vision OCR=517 ms`，当前冷编译主瓶颈定位为 `fc cache` + `refl cache` 重复 AIR 解析（Wave 22 正在消除）。8 h 过夜长睡与外屏继续按原计划推进。
 
 ### 12 月 18 日起点
 
