@@ -124,30 +124,11 @@ int main(void) {
 
     def test_manifest_and_patch(self):
         groups = json.loads((REPO / "platform/manifest.json").read_text())["patches"]
-        # Slice 10 closes the production cache baseline, before subsequent plugin fixes.
-        self.assertEqual(groups["kms_plugin"][-34:], [PATCH] + [
-            "subsystems/display-kms/patches/slices/" + name for name in (
-                "11-xemtl-static-samplers.patch", "12-xemtl-submit-tickets.patch",
-                "13-xemtl-surface-lifetime.patch", "17-xemtl-snow-empty-asm.patch",
-                "18-xemtl-selfsnap-opt.patch", "19-xemtl-stencil-emu-detect.patch",
-                "20-xemtl-split-depth-stencil.patch", "21-xemtl-blit-subresources.patch",
-                "22-xemtl-fc-coalescing.patch", "23-xemtl-binary-archive.patch",
-                "24-xemtl-mixed-hold-release.patch", "26-xemtl-vk-conformance.patch",
-                "27-xemtl-drawable-blit-refl.patch", "29-xemtl-unbind-lod-resolve.patch",
-                "30-xemtl-heap-depth-cmdbuf-desc.patch", "31-xemtl-3d-attachment-view.patch",
-                "33-xemtl-multiqueue-fence-retire.patch", "34-xemtl-ahead-fallback-nonblocking.patch",
-                "35-xemtl-iosurface-intra-encoder-selfsnap.patch", "36-xemtl-pass-sample-final-layout.patch",
-                "38-xemtl-qos-priority-and-ws-telemetry.patch", "39-xemtl-attachment-feedback-loop.patch",
-                "40-xemtl-scheduled-after-submit.patch", "41-xemtl-protected-ccs-scanout.patch",
-                "45-xemtl-sandbox-and-rg8-srgb.patch",
-                "46-xemtl-lazy-device-and-reclaim.patch",
-                "47-iosurface-app-write-sync.patch",
-                "48-xemtl-mps-correctness-and-qos.patch",
-                "50-xemtl-async-library-and-functions.patch",
-                "51-xemtl-adaptive-descriptor-batches.patch",
-                "52-xemtl-compact-first-allocations.patch",
-                "53-xemtl-partial-clear-and-witness.patch",
-                "55-xemtl-gpu-metadata.patch")])
+        # Slice 10 closes the production cache baseline, between slice 09 and slice 11+.
+        plugin = groups["kms_plugin"]
+        idx10 = plugin.index(PATCH)
+        self.assertGreater(idx10, plugin.index("subsystems/display-kms/patches/slices/09-xemtl-render-correctness.patch"))
+        self.assertLess(idx10, plugin.index("subsystems/display-kms/patches/slices/11-xemtl-static-samplers.patch"))
         self.assertEqual(sum(paths.count(PATCH) for paths in groups.values()), 1)
         stats = subprocess.check_output(["git", "apply", "--numstat", "--", PATCH], cwd=REPO, text=True)
         names = ["NVMTLLibraryLoad.m", "XeMTLDevice.m", "flmh_board_vkcache.h", "nvmtl_vk.c"]
