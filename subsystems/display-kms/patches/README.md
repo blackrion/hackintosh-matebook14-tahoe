@@ -56,6 +56,9 @@
 | `50-xemtl-async-library-and-functions` | plugin |
 | `51-xemtl-adaptive-descriptor-batches` | plugin |
 | `52-xemtl-compact-first-allocations` | plugin |
+| `53-xemtl-partial-clear-and-witness` | plugin |
+
+Slice 53 preserves attachment contents for explicit Metal renderTargetWidth/Height clears by using a LOAD render pass and vkCmdClearAttachments over the requested rectangle. Implicit multiple-attachment size differences retain the existing fullclear compatibility path. The completion witness invalidates non-coherent mappings before host reads and rejects a numbered witness unless its fill is recorded in the command buffer that enters the fence submit.
 
 Slice 52 starts an empty compact shared buffer pool with 1 MiB for small
 requests. Subsequent blocks retain their original sizes. A short command

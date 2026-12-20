@@ -1,0 +1,202 @@
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index d4744e6..79136a8 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -4405,6 +4405,7 @@ - (BOOL)nvmtlProtectedOutputs:(XeMTLTexture *)src reason:(const char *)reason {
+ - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
+     __unsafe_unretained XeMTLCommandBuffer *cb = _cb;
+     memset(&_pass, 0, sizeof _pass); cb->_c.depth_view = NULL;
++    _pass.explicit_rt_size = (d.renderTargetWidth || d.renderTargetHeight) ? 1u : 0u;
+     MTLSamplePosition sample[8];
+     NSUInteger sampleCount = [d getSamplePositions:NULL count:0];
+     if (sampleCount && sampleCount <= 8) [d getSamplePositions:sample count:sampleCount];
+@@ -4542,6 +4543,20 @@ - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
+     }
+     if (d.renderTargetWidth && d.renderTargetWidth < w) w = (uint32_t)d.renderTargetWidth;
+     if (d.renderTargetHeight && d.renderTargetHeight < h) h = (uint32_t)d.renderTargetHeight;
++    if (_pass.explicit_rt_size) {
++        for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
++            MTLRenderPassColorAttachmentDescriptor *ca = d.colorAttachments[i];
++            if (ca.texture && ca.loadAction == MTLLoadActionClear && (w < _pass.colw[i] || h < _pass.colh[i])) {
++                load |= NVMTL_LOAD_COLOUR(i); _pass.partial_clear |= NVMTL_LOAD_COLOUR(i);
++            }
++        }
++        if (da.texture && da.loadAction == MTLLoadActionClear && (_pass.ds && (w < _pass.ds->w || h < _pass.ds->h))) {
++            load |= NVMTL_LOAD_DEPTH; _pass.partial_clear |= NVMTL_LOAD_DEPTH;
++        }
++        if (sa.texture && sa.loadAction == MTLLoadActionClear && (_pass.ds && (w < _pass.ds->w || h < _pass.ds->h))) {
++            load |= NVMTL_LOAD_STENCIL; _pass.partial_clear |= NVMTL_LOAD_STENCIL;
++        }
++    }
+     _fbLoopDirty = !(load & NVMTL_LOAD_COLOUR(0));
+     _pass.load = _load = load; _pass.w = w; _pass.h = h; _pass.layers = NL;
+     { static uint32_t seen[16]; static unsigned nseen;
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index e3c7ebf..44eb13f 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -239,7 +239,7 @@ void nvmtl_vk_counts(uint64_t *bm, uint64_t *bg, uint64_t *im, uint64_t *ig, siz
+     X(vkDestroyPipeline) X(vkDestroyRenderPass) X(vkCreateGraphicsPipelines) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdPushConstants) X(vkCreateCommandPool) X(vkAllocateCommandBuffers) X(vkResetCommandBuffer) X(vkBeginCommandBuffer) \
+     X(vkCmdBeginRenderPass) X(vkCmdBindPipeline) X(vkCmdDraw) X(vkCmdEndRenderPass) X(vkEndCommandBuffer) \
+     X(vkQueueSubmit) X(vkQueueBindSparse) X(vkCreateFence) X(vkWaitForFences) X(vkGetFenceStatus) X(vkResetFences) X(vkDestroyFence) X(vkCmdCopyImageToBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyBuffer) \
+-    X(vkCmdPipelineBarrier) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkDeviceWaitIdle) X(vkFreeCommandBuffers) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdSetPrimitiveTopology) X(vkCmdSetPrimitiveRestartEnable) X(vkCmdBindVertexBuffers) X(vkCreateDescriptorSetLayout) X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkDestroyDescriptorSetLayout) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets) X(vkCreateSampler) X(vkDestroySampler) X(vkFreeDescriptorSets) X(vkCmdSetBlendConstants) X(vkCmdSetStencilReference) X(vkCmdSetDepthBias) X(vkCmdFillBuffer) X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) X(vkCmdCopyImage) X(vkCmdBlitImage) X(vkGetBufferDeviceAddress) X(vkCmdWriteTimestamp) X(vkCreateQueryPool) X(vkCmdResetQueryPool) X(vkCmdBeginQuery) X(vkCmdEndQuery) X(vkCmdCopyQueryPoolResults) X(vkGetQueryPoolResults) X(vkDestroyQueryPool) X(vkResetQueryPool) X(vkCmdDrawIndirect) X(vkCmdDrawIndexedIndirect) X(vkCmdDispatchIndirect) X(vkCmdSetCullMode) X(vkCmdSetFrontFace) X(vkCmdSetDepthTestEnable) X(vkCmdSetDepthWriteEnable) X(vkCmdSetDepthCompareOp) \
++    X(vkCmdPipelineBarrier) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCmdClearAttachments) X(vkInvalidateMappedMemoryRanges) X(vkDeviceWaitIdle) X(vkFreeCommandBuffers) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdSetPrimitiveTopology) X(vkCmdSetPrimitiveRestartEnable) X(vkCmdBindVertexBuffers) X(vkCreateDescriptorSetLayout) X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkDestroyDescriptorSetLayout) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets) X(vkCreateSampler) X(vkDestroySampler) X(vkFreeDescriptorSets) X(vkCmdSetBlendConstants) X(vkCmdSetStencilReference) X(vkCmdSetDepthBias) X(vkCmdFillBuffer) X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) X(vkCmdCopyImage) X(vkCmdBlitImage) X(vkGetBufferDeviceAddress) X(vkCmdWriteTimestamp) X(vkCreateQueryPool) X(vkCmdResetQueryPool) X(vkCmdBeginQuery) X(vkCmdEndQuery) X(vkCmdCopyQueryPoolResults) X(vkGetQueryPoolResults) X(vkDestroyQueryPool) X(vkResetQueryPool) X(vkCmdDrawIndirect) X(vkCmdDrawIndexedIndirect) X(vkCmdDispatchIndirect) X(vkCmdSetCullMode) X(vkCmdSetFrontFace) X(vkCmdSetDepthTestEnable) X(vkCmdSetDepthWriteEnable) X(vkCmdSetDepthCompareOp) \
+     X(vkDestroyBuffer) X(vkFreeMemory) X(vkDestroyImage) X(vkDestroyImageView) X(vkDestroyFramebuffer) X(vkDestroyCommandPool) \
+     X(vkCmdSetStencilTestEnable) X(vkCmdSetStencilOp) X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) X(vkCmdSetDepthBiasEnable)
+ static int g_dyn3;
+@@ -4600,13 +4600,31 @@ static int nvmtl_wit_ready(void)
+     pthread_mutex_unlock(&g_keep_lock);
+     return st > 0;
+ }
+-static uint32_t nvmtl_wit_read(uint32_t s) { return ((volatile uint32_t *)g_wit.map)[s % NVMTL_WIT_SLOTS]; }
++static VkMemoryPropertyFlags nvmtl_wit_memory_flags(void)
++{
++    return g_wit.mtype1 && g_wit.mtype1 <= (int)g_memp.memoryTypeCount
++        ? g_memp.memoryTypes[g_wit.mtype1 - 1].propertyFlags : 0;
++}
++static void nvmtl_wit_invalidate(void)
++{
++    const VkMemoryPropertyFlags flags = nvmtl_wit_memory_flags();
++    if (!g_wit.mem || !g_wit.map || !g_wit.mtype1 || (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) || !pvkInvalidateMappedMemoryRanges) return;
++    VkMappedMemoryRange r = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL, (VkDeviceMemory)g_wit.mem, 0, NVMTL_WIT_SLOTS * 4u };
++    const VkResult rc = pvkInvalidateMappedMemoryRanges(g_dev, 1, &r);
++    if (rc != VK_SUCCESS) { static int said; if (said++ < 4) nvlog("vk: completion witness invalidate -> %d (memory type %d flags 0x%x)", rc, g_wit.mtype1 - 1, flags); }
++}
++static uint32_t nvmtl_wit_read(uint32_t s)
++{
++    nvmtl_wit_invalidate();
++    return ((volatile uint32_t *)g_wit.map)[s % NVMTL_WIT_SLOTS];
++}
+ static uint32_t nvmtl_wit_record(nvk_cmdbuf *c)
+ {
+     /* A command buffer that ran compiled machine code is never certified for reuse: the program, its
+      * constant bank and its launch descriptor come from this pool's upload memory outside what the
+      * witness proves finished, so a kept pool could be overwritten while the GPU still reads them. */
+     if (c->in_rp || c->direct_sass || !nvmtl_wit_ready()) { __atomic_add_fetch(&g_wit_blind, 1, __ATOMIC_RELAXED); return NVMTL_WSEQ_BLIND; }
++    c->wit_recorded = 1;
+     uint32_t s;
+     do s = __atomic_add_fetch(&g_wit_seq, 1, __ATOMIC_RELAXED); while (s == 0 || s == NVMTL_WSEQ_LOST || s == NVMTL_WSEQ_BLIND);
+     VkMemoryBarrier toT = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT };
+@@ -4640,6 +4658,13 @@ static int nvmtl_keep_verdict(uint32_t s)
+     if (s == 0) return nvmtl_keep_on();
+     if (g_state != 1 || g_wit_state <= 0) return -1;
+     const uint32_t v0 = nvmtl_wit_read(s);
++    if (v0 != s) {
++        static _Atomic uint64_t mismatches;
++        const uint64_t n = atomic_fetch_add_explicit(&mismatches, 1, memory_order_relaxed);
++        if (n < 16) nvlog("vk: completion witness mismatch seq=%u slot=%u observed=%u memory_type=%d flags=0x%x coherent=%d",
++                          s, s % NVMTL_WIT_SLOTS, v0, g_wit.mtype1 - 1, nvmtl_wit_memory_flags(),
++                          !!(nvmtl_wit_memory_flags() & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
++    }
+     if (v0 == s) { __atomic_add_fetch(&g_wit_ok, 1, __ATOMIC_RELAXED); return 1; }
+     if (nvmtl_wit_is_overtaken(v0, s)) {
+         if (__atomic_fetch_add(&g_wit_overtaken, 1, __ATOMIC_RELAXED) < 8)
+@@ -7592,6 +7617,24 @@ static void nvmtl_attachment_layout(nvk_cmdbuf *c, nvk_image *img, int depth, in
+                  : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+ }
+ static VkResult nvmtl_make_render_pass_shape(const nvk_pipeline *, uint32_t, uint32_t, uint32_t, uint32_t, VkRenderPass *);
++static void nvmtl_vk_cmd_clear_partial(VkCommandBuffer cb, const nvk_pass *ps, uint32_t ncol, const uint32_t *cf, int has_depth)
++{
++    if (!ps->explicit_rt_size || !ps->partial_clear) return;
++    VkClearAttachment ca[NVMTL_NCOL + 1]; uint32_t nca = 0;
++    memset(ca, 0, sizeof ca);
++    for (uint32_t i = 0; i < ncol; i++) if (cf[i] && (ps->partial_clear & NVMTL_LOAD_COLOUR(i))) {
++        ca[nca].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; ca[nca].colorAttachment = i;
++        nvmtl_clear_colour(&ca[nca].clearValue.color, cf[i], ps->clear[i]); nca++;
++    }
++    if (has_depth && (ps->partial_clear & (NVMTL_LOAD_DEPTH | NVMTL_LOAD_STENCIL))) {
++        ca[nca].aspectMask = 0;
++        if (ps->partial_clear & NVMTL_LOAD_DEPTH) ca[nca].aspectMask |= VK_IMAGE_ASPECT_DEPTH_BIT;
++        if (ps->partial_clear & NVMTL_LOAD_STENCIL) ca[nca].aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
++        ca[nca].clearValue.depthStencil = (VkClearDepthStencilValue){ ps->clear_depth, ps->clear_stencil }; nca++;
++    }
++    VkClearRect cr = { { { 0, 0 }, { ps->w, ps->h } }, 0, ps->layers > 1 ? ps->layers : 1u };
++    if (nca) pvkCmdClearAttachments(cb, nca, ca, 1, &cr);
++}
+ static int nvmtl_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p, int transient)
+ {
+     if (c->in_rp) return -1;
+@@ -7675,6 +7718,7 @@ static int nvmtl_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p,
+     }
+     if (c->barrier_error) return -1;
+     uint32_t fb_w = ps->w, fb_h = ps->h;
++    // Metal's explicit renderTargetWidth/Height bounds Clear, while an implicit MRT size mismatch keeps legacy fullclear.
+     int v18_fast_fclr = 0;
+     {
+         static int ffc_on = -1;
+@@ -7682,7 +7726,7 @@ static int nvmtl_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p,
+             const char *e = getenv("XEMTL_NO_FASTFULLCLEAR");
+             ffc_on = (!(e && e[0] == '1') && access("/private/tmp/xemtl-no-fastfullclear", F_OK) != 0) ? 1 : 0;
+         }
+-        if (ffc_on && !c->in_rp && !p->has_depth && ncol == 1 && cf[0] && ps->col[0] && p->samples <= 1 &&
++        if (ffc_on && !ps->explicit_rt_size && !c->in_rp && !p->has_depth && ncol == 1 && cf[0] && ps->col[0] && p->samples <= 1 &&
+             !(ps->load & NVMTL_LOAD_COLOUR(0)) && ps->col[0]->mtl_type != 7 &&
+             (!ps->colfmt[0] || ps->colfmt[0] == ps->col[0]->fmt) &&
+             (ps->colw[0] > ps->w || ps->colh[0] > ps->h)) {
+@@ -7692,7 +7736,7 @@ static int nvmtl_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p,
+         }
+     }
+     nvk_pass full;
+-    if (!v18_fast_fclr) {
++    if (!v18_fast_fclr && !ps->explicit_rt_size) {
+         uint32_t add = 0;
+         const uint32_t nl = ps->layers > 1 ? ps->layers : 1u;
+         for (uint32_t i = 0; i < ncol; i++) {
+@@ -7836,6 +7880,7 @@ static int nvmtl_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p,
+               c->pt_k[c->pt_n] = tci ? tci->kind : 0; c->pt_iw[c->pt_n] = tci ? tci->w : 0; c->pt_ih[c->pt_n] = tci ? tci->h : 0; }
+       } }
+     pvkCmdBeginRenderPass(c->cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
++    nvmtl_vk_cmd_clear_partial(c->cb, ps, ncol, cf, p->has_depth);
+     // Only an explicit feedback slot can sample the active target before End.
+     // Store the image, never a row pointer (the row array can grow).
+     const int endSample = (layoutKey & (NVMTL_RP_READ_ONLY | NVMTL_RP_GENERAL)) != 0;
+@@ -8127,6 +8172,7 @@ int nvmtl_vk_image_view_create_range_swz(nvk_image *img, uint32_t vkfmt, int a8,
+ }
+ int nvmtl_vk_pass_kind(const nvk_pass *ps)
+ {
++    if (ps->explicit_rt_size && ps->partial_clear) return 2;
+     int legacy = ps->col[0] && ps->colview[0] == ps->col[0]->view && !ps->res[0] && !ps->ds && !ps->dsview;
+     int allLoad = 1, anyRes = 0, any = 0;
+     for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
+@@ -8944,6 +8990,20 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
+         return -1;
+     }
+     cbs[ncb++] = c->cb;
++    if (wseq != 0 && wseq != NVMTL_WSEQ_BLIND && wseq != NVMTL_WSEQ_LOST &&
++        (!c->wit_recorded || !ncb || cbs[ncb - 1] != c->cb)) {
++        nvlog("vk: completion witness seq=%u was not attached to the main fence submit (recorded=%u ncb=%u)",
++              wseq, c->wit_recorded, ncb);
++        failed = 1;
++    }
++    if (failed) {
++        pthread_mutex_unlock(&nvmtl_submit_mutex);
++        if (pre->begun) nvmtl_cmd_retire(&pre->cb);
++        nvmtl_pre_drop(pre); pre->begun = 0;
++        nvmtl_fence_release(fence);
++        nvmtl_cmd_retire(c);
++        return -1;
++    }
+     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, ncb, cbs, 0, NULL };
+     c->wseq = wseq;
+     nvmtl_wit_control(wseq);
+diff --git a/plugin/nvmtl_vk.h b/plugin/nvmtl_vk.h
+index 8c8c98e..9f667ab 100644
+--- a/plugin/nvmtl_vk.h
++++ b/plugin/nvmtl_vk.h
+@@ -88,7 +88,7 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
+                  unsigned nobind, skipped;
+                  nvk_setref dcache[64]; unsigned ndcache;
+                  void *mip_uploads; /* borrowed from the sealed part's scratch array */
+-                 unsigned in_rp, occlusion_reset; uint32_t wseq, relayout;
++                 unsigned in_rp, occlusion_reset; uint32_t wseq, relayout; uint8_t wit_recorded;
+                  nvk_image *fbloop_target;
+                  nvk_image *sample_after_pass; /* pending implicit final transition */
+                  void *fetchview[NVMTL_NCOL];   /* the open pass's colour views, read by [[color(n)]] framebuffer fetch */
+@@ -334,6 +334,7 @@ typedef struct { uint32_t ncol, cfmt[NVMTL_NCOL]; nvk_blend_state blend[NVMTL_NC
+ typedef struct { nvk_image *col[NVMTL_NCOL]; void *colview[NVMTL_NCOL]; uint32_t colw[NVMTL_NCOL], colh[NVMTL_NCOL];
+     nvk_image *res[NVMTL_NCOL]; void *resview[NVMTL_NCOL]; uint32_t resw[NVMTL_NCOL], resh[NVMTL_NCOL];
+     float clear[NVMTL_NCOL][4]; nvk_image *ds; void *dsview; float clear_depth; uint32_t clear_stencil, load, w, h;
++    uint8_t explicit_rt_size; uint32_t partial_clear;
+     uint32_t layers; nvk_image *dres; void *dresview; uint32_t dresmode, sresmode;
+     nvmtl_sample_pattern sample_pattern; uint32_t depth_store_options, stencil_store_options;
+     uint32_t ds_level, ds_layer;

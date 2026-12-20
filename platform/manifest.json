@@ -218,7 +218,8 @@
       "subsystems/display-kms/patches/slices/48-xemtl-mps-correctness-and-qos.patch",
       "subsystems/display-kms/patches/slices/50-xemtl-async-library-and-functions.patch",
       "subsystems/display-kms/patches/slices/51-xemtl-adaptive-descriptor-batches.patch",
-      "subsystems/display-kms/patches/slices/52-xemtl-compact-first-allocations.patch"
+      "subsystems/display-kms/patches/slices/52-xemtl-compact-first-allocations.patch",
+      "subsystems/display-kms/patches/slices/53-xemtl-partial-clear-and-witness.patch"
     ],
     "kms_translator": [
       "subsystems/display-kms/patches/translator/01-air-inline-splat.patch",
