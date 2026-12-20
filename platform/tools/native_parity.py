@@ -7,7 +7,8 @@ Wi-Fi/NVMe smoke, optional VideoToolbox 5-codec & Genie bench) and prints the
 companion external industry conformance checklist (WebGPU/WebGL CTS, BrowserBench,
 TestUFO, Geekbench AI, GFXBench Metal, FairPlay DRM, WTLHackintoshTest).
 
-Strictly read-only: never modifies EFI, NVRAM, /Library, /System, or power policy.
+Uses temporary fixtures and normal user caches. Never modifies EFI, NVRAM,
+/Library, /System, or power policy.
 """
 from __future__ import annotations
 
@@ -84,7 +85,8 @@ def parse_pmset_assertions(text: str) -> dict[str, Any]:
             continue
         om = re.match(r'^\s*pid\s+\d+\(([^)]+)\):\s+\[[^\]]+\]\s+\S+\s+([A-Za-z0-9_]+)\s+named:\s+"([^"]*)"', line)
         if om:
-            owners.append({"process": om.group(1), "kind": om.group(2), "reason": om.group(3)})
+            # Assertion descriptions can include device names and document paths.
+            owners.append({"process": om.group(1), "kind": om.group(2)})
     sleep_blockers = [
         o for o in owners
         if o["kind"] in ("PreventUserIdleSystemSleep", "PreventSystemSleep", "NoIdleSleepAssertion")
@@ -122,13 +124,15 @@ def parse_pmset_log(text: str) -> dict[str, Any]:
 
     for line in text.splitlines():
         ts = _parse_ts(line)
+        if "using ac" in line.lower():
+            sleep_on_batt = False
         if "\tSleep " in line or " Sleep  " in line or "Entering Sleep state" in line:
             if "Entering Sleep state" in line:
                 sleeps += 1
                 sleep_start_ts = ts
                 cm = _CHARGE_RE.search(line)
                 sleep_start_pct = int(cm.group(1)) if cm else None
-                sleep_on_batt = "Using Batt" in line
+                sleep_on_batt = "using batt" in line.lower()
         elif "DarkWake from" in line:
             dark_wakes += 1
             rm = re.search(r"due to\s+([^:]+?)(?:/|:|\s+Using)", line)
@@ -140,7 +144,8 @@ def parse_pmset_log(text: str) -> dict[str, Any]:
             if wm:
                 wake_times_s.append(float(wm.group(1)))
             cm = _CHARGE_RE.search(line)
-            if sleep_start_ts and ts and sleep_start_pct is not None and cm and sleep_on_batt:
+            if (sleep_start_ts and ts and sleep_start_pct is not None and cm and
+                    sleep_on_batt and "using batt" in line.lower()):
                 hours = (ts - sleep_start_ts).total_seconds() / 3600.0
                 end_pct = int(cm.group(1))
                 if hours >= 0.5 and sleep_start_pct >= end_pct:
@@ -274,16 +279,23 @@ def check_identity_trust() -> dict[str, Any]:
     mismatches = ident.get("mismatches") or []
     sec = ident.get("security") or {}
     sealed = sec.get("snapshot_sealed")
-    ws_drift = (ident.get("window_server") or {}).get("start_before_disk")
+    ws = ident.get("window_server") or {}
+    ws_drift = ws.get("start_before_disk")
     ok = (not mismatches) and (sealed == "Yes") and (ws_drift is not True)
+    mapped = ws.get("mapped_node")
+    verified = (mapped not in (None, "unknown") and mapped == (ident.get("xemtl_disk") or {}).get("node")
+                and ws_drift is False and allow_live.is_file()
+                and sec.get("amfi_loaded") is True and sec.get("nmtrust_loaded") is True)
     summary = (f"mismatches={len(mismatches)} ssv_sealed={sealed} "
                f"amfi={sec.get('amfi_loaded')} nmtrust={sec.get('nmtrust_loaded')} "
-               f"allow_stage={allow_info['stage']} denies={allow_info['denies']}")
+               f"allow_stage={allow_info['stage']} denies={allow_info['denies']} "
+               f"policy_source={'live' if allow_live.is_file() else 'repo'} "
+               f"ws_node={'unknown' if mapped in (None, 'unknown') else 'observed'}")
     if mismatches:
         summary += f" ({'; '.join(mismatches)})"
     return {
         "id": "identity_trust",
-        "status": "PASS" if ok else "FAIL",
+        "status": ("PASS" if verified else "WARN") if ok else "FAIL",
         "summary": summary,
         "data": {"mismatches": mismatches, "security": sec, "allow": allow_info},
     }
@@ -330,7 +342,7 @@ def check_display_smoothness(with_bench: bool = False) -> dict[str, Any]:
     disp_cp = _run(["bash", str(SCRIPT_DIR / "smooth.sh"), "display"], timeout=20)
     mode_line = next((ln.strip() for ln in disp_cp.stdout.splitlines() if ln.startswith("current ")), "unknown")
     hz_m = re.search(r"@(\d+)", mode_line)
-    hz = float(hz_m.group(1)) if hz_m else 120.0
+    hz = float(hz_m.group(1)) if hz_m else None
     irq_us = int(irq_cp.stdout.strip()) if irq_cp.stdout.strip().isdigit() else None
 
     _, rows = parse_tl_lines(tl_cp.stdout.splitlines())
@@ -341,7 +353,7 @@ def check_display_smoothness(with_bench: bool = False) -> dict[str, Any]:
     if with_bench:
         bcp = _run(["bash", str(SCRIPT_DIR / "smooth.sh"), "bench", "4"], timeout=90)
         bench_ok = bcp.returncode == 0
-        bench_out = [ln for ln in bcp.stdout.splitlines() if ln.startswith(("steady ", "genie ", "  driver steady "))]
+        bench_out = [ln for ln in bcp.stdout.splitlines() if ln.startswith(("steady ", "genie ", "  driver "))]
         for ln in bench_out:
             if ln.startswith("  driver steady "):
                 hm = re.search(r"(hitch_proxy_ms_per_s=\S+\s+hitch_grade=\S+)", ln)
@@ -349,16 +361,23 @@ def check_display_smoothness(with_bench: bool = False) -> dict[str, Any]:
                     steady_hitch = hm.group(1)
                     break
 
-    ok = (tl_cp.returncode == 0 and bool(rows) and bench_ok and (irq_us is None or irq_us < 5000))
+    ok = (tl_cp.returncode == 0 and bool(rows) and bench_ok and not stats["failed_rows"]
+          and (irq_us is None or irq_us < 5000))
+    segments = "\n".join(bench_out or [])
+    grades = re.findall(r"\bhitch_grade=(\S+)", segments)
+    if re.search(r"\b(?:failed_rows=[1-9]\d*|settled=0)\b", segments):
+        ok = False
+    incomplete = (not hz or irq_us is None or disp_cp.returncode != 0 or
+                  (with_bench and (not steady_hitch or len(grades) != 7 or any(g != "good" for g in grades))))
     summary = (f"{mode_line}; irq_max={irq_us}us; "
                f"live_tl_latch_p95={stats['latch_p95_us']}us failed={stats['failed_rows']}")
     if steady_hitch:
-        summary += f"; steady {steady_hitch}"
+        summary += f"; steady {steady_hitch}; good segments={grades.count('good')}/7"
     else:
-        summary += " (pass --with-bench for 120Hz hitch ratio)"
+        summary += " (no steady hitch measurement)" if with_bench else " (live counters only)"
     return {
         "id": "display_smoothness",
-        "status": "PASS" if ok else "FAIL",
+        "status": ("WARN" if incomplete else "PASS") if ok else "FAIL",
         "summary": summary,
         "data": {
             "display_mode": mode_line,
@@ -376,11 +395,32 @@ def check_videotoolbox_hw(enabled: bool) -> dict[str, Any]:
         return {"id": "videotoolbox_hw", "status": "SKIP",
                 "summary": "run with --with-vt or --full (5-codec HW decode: h264/hevc/main10/av1/vp9)",
                 "data": {}}
-    cp = _run([sys.executable, str(REPO / "subsystems/media/verify_vt_cold.py"), "metal"], timeout=180)
-    ok = cp.returncode == 0 and "5/5 hardware sessions" in cp.stdout
-    last = cp.stdout.strip().splitlines()[-1] if cp.stdout.strip() else cp.stderr.strip()
-    return {"id": "videotoolbox_hw", "status": "PASS" if ok else "FAIL",
-            "summary": last or f"rc={cp.returncode}", "data": {"lines": cp.stdout.splitlines()}}
+    cp = _run([sys.executable, str(REPO / "subsystems/media/verify_vt_cold.py"), "cold", "metal"], timeout=240)
+    rows = re.findall(r"^(cold|metal) ([0-5])/5 hardware sessions$", cp.stdout, re.MULTILINE)
+    counts = {group: int(n) for group, n in rows}
+    # The cold observer permits only -12906 in addition to success. Never
+    # promote that known limitation to a clean pass via the warmed result.
+    if cp.returncode != 0 or len(rows) != 2 or "cold" not in counts or counts.get("metal") != 5:
+        status = "FAIL"
+    else:
+        status = "PASS" if counts["cold"] == 5 else "WARN"
+    return {"id": "videotoolbox_hw", "status": status,
+            "summary": f"cold {counts.get('cold', '?')}/5, Metal first {counts.get('metal', '?')}/5 (rc={cp.returncode})",
+            "data": {"sessions": counts, "returncode": cp.returncode}}
+
+
+def check_vt_transfer(enabled: bool) -> dict[str, Any]:
+    if not enabled:
+        return {"id": "vt_pixel_transfer", "status": "SKIP",
+                "summary": "run with --with-vt or --full (8/10-bit to BGRA)", "data": {}}
+    probe = _ensure_probe("vt_pixel_transfer", ("VideoToolbox", "CoreVideo", "Metal"))
+    cp = _run([str(probe)], timeout=120)
+    rows = re.findall(r"^(x420|420v|xf20|420f) BGRA PASS ([0-9]+\.[0-9]+) ms$", cp.stdout, re.MULTILINE)
+    times = {fmt: float(ms) for fmt, ms in rows}
+    ok = cp.returncode == 0 and len(rows) == len(times) == 4
+    return {"id": "vt_pixel_transfer", "status": "PASS" if ok else "FAIL",
+            "summary": f"1080p BGRA {len(times)}/4 pixel checks (rc={cp.returncode})",
+            "data": {"transfer_and_verify_ms": times}}
 
 
 def check_power_sleep_audit() -> dict[str, Any]:
@@ -388,12 +428,14 @@ def check_power_sleep_audit() -> dict[str, Any]:
     a = parse_pmset_assertions(_run(["pmset", "-g", "assertions"], timeout=10).stdout)
     log = parse_pmset_log(_run(["pmset", "-g", "log"], timeout=15).stdout)
     batt_txt = _run(["pmset", "-g", "batt"], timeout=10).stdout
-    batt_line = next((ln.strip() for ln in batt_txt.splitlines() if "InternalBattery" in ln), "unknown")
+    charge = re.search(r"InternalBattery[^\n]*?\b(\d{1,3})%", batt_txt)
+    batt_line = charge.group(1) + "%" if charge else "unknown"
 
     wake_bad = log["max_wake_time_s"] is not None and log["max_wake_time_s"] > LID_WAKE_TARGET_S
     drain_bad = (log["max_drain_pct_per_h"] is not None
                  and log["max_drain_pct_per_h"] > SLEEP_DRAIN_TARGET_PCT_PER_H)
-    status = "WARN" if (wake_bad or drain_bad) else "PASS"
+    missing = g.get("SleepDisabled") != 0 or log["max_wake_time_s"] is None or not log["battery_sleep_sessions"]
+    status = "WARN" if (wake_bad or drain_bad or missing) else "PASS"
     summary = (f"SleepDisabled={g.get('SleepDisabled', '?')} blockers={len(a['sleep_blockers'])} "
                f"sleeps={log['sleep_entries']} darkwakes={log['dark_wakes']} "
                f"max_wake={log['max_wake_time_s']}s")
@@ -438,12 +480,12 @@ def check_wifi_storage_smoke() -> dict[str, Any]:
         read_mb_s = size_mb / max(1e-6, time.perf_counter() - t1)
 
     ok = total == size_mb * 1024 * 1024 and write_mb_s >= NVME_SMOKE_MIN_MB_S
-    summary = (f"Wi-Fi {wifi['phy_mode']} {wifi['band']} {wifi['channel_width_mhz'] or '?'}MHz "
+    summary = (f"Wi-Fi {wifi['status']} {wifi['phy_mode']} {wifi['band']} {wifi['channel_width_mhz'] or '?'}MHz "
                f"tx={wifi['tx_rate_mbps'] or '?'}Mbps; "
-               f"NVMe write={write_mb_s:.0f}MB/s read={read_mb_s:.0f}MB/s")
+               f"temporary file write={write_mb_s:.0f}MiB/s buffered read={read_mb_s:.0f}MiB/s")
     return {
         "id": "wifi_storage_smoke",
-        "status": "PASS" if ok else "FAIL",
+        "status": ("PASS" if wifi["status"] == "Connected" else "WARN") if ok else "FAIL",
         "summary": summary,
         "data": {"wifi": wifi, "nvme_write_mb_s": round(write_mb_s, 1),
                  "nvme_read_mb_s": round(read_mb_s, 1)},
@@ -473,7 +515,7 @@ def render_report(results: list[dict[str, Any]], show_external: bool = True) -> 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--full", action="store_true", help="include 5-codec VideoToolbox + Genie bench")
-    parser.add_argument("--with-vt", action="store_true", help="run 5-codec VideoToolbox hardware decode")
+    parser.add_argument("--with-vt", action="store_true", help="test cold and Metal-first decode, prepare and verify BGRA transfers")
     parser.add_argument("--with-bench", action="store_true", help="run smooth.sh bench continuous animation")
     parser.add_argument("--skip-vision", action="store_true", help="skip Vision OCR inside Metal probe")
     parser.add_argument("--audio-seconds", type=float, default=3.0, help="CoreAudio probe duration (default 3s)")
@@ -487,6 +529,7 @@ def main(argv: list[str] | None = None) -> int:
         check_coreaudio_rt(seconds=args.audio_seconds),
         check_display_smoothness(with_bench=args.full or args.with_bench),
         check_videotoolbox_hw(enabled=args.full or args.with_vt),
+        check_vt_transfer(enabled=args.full or args.with_vt),
         check_power_sleep_audit(),
         check_wifi_storage_smoke(),
     ]

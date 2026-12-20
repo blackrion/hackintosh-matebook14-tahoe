@@ -27,6 +27,10 @@ python3 -B subsystems/media/verify_uu_hevc.py "$KIT"
 - `direct` 禁用 XeMTL 自动注册，宿主只注册包内目标解码工厂，VP9 另启用 supplemental，不主动创建 Metal 设备。
 - `metal` 先取默认 Metal 设备，检验现有系统插件。后两组要求首尾硬解标志为真、60 张非空图像、60 个不同时间戳、零回调错误。
 
+在本机执行 `python3 -B platform/tools/native_parity.py --with-vt`，可以把直接冷启与先取 Metal 设备的成功数并列核对。冷启只出现已知的 `-12906` 时报告 `WARN`，其他异常或预取后不满 5 路按 `FAIL` 处理。
+
+该入口还会通过系统 `VTPixelTransferSession` 校验 8/10 位、视频范围与全范围转 BGRA，首次运行会把对应转换着色器留在当前用户的常规缓存中。它不修改播放器、共享缓存或系统设置。独立进程首次播放的前后对照见[首帧实测](../../platform/reports/2026-12-19-native-experience.md)。准备该缓存不解决独立进程首轮 VT 枚举失败。
+
 [长 GOP 验收](verify_uu_hevc.py) 按 UU 编码路径中的属性常量和同批 H.264 成功日志重建 60 fps、实时、禁止重排、关键帧间隔上限 1000 万帧的请求。旧库可用 `python3 -B subsystems/media/verify_uu_hevc.py --baseline "$OLD_KIT"`，只有六组均命中特定 SPS 越界、H.264 对照和 65535/65536 边界符合预期才通过。
 
 [FFmpeg 补丁](patches/ffmpeg-vulkan-hevc-poc.patch) 将 HEVC 帧序号低位宽度限制为 4–16 位，保留 GOP。[编码器补丁](patches/videotoolbox-encoder-caps.patch) 在打开前检查实际 Vulkan 能力、格式和指定级别。更新时须使用配套的 libavcodec。验收检查硬编、Apple 软解、PSNR、位深和参考顺序。ANV 可将 P 写成仅引用过去图像的低延迟 B 切片，禁止重排时要求输出时间戳、帧序号递增，重排深度和未来引用均为零。

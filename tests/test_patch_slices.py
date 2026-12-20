@@ -19,9 +19,9 @@ import upstream_canary as canary
 CPP_FLAGS = ["-std=c++17", "-Wall", "-Werror"]
 SLICES = Path("subsystems/display-kms/patches/slices")
 ROUTES = {
-    "kms_core": (stack.CORE_INCLUDES, [1, 2, 3, 4, 5, 14, 15, 16, 25, 28, 32, 37, 42, 43, 44, 47]),
+    "kms_core": (stack.CORE_INCLUDES, [1, 2, 3, 4, 5, 14, 15, 16, 25, 28, 32, 37, 42, 43, 44, 47, 49]),
     "kms_drm": (stack.DRM_INCLUDES, [3]),
-    "kms_plugin": (stack.PLUGIN_INCLUDES, [1, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 29, 30, 31, 33, 34, 35, 36, 38, 39, 40, 41, 45, 46, 47, 48]),
+    "kms_plugin": (stack.PLUGIN_INCLUDES, [1, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 29, 30, 31, 33, 34, 35, 36, 38, 39, 40, 41, 45, 46, 47, 48, 50, 51, 52]),
 }
 
 def additions(name, directory=SLICES, markers="+"):
@@ -36,6 +36,29 @@ def section(code, start, end):
     return code[i:code.index(end, i)]
 
 class PatchSlices(unittest.TestCase):
+    def test_descriptor_refill_policy(self):
+        code = patched("51-xemtl-adaptive-descriptor-batches.patch")
+        policy = section(code, "#define NVMTL_DESC_BATCH_MAX", "static VkDescriptorSet nvmtl_snapshot_set_m")
+        self.assertEqual(code.count("nvmtl_desc_batch(c->nsets)"), 2)
+        for proc, override, expected in (
+            ("app", "", "8,8,16,16,32,32,64,64"),
+            ("WindowServer", "", "64,64,64,64,64,64,64,64"),
+            ("WindowServer", "13", "13,13,13,13,13,13,13,13"),
+            ("app", "99", "64,64,64,64,64,64,64,64"),
+        ):
+            src = headers("assert.h stdlib.h string.h") + f"""
+#define getprogname() "{proc}"
+#define getenv(key) "{override}"
+""" + policy + """
+int main(void) {
+    const unsigned used[] = {0,7,8,23,24,55,56,2000};
+    const unsigned expected[] = {""" + expected + """};
+    for (unsigned i = 0; i < sizeof used / sizeof used[0]; ++i)
+        assert(nvmtl_desc_batch(used[i]) == expected[i]);
+}
+"""
+            run_native("desc_refill", src, "c", ["-std=gnu11", "-Wall", "-Werror"])
+
     def test_vt_xpc_registration_guards(self):
         code = patched("08-xemtl-safety-video-qos.patch")
         for role, opposite in (("dec", "Encoder"), ("enc", "Decoder")):
@@ -1381,7 +1404,7 @@ int main(void) {
     def test_order_and_routing(self):
         manifest = stack.load_manifest()
         files = sorted(p.relative_to(REPO) for p in (REPO / SLICES).glob("*.patch"))
-        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 49)))
+        self.assertEqual([int(p.name[:2]) for p in files], list(range(1, 53)))
         docs = (REPO / SLICES.parent / "README.md").read_text()
         self.assertEqual([line for line in docs.splitlines() if line.startswith("| `")],
                          slice_index.render(manifest["patches"]).splitlines()[2:])

@@ -52,6 +52,45 @@
 | `46-xemtl-lazy-device-and-reclaim` | plugin |
 | `47-iosurface-app-write-sync` | core, plugin |
 | `48-xemtl-mps-correctness-and-qos` | plugin |
+| `49-kernel-rcu-grace-period` | core |
+| `50-xemtl-async-library-and-functions` | plugin |
+| `51-xemtl-adaptive-descriptor-batches` | plugin |
+| `52-xemtl-compact-first-allocations` | plugin |
+
+Slice 52 starts an empty compact shared buffer pool with 1 MiB for small
+requests. Subsequent blocks retain their original sizes. A short command
+buffer starts with 16 address tables, then grows in pages of 256. Reuse
+checks each page's capacity at both descriptor fast paths. WindowServer's
+default full tier and the idle and memory-pressure triggers are unchanged.
+Run `tests/test_resource_contract.py` with the offline pins for page rollover,
+recycled pages in reverse order and allocation failure.
+
+Slice 51 starts application descriptor refills at 8 sets and grows to 64
+for long command buffers. WindowServer keeps 64 and `XEMTL_DESC_BATCH`
+still overrides this choice. Pool sizes and the ceiling stay unchanged.
+The companion ANV patch uses the original [Vulkan binding array index](https://docs.vulkan.org/refpages/latest/refpages/source/VkMutableDescriptorTypeCreateInfoEXT.html)
+for mutable type lists and allows Darwin to supply zeroed pages on demand
+with Mesa's default allocator. Run `metal_native_contract --skip-vision
+--descriptor-pressure` with an optional absolute plugin path. The stress
+case uses 1,024 distinct output textures and verifies two rounds of GPU
+writes after blit readback.
+
+Slice 50 snapshots source, options, names, constants and function descriptors
+before returning to the caller of the asynchronous Metal APIs. Compilation
+uses the existing bounded pipeline queue. Callbacks run outside its slots so
+a callback can request another compile even with `XEMTL_PIPELINE_THREADS=1`.
+Build the probe with `python3 -B tests/test_metal_probe_build.py --out DIR`
+using a new directory, then run `DIR/metal_async_compile` with the absolute
+path to a trusted XeMTLDriver executable inside its bundle. The probe checks
+real GPU results, mutation after submission, nested requests and errors.
+
+Slice 49 uses the XeGfx LinuxKPI overlay for FreeBSD's `linux_rcu.c`.
+Pinned readers still enter CK epochs. Writers wait for the same grace period
+without masking interrupts under the thread lock or emulating CPU migration.
+The caller's interrupt state is preserved. No timeout permits early reclamation.
+With the offline pins and `XEGFX_SRC` pointing at the build dependencies,
+run `python3 -B tests/test_xegfx_rcu.py`. This is an offline regression only.
+The CPU 0 incident remains open and stackshot triggers remain prohibited.
 
 Slice 44 keeps brightness on AppleBacklightDisplay and the existing i915
 backlight path. It publishes paired parameters and native property-change

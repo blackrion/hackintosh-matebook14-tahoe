@@ -1,0 +1,100 @@
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 5c103aa..e02b33b 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -3874,13 +3874,15 @@ static void nvmtl_bindtable_free(nvmtl_bindtable *t)
+ static VkDescriptorSetLayout g_setLayout, g_rayLayout;
+ #define NVMTL_MAX_POOLS 64
+ static VkDescriptorPool      g_descPools[NVMTL_MAX_POOLS];
+-static uint8_t               g_desc_pool_full[NVMTL_MAX_POOLS];
++// Smallest batch this pool refused since the last free. A smaller batch
++// can still fit. Accessed only under g_desc_lock.
++static uint8_t               g_desc_pool_refused[NVMTL_MAX_POOLS];
+ static unsigned              g_ndescPools;
+ static pthread_mutex_t       g_desc_lock = PTHREAD_MUTEX_INITIALIZER;
+ #define NVMTL_DESC_RECYCLE_CAP 4096u
+ static void nvmtl_desc_mark_pool_free_locked(VkDescriptorPool p) {
+     for (unsigned i = 0; i < g_ndescPools; i++) {
+-        if (g_descPools[i] == p) { g_desc_pool_full[i] = 0; return; }
++        if (g_descPools[i] == p) { g_desc_pool_refused[i] = 0; return; }
+     }
+ }
+ static nvk_setref            g_desc_recycle[NVMTL_DESC_RECYCLE_CAP];
+@@ -4133,7 +4135,7 @@ static int nvmtl_desc_pool_open(void)
+     const uint32_t cap = is_ws ? (g_ndescPools ? NVMTL_MAX_SETS * 2u : NVMTL_MAX_SETS)
+                                : (g_ndescPools ? NVMTL_MAX_SETS : 2048u);
+     if (nvmtl_make_desc_pool(cap, &g_descPools[g_ndescPools])) return -1;
+-    g_desc_pool_full[g_ndescPools] = 0;
++    g_desc_pool_refused[g_ndescPools] = 0;
+     g_ndescPools++;
+     if (g_ndescPools > 1)
+         nvlog("vk: descriptor pool %u opened (capacity %u sets)", g_ndescPools, cap);
+@@ -4817,16 +4819,24 @@ static int nvmtl_spirv_missing_heap(const void *code, size_t words)
+ }
+
+ #define NVMTL_DESC_BATCH_MAX 64
+-static unsigned nvmtl_desc_batch(void)
++// Called under g_desc_lock on refill. A command buffer holds unused sets
++// until retirement, so short concurrent encoders should not reserve 64 each.
++static unsigned nvmtl_desc_batch(unsigned used)
+ {
+-    static int n = -1;
+-    if (n < 0) {
++    static int fixed = -1;
++    if (fixed < 0) {
+         const char *e = getenv("XEMTL_DESC_BATCH");
+-        n = e && *e ? atoi(e) : NVMTL_DESC_BATCH_MAX;
+-        if (n < 1) n = 1;
+-        if (n > NVMTL_DESC_BATCH_MAX) n = NVMTL_DESC_BATCH_MAX;
++        const char *me = getprogname();
++        if (e && *e) {
++            fixed = atoi(e);
++            if (fixed < 1) fixed = 1;
++            if (fixed > NVMTL_DESC_BATCH_MAX) fixed = NVMTL_DESC_BATCH_MAX;
++        } else {
++            fixed = me && !strcmp(me, "WindowServer") ? NVMTL_DESC_BATCH_MAX : 0;
++        }
+     }
+-    return (unsigned)n;
++    if (fixed) return (unsigned)fixed;
++    return used < 8 ? 8 : used < 24 ? 16 : used < 56 ? 32 : NVMTL_DESC_BATCH_MAX;
+ }
+ static VkDescriptorSet nvmtl_snapshot_set_m(nvk_cmdbuf *c, uint32_t which, uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb);
+ static VkDescriptorSet nvmtl_snapshot_set(nvk_cmdbuf *c, uint32_t which, uint32_t stex_hi)
+@@ -4882,7 +4892,7 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
+     } else {
+         pthread_mutex_lock(&g_desc_lock);
+         if (g_ndesc_recycle) {
+-            unsigned take = nvmtl_desc_batch();
++            unsigned take = nvmtl_desc_batch(c->nsets);
+             if (take > g_ndesc_recycle) take = g_ndesc_recycle;
+             nvk_setref first = g_desc_recycle[--g_ndesc_recycle];
+             set = (VkDescriptorSet)first.set;
+@@ -4891,7 +4901,7 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
+             r = VK_SUCCESS;
+         } else {
+             if (ensure_descriptors_locked()) { pthread_mutex_unlock(&g_desc_lock); c->skipped++; return VK_NULL_HANDLE; }
+-            unsigned n = nvmtl_desc_batch();
++            unsigned n = nvmtl_desc_batch(c->nsets);
+             VkDescriptorSetLayout ls[NVMTL_DESC_BATCH_MAX];
+             VkDescriptorSet got[NVMTL_DESC_BATCH_MAX];
+             for (unsigned k = 0; k < NVMTL_DESC_BATCH_MAX; k++) ls[k] = g_setLayout;
+@@ -4900,15 +4910,15 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
+                 // A failed batch does not rule out one remaining slot.
+                 const int allow_skip = n > 1;
+                 for (unsigned k = g_ndescPools; k-- > 0 && r != VK_SUCCESS;) {
+-                    if (allow_skip && g_desc_pool_full[k]) continue;
++                    if (allow_skip && g_desc_pool_refused[k] && n >= g_desc_pool_refused[k]) continue;
+                     VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_descPools[k], n, ls };
+                     pool = g_descPools[k]; r = pvkAllocateDescriptorSets(g_dev, &ai, got);
+-                    if (r == VK_ERROR_OUT_OF_POOL_MEMORY || r == VK_ERROR_FRAGMENTED_POOL) g_desc_pool_full[k] = 1;
++                    if (r == VK_ERROR_OUT_OF_POOL_MEMORY || r == VK_ERROR_FRAGMENTED_POOL) g_desc_pool_refused[k] = (uint8_t)n;
+                 }
+                 if (r != VK_SUCCESS && nvmtl_desc_pool_open() == 0) {
+                     VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_descPools[g_ndescPools - 1], n, ls };
+                     pool = g_descPools[g_ndescPools - 1]; r = pvkAllocateDescriptorSets(g_dev, &ai, got);
+-                    if (r == VK_ERROR_OUT_OF_POOL_MEMORY || r == VK_ERROR_FRAGMENTED_POOL) g_desc_pool_full[g_ndescPools - 1] = 1;
++                    if (r == VK_ERROR_OUT_OF_POOL_MEMORY || r == VK_ERROR_FRAGMENTED_POOL) g_desc_pool_refused[g_ndescPools - 1] = (uint8_t)n;
+                 }
+                 if (r == VK_SUCCESS || n == 1) break;
+                 n = 1;

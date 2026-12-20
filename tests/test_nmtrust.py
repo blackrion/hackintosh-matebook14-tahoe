@@ -97,6 +97,26 @@ def test_sync_and_drift(tmp: pathlib.Path) -> None:
     driver.unlink()
     rejected("Required active driver binary missing")
     sync_src = SYNC_SH.read_text()
+    inventory = sync_src.split('OLD_INS=""\n', 1)[1].split("# Transactional staging:", 1)[0]
+    assert inventory.count("/usr/bin/kmutil") == 1
+    script = ('set -euo pipefail\nAUXKC="$1"\n'
+              'inspect_mock() { printf "%s" "$OUTPUT"; return "$STATUS"; }\n'
+              + inventory.replace("/usr/bin/kmutil", "inspect_mock"))
+    for status, output, expected in ((1, "partial", 1), (0, "", 1), (0, "inventory", 0)):
+        check = subprocess.run(["/bin/bash", "-c", script, "test", str(SYNC_SH)],
+                               env={"OUTPUT": output, "STATUS": str(status)}, capture_output=True)
+        assert check.returncode == expected, check
+    # Only the post-publication shell fragment, with both system calls replaced.
+    # 'set -e' does not catch the first failure in a cmd1 && cmd2 chain.
+    tail = sync_src.split('mv -f "$NEWKC" "$AUXKC"\n', 1)[1]
+    assert tail.count("/usr/sbin/kcditto") == 1
+    script = ('set -euo pipefail\nsync() { echo synced; }\n'
+              'copy_mock() { return "$1"; }\n' + tail.replace("/usr/sbin/kcditto", 'copy_mock "$1"'))
+    for status in (0, 1):
+        check = subprocess.run(["/bin/bash", "-c", script, "test", str(status)],
+                               text=True, capture_output=True)
+        assert check.returncode == status, check
+        assert ("PASS:" in check.stdout) == ("synced" in check.stdout) == (status == 0), check
     for req_tok in ("--allow-missing-kdk", "--kernel", "/Library/Apple/System/Library/Extensions",
                     "com.apple.driver.AppleMobileDevice", "prev-NMTrustList.kext"):
         assert req_tok in sync_src, f"nmtrust-sync.sh missing required live AuxKC guard: {req_tok}"

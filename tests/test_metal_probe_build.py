@@ -10,14 +10,16 @@ from _paths import REPO
 def build(out: Path):
     out.mkdir(parents=True, exist_ok=False)
     extra_frameworks = {
+        "metal_async_compile": ("IOKit", "Metal"),
+        "vt_pixel_transfer": ("VideoToolbox", "CoreVideo", "Metal"),
         "metal_split_readback": ("IOKit", "Metal"),
         "metal_blit_readback": ("IOKit", "Metal"),
         "metal_native_contract": ("IOKit", "Metal", "MetalPerformanceShaders", "Vision",
                                   "CoreML", "CoreGraphics", "CoreText"),
         "coreaudio_realtime_probe": ("AudioToolbox", "CoreAudio"),
     }
-    for name in ("metal_split_readback", "metal_blit_readback", "xemtl_fc_compare",
-                 "metal_native_contract", "coreaudio_realtime_probe"):
+    for name in ("metal_async_compile", "metal_split_readback", "metal_blit_readback", "xemtl_fc_compare",
+                 "metal_native_contract", "coreaudio_realtime_probe", "vt_pixel_transfer"):
         cmd = ["xcrun", "clang", "-arch", "x86_64", "-O2", "-fobjc-arc",
                "-Wall", "-Wextra", "-Werror", str(REPO / "tests" / (name + ".m"))]
         for fw in extra_frameworks.get(name, ()):

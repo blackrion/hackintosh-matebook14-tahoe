@@ -1,0 +1,51 @@
+diff --git a/src/intel/vulkan/anv_descriptor_set.c b/src/intel/vulkan/anv_descriptor_set.c
+index f7e0b49..4dcaaf1 100644
+--- a/src/intel/vulkan/anv_descriptor_set.c
++++ b/src/intel/vulkan/anv_descriptor_set.c
+@@ -836,4 +836,6 @@ VkResult anv_CreateDescriptorSetLayout(
+       }
+
++      /* The mutable lists parallel pBindings, just like pBindingFlags.
++       * Binding numbers can be sparse and need not be in input order. */
+       set_layout->binding[b].data =
+          binding->descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT ?
+@@ -841,5 +843,5 @@ VkResult anv_CreateDescriptorSetLayout(
+                                               set_layout->binding_mode,
+                                               pCreateInfo->flags,
+-                                              mutable_info, b) :
++                                              mutable_info, info_idx) :
+          anv_descriptor_data_for_type(device->physical,
+                                       set_layout->binding_mode,
+@@ -910,5 +912,5 @@ VkResult anv_CreateDescriptorSetLayout(
+          anv_descriptor_size_for_mutable_type(
+             device->physical, set_layout->binding_mode,
+-            pCreateInfo->flags, mutable_info, b,
++            pCreateInfo->flags, mutable_info, info_idx,
+             &set_layout->binding[b].descriptor_data_surface_size,
+             &descriptor_data_sampler_size);
+diff --git a/src/vulkan/runtime/vk_object.c b/src/vulkan/runtime/vk_object.c
+index c1e9535..e7be85f 100644
+--- a/src/vulkan/runtime/vk_object.c
++++ b/src/vulkan/runtime/vk_object.c
+@@ -105,6 +105,19 @@ vk_object_zalloc(struct vk_device *device,
+                 VkObjectType obj_type)
+ {
+-   void *ptr = vk_zalloc2(&device->alloc, alloc, size, 8,
+-                         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   void *ptr;
++#ifdef __APPLE__
++   /* XeMTL pools reserve a large host descriptor array up front. For
++    * Mesa's own malloc/free pair, let Darwin supply zero pages on demand.
++    * Explicit Vulkan allocators always receive the original request. */
++   if (obj_type == VK_OBJECT_TYPE_DESCRIPTOR_POOL && !alloc &&
++       device->alloc.pfnAllocation == vk_default_allocator()->pfnAllocation &&
++       device->alloc.pfnFree == vk_default_allocator()->pfnFree) {
++      ptr = calloc(1, size);
++   } else
++#endif
++   {
++      ptr = vk_zalloc2(&device->alloc, alloc, size, 8,
++                       VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   }
+    if (ptr == NULL)
+       return NULL;

@@ -4,7 +4,9 @@
 # The new CDHash is only trusted after NMTrustList.kext is rebuilt into the AuxKC AND the Mac restarts: until then any
 # process that newly loads Metal would be refused the plugin.  So swap right before you restart, then restart at once.
 #
-#   sudo bash subsystems/graphics-metal/xemtl-swap.sh install <XeMTLDriver Mach-O> [--corpus AIR --fcwarm RECORDS] [--compare CACHE] [--carry-over]
+#   sudo bash subsystems/graphics-metal/xemtl-swap.sh install <XeMTLDriver Mach-O> [--anv] [--corpus AIR --fcwarm RECORDS] [--compare CACHE] [--carry-over]
+#   --anv requires a matching XeMTLDriver.anv.sha256.json and xemtl/libvulkan_intel.dylib.
+#   The already installed libdrm must match the receipt and is never replaced.
 #   sudo bash subsystems/graphics-metal/xemtl-swap.sh rollback                       put the newest backup back, sync NMTrust
 #   bash subsystems/graphics-metal/xemtl-swap.sh status                              live file SHA-256 and the backups kept
 #
@@ -72,6 +74,7 @@ parser.add_argument("--corpus", type=Path)
 parser.add_argument("--fcwarm", type=Path, action="append")
 parser.add_argument("--carry-over", action="store_true")
 parser.add_argument("--compare", type=Path)
+parser.add_argument("--anv", action="store_true")
 inputs = parser.parse_args(sys.argv[6:])
 sync = tools / "../security/nmtrust-sync.sh"
 cache_manifest = "spvcache/spvcache.sha256.json"
@@ -83,6 +86,8 @@ xe, nv = "libxemtl_translate.dylib", "libnvmtl_translate.dylib"
 notice = "THIRD-PARTY-NOTICES-TRANSLATOR.txt"
 receipt = "XeMTLDriver.sha256.json"
 external = ("xemtl/" + xe, "xemtl/" + nv)
+anv, drm = "xemtl/libvulkan_intel.dylib", "xemtl/libdrm.2.dylib"
+pair_receipt = "XeMTLDriver.anv.sha256.json"
 paths = {driver: live / driver, xe: live / xe, nv: live / nv,
          **{key: gb / key for key in external}}
 
@@ -116,6 +121,22 @@ def verify(path, is_driver=False, *, signed=True):
 
 def verify_bundle(path):
     subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", path], check=True)
+
+def verify_anv(path):
+    require(subprocess.check_output(["/usr/bin/lipo", "-archs", path], text=True).strip() == "x86_64",
+            "wrong ANV architecture")
+    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", path], check=True)
+    libs = subprocess.check_output(["/usr/bin/otool", "-L", path], text=True).splitlines()[1:]
+    deps = [line.strip().split(" (compatibility version")[0] for line in libs]
+    require(deps and deps[0] == "@loader_path/libvulkan_intel.dylib" and
+            "@loader_path/libdrm.2.dylib" in deps and
+            all(d == "@loader_path/libdrm.2.dylib" or d.startswith(("/usr/lib/", "/System/Library/"))
+                for d in deps[1:]), "unexpected ANV dependencies")
+    exports = set(subprocess.check_output(["/usr/bin/nm", "-gUj", path], text=True).splitlines())
+    require({"_vk_icdGetInstanceProcAddr", "_vk_icdGetPhysicalDeviceProcAddr",
+             "_vk_icdNegotiateLoaderICDInterfaceVersion", "_anv_xemtl_cmd_exclusive",
+             "_anv_xemtl_cmd_use_memory", "_anv_xemtl_memory_explicit", "_anv_xemtl_stats",
+             "_anv_xemtl_trim_bo_cache"} <= exports, "missing ANV entry points")
 
 def seal(staged, restore_envelope):
     # A sealed main executable cannot be verified out of context (Info.plist).
@@ -188,7 +209,8 @@ def sources(backups, before):
         require(src.name.endswith("-set-" + hashlib.sha256(data).hexdigest() + ".XeMTLDriver"),
                 "corrupt backup manifest")
         hashes = json.loads(data)
-        require(hashes.keys() in (legacy_keys, paths.keys()) and hashes[driver], "incomplete backup")
+        require(hashes.keys() in (legacy_keys, paths.keys(), set(paths) | {anv, drm}) and hashes[driver],
+                "incomplete backup")
         return {k: src if k == driver else side / k for k in hashes}, hashes, None
 
     src = Path(sys.argv[5]).absolute()
@@ -213,6 +235,15 @@ def sources(backups, before):
                     f"package hash mismatch: {name}")
     files = {driver: src}
     expected = {driver: candidate[driver]}
+    pair = folder / pair_receipt
+    require(inputs.anv == (digest(pair) is not None), "paired ANV install requires --anv and a receipt")
+    if inputs.anv:
+        spec = json.loads(pair.read_text())
+        require(set(spec) == {driver, anv, drm} and spec[driver] == expected[driver]
+                and (folder / "xemtl").resolve() == folder.resolve() / "xemtl"
+                and digest(folder / anv) == spec[anv], "ANV pair receipt mismatch")
+        files.update({anv: folder / anv, drm: gb / drm})
+        expected.update(spec)
     if libs:
         value = candidate[libs[0].name]
         for lib in libs:
@@ -233,6 +264,15 @@ def run(work):
             require(backups and sides[-1].name[:-6] <= backups[-1].name, "missing backup driver")
     before = {k: digest(p) for k, p in paths.items()}
     files, hashes, companion_spec = sources(backups, before)
+    if anv in files:
+        paths.update({anv: gb / anv, drm: gb / drm})
+        before.update({k: digest(paths[k]) for k in (anv, drm)})
+        require(before[anv] and hashes[anv] and before[drm] and before[drm] == hashes[drm],
+                "ANV requires an existing matched libdrm and a restorable driver")
+        require(digest(files[drm]) == before[drm], "libdrm reference mismatch")
+        subprocess.run(["/usr/bin/codesign", "--verify", "--strict", paths[drm]], check=True)
+        if action == "install":
+            verify_anv(paths[anv])
     cache = gb / "xemtl/spvcache"
     merged = work / "spvcache"
     cache_files = {}
@@ -281,6 +321,8 @@ def run(work):
     stage = staged / "Contents/MacOS"
     after = before.copy()
     for key, src in files.items():
+        if key == drm:
+            continue  # guard the companion identity, never replace libdrm
         # A driver-only rollback must not re-sign or revalidate an untouched
         # legacy library. Still check its backup and keep the live hash guards.
         if action == "rollback" and key != driver and before[key] == hashes[key]:
@@ -289,7 +331,7 @@ def run(work):
         if key in metadata:
             dst = staged / "Contents" / key
         else:
-            dst = work / key if key in external else stage / key
+            dst = work / key if key in external or key == anv else stage / key
         if dst.exists():
             dst.unlink()
         after[key] = hashes[key]
@@ -299,6 +341,8 @@ def run(work):
         dst.chmod(0o644 if key in metadata else 0o755)
         if key in legacy_keys and key != driver:
             verify(dst)
+        if key == anv:
+            verify_anv(dst)
 
     seal(staged, action == "rollback" and metadata[1] in files)
     after[driver] = digest(stage / driver)
@@ -316,6 +360,8 @@ def run(work):
             changes.append((work / key, paths[key]))
     if not after[xe]:
         changes.reverse()
+    if before.get(anv) != after.get(anv):
+        changes.insert(0, (work / anv, paths[anv]))
     new_cache = bool(cache_files) and not cache.exists()
     if cache_files:
         changes.insert(0, (merged, cache))
@@ -421,7 +467,7 @@ cmd_status() {
 }
 
 case "${1:-}" in
-  install)  [ $# -ge 2 ] || die "usage: install <XeMTLDriver Mach-O> [--corpus AIR --fcwarm RECORDS] [--compare CACHE] [--carry-over]"; transaction "$@" ;;
+  install)  [ $# -ge 2 ] || die "usage: install <XeMTLDriver Mach-O> [--anv] [--corpus AIR --fcwarm RECORDS] [--compare CACHE] [--carry-over]"; transaction "$@" ;;
   rollback) transaction rollback ;;
   status)   cmd_status ;;
   *)        sed -n '/^#   sudo/,/^#   bash/p' "$0" | sed 's/^#   //'; exit 2 ;;

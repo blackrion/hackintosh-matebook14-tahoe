@@ -1,0 +1,68 @@
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 113e6c8..d4744e6 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -3773,9 +3773,13 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
+ - (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)cv
+           completionHandler:(void (^)(id<MTLFunction>, NSError *))handler {
+     if (!handler) return;
+-    NSError *err = nil;
+-    id<MTLFunction> f = [self newFunctionWithName:name constantValues:cv error:&err];
+-    handler(f, err);
++    NSString *functionName = [name copy];
++    MTLFunctionConstantValues *values = [cv copy];
++    [nvmtl_pipeline_compile_queue() addOperationWithBlock:^{ @autoreleasepool {
++        NSError *err = nil;
++        id<MTLFunction> f = [self newFunctionWithName:functionName constantValues:values error:&err];
++        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ handler(f, err); });
++    }}];
+ }
+ - (id<MTLFunction>)newFunctionWithDescriptor:(id)desc error:(NSError **)error {
+     if (error) *error = nil;
+@@ -3808,9 +3812,12 @@ - (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstant
+ }
+ - (void)newFunctionWithDescriptor:(id)desc completionHandler:(void (^)(id<MTLFunction>, NSError *))handler {
+     if (!handler) return;
+-    NSError *err = nil;
+-    id<MTLFunction> f = [self newFunctionWithDescriptor:desc error:&err];
+-    handler(f, err);
++    MTLFunctionDescriptor *snapshot = [desc copy];
++    [nvmtl_pipeline_compile_queue() addOperationWithBlock:^{ @autoreleasepool {
++        NSError *err = nil;
++        id<MTLFunction> f = [self newFunctionWithDescriptor:snapshot error:&err];
++        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ handler(f, err); });
++    }}];
+ }
+ - (NSArray<NSString *> *)externFunctionNames {
+     NSSet<NSString *> *x = nvmtl_mtlb_extern_names(_raw);
+diff --git a/plugin/XeMTLDevice.m b/plugin/XeMTLDevice.m
+index 9ffb7eb..feb1ec9 100644
+--- a/plugin/XeMTLDevice.m
++++ b/plugin/XeMTLDevice.m
+@@ -894,6 +894,10 @@ static int nvmtl_vk_probe_device_access(void) {
+     return ok;
+ }
+
++// Libraries and specializations share the bounded pipeline compiler. Never
++// run client code in a compile slot: callbacks may wait on a nested request.
++static NSOperationQueue *nvmtl_pipeline_compile_queue(void);
++
+ @implementation XeMTLDevice
+ + (void)load {
+     char me[1200], ts[40] = "?"; time_t now = time(NULL); struct tm tm;
+@@ -2270,8 +2274,13 @@ - (id)newLibraryWithCIFilters:(id)fns imageFilterFunctionInfo:(const void *)info
+     return mine;
+ }
+ - (void)newLibraryWithSource:(NSString *)src options:(MTLCompileOptions *)opt completionHandler:(MTLNewLibraryCompletionHandler)h {
+-    NSError *e = nil; id<MTLLibrary> lib = [self newLibraryWithSource:src options:opt error:&e];
+-    if (h) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ h(lib, e); });
++    NSString *source = [src copy];
++    MTLCompileOptions *options = [opt copy];
++    [nvmtl_pipeline_compile_queue() addOperationWithBlock:^{ @autoreleasepool {
++        NSError *e = nil;
++        id<MTLLibrary> lib = [self newLibraryWithSource:source options:options error:&e];
++        if (h) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ h(lib, e); });
++    }}];
+ }
+ - (id)targetDeviceArchitecture {
+     static id arch; static dispatch_once_t once;

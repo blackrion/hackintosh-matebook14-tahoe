@@ -19,6 +19,50 @@ def test_series():
     assert "struct anv_bo *bo = anv_darwin_bo_pool_pop(pool, bucket);" in CODE
 
 
+def test_pool_zeroing_preserves_custom_allocators():
+    patch = next(p for p in mesa.MESA_PATCHES if p.name == "mesa-anv-descriptor-layout-and-demand-zero.patch")
+    layout = postimage(patch.read_text(), "src/intel/vulkan/anv_descriptor_set.c")
+    assert layout.count("mutable_info, info_idx") == 2
+    code = postimage(patch.read_text(), "src/vulkan/runtime/vk_object.c")
+    body = code[code.index("   void *ptr;") : code.index("   if (ptr == NULL)")]
+    run_native("anv_demand_zero", INC + r"""
+#ifndef __APPLE__
+#define __APPLE__ 1
+#endif
+enum { VK_OBJECT_TYPE_DESCRIPTOR_POOL = 1, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT = 2 };
+struct alloc { int pfnAllocation, pfnFree; };
+struct device { struct alloc alloc; };
+static const struct alloc builtin = {1, 2};
+static const struct alloc *vk_default_allocator(void) { return &builtin; }
+static unsigned calls;
+static void *vk_zalloc2(const struct alloc *d, const struct alloc *a, size_t size, int align, int scope) {
+    assert(d && align == 8 && scope == VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    ++calls;
+    return a && !a->pfnAllocation ? NULL : calloc(1, size);
+}
+static void *allocate(struct device *device, const struct alloc *alloc, int obj_type) {
+    size_t size = 16384;
+""" + body + r"""
+    return ptr;
+}
+int main(void) {
+    struct device d = {builtin};
+    unsigned char *ptr = allocate(&d, NULL, 1);
+    assert(ptr && calls == 0 && (uintptr_t)ptr % 8 == 0);
+    for (int i = 0; i < 16384; ++i) assert(ptr[i] == 0);
+    free(ptr);
+    free(allocate(&d, NULL, 0));
+    free(allocate(&d, &builtin, 1));
+    assert(!allocate(&d, &(struct alloc){0, 2}, 1));
+    d.alloc = (struct alloc){3, 2};
+    free(allocate(&d, NULL, 1));
+    d.alloc = (struct alloc){1, 3};
+    free(allocate(&d, NULL, 1));
+    assert(calls == 5);
+}
+""", "c", FLAGS)
+
+
 def test_initial_size():
     body = CODE[:CODE.index("   pool->name = name;")]
     run_native("anv_initial", INC + r"""

@@ -1,6 +1,6 @@
 # MateBook 14 原生 Mac 体验开发计划
 
-2026-12-18 修订 · FLMH-XX-PCB · Core Ultra 5 125H / Arc Xe-LPG · Tahoe 26.7.3（25G342）
+2026-12-19 修订 · FLMH-XX-PCB · Core Ultra 5 125H / Arc Xe-LPG · Tahoe 26.7.3（25G342）
 
 **最终目标是一天的工作不需要为适配层改变习惯。** 开机就能点，手指滑动时内容跟着走。编译、听歌和浏览网页能同时进行。视频第一次打开就正常，合盖后放心带走，第二天开盖接着做。连续使用无需重启、预热、切换设置或手工恢复设备。
 
@@ -16,17 +16,21 @@
 | Grok | 以操作跟手、首次播放、放心合盖排优先级 | 按真实任务验收，首响应、运动中停顿与收尾分开 |
 | Gemini | 逐进程查加速路径，核查显示控制器可以分担的工作 | 将上游补丁、性能数字和可能根因列为待验证线索。相同仓库记录只算一份证据 |
 
+### 12 月 19 日进度
+
+[本机分项验收记录](../platform/reports/2026-12-19-native-experience.md)覆盖异步编译、ANV 资源分配、播放器首帧和内核宽限期。下一步先验收配对用户态版本的冷启、长时间占用与真实应用操作，再决定是否继续改提交路径。直接 VT 首调、合盖长睡、外屏和 CPU 0 保持独立未通过状态。内核候选只留作独立 U 盘试验。[电池温度实验表](../subsystems/acpi/sources/lab/README.md)已完成解释器回放，实际传感器单位和更新频率待核，未加入引导。
+
 ### 12 月 18 日起点
 
 源码基线为 `1c77110`（已合入 PR #117–#122 并完成实机重启验证）。下表分开记录仓库实现、历史实测与最新只读/实机核验。无法对应到具体构建的运行数据只用于选题。后续结果归入质量矩阵，操作和回退遵循[恢复手册](runbooks/recovery.md)。计划不授权部署、修改引导或电源策略。
 
 | 日常问题 | 目前证据 | 还要查什么 |
 |---|---|---|
-| 同一页面在不同应用里是否一样流畅 | W9-2 只读审计已完成 42 条[仓库策略](../subsystems/security/nvmtl-allow.txt)全项追溯：`1Password`、`ChatGPT` Chromium/Electron GPU 子进程已直连 `XeMTLDriver + ANV`。Wave 11–19 全栈实装重启已签收 `phase3`（**42 → 0 deny**），VT XPC 双向守卫、5 路硬解/2 路硬编、`SecurityAgent` 冷登录/锁屏及 6,462 条 `24c1b03b` 共享 `spvcache` 均已通过实机验收 | 后续可优化 `WebKit.GPU` 沙箱私有缓存落盘路径（消除 `0 stored`），并在换翻译器时自动迁移全量共享 `spvcache` |
+| 同一页面在不同应用里是否一样流畅 | W9-2 只读审计已完成 42 条[仓库策略](../subsystems/security/nvmtl-allow.txt)全项追溯：`1Password`、`ChatGPT` Chromium/Electron GPU 子进程已直连 `XeMTLDriver + ANV`。Wave 11–19 全栈实装重启已签收 `phase3`（**42 → 0 deny**），VT XPC 双向守卫、5 路硬解/2 路硬编、`SecurityAgent` 冷登录/锁屏及 6,462 条 `24c1b03b` 共享 `spvcache` 均已通过实机验收 | WebKit 私有缓存路径与共享缓存迁移已合入。用真实页面复验不同进程的实际命中与首次绘制 |
 | 窗口动画偶尔拖沓 | 离线重烘焙已扩展支持 `--fcwarm`，共享 `spvcache` 由 607 条补齐至 **1,235 条**（`fc1: 0 → 314`、`refl1: 306 → 620`，覆盖此前重启后 WindowServer 31/31 次 2.9–5.6 s 慢编译键，615 份 SPIR-V 全过 `spirv-val`），并修复 `XeMTLDriver.bundle` 整包严格封签（`-67056`） | 重启复验 WindowServer 冷启 `fc cache` 命中与分段静置首动、运动中停顿 |
 | 静止后第一帧、夜览与指针 | 本机升频阈值 5800 µs、保持 250 ms，升频和硬件调色均有累计记录；切片 44 已修复切分辨率后 CoreDisplay 连续旧线性亮度回写（`disp.brightness` 实机 `Pass`，`0.78→0.48→0.48→0.78`）。光标请求计数本次为 0 | 逐次核对触发与画面、延迟、功耗。计数不能证明效果，单次零值不能证明硬件缺失 |
-| 多窗口与长时间使用 | 共享表面和延迟释放已有[资源回放](../tests/test_resource_contract.py)（36/36），`gpu.mtlfeat` 实机 `22 ok / 0 bad`（含 Metal 光追）；W10-3 已量化单进程持页账本与 `RG8 sRGB` 缺陷 | 推进惰性设备拉起、内存压力回收与 `RG8 sRGB` 修复，并验多输入与异常退出 |
-| 视频第一次打开 | 已实机验证 AV1 GPU 胶片颗粒合成（1080p `276.8 fps` / 4K `109.0 fps`，`5,016/5,016` 逐像素对齐 `libdav1d`）、H.264 B 帧与默认硬编（`encode_hw_h264 111 fps`、`avplay 4/4` 零黑帧），以及 UU 远程长 GOP HEVC POC 越界与逐帧 QP/`DataRateLimits` 硬限码修复（6 尺寸 `5.22–5.25 Mbps` ≤ 983 KB/s、`2,040/2,040` 软解 0 错）。W9-1 反汇编证实 `25G342` 纯冷启 `-12906` 源于首轮先复制候选数组再触发 Metal 注册，且 `CoreMedia` 强制 Apple 静态验签；已新增双轨验收 [verify_vt_cold.py](../subsystems/media/verify_vt_cold.py)（宿主直注与 Metal 预热均 5/5 60/60） | 保持不破 SSV 边界，后续补齐真实 UU 远程与播放器全屏连续验收 |
+| 多窗口与长时间使用 | 共享表面和延迟释放已有[资源回放](../tests/test_resource_contract.py)（37/37），`gpu.mtlfeat` 实机 `22 ok / 0 bad`（含 Metal 光追）；W10-3 已量化单进程持页账本与 `RG8 sRGB` 缺陷 | 切片 45–48 已覆盖 RG8 sRGB、惰性初始化、回收和 MPS。切片 50–52 及 ANV 配对候选已做隔离实测，继续验证长期占用、并发与异常退出 |
+| 视频第一次打开 | 已实机验证 AV1 GPU 胶片颗粒合成（1080p `276.8 fps` / 4K `109.0 fps`，`5,016/5,016` 逐像素对齐 `libdav1d`）、H.264 B 帧与默认硬编（`encode_hw_h264 111 fps`、`avplay 4/4` 零黑帧），以及 UU 远程长 GOP HEVC POC 越界与逐帧 QP/`DataRateLimits` 硬限码修复（6 尺寸 `5.22–5.25 Mbps` ≤ 983 KB/s、`2,040/2,040` 软解 0 错）。W9-1 反汇编证实 `25G342` 纯冷启 `-12906` 源于首轮先复制候选数组再触发 Metal 注册，且 `CoreMedia` 强制 Apple 静态验签；已新增双轨验收 [verify_vt_cold.py](../subsystems/media/verify_vt_cold.py)（宿主直注与 Metal 预热均 5/5 60/60） | 已验证系统像素转换可缩短后续同缓存首播。继续解决直接 VT 冷建，补齐真实 UU 远程与播放器全屏连续验收 |
 | 合盖与恢复 | U 盘六轮短睡有历史记录。本轮 `pmset -g` 已见 `SleepDisabled=1`；切片 42 实机已将 XeGfx 关中断最大延迟压至 `584 µs`；W9-3 18/18 帧 KDK 符号化纠正旧判断——普通 `stackshot` 第二轮仍可能发普通可屏蔽 IPI，首要嫌疑仍为关中断阻塞（并发现 `VoodooPS2Controller` 无上限中断循环） | 保持禁睡与 stackshot 禁令，后续在独立 U 盘用每核 `debugger_ipi_time` 取证闭环 CPU 0，并完成救援演练与长睡能耗验证 |
 | 连接与通话 | 外屏已有默认关闭的 TC2 只读诊断探针（切片 43）与本地编通的 Phase 2 原型；实机 UVC 摄像头已核验正常解出 148 帧 1080p30（`vid.webcam` 失败定位为测试脚本主线程阻塞）。AirDrop 未支持，蓝牙扫描和 Wi-Fi 协商已有记录 | 外屏出图、原生应用通话预览、跨设备接力和并发稳定性仍须实测 |
 

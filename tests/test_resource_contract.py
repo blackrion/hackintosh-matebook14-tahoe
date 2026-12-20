@@ -981,6 +981,92 @@ int main(){@autoreleasepool {
 """
 
 
+def address_pages(v):
+    return r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define NVMTL_NBUF 32
+#define NVMTL_NTEX 128
+typedef struct { void *buf, *map; size_t size; } nvk_buffer;
+typedef struct { void *buffer; size_t offset, range; } VkDescriptorBufferInfo;
+typedef struct { int kind; void *h; size_t size; } nvmtl_slot;
+typedef struct {
+    nvmtl_slot s[2][NVMTL_NBUF + NVMTL_NTEX];
+    uint64_t addr_buf[2][NVMTL_NBUF];
+    unsigned tex_hi[2];
+} nvmtl_bindtable;
+""" + v('#define NVMTL_TABLES_PER_PAGE', '#define NVMTL_KEEP ') + r"""
+typedef struct { nvmtl_address_page *address_pages; unsigned address_count; nvmtl_bindtable *table; } nvk_cmdbuf;
+static int full, reject, g_v20_addr_fast;
+static nvk_buffer g_dummyBuf;
+static nvmtl_address_page *retired;
+#define nvmtl_mem_tier_full() full
+#define nvmtl_sampled_kind(k) (k)
+#define nvmtl_bindtable_ensure_addr(t) ((void)0)
+#define nvlog(...) ((void)0)
+static uint64_t nvmtl_vk_buffer_address(nvk_buffer *b) { return (uintptr_t)b->map; }
+static int nvmtl_vk_buffer_create(size_t bytes, int host, nvk_buffer *b) {
+    assert(host);
+    if (reject) return -1;
+    b->size = bytes;
+    b->map = b->buf = malloc(bytes);
+    return !b->map;
+}
+static void nvmtl_vk_buffer_destroy(nvk_buffer *b) { free(b->map); }
+static nvmtl_address_page *nvmtl_keep_page_pop(void) {
+    nvmtl_address_page *p = retired;
+    if (p) retired = p->next;
+    return p;
+}
+""" + v('static int nvmtl_address_snapshot(nvk_cmdbuf *c,', 'static void nvmtl_spirv_retarget_set(') + r"""
+static void fill(nvk_cmdbuf *c, unsigned slots, unsigned old) {
+    for (unsigned i=0; i<slots; ++i) {
+        VkDescriptorBufferInfo info;
+        c->table->addr_buf[0][0] = 1000+i;
+        assert(!nvmtl_address_snapshot(c,0,&info));
+        nvk_buffer *b = &c->address_pages->buffer;
+        assert(b->size == slots*NVMTL_TABLE_BYTES && b->buf == info.buffer);
+        assert(info.offset == i*NVMTL_TABLE_BYTES && info.offset+info.range <= b->size);
+        uint64_t *table = (uint64_t *)((char *)b->map + info.offset);
+        assert(table[0] == 1000+i && table[NVMTL_NBUF] == (uintptr_t)table);
+        assert(table[2*NVMTL_NBUF] == old);
+    }
+}
+int main(void) {
+    nvmtl_bindtable table = {0};
+    table.tex_hi[0] = 1;
+    table.s[0][NVMTL_NBUF] = (nvmtl_slot){1, &table, 73};
+    nvk_cmdbuf c = {.table=&table};
+    fill(&c,16,73);
+    reject = 1;
+    VkDescriptorBufferInfo info;
+    assert(nvmtl_address_snapshot(&c,0,&info) && c.address_count == 16);
+    reject = 0;
+    fill(&c,256,73);
+    retired = c.address_pages;
+    c = (nvk_cmdbuf){.table=&table};
+    table.tex_hi[0] = 0;
+    fill(&c,256,0);
+    fill(&c,16,0);
+    assert(g_v20_addr_fast == 272 && !retired);
+    full = 1;
+    nvk_cmdbuf ws = {.table=&table};
+    fill(&ws,256,0);
+    ws.address_pages->next = c.address_pages;
+    while (ws.address_pages) {
+        nvmtl_address_page *p = ws.address_pages;
+        ws.address_pages = p->next;
+        nvmtl_vk_buffer_destroy(&p->buffer);
+        free(p);
+    }
+    puts("PASS address table rollover, failed growth, reverse reuse and stale texture tail");
+}
+"""
+
+
 def main():
     if not os.environ.get('FLMH_CANARY_PINS'):
         print("SKIP resource contract (set FLMH_CANARY_PINS for offline replay)")
@@ -998,10 +1084,11 @@ def main():
         d = source(p / 'XeMTLDevice.m')
         v = source(p / 'nvmtl_vk.c')
         output = run(t, 'rw', rw_and_witness(i / 'xg_surf_rw.h', v))
+        output += run(t, 'addresses', address_pages(v))
         code = marks(n, e, v, source(p / 'NVMTLObjects.m'), d) + display(n, m, d, v) + MARK_TEST
         output += run(t, 'display', code, True)
         print(*output, sep='\n')
-        if len(output) != 36 or not all(s.startswith('PASS ') for s in output):
+        if len(output) != 37 or not all(s.startswith('PASS ') for s in output):
             raise RuntimeError('incomplete resource contract run')
         print(f'PASS={len(output)}')
 

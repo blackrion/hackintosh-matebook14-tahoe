@@ -555,14 +555,71 @@ static NSDictionary *testVisionOCRParity(void) {
     return makeResult(@"vision_ocr_gpu_vs_cpu", ok, nowMs() - t0, detail);
 }
 
+// Force distinct descriptor snapshots in one command buffer. A second pass
+// changes every value to catch stale bindings when recycled sets are reused.
+static NSDictionary *testDescriptorPressure(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+    NSString *name = @"descriptor_pressure";
+    double t0 = nowMs();
+    const NSUInteger count = 1024, stride = 256;
+    NSString *error = nil;
+    id<MTLComputePipelineState> ps = compileKernel(dev,
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+         "kernel void stamp(texture2d<uint, access::write> dst [[texture(0)]],"
+         " constant uint &v [[buffer(0)]]) { dst.write(uint4(v),uint2(0)); }", @"stamp", &error);
+    if (!ps) return makeResult(name, NO, nowMs() - t0, error);
+    id<MTLBuffer> out = [dev newBufferWithLength:stride * count options:MTLResourceStorageModeShared];
+    if (!out.contents) return makeResult(name, NO, nowMs() - t0, @"readback allocation failed");
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+        width:1 height:1 mipmapped:NO];
+    desc.storageMode = MTLStorageModePrivate;
+    desc.usage = MTLTextureUsageShaderWrite;
+    NSMutableArray<id<MTLTexture>> *textures = [NSMutableArray arrayWithCapacity:count];
+    for (NSUInteger i = 0; i < count; ++i) {
+        id<MTLTexture> tex = [dev newTextureWithDescriptor:desc];
+        if (!tex) return makeResult(name, NO, nowMs() - t0, @"texture allocation failed");
+        [textures addObject:tex];
+    }
+    NSUInteger bad = 0;
+    for (uint32_t round = 1; round <= 2; ++round) @autoreleasepool {
+        memset(out.contents, 0, out.length);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> compute = [cb computeCommandEncoder];
+        [compute setComputePipelineState:ps];
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t value = (round << 20) | i;
+            [compute setTexture:textures[i] atIndex:0];
+            [compute setBytes:&value length:sizeof(value) atIndex:0];
+            [compute dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+        }
+        [compute endEncoding];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        for (NSUInteger i = 0; i < count; ++i) {
+            [blit copyFromTexture:textures[i] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                       sourceSize:MTLSizeMake(1,1,1) toBuffer:out destinationOffset:i * stride
+           destinationBytesPerRow:stride destinationBytesPerImage:stride];
+        }
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted)
+            return makeResult(name, NO, nowMs() - t0, cb.error.localizedDescription ?: @"command failed");
+        for (uint32_t i = 0; i < count; ++i)
+            bad += ((uint32_t *)out.contents)[i * stride / sizeof(uint32_t)] != ((round << 20) | i);
+    }
+    return makeResult(name, bad == 0, nowMs() - t0,
+        [NSString stringWithFormat:@"bad=%lu/%lu", (unsigned long)bad, (unsigned long)(2 * count)]);
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         BOOL jsonOut = NO;
         BOOL skipVision = NO;
+        BOOL descriptorPressure = NO;
         const char *pluginPath = NULL;
         for (int i = 1; i < argc; i++) {
             if (!strcmp(argv[i], "--json")) jsonOut = YES;
             else if (!strcmp(argv[i], "--skip-vision")) skipVision = YES;
+            else if (!strcmp(argv[i], "--descriptor-pressure")) descriptorPressure = YES;
             else if (argv[i][0] == '/') pluginPath = argv[i];
         }
 
@@ -602,6 +659,7 @@ int main(int argc, const char **argv) {
         [results addObject:testAsyncBatch(dev, qA, fillPso)];
         [results addObject:testHeapAliasReuse(dev, qA)];
         [results addObject:testMPSParity(dev, qA)];
+        if (descriptorPressure) [results addObject:testDescriptorPressure(dev, qA)];
         if (!skipVision) {
             [results addObject:testVisionOCRParity()];
         }

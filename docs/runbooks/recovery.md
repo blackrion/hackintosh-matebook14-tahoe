@@ -69,8 +69,13 @@ tmutil listlocalsnapshots /
   ```sh
   sudo bash subsystems/graphics-metal/xemtl-swap.sh install /path/to/XeMTLDriver
   ```
+- **XeMTL 与 ANV 配对更新**。仅用于已审校、已通过门禁、与当前 libdrm 一起在本机验证过的候选。准备独立的 `KIT` 目录，放入 `XeMTLDriver`、`xemtl/libvulkan_intel.dylib`、验证时配套的 `xemtl/libdrm.2.dylib` 和 `XeMTLDriver.anv.sha256.json`。回执是三个相对文件名到小写 SHA-256 的 JSON 字典，应在验证时固定。安装前独立核验来源和回执，避免把本地文件自报的哈希当作来源证明。只在准备好手动重启时操作。
+  ```sh
+  sudo bash subsystems/graphics-metal/xemtl-swap.sh install "$KIT/XeMTLDriver" --anv
+  ```
+  脚本要求已安装的 libdrm 与验证版本相同，只交换 ANV 和插件，在两项都核对后同步一次信任。每个文件或目录单独交换，不能保证运行中的进程同时切换，避免期间启动新应用。配对回执与 `--anv` 必须同时出现。新 ANV 可能改变管线缓存标识，保留旧缓存供回退，禁止改标识冒用旧缓存。按下方 `rollback` 命令用支持配对备份的脚本恢复最近一组。若 libdrm 已变化，先核查匹配的备份与快照，切勿强行覆盖。若 Preboot 复制或补偿同步失败，先保留暂存目录、恢复标记和快照；在磁盘文件、信任清单、AuxKC 及 Preboot 一致性恢复前不要重启。
 - **图形栈同批部署（Tier 2，`XeGfxAccel.kext` + `XeMTLDriver`，不动 `OC_ESP`）**，当同一轮修复同时涉及图形加速 kext 与用户态插件且离线构建、单测全绿时：先完成 APFS 快照增量核验并备份现有 `/Library/Extensions/XeGfxAccel.kext`；将新 `XeGfxAccel.kext` 落盘到 `/Library/Extensions/`（保持 `root:wheel` 权限）并执行 `xemtl-swap.sh install <XeMTLDriver>`（其内部的 `nmtrust-sync.sh` 会一次性把新 kext 与新 `NMTrustList.kext` 编入 `AuxKC` 并同步 Preboot）；只读核验 `xemtl-swap.sh status` 与 kext 签名/哈希后，单次手动重启即可同时验收两层。若单换 `XeGfxAccel.kext` 而不换插件，备份落盘后运行 `sudo bash subsystems/security/nmtrust-sync.sh` 刷新 `AuxKC` 再重启。
-- **用户态 `XeMTLDriver` 独立回退**，仅在需要退回上一版并同步 `NMTrust` 时单独执行下方命令，切勿与安装命令连续运行，完成后手动重启。
+- **用户态 `XeMTLDriver` 回退（含已配对的 ANV）**，仅在需要退回上一版并同步 `NMTrust` 时单独执行下方命令，切勿与安装命令连续运行，完成后手动重启。
   ```sh
   sudo bash subsystems/graphics-metal/xemtl-swap.sh rollback
   ```

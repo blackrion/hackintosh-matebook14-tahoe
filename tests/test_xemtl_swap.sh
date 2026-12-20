@@ -241,6 +241,8 @@ if [ -f "$XEMTL_GPUBUNDLES/inject" ]; then
     exit 2
   elif [ "$mode" = cache_mismatch ]; then
     echo broken > "$(cat "$XEMTL_GPUBUNDLES/cache_target")"
+  elif [ "$mode" = anv_mismatch ]; then
+    echo broken > "$XEMTL_GPUBUNDLES/xemtl/libvulkan_intel.dylib"
   elif [ "$mode" = mismatch ]; then
     echo broken > "$XEMTL_GPUBUNDLES/xemtl/libxemtl_translate.dylib"
   else
@@ -255,6 +257,64 @@ inject() {
     fail "injected failure did not abort"
   [ ! -e "$XEMTL_GPUBUNDLES/inject" ] || fail "never reached sync"
 }
+# A paired update is explicit, verifies the unchanged dependency and has
+# a single rollback point for both binaries. No fixture is loaded.
+pair="$s/pair"
+anv=libvulkan_intel.dylib
+drm=libdrm.2.dylib
+mkdir -p "$pair/xemtl"
+cp "$s/p1" "$pair/XeMTLDriver"
+echo 'int fixture_drm(void) {return 42;}' | xcrun clang -arch x86_64 -dynamiclib \
+  -install_name "@loader_path/$drm" -x c - -o "$fallback/$drm"
+codesign -f -s - "$fallback/$drm"
+for n in 1 2; do
+  xcrun clang -arch x86_64 -dynamiclib -install_name "@loader_path/$anv" \
+    "$fallback/$drm" -x c - -o "$s/anv$n" <<EOF
+extern int fixture_drm(void);
+int vk_icdGetInstanceProcAddr(void) {return fixture_drm() + $n;}
+void vk_icdGetPhysicalDeviceProcAddr(void) {}
+void vk_icdNegotiateLoaderICDInterfaceVersion(void) {}
+void anv_xemtl_cmd_exclusive(void) {}
+void anv_xemtl_cmd_use_memory(void) {}
+void anv_xemtl_memory_explicit(void) {}
+void anv_xemtl_stats(void) {}
+void anv_xemtl_trim_bo_cache(void) {}
+EOF
+  codesign -f -s - "$s/anv$n"
+done
+cp "$s/anv1" "$fallback/$anv"
+cp "$s/anv2" "$pair/xemtl/$anv"
+cp "$fallback/$drm" "$pair/xemtl/$drm"
+swap install "$pair/XeMTLDriver" --anv 2>/dev/null && fail "accepted missing ANV receipt"
+python3 -B - "$pair" <<'PY'
+import hashlib, json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+files = ("XeMTLDriver", "xemtl/libvulkan_intel.dylib", "xemtl/libdrm.2.dylib")
+(root / "XeMTLDriver.anv.sha256.json").write_text(json.dumps(
+    {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in files}))
+PY
+swap install "$pair/XeMTLDriver" 2>/dev/null && fail "silently omitted requested ANV"
+cp "$s/anv1" "$pair/xemtl/$anv"
+swap install "$pair/XeMTLDriver" --anv 2>/dev/null && fail "accepted mismatched ANV"
+cp "$s/anv2" "$pair/xemtl/$anv"
+inject anv_mismatch install "$pair/XeMTLDriver" --anv
+check_old
+cmp "$s/anv1" "$fallback/$anv"
+swap install "$pair/XeMTLDriver" --anv
+cmp "$s/anv2" "$fallback/$anv"
+sealed
+echo drift > "$fallback/$drm"
+swap rollback 2>/dev/null && fail "ignored libdrm drift"
+cmp "$s/anv2" "$fallback/$anv"
+cp "$pair/xemtl/$drm" "$fallback/$drm"
+inject failure rollback
+cmp "$s/anv2" "$fallback/$anv"
+swap rollback
+check_old
+cmp "$s/anv1" "$fallback/$anv"
+cmp "$pair/xemtl/$drm" "$fallback/$drm"
+echo "PASS: paired ANV and plugin update, dependency guard, sync recovery and rollback"
+
 inject mismatch install "$pkg/XeMTLDriver"
 check_old
 swap install "$pkg/XeMTLDriver"

@@ -1,0 +1,82 @@
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index e02b33b..e3c7ebf 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -1391,7 +1391,7 @@ static int nvmtl_mem_tier_full(void)
+         else if (e && !strcmp(e, "compact")) tier = 0;
+         else tier = (getprogname() && !strcmp(getprogname(), "WindowServer")) ? 1 : 0;
+         nvlog("mem tier: %s (proc=%s)", tier ? "full (32M arena/8M max, 2M small, 16M pool x1, 64M bpark, 8M vpool)"
+-              : "compact (4M arena/1M max, 2M small, 4M pool x1, 8M bpark, 2M vpool)", getprogname() ?: "?");
++              : "compact (4M arena/1M max, 2M small, 1M first/4M pool, 8M bpark, 2M vpool)", getprogname() ?: "?");
+     }
+     return tier;
+ }
+@@ -4506,6 +4506,8 @@ typedef struct nvmtl_address_page {
+     nvk_buffer buffer;
+     struct nvmtl_address_page *next;
+     uint64_t base_va;
++    // Witness-retired pages of either size can come back in any order.
++    unsigned used, capacity;
+     uint64_t self_inited[NVMTL_TABLES_PER_PAGE / 64];
+     uint8_t prev_tex_hi[NVMTL_TABLES_PER_PAGE];
+ } nvmtl_address_page;
+@@ -4705,19 +4707,24 @@ static void nvmtl_perf_submit(unsigned sets, const uint64_t *pt)
+             (unsigned long long)g_wit_blind, (unsigned long long)g_wit_ctl_fired, (unsigned long long)g_wit_ctl_run, s);
+ }
+ static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBufferInfo *out) {
+-    unsigned slot = c->address_count % NVMTL_TABLES_PER_PAGE;
+     nvmtl_address_page *page = c->address_pages;
+-    if (slot == 0) {
++    if (!page || page->used >= page->capacity) {
+         page = nvmtl_keep_page_pop();
+         if (!page) {
+             page = calloc(1, sizeof(*page));
+             if (!page) return -1;
+-            if (nvmtl_vk_buffer_create(NVMTL_TABLE_BYTES * NVMTL_TABLES_PER_PAGE, 1, &page->buffer)) { nvmtl_vk_buffer_destroy(&page->buffer); free(page); return -1; }
+-            if (page->buffer.map) memset(page->buffer.map, 0, NVMTL_TABLE_BYTES * NVMTL_TABLES_PER_PAGE);
++            page->capacity = !c->address_pages && !nvmtl_mem_tier_full() ? 16u : NVMTL_TABLES_PER_PAGE;
++            const size_t bytes = NVMTL_TABLE_BYTES * page->capacity;
++            if (nvmtl_vk_buffer_create(bytes, 1, &page->buffer) || !page->buffer.map) {
++                nvmtl_vk_buffer_destroy(&page->buffer); free(page); return -1;
++            }
++            memset(page->buffer.map, 0, bytes);
+             page->base_va = nvmtl_vk_buffer_address(&page->buffer);
+         }
++        page->used = 0;
+         page->next = c->address_pages; c->address_pages = page;
+     }
++    const unsigned slot = page->used++;
+     uint64_t *addresses = (uint64_t *)((uint8_t *)page->buffer.map + slot * NVMTL_TABLE_BYTES);
+     nvmtl_bindtable *t = c->table;
+     const nvmtl_slot *sb = t ? t->s[which] : NULL;
+@@ -5167,7 +5174,7 @@ static VkDescriptorSet nvmtl_cache_lookup(nvk_cmdbuf *c, nvmtl_bindtable *t, uin
+                     out_tab = t->cur_addr_tab[which];
+                 } else {
+                     const nvmtl_address_page *page = (const nvmtl_address_page *)c->address_pages;
+-                    if (!e->tab || !page || (c->address_count % NVMTL_TABLES_PER_PAGE) == 0 ||
++                    if (!e->tab || !page || page->used >= page->capacity ||
+                         (void *)page->buffer.buf != e->tab)
+                         continue;
+                     VkDescriptorBufferInfo ai;
+@@ -5308,7 +5315,7 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
+         for (int k = 0; k < 4; k++) if (pm[k] & ~t->lastw[which][k]) covered = 0;
+         const int table = NVMTL_E78_HAS(pm, NVMTL_ADDRESS_BINDING);
+         const nvmtl_address_page *page = (const nvmtl_address_page *)c->address_pages;
+-        const int samePage = !table || (t->lasttab[which] && page && (c->address_count % NVMTL_TABLES_PER_PAGE) != 0
++        const int samePage = !table || (t->lasttab[which] && page && page->used < page->capacity
+                                         && (void *)page->buffer.buf == t->lasttab[which]);
+         VkDescriptorBufferInfo ai;
+         if (covered && samePage && (!table || !nvmtl_address_snapshot(c, which, &ai))) {
+@@ -12058,7 +12065,11 @@ static int pool_buffer_create_in(int vram, size_t size, nvk_buffer *out)
+     for (; blk; blk = blk->next) if (pool_block_take(blk, len, &off)) { got = 1; break; }
+     if (!got) {
+         pool_block *nb = calloc(1, sizeof *nb);
+-        if (!nb || (vram ? vpool_heap_create(nvmtl_vpool_block(), &nb->heap) : nvmtl_vk_heap_create(nvmtl_pool_block(), 1, &nb->heap))) { free(nb); pthread_mutex_unlock(&g_pool_lock); return -1; }
++        // Cold start and the first allocation after trimming should not
++        // wire a full 4 MiB just to service a few small shared requests.
++        const size_t block = !*head && !vram && !nvmtl_mem_tier_full() && len <= NVMTL_POOL_MAX_COMPACT
++                           ? NVMTL_POOL_MAX_COMPACT : nvmtl_pool_block();
++        if (!nb || (vram ? vpool_heap_create(nvmtl_vpool_block(), &nb->heap) : nvmtl_vk_heap_create(block, 1, &nb->heap))) { free(nb); pthread_mutex_unlock(&g_pool_lock); return -1; }
+         nb->vram = vram; nb->next = *head; *head = nb; g_pool_blocks++; if (vram) g_vpool_blocks++;
+         nvlog("buffer pool: block #%llu mapped (%zu MiB, %s; %llu VRAM blocks, memory type %u); %llu pooled buffers live in %llu bytes of ranges",
+               (unsigned long long)g_pool_blocks, nb->heap.size >> 20, pool_place_why(vram), (unsigned long long)g_vpool_blocks,

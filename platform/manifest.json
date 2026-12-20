@@ -171,7 +171,8 @@
       "subsystems/display-kms/patches/slices/42-kernel-irq-latency.patch",
       "subsystems/display-kms/patches/slices/43-kernel-tc2-probe.patch",
       "subsystems/display-kms/patches/slices/44-kernel-backlight.patch",
-      "subsystems/display-kms/patches/slices/47-iosurface-app-write-sync.patch"
+      "subsystems/display-kms/patches/slices/47-iosurface-app-write-sync.patch",
+      "subsystems/display-kms/patches/slices/49-kernel-rcu-grace-period.patch"
     ],
     "kms_drm": [
       "subsystems/display-kms/patches/kernel/xegfx-drm-shmem-multipage.patch",
@@ -214,7 +215,10 @@
       "subsystems/display-kms/patches/slices/45-xemtl-sandbox-and-rg8-srgb.patch",
       "subsystems/display-kms/patches/slices/46-xemtl-lazy-device-and-reclaim.patch",
       "subsystems/display-kms/patches/slices/47-iosurface-app-write-sync.patch",
-      "subsystems/display-kms/patches/slices/48-xemtl-mps-correctness-and-qos.patch"
+      "subsystems/display-kms/patches/slices/48-xemtl-mps-correctness-and-qos.patch",
+      "subsystems/display-kms/patches/slices/50-xemtl-async-library-and-functions.patch",
+      "subsystems/display-kms/patches/slices/51-xemtl-adaptive-descriptor-batches.patch",
+      "subsystems/display-kms/patches/slices/52-xemtl-compact-first-allocations.patch"
     ],
     "kms_translator": [
       "subsystems/display-kms/patches/translator/01-air-inline-splat.patch",
@@ -233,7 +237,8 @@
       "subsystems/graphics-metal/patches/mesa-anv-bo-pool-cap.patch",
       "subsystems/graphics-metal/patches/mesa-anv-xegfx-conn.patch",
       "subsystems/graphics-metal/patches/mesa-anv-darwin-state-table.patch",
-      "subsystems/graphics-metal/patches/mesa-anv-small-init-and-trim.patch"
+      "subsystems/graphics-metal/patches/mesa-anv-small-init-and-trim.patch",
+      "subsystems/graphics-metal/patches/mesa-anv-descriptor-layout-and-demand-zero.patch"
     ],
     "videotoolbox": [
       "subsystems/media/patches/videotoolbox-gen12-av1-and-64-bindings.patch",

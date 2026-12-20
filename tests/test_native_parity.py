@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 from _paths import REPO, run_cases
 
@@ -63,6 +64,7 @@ def test_parse_pmset_assertions():
     assert parsed["counts"]["PreventUserIdleSystemSleep"] == 1
     assert len(parsed["sleep_blockers"]) == 1
     assert parsed["sleep_blockers"][0]["process"] == "coreaudiod"
+    assert "reason" not in parsed["sleep_blockers"][0]
 
 
 def test_parse_pmset_log_and_drain():
@@ -76,6 +78,17 @@ def test_parse_pmset_log_and_drain():
     session = parsed["battery_sleep_sessions"][0]
     assert session["hours"] == 8.0 and session["drop_pct"] == 6 and session["pct_per_hour"] == 0.75
     assert parsed["max_drain_pct_per_h"] == 0.75
+    for line in ("HID Activity", "Lid Open"):
+        changed = SAMPLE_PMSET_LOG.replace(line + " Using BATT", line + " Using AC")
+        assert not np.parse_pmset_log(changed)["battery_sleep_sessions"]
+
+
+def test_no_sleep_signoff_or_battery_id():
+    with patch.object(np, "_run") as run:
+        run.return_value.stdout = SAMPLE_PMSET_G + SAMPLE_PMSET_LOG + "\nInternalBattery-0 (id=98765432) 64%;"
+        result = np.check_power_sleep_audit()
+        assert result["status"] == "WARN"
+        assert result["data"]["battery"] == "64%" and "98765432" not in repr(result)
 
 
 def test_parse_wifi_link_sanitizes_ssid_and_bssid():
@@ -119,6 +132,27 @@ def test_render_report():
     assert "WebGPU CTS" in out and "Khronos WebGL 2.0 CTS" in out
     compact = np.render_report(rows, show_external=False)
     assert "WebGPU CTS" not in compact
+
+
+def test_vt_first_use_and_transfer():
+    with patch.object(np, "_run") as run, patch.object(np, "_ensure_probe", return_value=Path("probe")):
+        assert np.check_vt_transfer(False)["status"] == "SKIP"
+        run.assert_not_called()
+        cp = run.return_value
+        cp.returncode = 0
+        cp.stdout = "cold 0/5 hardware sessions\nmetal 5/5 hardware sessions\n"
+        assert np.check_videotoolbox_hw(True)["status"] == "WARN"
+        cp.stdout = cp.stdout.replace("0/5", "5/5")
+        assert np.check_videotoolbox_hw(True)["status"] == "PASS"
+        cp.stdout = "cold 5/5 hardware sessions\nmetal 4/5 hardware sessions\n"
+        assert np.check_videotoolbox_hw(True)["status"] == "FAIL"
+        cp.stdout = "".join(f"{fmt} BGRA PASS 1.23 ms\n" for fmt in ("x420", "420v", "xf20", "420f"))
+        assert np.check_vt_transfer(True)["status"] == "PASS"
+        cp.returncode = 1
+        assert np.check_vt_transfer(True)["status"] == "FAIL"
+        cp.returncode = 0
+        cp.stdout = cp.stdout.replace("xf20", "x420")
+        assert np.check_vt_transfer(True)["status"] == "FAIL"
 
 
 if __name__ == "__main__":

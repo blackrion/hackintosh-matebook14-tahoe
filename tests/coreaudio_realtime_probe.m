@@ -19,7 +19,6 @@ typedef struct {
     mach_timebase_info_data_t tb;
     uint64_t lastTicks;
     _Atomic uint32_t count;
-    _Atomic uint32_t overloads;
     uint32_t intervalsUs[MAX_SAMPLES];
 } ProbeState;
 
@@ -135,19 +134,21 @@ int main(int argc, const char **argv) {
         }
 
         NSString *devName = copyDeviceName(dev);
-        Float64 sampleRate = 48000.0;
+        Float64 sampleRate = 0;
         sz = sizeof(sampleRate);
         AudioObjectPropertyAddress srAddr = {
-            kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertyScopeOutput, kAudioObjectPropertyElementMain
+            kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
         };
-        AudioObjectGetPropertyData(dev, &srAddr, 0, NULL, &sz, &sampleRate);
+        if (AudioObjectGetPropertyData(dev, &srAddr, 0, NULL, &sz, &sampleRate) != noErr ||
+            !isfinite(sampleRate) || sampleRate <= 0) return 2;
 
-        UInt32 bufFrames = 512;
+        UInt32 bufFrames = 0;
         sz = sizeof(bufFrames);
         AudioObjectPropertyAddress bfAddr = {
-            kAudioDevicePropertyBufferFrameSize, kAudioDevicePropertyScopeOutput, kAudioObjectPropertyElementMain
+            kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
         };
-        AudioObjectGetPropertyData(dev, &bfAddr, 0, NULL, &sz, &bufFrames);
+        if (AudioObjectGetPropertyData(dev, &bfAddr, 0, NULL, &sz, &bufFrames) != noErr || !bufFrames)
+            return 2;
 
         UInt32 transport = 0;
         sz = sizeof(transport);
@@ -162,14 +163,22 @@ int main(int argc, const char **argv) {
         mach_timebase_info(&st->tb);
 
         AudioObjectPropertyAddress ovAddr = {
-            kAudioDeviceProcessorOverload, kAudioDevicePropertyScopeOutput, kAudioObjectPropertyElementMain
+            kAudioDeviceProcessorOverload, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
         };
         dispatch_queue_t dq = dispatch_queue_create("flmh.coreaudio.overload", DISPATCH_QUEUE_SERIAL);
+        // HAL can have a queued notification when the output unit stops.
+        // Keep its counter owned by the block, separate from render state.
+        __block _Atomic uint32_t overloadCount = 0;
         AudioObjectPropertyListenerBlock ovBlock = ^(__unused UInt32 inNumberAddresses,
                                                      __unused const AudioObjectPropertyAddress *inAddresses) {
-            atomic_fetch_add_explicit(&st->overloads, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&overloadCount, 1, memory_order_relaxed);
         };
-        AudioObjectAddPropertyListenerBlock(dev, &ovAddr, dq, ovBlock);
+        err = AudioObjectAddPropertyListenerBlock(dev, &ovAddr, dq, ovBlock);
+        if (err != noErr) {
+            fprintf(stderr, "ERROR: CoreAudio overload listener unavailable (status=%d)\n", (int)err);
+            free(st);
+            return 2;
+        }
 
         AudioComponentDescription desc = {
             .componentType = kAudioUnitType_Output,
@@ -205,17 +214,21 @@ int main(int argc, const char **argv) {
         AudioOutputUnitStop(unit);
         AudioUnitUninitialize(unit);
         AudioComponentInstanceDispose(unit);
-        AudioObjectRemovePropertyListenerBlock(dev, &ovAddr, dq, ovBlock);
-
+        err = AudioObjectRemovePropertyListenerBlock(dev, &ovAddr, dq, ovBlock);
+        dispatch_sync(dq, ^{});
+        AudioDeviceID finalDevice = kAudioObjectUnknown;
+        sz = sizeof(finalDevice);
+        BOOL stable = AudioObjectGetPropertyData(kAudioObjectSystemObject, &defAddr, 0, NULL,
+                                                 &sz, &finalDevice) == noErr && finalDevice == dev;
         uint32_t rawCount = atomic_load_explicit(&st->count, memory_order_relaxed);
         uint32_t stored = rawCount < MAX_SAMPLES ? rawCount : MAX_SAMPLES;
-        uint32_t overloads = atomic_load_explicit(&st->overloads, memory_order_relaxed);
+        uint32_t overloads = atomic_load_explicit(&overloadCount, memory_order_relaxed);
 
         // Skip first 2 startup callbacks when evaluating steady-state jitter/lateness.
         uint32_t skip = stored > 4 ? 2 : 0;
         uint32_t n = stored > skip ? (stored - skip) : 0;
         uint32_t *sorted = n ? malloc(n * sizeof(uint32_t)) : NULL;
-        double nominalUs = (sampleRate > 0.0) ? ((double)bufFrames * 1e6 / sampleRate) : 11610.0;
+        double nominalUs = (double)bufFrames * 1e6 / sampleRate;
         uint32_t lateThresholdUs = (uint32_t)llround(nominalUs * 1.5);
         uint32_t lateCount = 0;
         if (sorted) {
@@ -230,12 +243,14 @@ int main(int argc, const char **argv) {
         uint32_t p95 = percentileU32(sorted, n, 95);
         uint32_t p99 = percentileU32(sorted, n, 99);
         uint32_t mx = n ? sorted[n - 1] : 0;
-        BOOL ok = (n >= 20 && overloads == 0 && lateCount == 0);
+        BOOL ok = (stable && err == noErr && sorted && n >= 20 && rawCount == stored &&
+                   overloads == 0 && lateCount == 0);
 
         if (jsonOut) {
             NSDictionary *payload = @{
                 @"ok": @(ok),
-                @"device": devName,
+                @"same_output_at_end": @(stable),
+                @"truncated": @(rawCount != stored),
                 @"transport": transportName(transport),
                 @"sample_rate_hz": @(sampleRate),
                 @"channels": @(channels),

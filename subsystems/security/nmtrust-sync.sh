@@ -158,7 +158,12 @@ if [ -e "$EXT_DIR/XeGfx.kext" ] || [ -L "$EXT_DIR/XeGfx.kext" ]; then
   echo "ABORT: Stray $EXT_DIR/XeGfx.kext detected (XeGfx.kext must remain ESP-only)." >&2
   exit 1
 fi
-OLD_INS="$(/usr/bin/kmutil inspect -a x86_64 -A "$AUXKC" 2>/dev/null || true)"
+OLD_INS=""
+if [ -e "$AUXKC" ]; then
+  OLD_INS="$(/usr/bin/kmutil inspect -a x86_64 -A "$AUXKC")" ||
+    { echo "ABORT: cannot inspect existing AuxKC. No change made." >&2; exit 1; }
+  [ -n "$OLD_INS" ] || { echo "ABORT: empty existing AuxKC inventory." >&2; exit 1; }
+fi
 
 # Transactional staging: back up any prior NMTrustList.kext so cleanup() restores it on failure
 if [ -d "$EXT_DIR/NMTrustList.kext" ]; then
@@ -210,5 +215,11 @@ print(f"Verified new AuxKC: {len(new_ids)} bundles (NMTrustList + 4 XeGfx kexts 
 PYEOF
 mv -f "$NEWKC" "$AUXKC"
 LIVE_TX=0
-/usr/sbin/kcditto && sync
+# The disk KC and trust list now match. Report a failed Preboot copy to
+# the caller so a paired swap can restore its files and run compensation.
+/usr/sbin/kcditto || {
+  echo "ERROR: AuxKC published but Preboot copy failed. Do not reboot until recovery is verified." >&2
+  exit 1
+}
+sync
 echo "PASS: NMTrustList.kext installed and AuxKC rebuilt (reboot manually when ready)."
