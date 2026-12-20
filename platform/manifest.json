@@ -221,7 +221,8 @@
       "subsystems/display-kms/patches/slices/51-xemtl-adaptive-descriptor-batches.patch",
       "subsystems/display-kms/patches/slices/52-xemtl-compact-first-allocations.patch",
       "subsystems/display-kms/patches/slices/53-xemtl-partial-clear-and-witness.patch",
-      "subsystems/display-kms/patches/slices/55-xemtl-gpu-metadata.patch"
+      "subsystems/display-kms/patches/slices/55-xemtl-gpu-metadata.patch",
+      "subsystems/display-kms/patches/slices/56-xemtl-fused-translate-reflect.patch"
     ],
     "kms_translator": [
       "subsystems/display-kms/patches/translator/01-air-inline-splat.patch",
@@ -229,7 +230,8 @@
       "subsystems/display-kms/patches/translator/03-air-intersect-cull.patch",
       "subsystems/display-kms/patches/translator/04-air-descriptor-helper-inline.patch",
       "subsystems/display-kms/patches/translator/05-air-bda-aggregate-pointer-provenance.patch",
-      "subsystems/display-kms/patches/translator/06-air-inline-device-handle-heap-loads.patch"
+      "subsystems/display-kms/patches/translator/06-air-inline-device-handle-heap-loads.patch",
+      "subsystems/display-kms/patches/translator/07-air-single-pass-translate-and-reflect.patch"
     ],
     "mesa_anv": [
       "subsystems/graphics-metal/patches/aw-0033-mesa-anv-xemtl-residency-pointer-push.patch",

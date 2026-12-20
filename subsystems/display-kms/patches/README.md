@@ -59,6 +59,7 @@
 | `53-xemtl-partial-clear-and-witness` | plugin |
 | `54-kernel-gpu-identity-and-telemetry` | core |
 | `55-xemtl-gpu-metadata` | plugin |
+| `56-xemtl-fused-translate-reflect` | plugin |
 
 Slice 53 preserves attachment contents for explicit Metal renderTargetWidth/Height clears by using a LOAD render pass and vkCmdClearAttachments over the requested rectangle. Implicit multiple-attachment size differences retain the existing fullclear compatibility path. The completion witness invalidates non-coherent mappings before host reads and rejects a numbered witness unless its fill is recorded in the command buffer that enters the fence submit.
 
@@ -226,3 +227,5 @@ are fine) named `wtl_nvidia_gfx_core`, `wtl_nvidia_gfx_plugin`, `arrow_whatever`
 `s0ixstandby`. Each must contain its manifest commit. The canary exports clean trees, applies the pinned
 ArrowWhatever component chains before the FLMH stack and fails on missing inputs or conflicts.
 Run `python3 platform/tools/upstream_canary.py --strict` with those inputs for an offline replay.
+
+Translator Patch 07 performs one sanitized AIR reflection alongside translation, returns the same reflection JSON through backward-compatible fused C ABI entry points, and skips visible-function reference specialization when the specialized AIR has no `.MTL_VISIBLE_FN_REF`. Slice 56 loads those entry points when available, seeds the existing `refl1` memory and atomic disk caches, and falls back to the legacy translator symbols on older dylibs.

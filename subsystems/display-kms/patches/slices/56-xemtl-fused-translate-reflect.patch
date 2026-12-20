@@ -1,0 +1,223 @@
+diff --git a/plugin/NVMTLLibraryLoad.m b/plugin/NVMTLLibraryLoad.m
+--- a/plugin/NVMTLLibraryLoad.m
++++ b/plugin/NVMTLLibraryLoad.m
+@@ -38,8 +38,13 @@
+ typedef int (*nvmtl_refl_fn)(const char *ll, const char *stage, uint8_t **out, size_t *out_len, char *err, size_t err_len);
+ typedef int (*nvmtl_refl_fc_fn)(const char *ll, const char *stage,
+                                 const uint32_t *idx, const uint32_t *sizes, const uint8_t **payloads, size_t n,
+                                 uint8_t **out, size_t *out_len, char *err, size_t err_len);
++typedef int (*nvmtl_translate_refl_fn)(const char *ll, const char *stage, uint8_t **out, size_t *out_len,
++                                       uint8_t **refl_out, size_t *refl_len, char *err, size_t err_len);
++typedef int (*nvmtl_fc_refl_fn)(const char *ll, const char *stage, const uint32_t *idx, const uint32_t *sizes,
++                                const uint8_t *const *payloads, size_t n, uint8_t **out, size_t *out_len,
++                                uint8_t **refl_out, size_t *refl_len, char *err, size_t err_len);
+ typedef void (*nvmtl_free_fn)(uint8_t *p, size_t len);
+ 
+ typedef int (*nvmtl_lower_fn)(const uint8_t *, size_t, uint8_t **, size_t *, char *, size_t);
+ static nvmtl_lower_fn xlate_lower;
+@@ -76,9 +81,11 @@
+ static nvmtl_sampler_fn xlate_sampler;
+ typedef void (*nvmtl_tglen_fn)(const uint32_t *, uint32_t);
+ static nvmtl_tglen_fn xlate_tglen;
+ static nvmtl_fc_fn xlate_fc;
++static nvmtl_fc_refl_fn xlate_fc_refl;
+ static nvmtl_refl_fn xlate_refl;
++static nvmtl_translate_refl_fn xlate_refl_fused;
+ static nvmtl_refl_fc_fn xlate_refl_fc;
+ static nvmtl_free_fn xlate_free;
+ typedef int (*nvmtl_vrefs_fn)(const char *, uint8_t **, size_t *, char *, size_t);
+ typedef int (*nvmtl_link_fn)(const char *, const char *, const char *const *, const char *const *, size_t, uint8_t **, size_t *, char *, size_t);
+@@ -118,8 +125,12 @@
+         xlate_sampler = (nvmtl_sampler_fn)dlsym(h, "nvmtl_translate_samplers");
+         xlate_tglen = (nvmtl_tglen_fn)dlsym(h, "nvmtl_translate_set_threadgroup_lengths");
+         if (!xlate_tglen) nvlog("translate: no nvmtl_translate_set_threadgroup_lengths in this translator — dynamic threadgroup memory stays unsized (MPS convolutions read zeros)");
+         xlate_fc = (nvmtl_fc_fn)dlsym(h, "nvmtl_translate_fc");
++        xlate_fc_refl = (nvmtl_fc_refl_fn)dlsym(h, "nvmtl_translate_fc_with_refl");
++        xlate_refl_fused = (nvmtl_translate_refl_fn)dlsym(h, "nvmtl_translate_with_refl");
++        if (!xlate_fc_refl) xlate_fc_refl = NULL;
++        if (!xlate_refl_fused) xlate_refl_fused = NULL;
+         xlate_vrefs = (nvmtl_vrefs_fn)dlsym(h, "nvmtl_visible_refs");
+         xlate_link = (nvmtl_link_fn)dlsym(h, "nvmtl_link_visible");
+         xlate_link_rt = (nvmtl_link_rt_fn)dlsym(h, "nvmtl_link_runtime");
+         if (!xlate_link_rt) nvlog("translate: no nvmtl_link_runtime in this translator - visible function tables cannot be linked");
+@@ -144,8 +155,11 @@
+ #define NVMTL_AIRCACHE_DIR "/Library/GPUBundles/xemtl/aircache"
+ #endif
+ 
+ static _Atomic unsigned long gAirHit, gAirMiss, gAirStored;
++@class XeMTLAirDigest;
++static _Atomic unsigned long gRfHit, gRfMiss, gRfStored;
++static void nvmtl_refl_cache_seed(XeMTLAirDigest *airDigest, NSString *stage, NSDictionary *fc, NSData *reflJson);
+ 
+ #define NVMTL_SHARED_RO_ROOT "/Library/GPUBundles/xemtl"
+ // The RO tree follows the loaded bundle, never HOME, cwd or a search path.
+ // A staged copy must have a private, same-owner sibling. Installed bundles
+@@ -1322,15 +1336,30 @@
+         NSString *spvp = enabled && !spvData ? nvmtl_spvcache_rw(leaf) : nil;
+         if (enabled && !spvData) spvData = nvmtl_spvcache_read(leaf, spvp, &spvFromShared);
+         int hit = spvData != nil;
+         uint8_t *spv = NULL; size_t spvn = 0; char err[512] = { 0 };
++        NSData *fusedReflection = nil;
+         if (hit) { gSpvHit++; if (spvp && !spvFromShared) nvmtl_safe_utimes(spvp); }
+         else {
+             gSpvMiss++;
+-            if (xlate(ll.UTF8String, stage.UTF8String, &spv, &spvn, err, sizeof err) != 0) {
+-                nvlog("library: translate %s (%s) FAILED: %s", name.UTF8String, stage.UTF8String, err); if (error) *error = @(err); return nil;
++            uint8_t *fusedRefl = NULL; size_t fusedReflLen = 0;
++            int xrc = xlate_refl_fused
++                ? xlate_refl_fused(ll.UTF8String, stage.UTF8String, &spv, &spvn, &fusedRefl, &fusedReflLen, err, sizeof err)
++                : xlate(ll.UTF8String, stage.UTF8String, &spv, &spvn, err, sizeof err);
++            if (xrc != 0) {
++                if (fusedRefl && xlate_free) xlate_free(fusedRefl, fusedReflLen);
++                nvlog("library: translate %s (%s) FAILED: %s", name.UTF8String, stage.UTF8String, err);
++                if (error) *error = @(err);
++                return nil;
+             }
+             spvData = [NSData dataWithBytes:spv length:spvn];
++            if (fusedRefl && fusedReflLen) {
++                NSData *rj = [NSData dataWithBytes:fusedRefl length:fusedReflLen];
++                fusedReflection = rj;
++                nvmtl_refl_cache_seed(nvmtl_air_state(ll), stage, @{}, rj);
++                if (xlate_free) xlate_free(fusedRefl, fusedReflLen);
++                fusedRefl = NULL;
++            }
+             if (spvp && nvmtl_cache_write_atomic(spvData, spvp)) {
+                 gSpvStored++;
+                 atomic_fetch_add_explicit(&gSpvAdded, (unsigned long long)spvData.length, memory_order_relaxed);
+             } else if (spvp) {
+@@ -1343,19 +1372,21 @@
+         if (spv && xlate_free) xlate_free(spv, spvn);
+         { double ms = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6;
+           nvtrace("XLATE %s %s %zu B %.1f ms %s", name.UTF8String, stage.UTF8String, (size_t)spvData.length, ms, hit ? "hit" : "miss"); }
+         nvlog("library: %s (%s) -> %zu bytes of SPIR-V (%s)", name.UTF8String, stage.UTF8String, (size_t)spvData.length, hit ? "cache hit" : "translated");
+-        if (getenv("XEMTL_REFLECT") && xlate_refl) {
+-            uint8_t *j = NULL; size_t jn = 0; char je[512] = { 0 };
+-            if (xlate_refl(ll.UTF8String, stage.UTF8String, &j, &jn, je, sizeof je) == 0) {
+-                NSString *js = [[NSString alloc] initWithBytes:j length:jn encoding:NSUTF8StringEncoding];
++        if (getenv("XEMTL_REFLECT") && (xlate_refl || fusedReflection)) {
++            NSData *reflection = fusedReflection; uint8_t *j = NULL; size_t jn = 0; char je[512] = { 0 };
++            if (!reflection && xlate_refl && xlate_refl(ll.UTF8String, stage.UTF8String, &j, &jn, je, sizeof je) == 0)
++                reflection = [NSData dataWithBytes:j length:jn];
++            if (reflection) {
++                NSString *js = [[NSString alloc] initWithData:reflection encoding:NSUTF8StringEncoding];
+                 NSRange ab = [js rangeOfString:@"argument_buffer_fields"];
+                 if (ab.location != NSNotFound) {
+                     NSUInteger end = MIN(js.length, ab.location + 400);
+                     nvlog("reflect %s: %s", name.UTF8String, [[js substringWithRange:NSMakeRange(ab.location, end - ab.location)] UTF8String]);
+-                } else nvlog("reflect %s: no argument_buffer_fields in %zu bytes of reflection", name.UTF8String, jn);
+-                if (xlate_free) xlate_free(j, jn);
++                } else nvlog("reflect %s: no argument_buffer_fields in %zu bytes of reflection", name.UTF8String, reflection.length);
+             } else nvlog("reflect %s FAILED: %s", name.UTF8String, je);
++            if (j && xlate_free) xlate_free(j, jn);
+         }
+     nvlog("library entry: spvcache %lu hit, %lu miss, %lu stored", gSpvHit, gSpvMiss, gSpvStored);
+     return spvData;
+ }
+@@ -1892,9 +1923,10 @@
+     return spv;
+ }
+ static NSData *nvmtl_fc_participate(XeMTLFcLease *lease, const char *input, const char *kind,
+                                     const uint32_t *idx, const uint32_t *sizes,
+-                                    const uint8_t *const *payloads, size_t n, NSString **err, BOOL *reused) {
++                                    const uint8_t *const *payloads, size_t n, NSString **err, BOOL *reused,
++                                    NSDictionary *fc, XeMTLAirDigest *airDigest) {
+     __unsafe_unretained XeMTLFcFlight *f = (__bridge XeMTLFcFlight *)lease->slot;
+     __unsafe_unretained NSString *memoKey = (__bridge NSString *)lease->key;
+     __unsafe_unretained NSString *ll = (__bridge NSString *)lease->air;
+     __unsafe_unretained NSString *stage = (__bridge NSString *)lease->stage;
+@@ -1904,13 +1936,21 @@
+         // Only a normal successful return transfers the translator's
+         // allocation. Never publish out parameters from an interrupted call.
+         uint8_t *bytes = NULL;
+         size_t length = 0;
+-        int rc = xlate_fc(input, kind, idx, sizes, payloads, n, &bytes, &length,
+-                          f->reason, sizeof f->reason);
++        uint8_t *reflBytes = NULL; size_t reflLength = 0;
++        int rc = (xlate_fc_refl && fc)
++            ? xlate_fc_refl(input, kind, idx, sizes, payloads, n, &bytes, &length,
++                            &reflBytes, &reflLength, f->reason, sizeof f->reason)
++            : xlate_fc(input, kind, idx, sizes, payloads, n, &bytes, &length,
++                       f->reason, sizeof f->reason);
+         nvmtl_in_fc = NO;
+         f->rc = rc;
+-        if (!rc) { f->bytes = bytes; f->length = length; }
++        if (!rc) {
++            f->bytes = bytes; f->length = length;
++            if (reflBytes && reflLength) nvmtl_refl_cache_seed(airDigest, (__bridge NSString *)lease->stage, fc, [NSData dataWithBytes:reflBytes length:reflLength]);
++        }
++        if (reflBytes && xlate_free) xlate_free(reflBytes, reflLength);
+         f->returned = YES;
+         nvmtl_fc_complete((void *)lease->slot);
+         lease->published = YES;
+     } else if (!nvmtl_fc_join(f)) {
+@@ -1928,9 +1968,10 @@
+ }
+ static NSData *nvmtl_fc_translate_once(__unsafe_unretained NSString *memoKey,
+                                        __unsafe_unretained NSString *ll, __unsafe_unretained NSString *stage,
+                                        const uint32_t *idx, const uint32_t *sizes,
+-                                       const uint8_t *const *payloads, size_t n, NSString **err, BOOL *reused) {
++                                       const uint8_t *const *payloads, size_t n, NSString **err, BOOL *reused,
++                                       NSDictionary *fc, XeMTLAirDigest *airDigest) {
+     if (nvmtl_in_fc || !nvmtl_xlate_ready() || !xlate_fc || !ll || !stage.length || getenv("NVMTL_DUMP_RETRY_LL"))
+         return nvmtl_fc_independent(memoKey, ll, stage, idx, sizes, payloads, n, err);
+     const char *input = ll.UTF8String, *kind = stage.UTF8String;
+     XeMTLFcLease lease = {0};
+@@ -1960,9 +2001,9 @@
+     // Keep the original exception through cleanup without a strong local across @throw.
+     __autoreleasing id raised = nil;
+     pthread_cleanup_push(nvmtl_fc_release, &lease);
+     @try {
+-        result = nvmtl_fc_participate(&lease, input, kind, idx, sizes, payloads, n, err, reused);
++        result = nvmtl_fc_participate(&lease, input, kind, idx, sizes, payloads, n, err, reused, fc, airDigest);
+     } @catch (id e) { raised = e; }
+     pthread_cleanup_pop(1);
+     if (raised) @throw raised;
+     return result;
+@@ -2138,9 +2179,9 @@
+                     if (!pay) return;
+                     for (size_t k = 0; k < n; k++) pay[k] = bytes[k];
+                     NSString *e = nil;
+                     BOOL reused = NO;
+-                    NSData *spv = nvmtl_fc_translate_once(path.lastPathComponent, llCopy, stage, idx, sz, pay, n, &e, &reused);
++                    NSData *spv = nvmtl_fc_translate_once(path.lastPathComponent, llCopy, stage, idx, sz, pay, n, &e, &reused, nil, nvmtl_air_state(llCopy));
+                     if (spv && nvmtl_is_spirv(spv)) {
+                         if (!reused && nvmtl_fcwarm_write_atomic(spv, path)) gFcStored++;
+                         os_unfair_lock_lock(&gFcWarmLock);
+                         task->result = spv;
+@@ -2233,9 +2274,9 @@
+         }
+     }
+     BOOL reused = NO;
+     NSData *result = fcCacheOn && memoKey
+-        ? nvmtl_fc_translate_once(memoKey, ll, stage, idx, sizes, payloads, n, err, &reused)
++        ? nvmtl_fc_translate_once(memoKey, ll, stage, idx, sizes, payloads, n, err, &reused, constants, airDigest)
+         : nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
+     if (reused) { gFcHit++; if (path) nvmtl_cache_touch(path); return result; }
+     gFcMiss++;
+     const uint64_t elapsed_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0;
+@@ -2289,9 +2330,24 @@
+               function->_fname.UTF8String ?: "?", (unsigned long)fc.count);
+     return xlate_refl(ll.UTF8String, stage.UTF8String, j, jn, e, elen);
+ }
+ 
+-static _Atomic unsigned long gRfHit, gRfMiss, gRfStored;
++static void nvmtl_refl_cache_seed(XeMTLAirDigest *airDigest, NSString *stage, NSDictionary *fc, NSData *reflJson)
++{
++    if (getenv("XEMTL_REFLCACHE_OFF") || getenv("XEMTL_SPVCACHE_OFF") || !reflJson.length) return;
++    id obj = [NSJSONSerialization JSONObjectWithData:reflJson options:0 error:NULL];
++    if (![obj isKindOfClass:NSDictionary.class] || ![(NSDictionary *)obj count] || !airDigest) return;
++    NSDictionary *config = @{ @"stage": stage ?: @"", @"fc": fc ?: @{}, @"fcx": @(xlate_refl_fc != NULL) };
++    if (![NSJSONSerialization isValidJSONObject:config]) return;
++    NSData *keyJson = [NSJSONSerialization dataWithJSONObject:config options:NSJSONWritingSortedKeys error:NULL];
++    NSString *memoKey = keyJson ? nvmtl_spvcache_path_air(airDigest, keyJson, @"refl1") : nil;
++    if (!memoKey) return;
++    [nvmtl_memo() setObject:reflJson forKey:memoKey cost:reflJson.length];
++    NSString *path = nvmtl_spvcache_rw(memoKey);
++    if (path) { NSData *copy = [reflJson copy]; NSString *file = [path copy];
++        nvmtl_cache_io(^{ if (nvmtl_fcwarm_write_atomic(copy, file)) gRfStored++; }); }
++}
++
+ static NSData *nvmtl_reflect_air_cached(XeMTLFunction *function, NSString *ll, NSString *stage, char *e, size_t elen)
+ {
+     XeMTLAirDigest *airDigest = nvmtl_air_state(ll);
+     NSDictionary *fc = (function && [function->_fc isKindOfClass:[NSDictionary class]]) ? function->_fc : @{};

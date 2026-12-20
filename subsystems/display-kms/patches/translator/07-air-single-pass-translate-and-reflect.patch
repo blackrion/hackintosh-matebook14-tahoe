@@ -1,0 +1,185 @@
+diff --git a/translator/wrapper/src/lib.rs b/translator/wrapper/src/lib.rs
+--- a/translator/wrapper/src/lib.rs
++++ b/translator/wrapper/src/lib.rs
+@@ -59,11 +59,13 @@
+     }
+     o
+ }
+ 
+-fn formatless_options(ll: &str, st: Stage, caps: u32) -> Option<metal2vulkan::passes::TransformOptions> {
++fn formatless_options_from_refl(
++    refl: &metal2vulkan::reflect::ShaderReflection,
++    caps: u32,
++) -> Option<metal2vulkan::passes::TransformOptions> {
+     use metal2vulkan::reflect::{ResourceAccess as A, ResourceKind as K};
+-    let refl = metal2vulkan::reflect_sanitized(ll, st, metal2vulkan::passes::TransformOptions::default()).ok()?;
+     let mut idx: Vec<usize> = refl.bindings.iter().filter(|b| {
+         (b.kind == K::StorageImage || (matches!(b.kind, K::TextureArray | K::EmbeddedArgBufferTexture) && b.access == Some(A::Storage)))
+             && b.texture_shape.as_ref().is_some_and(|t| matches!(t.component, metal2vulkan::meta::TextureComponent::Float))
+     }).filter_map(|b| usize::try_from(b.metal_index).ok()).collect();
+@@ -75,8 +77,60 @@
+         read_without_format: caps & 1 != 0, write_without_format: caps & 2 != 0 } };
+     for i in idx { if let Some(s) = o.runtime_storage_image_states.get_mut(i) { *s = Some(state); } }
+     Some(o)
+ }
++fn formatless_options(ll: &str, st: Stage, caps: u32) -> Option<metal2vulkan::passes::TransformOptions> {
++    let refl = metal2vulkan::reflect_sanitized(ll, st, metal2vulkan::passes::TransformOptions::default()).ok()?;
++    formatless_options_from_refl(&refl, caps)
++}
++
++fn translate_one_as_written_with_refl(
++    ll: &str,
++    st: Stage,
++    refl: Option<&metal2vulkan::reflect::ShaderReflection>,
++) -> Result<Vec<u8>, String> {
++    let caps = CAPS.load(Ordering::Relaxed);
++    if let Some(o) = if caps != 0 { refl.and_then(|r| formatless_options_from_refl(r, caps)) } else { None } {
++        match metal2vulkan::translate_native_no_retry_constructed_with_options(ll, st, apply_tg(o)) {
++            Ok(v) => return Ok(v),
++            Err(e) => eprintln!("nvmtl_translate: formatless storage images refused, falling back: {e}"),
++        }
++    }
++    metal2vulkan::translate_native_no_retry_constructed_with_options(
++        ll, st, apply_tg(metal2vulkan::passes::TransformOptions::default()),
++    )
++}
++
++fn translate_one_with_refl_inner(
++    ll: &str,
++    st: Stage,
++    want_refl: bool,
++) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
++    let caps = CAPS.load(Ordering::Relaxed);
++    let refl = if caps != 0 || want_refl {
++        metal2vulkan::reflect_sanitized(ll, st, metal2vulkan::passes::TransformOptions::default()).ok()
++    } else { None };
++    match translate_one_as_written_with_refl(ll, st, refl.as_ref()) {
++        Ok(spv) => {
++            let json = if want_refl { refl.and_then(|r| serde_json::to_vec(r).ok()) } else { None };
++            Ok((spv, json))
++        }
++        Err(e) if e.contains("sampler operand is a pointer") || e.contains("pointer placeholder")
++            || e.contains("missing pointer storage") || e.contains("sampler operand is not a sampler") => {
++            let inlined = metal2vulkan::inline_and_forward_object_fields(ll);
++            if inlined.is_none() && !e.contains("sampler operand") { return Err(e) }
++            let retry = inlined.as_deref().unwrap_or(ll);
++            if let Some(path) = std::env::var_os("NVMTL_DUMP_RETRY_LL") { let _ = std::fs::write(path, retry); }
++            let how = if inlined.is_some() { "with helpers inlined and object fields forwarded" }
++                      else { "with argument-buffer samplers from the sampler heap" };
++            let spv = metal2vulkan::with_argument_buffer_samplers(|| translate_one_as_written(retry, st))
++                .map_err(|e2| format!("{e}; retry {how}: {e2}"))?;
++            Ok((spv, None))
++        }
++        Err(e) => Err(e),
++    }
++}
++
+ fn translate_one(ll: &str, st: Stage) -> Result<Vec<u8>, String> {
+     match translate_one_as_written(ll, st) {
+         Ok(v) => Ok(v),
+         // A module whose pointers (a sampler's address in an argument buffer, a threadgroup array's address) reach their use
+@@ -444,16 +498,18 @@
+     // Closing the graph against an EMPTY linkage renames each unsupplied stub off `.MTL_VISIBLE_FN_REF`,
+     // so a dead reference folds away here and a LIVE one is still refused at emission, by name. That is
+     // the contract batch 51 already uses for a partly supplied pipeline; a pipeline that really links
+     // functions arrives through nvmtl_translate_linked and does not reach this path.
+-    let specialized = match metal2vulkan::linked_functions::specialize_visible_function_references(
+-        specialized.as_ref(),
+-        &metal2vulkan::linked_functions::LinkedFunctionLinkage::default(),
+-    ) {
+-        Ok(v) => v,
+-        Err(e) => { set_err(&format!("visible function reference: {e}")); return -1; }
+-    };
+-    match translate_one(specialized.as_str(), st) {
++    let specialized = if specialized.contains(".MTL_VISIBLE_FN_REF") {
++        match metal2vulkan::linked_functions::specialize_visible_function_references(
++            specialized.as_ref(),
++            &metal2vulkan::linked_functions::LinkedFunctionLinkage::default(),
++        ) {
++            Ok(v) => v,
++            Err(e) => { set_err(&format!("visible function reference: {e}")); return -1; }
++        }
++    } else { specialized };
++    match translate_one_with_refl_inner(specialized.as_str(), st, false).map(|(spv, _)| spv) {
+         Ok(spv) => {
+             let mut b = spv.into_boxed_slice();
+             unsafe { *out = b.as_mut_ptr(); *out_len = b.len(); }
+             std::mem::forget(b);
+@@ -462,8 +518,77 @@
+         Err(e) => { set_err(&e); -1 }
+     }
+ }
+ 
++fn stage_from_c(stage: *const c_char, set_err: &dyn Fn(&str)) -> Option<Stage> {
++    let text = match unsafe { CStr::from_ptr(stage) }.to_str() {
++        Ok(s) => s,
++        Err(_) => { set_err("stage is not utf-8"); return None; }
++    };
++    match text {
++        "vertex" => Some(Stage::Vertex), "fragment" => Some(Stage::Fragment), "kernel" => Some(Stage::Kernel),
++        _ => { set_err("stage must be vertex|fragment|kernel"); None }
++    }
++}
++fn write_bytes(out: *mut *mut u8, out_len: *mut usize, bytes: Vec<u8>) {
++    let mut b = bytes.into_boxed_slice();
++    unsafe { *out = b.as_mut_ptr(); *out_len = b.len(); }
++    std::mem::forget(b);
++}
++#[no_mangle]
++pub extern "C" fn nvmtl_translate_with_refl(
++    ll: *const c_char, stage: *const c_char, out: *mut *mut u8, out_len: *mut usize,
++    refl_out: *mut *mut u8, refl_len: *mut usize, err: *mut c_char, err_len: usize,
++) -> i32 {
++    let set_err = |msg: &str| unsafe { if !err.is_null() && err_len > 0 { let b = msg.as_bytes(); let n = b.len().min(err_len - 1); std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, n); *err.add(n) = 0; } };
++    if !refl_out.is_null() { unsafe { *refl_out = std::ptr::null_mut(); } }
++    if !refl_len.is_null() { unsafe { *refl_len = 0; } }
++    if ll.is_null() || stage.is_null() || out.is_null() || out_len.is_null() { return -1; }
++    let text = match unsafe { CStr::from_ptr(ll) }.to_str() { Ok(s) => s, Err(_) => { set_err("ll is not utf-8"); return -1; } };
++    let st = match stage_from_c(stage, &set_err) { Some(s) => s, None => return -1 };
++    match translate_one_with_refl_inner(text, st, !refl_out.is_null() && !refl_len.is_null()) {
++        Ok((spv, refl)) => {
++            write_bytes(out, out_len, spv);
++            if !refl_out.is_null() && !refl_len.is_null() { if let Some(json) = refl { write_bytes(refl_out, refl_len, json); } }
++            0
++        }
++        Err(e) => { dump_failed(text, st, &e); set_err(&e); -1 }
++    }
++}
++#[no_mangle]
++pub extern "C" fn nvmtl_translate_fc_with_refl(
++    ll: *const c_char, stage: *const c_char, indices: *const u32, sizes: *const u32,
++    payloads: *const *const u8, n: usize, out: *mut *mut u8, out_len: *mut usize,
++    refl_out: *mut *mut u8, refl_len: *mut usize, err: *mut c_char, err_len: usize,
++) -> i32 {
++    let set_err = |msg: &str| unsafe { if !err.is_null() && err_len > 0 { let b = msg.as_bytes(); let k = b.len().min(err_len - 1); std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, k); *err.add(k) = 0; } };
++    if !refl_out.is_null() { unsafe { *refl_out = std::ptr::null_mut(); } }
++    if !refl_len.is_null() { unsafe { *refl_len = 0; } }
++    if ll.is_null() || stage.is_null() || out.is_null() || out_len.is_null() { return -1; }
++    if n > 0 && (indices.is_null() || sizes.is_null() || payloads.is_null()) { return -1; }
++    let text = match unsafe { CStr::from_ptr(ll) }.to_str() { Ok(s) => s, Err(_) => { set_err("ll is not utf-8"); return -1; } };
++    let st = match stage_from_c(stage, &set_err) { Some(s) => s, None => return -1 };
++    let mut values = Vec::with_capacity(n);
++    for i in 0..n {
++        let idx = unsafe { *indices.add(i) }; let len = unsafe { *sizes.add(i) } as usize; let ptr = unsafe { *payloads.add(i) };
++        if ptr.is_null() { set_err("null payload"); return -1; }
++        values.push((idx, unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()));
++    }
++    let specialized = match metal2vulkan::specialize_air_function_constants(text, &values) { Ok(v) => v, Err(e) => { set_err(&format!("AIR specialization: {e}")); return -1; } };
++    let specialized = if specialized.contains(".MTL_VISIBLE_FN_REF") {
++        match metal2vulkan::linked_functions::specialize_visible_function_references(specialized.as_ref(), &metal2vulkan::linked_functions::LinkedFunctionLinkage::default()) {
++            Ok(v) => v, Err(e) => { set_err(&format!("visible function reference: {e}")); return -1; }
++        }
++    } else { specialized };
++    match translate_one_with_refl_inner(specialized.as_str(), st, !refl_out.is_null() && !refl_len.is_null()) {
++        Ok((spv, refl)) => {
++            write_bytes(out, out_len, spv);
++            if !refl_out.is_null() && !refl_len.is_null() { if let Some(json) = refl { write_bytes(refl_out, refl_len, json); } }
++            0
++        }
++        Err(e) => { dump_failed(specialized.as_str(), st, &e); set_err(&e); -1 }
++    }
++}
+ #[no_mangle]
+ pub extern "C" fn nvmtl_reflect(
+     ll: *const c_char, stage: *const c_char,
+     out: *mut *mut u8, out_len: *mut usize,
