@@ -133,7 +133,7 @@ static uint64_t flmhSetReq(uint64_t mult, uint64_t a1, uint64_t a2, uint64_t a3)
     const int ac = __atomic_load_n(&gAcOnline, __ATOMIC_RELAXED);
     const int eppAc = __atomic_load_n(&gEpp, __ATOMIC_RELAXED);
     const int eppBat = __atomic_load_n(&gEppBat, __ATOMIC_RELAXED);
-    if (on || eppAc >= 0 || eppBat >= 0) {
+    if (gTurboMax && (on || eppAc >= 0 || eppBat >= 0)) {
         const uint64_t nv = flmh_hwp_rescale_scaled(v0, pkg0, on ? highest : 0, gTurboMax, ac, eppAc, eppBat);
         if (nv != v0) {
             wrmsr64(MSR_HWP_REQUEST, nv);
@@ -220,10 +220,9 @@ static void updatePowerSourceFor(IOService *svc)
 {
     if (!svc || !gPsLock) return;
     OSObject *obj = svc->copyProperty("ExternalConnected");
-    int val = -2;
+    int val = -1;
     if (auto *b = OSDynamicCast(OSBoolean, obj)) val = b->isTrue() ? 1 : 0;
     OSSafeReleaseNULL(obj);
-    if (val < 0) return;
     IOLockLock(gPsLock);
     if (gPsProvider == svc) __atomic_store_n(&gAcOnline, val, __ATOMIC_RELEASE);
     IOLockUnlock(gPsLock);
@@ -295,7 +294,7 @@ static void applyProfile(thread_call_param_t, thread_call_param_t)
     if (gCstWant) gCst = cstSet(true);
     cstDescribe();
     if (gPl1Want >= (int)kPl1MinW && gPl1Want <= (int)kPl1MaxW) (void)msrPl1Apply(gPl1Want);
-    if (gOrgSetReq) __atomic_store_n(&gOn, 1, __ATOMIC_RELEASE);   // takes effect at XCPM's next request on each CPU
+    if (gRoute == 1 && gTurboMax) __atomic_store_n(&gOn, 1, __ATOMIC_RELEASE);   // takes effect at XCPM's next request on each CPU
     const uint32_t curPl1 = gPowerUnitMsr ? flmh_rapl_pl1_watts(gPowerUnitMsr, rdmsr64(MSR_PKG_POWER_LIMIT)) : 0;
     SYSLOG("flmhpm", "profile: route %d (+0x%llx), rescale %d, turbo_max %u, ac %d, EPP(ac=%d,bat=%d), C8/C10 %d, msr_pl1 %uW (want %dW), idle table [%s]",
            gRoute, gRouteOff, __atomic_load_n(&gOn, __ATOMIC_RELAXED), gTurboMax, __atomic_load_n(&gAcOnline, __ATOMIC_RELAXED),
@@ -864,13 +863,18 @@ static void onPatcherLoad(void *, KernelPatcher &patcher)
     patcher.clearError();
     if (!base) gRoute = 2;
     else if (const mach_vm_address_t site = findSite(base)) {
-        // the site is a static routine with no symbol, so routeMultiple (symbol based) cannot name it
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        gOrgSetReq = patcher.routeFunction(site, reinterpret_cast<mach_vm_address_t>(flmhSetReq), true);
-#pragma clang diagnostic pop
-        if (patcher.getError() != KernelPatcher::Error::NoError) { gOrgSetReq = 0; patcher.clearError(); }
-        gRoute = gOrgSetReq ? 1 : 4;
+        // A long jump would overwrite the RIP-relative instruction at site + 8.
+        KernelPatcher::RouteRequest request {nullptr, flmhSetReq, gOrgSetReq};
+        request.from = site;
+        const bool routed = patcher.routeMultipleShort(KernelPatcher::KernelID, &request, 1);
+        const bool clean = patcher.getError() == KernelPatcher::Error::NoError;
+        if (!routed || !clean || !gOrgSetReq) {
+            gOrgSetReq = 0;
+            patcher.clearError();
+            gRoute = 4;
+        } else {
+            gRoute = 1;
+        }
     } else gRoute = 3;
 
     sysctl_register_oid(&sysctl__debug_flmhpm);
@@ -950,4 +954,4 @@ PluginConfiguration ADDPR(config) {
 // The kernel (and OpenCore's injector) only take a kext with a _kmod_info symbol; Xcode generates it, this build does not.
 extern "C" kern_return_t FLMHHybridPM_kern_start(kmod_info_t *, void *);
 extern "C" kern_return_t FLMHHybridPM_kern_stop(kmod_info_t *, void *);
-extern "C" { KMOD_EXPLICIT_DECL(com.flmh.FLMHHybridPM, "0.5.0", FLMHHybridPM_kern_start, FLMHHybridPM_kern_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.flmh.FLMHHybridPM, "0.5.1", FLMHHybridPM_kern_start, FLMHHybridPM_kern_stop) }

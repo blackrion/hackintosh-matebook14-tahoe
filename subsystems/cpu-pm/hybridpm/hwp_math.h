@@ -58,10 +58,11 @@ static inline uint64_t flmh_hwp_rescale_any(uint64_t req, uint64_t pkg, uint32_t
 static inline int flmh_hwp_effective_epp(uint32_t xcpm_epp, int ac_online, int epp_ac, int epp_bat,
                                          uint32_t eff_max, uint32_t turbo_max)
 {
+    if (!turbo_max || (ac_online != 0 && ac_online != 1)) return -1;
     const int target = (ac_online == 0) ? epp_bat : epp_ac;
     if (target < 0 || target > 255) return -1;
     if (xcpm_epp > 128u && (uint32_t)target < xcpm_epp) return -1;
-    if (turbo_max > 0u && eff_max > 0u && eff_max < turbo_max && (uint32_t)target < xcpm_epp) return -1;
+    if (eff_max > 0u && eff_max < turbo_max && (uint32_t)target < xcpm_epp) return -1;
     return target;
 }
 
@@ -73,6 +74,7 @@ static inline int flmh_hwp_effective_epp(uint32_t xcpm_epp, int ac_online, int e
 static inline uint64_t flmh_hwp_rescale_scaled(uint64_t req, uint64_t pkg, uint32_t highest, uint32_t turbo_max,
                                                int ac_online, int epp_ac, int epp_bat)
 {
+    if (!turbo_max) return req;
     const int pkg_ctl = (req & FLMH_HWP_PKG_CONTROL) != 0;
     const uint32_t min_r = pkg_ctl ? ((req & FLMH_HWP_VALID_MIN) ? (uint32_t)(req & 0xffu) : (uint32_t)(pkg & 0xffu))
                                    : (uint32_t)(req & 0xffu);
@@ -83,27 +85,16 @@ static inline uint64_t flmh_hwp_rescale_scaled(uint64_t req, uint64_t pkg, uint3
     const uint32_t xcpm_epp = pkg_ctl ? ((req & FLMH_HWP_VALID_EPP) ? (uint32_t)(req >> 24) & 0xffu : (uint32_t)(pkg >> 24) & 0xffu)
                                       : (uint32_t)(req >> 24) & 0xffu;
     uint64_t nv = req;
-    if (max != 0 && highest > 0 && highest < 0xffu) {
-        if (turbo_max > 0u) {
-            if (highest > turbo_max && min_r <= highest) {
-                uint32_t smax = (max >= turbo_max) ? highest : (max * highest + turbo_max / 2u) / turbo_max;
-                if (smax < min_r) smax = min_r;
-                if (smax > highest) smax = highest;
-                nv = (nv & ~0xFF00ULL) | ((uint64_t)smax << 8) | (pkg_ctl ? FLMH_HWP_VALID_MAX : 0ULL);
-                if (des) {
-                    uint32_t sdes = (des * highest + turbo_max / 2u) / turbo_max;
-                    if (sdes < min_r) sdes = min_r;
-                    if (sdes > smax) sdes = smax;
-                    nv = (nv & ~0xFF0000ULL) | ((uint64_t)sdes << 16) | (pkg_ctl ? FLMH_HWP_VALID_DES : 0ULL);
-                }
-            }
-        } else if (highest > max) {
-            nv = (nv & ~0xFF00ULL) | ((uint64_t)highest << 8) | (pkg_ctl ? FLMH_HWP_VALID_MAX : 0ULL);
-            if (des) {
-                uint32_t sdes = (des * highest + max / 2u) / max;
-                if (sdes > highest) sdes = highest;
-                nv = (nv & ~0xFF0000ULL) | ((uint64_t)sdes << 16) | (pkg_ctl ? FLMH_HWP_VALID_DES : 0ULL);
-            }
+    if (max && highest > turbo_max && highest < 0xffu && min_r <= highest) {
+        uint32_t smax = (max >= turbo_max) ? highest : (max * highest + turbo_max / 2u) / turbo_max;
+        if (smax < min_r) smax = min_r;
+        if (smax > highest) smax = highest;
+        nv = (nv & ~0xFF00ULL) | ((uint64_t)smax << 8) | (pkg_ctl ? FLMH_HWP_VALID_MAX : 0ULL);
+        if (des) {
+            uint32_t sdes = (des * highest + turbo_max / 2u) / turbo_max;
+            if (sdes < min_r) sdes = min_r;
+            if (sdes > smax) sdes = smax;
+            nv = (nv & ~0xFF0000ULL) | ((uint64_t)sdes << 16) | (pkg_ctl ? FLMH_HWP_VALID_DES : 0ULL);
         }
     }
     const int eff_epp = flmh_hwp_effective_epp(xcpm_epp, ac_online, epp_ac, epp_bat, max, turbo_max);

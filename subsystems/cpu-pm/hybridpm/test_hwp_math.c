@@ -104,10 +104,15 @@ int main(void) {
     eq("scaled ecore bat keeps xcpm",
        flmh_hwp_rescale_scaled(req_pkg, pkg_turbo, 36, 45, 0, 48, -1),
        req_pkg);
-    // 7. Unknown power source (-1 before battery matched): falls back to AC EPP 48 in normal mode
-    eq("scaled unknown ac fallback",
-       flmh_hwp_rescale_scaled(req_pkg, pkg_turbo, 36, 45, -1, 48, -1),
-       (req_pkg & ~0xFF000000ULL) | (48ULL << 24) | FLMH_HWP_VALID_EPP);
+    eq("unknown source preserves package EPP and valid bits",
+       flmh_hwp_rescale_scaled(req_pkg, pkg_turbo, 36, 45, -1, 48, 160), req_pkg);
+    eq("unknown source preserves direct EPP",
+       flmh_hwp_rescale_scaled(pkg_turbo, 0, 36, 45, -1, 48, 160), pkg_turbo);
+    eq("no turbo ratio preserves capped request",
+       flmh_hwp_rescale_scaled(pkg_lpm, 0, 57, 0, 1, 48, -1), pkg_lpm);
+    eq("no turbo ratio preserves thermal cap and inherited EPP",
+       flmh_hwp_rescale_scaled(req_pkg, pkg_therm, 57, 0, 1, 48, -1), req_pkg);
+    eq("no turbo ratio disables EPP alone", flmh_hwp_effective_epp(128, 1, 48, -1, 20, 0) == -1, 1);
     // 8. Package control with VALID_MIN=0: stale req.min (45 or 255) must NOT override pkg.min=4 or breach cap!
     const uint64_t req_pkg_stale_min45  = FLMH_HWP_PKG_CONTROL | req(45, 45, 45, 0x80);
     const uint64_t req_pkg_stale_min255 = FLMH_HWP_PKG_CONTROL | req(255, 45, 45, 0x80);
@@ -130,6 +135,23 @@ int main(void) {
 
     // SMC sensor arithmetic boundaries, kept in the same host-only executable.
     int valid = 0;
+    flmh_smc_cpu_temp(0x80000000u, 0, &valid, NULL);
+    eq("cpu missing target", valid, 0);
+    flmh_smc_gt_temp(0x80000000u, 0, &valid);
+    eq("gt missing target", valid, 0);
+    eq("cpu package valid", flmh_smc_cpu_temp(0x80200000u, 100u << 16, &valid, NULL), 68);
+    eq("cpu package flag", valid, 1);
+    eq("cpu package unsampled", flmh_smc_sample_fresh(1, 0), 0);
+    eq("cpu package at expiry", flmh_smc_sample_fresh(10000000001ULL, 1), 1);
+    eq("cpu package expired", flmh_smc_sample_fresh(10000000002ULL, 1), 0);
+    eq("rapl baseline only", flmh_smc_sample_fresh(100, 0), 0);
+    eq("rapl invalid interval", flmh_smc_rapl_interval_valid(10, 15000000001ULL), 0);
+    eq("rapl valid zero delta interval", flmh_smc_rapl_interval_valid(10, 50000000ULL), 1);
+    eq("rapl fresh", flmh_smc_sample_fresh(101, 100), 1);
+    eq("rapl expired", flmh_smc_sample_fresh(10000000101ULL, 100), 0);
+    eq("gt never sampled", flmh_smc_gt_fresh(1, 0), 0);
+    eq("gt at expiry", flmh_smc_gt_fresh(10000000001ULL, 1), 1);
+    eq("gt expired", flmh_smc_gt_fresh(10000000002ULL, 1), 0);
     eq("gt invalid", flmh_smc_gt_temp(0, 100, &valid), 0); eq("gt invalid flag", valid, 0);
     eq("gt decode", flmh_smc_gt_temp(0x80A00000u, 100, &valid), 68); eq("gt valid flag", valid, 1);
     eq("gt clamp", flmh_smc_gt_temp(0x80FF0000u, 100, &valid), 0);

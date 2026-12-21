@@ -20,6 +20,39 @@ def math_test() -> None:
     print(run_native("hybridpm_math", (BASE / "test_hwp_math.c").read_text(), "c", ["-std=c11", *WARN],
                      {"hwp_math.h": (BASE / "hwp_math.h").read_text(), "smc_math.h": (BASE / "smc_math.h").read_text()}))
 
+def route_test() -> None:
+    cpp = (BASE / "FLMHHybridPM.cpp").read_text()
+    route = cpp[cpp.index("const bool routed ="):cpp.index("} else gRoute = 3;")]
+    harness = r"""
+#include <assert.h>
+#include <stdio.h>
+struct KernelPatcher {
+    enum { KernelID = 0 };
+    enum class Error { NoError, Failed };
+    bool success, cleared;
+    Error error;
+    bool routeMultipleShort(int id, int *request, int count) {
+        assert(id == KernelID && *request == 42 && count == 1);
+        return success;
+    }
+    Error getError() { return error; }
+    void clearError() { cleared = true; error = Error::NoError; }
+};
+int main() {
+    using Error = KernelPatcher::Error;
+    for (int failures = 0; failures < 8; ++failures) {
+        KernelPatcher patcher {!(failures & 1), false, failures & 2 ? Error::Failed : Error::NoError};
+        int request = 42, gOrgSetReq = failures & 4 ? 0 : 123, gRoute = 0;
+        """ + route + r"""
+        assert(gRoute == (failures ? 4 : 1));
+        assert(gOrgSetReq == (failures ? 0 : 123));
+        assert(patcher.cleared == (failures != 0));
+    }
+    puts("PASS: short route and all return/error/trampoline combinations");
+}
+"""
+    print(run_native("hybridpm_route", harness, "cpp", ["-std=c++17", *WARN]))
+
 def hot_path_test() -> None:
     code = (BASE / "FLMHHybridPM.cpp").read_text(encoding="utf-8")
     hot = code[code.index("static uint64_t flmhSetReq("):code.index("// The routine XCPM uses")]
@@ -168,6 +201,110 @@ int main(void) {
     print(run_native("hybridpm_smc_math", math, "c", ["-std=c11", *WARN],
                      {"smc_math.h": (BASE / "smc_math.h").read_text(encoding="utf-8")}))
     cpp = (BASE / "FLMHSmcSensors.cpp").read_text(encoding="utf-8")
+    baseline = cpp[cpp.index("struct EnergyBaseline"):cpp.index("static EnergyBaseline")]
+    cache = cpp[cpp.index("struct SmcSnapshot"):cpp.index("static volatile bool gRaplReset")]
+    sample = cpp[cpp.index("static SmcSnapshot snapshotCopy"):cpp.index("static void pollSensors(")]
+    reader = cpp[cpp.index("class FLMHSensorValue"):cpp.index("static VirtualSMCAPI::Plugin")]
+    power = r"""
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include <initializer_list>
+#include "smc_math.h"
+static bool good = true;
+static uint32_t counter;
+static uint64_t now, gMchbar;
+static uint64_t smcNowNs() { return now; }
+static uint32_t readMsr(uint32_t, bool *ok) { *ok = good; return good ? counter : 0; }
+using thread_call_t = void *;
+static int wakes;
+static thread_call_t gPollCall = &wakes;
+static void thread_call_enter(thread_call_t) { ++wakes; }
+enum SMC_RESULT { SmcBadParameter, SmcDeviceAccessError, SmcSuccess };
+struct VirtualSMCValue {
+    uint8_t data[16] = {};
+    unsigned size = 4;
+    virtual SMC_RESULT readAccess() = 0;
+};
+""" + cache + baseline + sample + reader + r"""
+static void check(int kind, bool valid) {
+    gPollState = kPollIdle;
+    const int before = wakes;
+    FLMHSensorValue sensor(kind);
+    assert(sensor.readAccess() == (valid ? SmcSuccess : SmcDeviceAccessError));
+    assert(wakes == before + 1);
+}
+int main() {
+    constexpr uint64_t sec = 1000000000ULL;
+    now = sec;
+    check(1, false);
+    publishSnapshot(now, 0, 0, 0, 68, 100, 0, 0);
+    now += 10 * sec;
+    publishSnapshot(now, 0, 0, 0, -1, 0, 0, 0);
+    assert(snapshotCopy().pkgTemp == 68);
+    check(1, true);
+    ++now;
+    assert(snapshotCopy().pkgTemp == -1);
+    check(1, false);
+
+    EnergyBaseline pkg {}, ia {}, gt {};
+    auto poll = [&](uint32_t shift = 10, bool reset = false) {
+        pollPower(0, pkg, now, shift, reset, gCache.pkgMw, gCache.pkgMwSampleNs);
+    };
+    for (int k : {2,3,4,12,13,14}) check(k, false);
+    poll();
+    ++now;
+    poll();
+    check(3, false);
+    now += sec;
+    counter = 1024;
+    poll();
+    assert(snapshotCopy().pkgMw == 1000);
+    ++now;
+    poll();
+    assert(gCache.pkgMwSampleNs == now && snapshotCopy().pkgMw == 1000);
+    for (int k : {3,14}) check(k, true);
+    for (int k : {2,4,12,13}) check(k, false);
+    for (int i = 0; i < 2; ++i) {
+        now += sec;
+        pollPower(1, ia, now, 10, false, gCache.iaMw, gCache.iaMwSampleNs);
+        if (i) ++counter;
+        pollPower(2, gt, now, 10, false, gCache.gtMw, gCache.gtMwSampleNs);
+    }
+    assert(snapshotCopy().iaMw == 0);
+    now += 8 * sec + 1;
+    for (int k : {3,14}) check(k, false);
+    for (int k : {2,4,12,13}) check(k, true);
+    good = false;
+    pollPower(2, gt, now, 10, false, gCache.gtMw, gCache.gtMwSampleNs);
+    check(2, false);
+    check(12, false);
+    check(4, true);
+    poll();
+    assert(!pkg.ns);
+    good = true;
+    poll();
+    check(3, false);
+    now += sec;
+    poll();
+    check(3, true);
+    poll(10, true);
+    check(3, false);
+    now += sec;
+    poll();
+    check(3, true);
+    poll(0);
+    assert(!pkg.ns);
+    check(3, false);
+    poll();
+    now += 16 * sec;
+    poll();
+    for (int k : {2,3,4,12,13,14}) check(k, false);
+    puts("PASS: package expiry, RAPL validity, recovery, expiry and poller wakeups");
+}
+"""
+    print(run_native("hybridpm_rapl", power, "cpp", ["-std=c++17", *WARN],
+                     {"smc_math.h": (BASE / "smc_math.h").read_text()}))
     plist_text = subprocess.check_output(["plutil", "-convert", "json", "-o", "-", str(BASE / "Info.plist")], text=True)
     plist = json.loads(plist_text)
     assert "com.flmh.FLMHSmcSensors" in plist["IOKitPersonalities"]
@@ -182,6 +319,7 @@ int main(void) {
 if __name__ == "__main__":
     math_test()
     smc_sensors_test()
+    route_test()
     hot_path_test()
     perf_script_test()
     builder_and_pl1_rmw_test()

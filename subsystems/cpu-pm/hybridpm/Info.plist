@@ -8,9 +8,9 @@
 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 	<key>CFBundleName</key><string>FLMHHybridPM</string>
 	<key>CFBundlePackageType</key><string>KEXT</string>
-	<key>CFBundleShortVersionString</key><string>0.5.0</string>
+	<key>CFBundleShortVersionString</key><string>0.5.1</string>
 	<key>CFBundleSignature</key><string>????</string>
-	<key>CFBundleVersion</key><string>0.5.0</string>
+	<key>CFBundleVersion</key><string>0.5.1</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>as.vit9696.FLMHHybridPM</key>

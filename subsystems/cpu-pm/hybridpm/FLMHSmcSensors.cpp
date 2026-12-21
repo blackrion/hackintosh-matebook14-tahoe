@@ -6,7 +6,7 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <IOKit/pci/IOPCIDevice.h>
-#include <IOKit/pwr_mgt/IOPMPowerState.h>
+#include <IOKit/pwr_mgt/IOPMpowerState.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/thread_call.h>
 #include <sys/sysctl.h>
@@ -24,6 +24,7 @@ struct SmcSnapshot {
     uint32_t pkgMw, iaMw, gtMw, fan0, fan1, gtRaw;
     uint64_t mchbar;
     int pkgTemp, gtTemp, tjmax, gtValid;
+    bool pkgMwValid, iaMwValid, gtMwValid;
     uint64_t lastRead, readSeq;
 };
 // Wait-free per-field atomic telemetry storage: VirtualSMC calls readAccess()
@@ -31,7 +32,8 @@ struct SmcSnapshot {
 struct AtomicSmcCache {
     uint32_t pkgMw, iaMw, gtMw, fan0, fan1, gtRaw;
     uint64_t mchbar;
-    int pkgTemp, gtTemp, tjmax, gtValid;
+    int pkgTemp, gtTemp, tjmax;
+    uint64_t gtSampleNs, pkgSampleNs, pkgMwSampleNs, iaMwSampleNs, gtMwSampleNs;
     uint64_t lastRead, readSeq;
 };
 static AtomicSmcCache gCache {};
@@ -59,9 +61,11 @@ static void drainPollCall(thread_call_t call) {
     }
 }
 static IOMemoryMap *gMchMap = nullptr;
-static uint32_t gEnergyShift = 0;
-static uint32_t gPrevPkg = 0, gPrevIa = 0, gPrevGt = 0;
-static uint64_t gPrevRaplNs = 0;
+struct EnergyBaseline {
+    uint32_t counter;
+    uint64_t ns;
+};
+static EnergyBaseline gPkg, gIa, gGt;
 static uint64_t gMchbar = 0;
 static FLMHSmcSensors *gSelf = nullptr;
 static bool gPluginBuilt = false;
@@ -116,13 +120,20 @@ static uint32_t readGtRaw() {
 static SmcSnapshot snapshotCopy() {
     SmcSnapshot out {};
     out.gtRaw = __atomic_load_n(&gCache.gtRaw, __ATOMIC_RELAXED);
-    out.gtValid = __atomic_load_n(&gCache.gtValid, __ATOMIC_RELAXED);
-    out.gtTemp = __atomic_load_n(&gCache.gtTemp, __ATOMIC_RELAXED);
-    out.pkgTemp = __atomic_load_n(&gCache.pkgTemp, __ATOMIC_RELAXED);
+    const uint64_t now = smcNowNs();
+    auto fresh = [now](const uint64_t &stamp) {
+        return flmh_smc_sample_fresh(now, __atomic_load_n(&stamp, __ATOMIC_ACQUIRE));
+    };
+    out.gtValid = fresh(gCache.gtSampleNs);
+    out.gtTemp = out.gtValid ? __atomic_load_n(&gCache.gtTemp, __ATOMIC_RELAXED) : -1;
+    out.pkgTemp = fresh(gCache.pkgSampleNs) ? __atomic_load_n(&gCache.pkgTemp, __ATOMIC_RELAXED) : -1;
     out.tjmax = __atomic_load_n(&gCache.tjmax, __ATOMIC_RELAXED);
-    out.pkgMw = __atomic_load_n(&gCache.pkgMw, __ATOMIC_RELAXED);
-    out.iaMw = __atomic_load_n(&gCache.iaMw, __ATOMIC_RELAXED);
-    out.gtMw = __atomic_load_n(&gCache.gtMw, __ATOMIC_RELAXED);
+    out.pkgMwValid = fresh(gCache.pkgMwSampleNs);
+    out.pkgMw = out.pkgMwValid ? __atomic_load_n(&gCache.pkgMw, __ATOMIC_RELAXED) : 0;
+    out.iaMwValid = fresh(gCache.iaMwSampleNs);
+    out.iaMw = out.iaMwValid ? __atomic_load_n(&gCache.iaMw, __ATOMIC_RELAXED) : 0;
+    out.gtMwValid = fresh(gCache.gtMwSampleNs);
+    out.gtMw = out.gtMwValid ? __atomic_load_n(&gCache.gtMw, __ATOMIC_RELAXED) : 0;
     out.fan0 = __atomic_load_n(&gCache.fan0, __ATOMIC_RELAXED);
     out.fan1 = __atomic_load_n(&gCache.fan1, __ATOMIC_RELAXED);
     out.mchbar = __atomic_load_n(&gCache.mchbar, __ATOMIC_RELAXED);
@@ -132,20 +143,49 @@ static SmcSnapshot snapshotCopy() {
 }
 
 static void publishSnapshot(uint64_t now, uint32_t gtRaw, int gtValid, int gtTemp, int pkgTemp, int tj,
-                            uint32_t pkgMw, uint32_t iaMw, uint32_t gtMw, uint32_t fan0, uint32_t fan1) {
+                            uint32_t fan0, uint32_t fan1) {
     __atomic_store_n(&gCache.gtRaw, gtRaw, __ATOMIC_RELEASE);
-    __atomic_store_n(&gCache.gtValid, gtValid, __ATOMIC_RELEASE);
-    __atomic_store_n(&gCache.gtTemp, gtTemp, __ATOMIC_RELEASE);
-    __atomic_store_n(&gCache.pkgTemp, pkgTemp, __ATOMIC_RELEASE);
+    // Only a successful hardware sample extends the lifetime of the cached value.
+    if (gtValid) {
+        __atomic_store_n(&gCache.gtTemp, gtTemp, __ATOMIC_RELAXED);
+        __atomic_store_n(&gCache.gtSampleNs, now, __ATOMIC_RELEASE);
+    }
+    if (pkgTemp >= 0) {
+        __atomic_store_n(&gCache.pkgTemp, pkgTemp, __ATOMIC_RELAXED);
+        __atomic_store_n(&gCache.pkgSampleNs, now, __ATOMIC_RELEASE);
+    }
     __atomic_store_n(&gCache.tjmax, tj, __ATOMIC_RELEASE);
-    __atomic_store_n(&gCache.pkgMw, pkgMw, __ATOMIC_RELEASE);
-    __atomic_store_n(&gCache.iaMw, iaMw, __ATOMIC_RELEASE);
-    __atomic_store_n(&gCache.gtMw, gtMw, __ATOMIC_RELEASE);
     __atomic_store_n(&gCache.fan0, fan0, __ATOMIC_RELEASE);
     __atomic_store_n(&gCache.fan1, fan1, __ATOMIC_RELEASE);
     __atomic_store_n(&gCache.mchbar, gMchbar, __ATOMIC_RELEASE);
     __atomic_store_n(&gCache.lastRead, now, __ATOMIC_RELEASE);
     __atomic_store_n(&gCache.readSeq, __atomic_load_n(&gReadSeq, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
+}
+
+static bool samplePower(uint32_t msr, EnergyBaseline &base, uint64_t now,
+                        uint32_t shift, bool reset, bool previousValid, uint32_t &mw) {
+    bool ok = false;
+    const uint32_t counter = readMsr(msr, &ok);
+    if (!ok || !shift || shift > 31) {
+        base = {};
+        return false;
+    }
+    const uint64_t dt = now - base.ns;
+    const bool continuous = !reset && base.ns && now >= base.ns;
+    if (continuous && dt < 50000000ULL) return previousValid;
+    const bool valid = continuous && flmh_smc_rapl_interval_valid(shift, dt);
+    if (valid) mw = flmh_smc_rapl_mw(flmh_smc_rapl_delta(counter, base.counter), shift, dt);
+    base = {counter, now};
+    return valid;
+}
+
+static void pollPower(uint32_t msr, EnergyBaseline &base, uint64_t now, uint32_t shift,
+                      bool reset, uint32_t &value, uint64_t &stamp) {
+    uint32_t mw = __atomic_load_n(&value, __ATOMIC_RELAXED);
+    const bool fresh = flmh_smc_sample_fresh(now, __atomic_load_n(&stamp, __ATOMIC_ACQUIRE));
+    const bool valid = samplePower(msr, base, now, shift, reset, fresh, mw);
+    if (valid) __atomic_store_n(&value, mw, __ATOMIC_RELAXED);
+    __atomic_store_n(&stamp, valid ? now : 0, __ATOMIC_RELEASE);
 }
 
 static void pollSensors(thread_call_param_t, thread_call_param_t) {
@@ -156,37 +196,28 @@ static void pollSensors(thread_call_param_t, thread_call_param_t) {
     const uint64_t target = ((uint64_t)readMsr(kTempTarget, &okTarget));
     const uint64_t therm = ((uint64_t)readMsr(kPkgTherm, &okTherm));
     int pkgValid = 0, tj = 0;
-    int pkgTemp = flmh_smc_cpu_temp(therm, target, &pkgValid, &tj);
-    uint32_t raw = readGtRaw();
-    int gtValid = 0;
-    int gtTemp = flmh_smc_gt_temp(raw, tj, &gtValid);
-    const SmcSnapshot previous = snapshotCopy();
-    if (!gtValid) { gtTemp = previous.gtTemp; if (previous.gtValid) gtValid = 1; }
-
-    uint32_t pkg = 0, ia = 0, gt = 0;
-    const uint32_t unit = readMsr(kRaplUnit);
-    const uint32_t shift = (unit >> 8) & 0x1fu;
-    if (shift >= 1 && shift <= 31) gEnergyShift = shift;
-    const bool resetRapl = __atomic_exchange_n(&gRaplReset, false, __ATOMIC_ACQ_REL);
-    const uint64_t dt = gPrevRaplNs && now >= gPrevRaplNs ? now - gPrevRaplNs : 0;
-    if (resetRapl || !gPrevRaplNs || now < gPrevRaplNs || dt > 15000000000ULL) {
-        gPrevPkg = readMsr(kPkgEnergy); gPrevIa = readMsr(kIaEnergy); gPrevGt = readMsr(kGtEnergy); gPrevRaplNs = now;
-    } else if (dt < 50000000ULL) {
-        pkg = previous.pkgMw; ia = previous.iaMw; gt = previous.gtMw;
-    } else {
-        const uint32_t p = readMsr(kPkgEnergy), i = readMsr(kIaEnergy), g = readMsr(kGtEnergy);
-        pkg = flmh_smc_rapl_mw(flmh_smc_rapl_delta(p, gPrevPkg), gEnergyShift, dt);
-        ia = flmh_smc_rapl_mw(flmh_smc_rapl_delta(i, gPrevIa), gEnergyShift, dt);
-        gt = flmh_smc_rapl_mw(flmh_smc_rapl_delta(g, gPrevGt), gEnergyShift, dt);
-        gPrevPkg = p; gPrevIa = i; gPrevGt = g; gPrevRaplNs = now;
+    int pkgTemp = -1;
+    if (okTarget && okTherm) {
+        const int temp = flmh_smc_cpu_temp(therm, target, &pkgValid, &tj);
+        if (pkgValid) pkgTemp = temp;
     }
+    const uint32_t raw = readGtRaw();
+    int gtValid = 0;
+    const int gtTemp = flmh_smc_gt_temp(raw, tj, &gtValid);
+    const SmcSnapshot previous = snapshotCopy();
+
+    const uint32_t shift = (readMsr(kRaplUnit) >> 8) & 0x1fu;
+    const bool resetRapl = __atomic_exchange_n(&gRaplReset, false, __ATOMIC_ACQ_REL);
+    pollPower(kPkgEnergy, gPkg, now, shift, resetRapl, gCache.pkgMw, gCache.pkgMwSampleNs);
+    pollPower(kIaEnergy, gIa, now, shift, resetRapl, gCache.iaMw, gCache.iaMwSampleNs);
+    pollPower(kGtEnergy, gGt, now, shift, resetRapl, gCache.gtMw, gCache.gtMwSampleNs);
     uint32_t f0 = previous.fan0, f1 = previous.fan1;
     bool fans = false;
     if (!gLastFanNs || now - gLastFanNs >= 2000000000ULL) {
         fans = flmhReadWmiFans(&f0, &f1);
         gLastFanNs = now;
     }
-    publishSnapshot(now, raw, gtValid, gtTemp, pkgTemp, tj, pkg, ia, gt, f0, f1);
+    publishSnapshot(now, raw, gtValid, gtTemp, pkgTemp, tj, f0, f1);
     if (!gPluginBuilt) setupPlugin(fans);
 
     const uint64_t seen = __atomic_load_n(&gReadSeq, __ATOMIC_ACQUIRE);
@@ -238,7 +269,12 @@ public:
             case 11: { const uint8_t v[16] = {1,0,0,0,'R','i','g','h','t',' ','F','a','n',0,0,0}; memcpy(out,v,16); break; }
             default: break;
         }
-        memcpy(data, out, size);
+        // Invalid reads still wake the poller so the key can recover.
+        const bool invalid = (_kind == 0 && !s.gtValid) || (_kind == 1 && s.pkgTemp < 0) ||
+            ((_kind == 2 || _kind == 12) && !s.gtMwValid) ||
+            ((_kind == 3 || _kind == 14) && !s.pkgMwValid) ||
+            ((_kind == 4 || _kind == 13) && !s.iaMwValid);
+        if (!invalid) memcpy(data, out, size);
         __atomic_fetch_add(&gReadSeq, 1, __ATOMIC_RELEASE);
         __atomic_fetch_add(&gPollEnterInFlight, 1, __ATOMIC_ACQ_REL);
         uint32_t expected = kPollIdle;
@@ -247,11 +283,11 @@ public:
                 thread_call_enter(call);
         }
         __atomic_fetch_sub(&gPollEnterInFlight, 1, __ATOMIC_RELEASE);
-        return SmcSuccess;
+        return invalid ? SmcDeviceAccessError : SmcSuccess;
     }
 };
 
-static VirtualSMCAPI::Plugin gPlugin {"FLMHSmcSensors", parseModuleVersion("0.5.0"), VirtualSMCAPI::Version, {}, {}};
+static VirtualSMCAPI::Plugin gPlugin {"FLMHSmcSensors", parseModuleVersion("0.5.1"), VirtualSMCAPI::Version, {}, {}};
 static IONotifier *gVsmcNotifier = nullptr;
 static SMC_KEY key4(const char *p) { return SMC_MAKE_KEY(p[0], p[1], p[2], p[3]); }
 static void addKey(const char *name, uint32_t type, uint8_t kind, size_t len, bool hidden = false) {

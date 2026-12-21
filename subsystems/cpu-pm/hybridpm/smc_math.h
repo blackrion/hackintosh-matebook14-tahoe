@@ -3,10 +3,18 @@
 
 #include <stdint.h>
 
+static inline int flmh_smc_sample_fresh(uint64_t now, uint64_t sample_ns) {
+    return sample_ns && now >= sample_ns && now - sample_ns <= 10000000000ULL;
+}
+
+static inline int flmh_smc_gt_fresh(uint64_t now, uint64_t sample_ns) {
+    return flmh_smc_sample_fresh(now, sample_ns);
+}
+
 static inline int flmh_smc_gt_temp(uint32_t raw, int tjmax, int *valid) {
-    const int ok = (raw & 0x80000000u) != 0;
+    const int ok = tjmax > 0 && (raw & 0x80000000u) != 0;
     if (valid) *valid = ok;
-    if (!ok || tjmax < 0) return 0;
+    if (!ok) return 0;
     int t = tjmax - (int)((raw >> 16) & 0x7fu);
     if (t < 0) t = 0;
     if (t > tjmax) t = tjmax;
@@ -15,10 +23,10 @@ static inline int flmh_smc_gt_temp(uint32_t raw, int tjmax, int *valid) {
 
 static inline int flmh_smc_cpu_temp(uint64_t status, uint64_t target, int *valid, int *tjmax) {
     const int tj = (int)((target >> 16) & 0xffu);
-    const int ok = (status & 0x80000000ULL) != 0;
+    const int ok = tj > 0 && (status & 0x80000000ULL) != 0;
     if (valid) *valid = ok;
     if (tjmax) *tjmax = tj;
-    if (!ok || tj < 0) return 0;
+    if (!ok) return 0;
     int t = tj - (int)((status >> 16) & 0x7fu);
     if (t < 0) t = 0;
     if (t > tj) t = tj;
@@ -27,9 +35,13 @@ static inline int flmh_smc_cpu_temp(uint64_t status, uint64_t target, int *valid
 
 static inline uint32_t flmh_smc_rapl_delta(uint32_t cur, uint32_t prev) { return cur - prev; }
 
+static inline int flmh_smc_rapl_interval_valid(uint32_t shift, uint64_t dt_ns) {
+    return shift >= 1 && shift <= 31 && dt_ns >= 50000000ULL && dt_ns <= 15000000000ULL;
+}
+
 /* Return milliwatts.  Counter units are 1/(2^energy_shift) joule. */
 static inline uint32_t flmh_smc_rapl_mw(uint32_t delta, uint32_t energy_shift, uint64_t dt_ns) {
-    if (energy_shift < 1 || energy_shift > 31 || dt_ns < 50000000ULL || dt_ns > 15000000000ULL) return 0;
+    if (!flmh_smc_rapl_interval_valid(energy_shift, dt_ns)) return 0;
     const uint64_t unit = 1ULL << energy_shift;
     const uint64_t joule_ns = ((uint64_t)(delta >> energy_shift) * 1000000000ULL) +
         (((uint64_t)(delta & (uint32_t)(unit - 1ULL)) * 1000000000ULL) >> energy_shift);
