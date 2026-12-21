@@ -232,7 +232,8 @@
       "subsystems/display-kms/patches/translator/05-air-bda-aggregate-pointer-provenance.patch",
       "subsystems/display-kms/patches/translator/06-air-inline-device-handle-heap-loads.patch",
     "subsystems/display-kms/patches/translator/07-air-single-pass-translate-and-reflect.patch",
-    "subsystems/display-kms/patches/translator/08-air-hotpath-cfg-inline-opt.patch"
+    "subsystems/display-kms/patches/translator/08-air-hotpath-cfg-inline-opt.patch",
+    "subsystems/display-kms/patches/translator/09-air-batch-subst-and-inline-reuse.patch"
     ],
     "mesa_anv": [
       "subsystems/graphics-metal/patches/aw-0033-mesa-anv-xemtl-residency-pointer-push.patch",

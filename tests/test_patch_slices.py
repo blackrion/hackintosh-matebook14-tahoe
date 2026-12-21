@@ -1448,7 +1448,8 @@ int main(void) {
                           "05-air-bda-aggregate-pointer-provenance.patch",
                           "06-air-inline-device-handle-heap-loads.patch",
                          "07-air-single-pass-translate-and-reflect.patch",
-                         "08-air-hotpath-cfg-inline-opt.patch"])
+                         "08-air-hotpath-cfg-inline-opt.patch",
+                         "09-air-batch-subst-and-inline-reuse.patch"])
         self.assertEqual(target["patches"], stack.patch_files(stack.load_manifest(), stack.XEMTL_GROUPS))
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

@@ -1,0 +1,480 @@
+diff --git a/translator/translator/src/native/inline.rs b/translator/translator/src/native/inline.rs
+index 46f1c60..60cd1de 100644
+--- a/translator/translator/src/native/inline.rs
++++ b/translator/translator/src/native/inline.rs
+@@ -154,16 +154,19 @@ pub(super) fn inline_pointer_select_consumers(
+             }
+         }
+     }
+-    let mut source = san_ll.to_string();
+     let mut changed = false;
+     for (selected, consumer) in selected_consumers {
+         let targets = HashSet::from([consumer]);
+-        if let Some(inlined) = try_inline(&source, Some((&targets, selected.as_str(), entry_name)))
+-        {
+-            changed |= inlined != source;
+-            source = inlined;
+-        }
++        changed |= try_inline_items(
++            &mut items,
++            Some((&targets, selected.as_str(), entry_name)),
++        );
+     }
++    let source = if changed {
++        render(&items, san_ll.ends_with('\n'))
++    } else {
++        san_ll.to_string()
++    };
+     PointerConsumerInlining {
+         source,
+         requires_relooper: changed,
+@@ -176,27 +179,28 @@ pub(super) fn inline_cursor_call_sites(
+ ) -> Option<String> {
+     let mut ordered = sites.iter().collect::<Vec<_>>();
+     ordered.sort();
+-    let mut source = san_ll.to_string();
++    let mut items = parse_items(san_ll)?;
+     let mut changed = false;
+     for (callee, argument) in ordered {
+         let targets = HashSet::from([format!("@{}", callee.trim_start_matches('@'))]);
+-        let inlined = try_inline(&source, Some((&targets, argument.as_str(), None)))
+-            .filter(|next| next != &source)
+-            .or_else(|| try_inline(&source, Some((&targets, "", None))));
+-        if let Some(inlined) = inlined {
+-            changed |= inlined != source;
+-            source = inlined;
+-        }
++        let first = try_inline_items(&mut items, Some((&targets, argument.as_str(), None)));
++        let second = if first {
++            false
++        } else {
++            try_inline_items(&mut items, Some((&targets, "", None)))
++        };
++        changed |= first || second;
+     }
+-    changed.then_some(source)
++    changed.then(|| render(&items, san_ll.ends_with('\n')))
+ }
+ 
+-#[derive(Clone)]
++#[derive(Clone, PartialEq, Eq)]
+ struct FuncBlock {
+     header: String,
+     body: Vec<String>,
+ }
+ 
++#[derive(Clone, PartialEq, Eq)]
+ enum Item {
+     Func(FuncBlock),
+     Raw(Vec<String>),
+@@ -674,14 +678,25 @@ fn try_inline(
+     san_ll: &str,
+     targets: Option<(&HashSet<String>, &str, Option<&str>)>,
+ ) -> Option<String> {
+-    let items = parse_items(san_ll)?;
++    let mut items = parse_items(san_ll)?;
++    if !try_inline_items(&mut items, targets) {
++        return None;
++    }
++    Some(render(&items, san_ll.ends_with('\n')))
++}
+ 
++fn try_inline_items(
++    items: &mut Vec<Item>,
++    targets: Option<(&HashSet<String>, &str, Option<&str>)>,
++) -> bool {
+     let mut internal: HashMap<String, (DefSig, Vec<String>)> = HashMap::new();
+     let mut has_any_func = false;
+-    for it in &items {
++    for it in items.iter() {
+         if let Item::Func(f) = it {
+             has_any_func = true;
+-            let sig = parse_def_header(&f.header)?;
++            let Some(sig) = parse_def_header(&f.header) else {
++                return false;
++            };
+             if sig.internal
+                 && targets.is_none_or(|(targets, _selected, _entry)| targets.contains(&sig.name))
+             {
+@@ -692,37 +707,23 @@ fn try_inline(
+             }
+         }
+     }
+-    if !has_any_func || internal.is_empty() {
+-        return None;
+-    }
+-
+-    if internal_callgraph_has_cycle(&internal) {
+-        return None;
++    if !has_any_func || internal.is_empty() || internal_callgraph_has_cycle(&internal) {
++        return false;
+     }
+ 
+-    let mut any_call = false;
+-    for it in &items {
+-        if let Item::Func(f) = it {
+-            for line in &f.body {
+-                if let Some(c) = parse_call(line) {
+-                    if internal.contains_key(&c.callee) {
+-                        any_call = true;
+-                        break;
+-                    }
+-                }
+-            }
+-        }
+-        if any_call {
+-            break;
+-        }
+-    }
++    let any_call = items.iter().any(|it| {
++        let Item::Func(f) = it else { return false; };
++        f.body.iter().any(|line| {
++            parse_call(line).is_some_and(|call| internal.contains_key(&call.callee))
++        })
++    });
+     if !any_call {
+-        return None;
++        return false;
+     }
+ 
+-    let mut counter = next_inline_ordinal(san_ll);
++    let mut counter = next_inline_ordinal_items(items);
+     let mut out_items: Vec<Item> = Vec::with_capacity(items.len());
+-    for it in items {
++    for it in items.iter().cloned() {
+         match it {
+             Item::Raw(r) => out_items.push(Item::Raw(r)),
+             Item::Func(f) => {
+@@ -737,7 +738,15 @@ fn try_inline(
+                 let new_body = if targets.is_some() && selected_pointer.is_none() {
+                     f.body
+                 } else {
+-                    inline_body_to_fixpoint(f.body, &internal, &mut counter, selected_pointer)?
++                    let Some(body) = inline_body_to_fixpoint(
++                        f.body,
++                        &internal,
++                        &mut counter,
++                        selected_pointer,
++                    ) else {
++                        return false;
++                    };
++                    body
+                 };
+                 out_items.push(Item::Func(FuncBlock {
+                     header: f.header,
+@@ -748,9 +757,50 @@ fn try_inline(
+     }
+ 
+     let out_items = drop_dead_internal_functions(out_items);
+-    Some(render(&out_items, san_ll.ends_with('\n')))
++    if out_items == *items {
++        return false;
++    }
++    *items = out_items;
++    true
++}
++
++fn next_inline_ordinal_items(items: &[Item]) -> usize {
++    let mut next = 0usize;
++    for item in items {
++        let mut lines = Vec::new();
++        match item {
++            Item::Raw(raw) => lines.extend(raw.iter()),
++            Item::Func(function) => {
++                lines.push(&function.header);
++                lines.extend(function.body.iter());
++            }
++        }
++        for line in lines {
++            let bytes = line.as_bytes();
++            let mut cursor = 0usize;
++            while let Some(relative) = find_dot_inl(&bytes[cursor..]) {
++                let start = cursor + relative + 4;
++                let mut end = start;
++                while end < bytes.len() && bytes[end].is_ascii_digit() {
++                    end += 1;
++                }
++                if end > start && bytes.get(end) == Some(&b'.') {
++                    if let Ok(ordinal) = line[start..end].parse::<usize>() {
++                        next = next.max(ordinal.saturating_add(1));
++                    }
++                }
++                cursor = start;
++                if cursor >= line.len() {
++                    break;
++                }
++            }
++        }
++    }
++    next
+ }
+ 
++
++#[cfg(test)]
+ fn next_inline_ordinal(source: &str) -> usize {
+     let bytes = source.as_bytes();
+     let mut next = 0usize;
+diff --git a/translator/translator/src/native/ir/ordinary_inline/mod.rs b/translator/translator/src/native/ir/ordinary_inline/mod.rs
+index 8ca6a05..ac4b1cd 100644
+--- a/translator/translator/src/native/ir/ordinary_inline/mod.rs
++++ b/translator/translator/src/native/ir/ordinary_inline/mod.rs
+@@ -428,10 +428,24 @@ impl LlModule {
+             if !reachable.contains(&caller_name) {
+                 continue;
+             }
++            let mut pending_substitutions = HashMap::new();
+             let mut block_index = 0usize;
+             while block_index < self.functions[function_index].blocks.len() {
+                 let mut instruction_index = 0usize;
+                 loop {
++                    if !pending_substitutions.is_empty() {
++                        if let Some(instruction) = self.functions[function_index].blocks[block_index]
++                            .typed_mut()
++                            .and_then(|block| block.insts.get_mut(instruction_index))
++                        {
++                            if is_call_opcode(&instruction.opcode) {
++                                crate::native::tir::substitute_inst_values(
++                                    instruction,
++                                    &pending_substitutions,
++                                );
++                            }
++                        }
++                    }
+                     let plan = self.functions[function_index].blocks[block_index]
+                         .typed
+                         .as_ref()
+@@ -590,7 +604,7 @@ impl LlModule {
+                     };
+                     let result_substitution = match (call_result, returned) {
+                         (None, None) => None,
+-                        (Some(result), Some(returned)) => Some(HashMap::from([(result, returned)])),
++                        (Some(result), Some(returned)) => Some((result, returned)),
+                         _ => {
+                             instruction_index += 1;
+                             continue;
+@@ -615,12 +629,16 @@ impl LlModule {
+                         .expect("call site came from a typed block")
+                         .insts
+                         .splice(instruction_index..=instruction_index, replacement);
+-                    if let Some(result_substitution) = &result_substitution {
+-                        for caller_block in &mut self.functions[function_index].blocks {
+-                            if let Some(typed) = caller_block.typed_mut() {
+-                                typed.substitute_values(result_substitution);
+-                            }
++                    if let Some((result, returned)) = result_substitution {
++                        let returned = crate::native::tir::resolve_typed_value(
++                            returned,
++                            &pending_substitutions,
++                        );
++                        let single = HashMap::from([(result.clone(), returned.clone())]);
++                        for value in pending_substitutions.values_mut() {
++                            crate::native::tir::substitute_typed_value(value, &single);
+                         }
++                        pending_substitutions.insert(result, returned);
+                     }
+                     instruction_index += inserted;
+                     site += 1;
+@@ -629,6 +647,13 @@ impl LlModule {
+                 }
+                 block_index += 1;
+             }
++            if !pending_substitutions.is_empty() {
++                for caller_block in &mut self.functions[function_index].blocks {
++                    if let Some(typed) = caller_block.typed_mut() {
++                        typed.substitute_values(&pending_substitutions);
++                    }
++                }
++            }
+         }
+         for (key, pointee) in cloned_pointees {
+             self.ptr_pointees.entry(key).or_insert(pointee);
+diff --git a/translator/translator/src/native/tir/mod.rs b/translator/translator/src/native/tir/mod.rs
+index 9b6e319..7f4810b 100644
+--- a/translator/translator/src/native/tir/mod.rs
++++ b/translator/translator/src/native/tir/mod.rs
+@@ -19,6 +19,11 @@ mod phi_edit;
+ mod rename;
+ pub(in crate::native) use rename::renamed_llvalue;
+ mod substitute;
++pub(in crate::native) use substitute::{
++    resolve_typed_value,
++    substitute_inst_values,
++    substitute_typed_value,
++};
+ 
+ pub(in crate::native) fn canonicalize_single_predecessor_phis(
+     blocks: &mut [crate::native::cfg::BodyBlock],
+@@ -42,47 +47,76 @@ pub(in crate::native) fn canonicalize_single_predecessor_phis(
+         }
+     }
+     loop {
+-        let identity = blocks.iter().enumerate().find_map(|(block_index, block)| {
+-            let actual = predecessors.get(&block.name)?;
++        let mut substitutions = HashMap::new();
++        let mut removed = vec![Vec::new(); blocks.len()];
++        for (block_index, block) in blocks.iter().enumerate() {
++            let Some(actual) = predecessors.get(&block.name) else {
++                continue;
++            };
+             if actual.len() != 1 {
+-                return None;
++                continue;
+             }
+-            let predecessor = actual.iter().next()?;
+-            let typed = block.typed.as_ref()?;
+-            typed
+-                .insts
+-                .iter()
+-                .enumerate()
+-                .find_map(|(inst_index, inst)| {
+-                    let result = inst.result.as_ref()?;
+-                    let (ty, incoming) = inst.phi_incoming().as_ref()?;
+-                    let (value, _) = incoming.first()?;
+-                    let is_identity = incoming
+-                        .iter()
+-                        .all(|(candidate, parent)| parent == predecessor && candidate == value);
+-                    let is_self_reference = matches!(value, LlValue::Local(name) if name == result);
+-                    (is_identity && !is_self_reference).then(|| {
+-                        (
+-                            block_index,
+-                            inst_index,
+-                            result.clone(),
+-                            TypedValue {
+-                                ty: ty.clone(),
+-                                value: value.clone(),
+-                            },
+-                        )
+-                    })
+-                })
+-        });
+-        let Some((block_index, inst_index, result, replacement)) = identity else {
++            let Some(predecessor) = actual.iter().next() else {
++                continue;
++            };
++            let Some(typed) = block.typed.as_ref() else {
++                continue;
++            };
++            for (inst_index, inst) in typed.insts.iter().enumerate() {
++                let Some(result) = inst.result.as_ref() else {
++                    continue;
++                };
++                let Some((ty, incoming)) = inst.phi_incoming().as_ref() else {
++                    continue;
++                };
++                let Some((value, _)) = incoming.first() else {
++                    continue;
++                };
++                if !incoming
++                    .iter()
++                    .all(|(candidate, parent)| parent == predecessor && candidate == value)
++                {
++                    continue;
++                }
++                let resolved = crate::native::tir::resolve_typed_value(
++                    TypedValue {
++                        ty: ty.clone(),
++                        value: value.clone(),
++                    },
++                    &substitutions,
++                );
++                if matches!(&resolved.value, LlValue::Local(name) if name == result) {
++                    continue;
++                }
++                let single = HashMap::from([(result.clone(), resolved.clone())]);
++                for existing in substitutions.values_mut() {
++                    crate::native::tir::substitute_typed_value(existing, &single);
++                }
++                substitutions.insert(result.clone(), resolved);
++                removed[block_index].push(inst_index);
++            }
++        }
++        if substitutions.is_empty() {
+             break;
+-        };
+-        blocks[block_index]
+-            .typed_mut()
+-            .expect("identity phi came from a typed carrier")
+-            .insts
+-            .remove(inst_index);
+-        let substitutions = HashMap::from([(result, replacement)]);
++        }
++        for (block, indices) in blocks.iter_mut().zip(removed) {
++            if indices.is_empty() {
++                continue;
++            }
++            let typed = block
++                .typed_mut()
++                .expect("identity phi came from a typed carrier");
++            let mut position = 0usize;
++            let mut index = 0usize;
++            typed.insts.retain(|_| {
++                let remove = indices.get(position).is_some_and(|target| *target == index);
++                if remove {
++                    position += 1;
++                }
++                index += 1;
++                !remove
++            });
++        }
+         for block in blocks.iter_mut() {
+             if let Some(typed) = block.typed_mut() {
+                 typed.substitute_values(&substitutions);
+diff --git a/translator/translator/src/native/tir/substitute.rs b/translator/translator/src/native/tir/substitute.rs
+index bcec24d..850dcfc 100644
+--- a/translator/translator/src/native/tir/substitute.rs
++++ b/translator/translator/src/native/tir/substitute.rs
+@@ -3,7 +3,7 @@ use crate::native::ir::{LlGep, LlValue, TypedValue};
+ use crate::native::parse::{LlCall, LlSwitch};
+ use std::collections::HashMap;
+ 
+-type Substitutions = HashMap<String, TypedValue>;
++pub(in crate::native) type Substitutions = HashMap<String, TypedValue>;
+ 
+ fn lookup<'a>(substitutions: &'a Substitutions, name: &str) -> Option<&'a TypedValue> {
+     if substitutions.len() == 1 {
+@@ -72,7 +72,7 @@ where
+     *line = crate::native::cfg::rename_tokens(line, tokens);
+ }
+ 
+-fn substitute_typed_value(value: &mut TypedValue, substitutions: &Substitutions) {
++pub(in crate::native) fn substitute_typed_value(value: &mut TypedValue, substitutions: &Substitutions) {
+     if let LlValue::Local(name) = &value.value {
+         if let Some(replacement) = lookup(substitutions, name) {
+             *value = replacement.clone();
+@@ -204,6 +204,36 @@ fn token_map<'a>(substitutions: &'a Substitutions) -> HashMap<&'a str, String> {
+         .collect()
+ }
+ 
++pub(in crate::native) fn resolve_typed_value(
++    mut value: TypedValue,
++    substitutions: &Substitutions,
++) -> TypedValue {
++    for _ in 0..=substitutions.len() {
++        let previous = value.clone();
++        substitute_typed_value(&mut value, substitutions);
++        if value == previous {
++            break;
++        }
++    }
++    value
++}
++
++pub(in crate::native) fn substitute_inst_values(
++    inst: &mut TirInst,
++    substitutions: &Substitutions,
++) {
++    if substitutions.is_empty() {
++        return;
++    }
++    if let Some(uses) = &inst.uses {
++        if uses.iter().all(|name| !substitutions.contains_key(name)) {
++            return;
++        }
++    }
++    let tokens = token_map(substitutions);
++    substitute_inst(inst, substitutions, &tokens);
++}
++
+ fn substitute_inst<K>(
+     inst: &mut TirInst,
+     substitutions: &Substitutions,
