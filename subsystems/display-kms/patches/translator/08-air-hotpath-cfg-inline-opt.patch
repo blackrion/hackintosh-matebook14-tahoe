@@ -209,6 +209,22 @@ index 776d2fc..be8f6f9 100644
  pub(in crate::native) fn switch_default_is_inferred_merge(blocks: &[BodyBlock]) -> bool {
      let merges = infer_switch_merges(blocks);
      blocks.iter().any(|block| {
+diff --git a/translator/translator/src/native/cfg/clone_crossarm/normalize.rs b/translator/translator/src/native/cfg/clone_crossarm/normalize.rs
+index 9b11d14..4403658 100644
+--- a/translator/translator/src/native/cfg/clone_crossarm/normalize.rs
++++ b/translator/translator/src/native/cfg/clone_crossarm/normalize.rs
+@@ -204,7 +204,10 @@ pub(in crate::native) fn phi_incoming_pred(inc: &str) -> Option<String> {
+     Some(inner[comma + 1..].trim().to_string())
+ }
+ 
+-pub(in crate::native) fn rename_tokens(line: &str, map: &HashMap<String, String>) -> String {
++pub(in crate::native) fn rename_tokens<K>(line: &str, map: &HashMap<K, String>) -> String
++where
++    K: std::borrow::Borrow<str> + Eq + std::hash::Hash,
++{
+     let bytes = line.as_bytes();
+     let mut out = String::with_capacity(line.len());
+     let mut i = 0usize;
 diff --git a/translator/translator/src/native/inline.rs b/translator/translator/src/native/inline.rs
 index 5a86d33..46f1c60 100644
 --- a/translator/translator/src/native/inline.rs
