@@ -224,6 +224,17 @@
 	<dict>
 		<key>Add</key>
 		<dict>
+			<key>PciRoot(0x0)/Pci(0x1F,0x3)</key>
+			<dict>
+				<key>device-id</key>
+				<data>
+				UH8AAA==
+				</data>
+				<key>layout-id</key>
+				<data>
+				XwAAAA==
+				</data>
+			</dict>
 			<key>PciRoot(0x0)/Pci(0x6,0x0)</key>
 			<dict>
 				<key>pci-aspm-default</key>
@@ -236,17 +247,6 @@
 				<key>pci-aspm-default</key>
 				<data>
 				AgAAAA==
-				</data>
-			</dict>
-			<key>PciRoot(0x0)/Pci(0x1F,0x3)</key>
-			<dict>
-				<key>device-id</key>
-				<data>
-				UH8AAA==
-				</data>
-				<key>layout-id</key>
-				<data>
-				XwAAAA==
 				</data>
 			</dict>
 		</dict>
@@ -279,42 +279,6 @@
 				<key>Arch</key>
 				<string>x86_64</string>
 				<key>BundlePath</key>
-				<string>NMTrust.kext</string>
-				<key>Comment</key>
-				<string>NullMoth NMTrust 1.0.0 (macOS 26 Tahoe GPUBundles CDHash allowlist; Step-1 proof boot)</string>
-				<key>Enabled</key>
-				<true/>
-				<key>ExecutablePath</key>
-				<string>Contents/MacOS/NMTrust</string>
-				<key>MaxKernel</key>
-				<string>25.99.99</string>
-				<key>MinKernel</key>
-				<string>25.0.0</string>
-				<key>PlistPath</key>
-				<string>Contents/Info.plist</string>
-			</dict>
-			<dict>
-				<key>Arch</key>
-				<string>x86_64</string>
-				<key>BundlePath</key>
-				<string>S0ixStandby.kext</string>
-				<key>Comment</key>
-				<string>S0ixStandby v0.8.2-flmh (MTL cpu-aa + SimpleHDA D3 guard + NVMe L1.2 + MTL LTR)</string>
-				<key>Enabled</key>
-				<true/>
-				<key>ExecutablePath</key>
-				<string>Contents/MacOS/S0ixStandby</string>
-				<key>MaxKernel</key>
-				<string></string>
-				<key>MinKernel</key>
-				<string>25.0.0</string>
-				<key>PlistPath</key>
-				<string>Contents/Info.plist</string>
-			</dict>
-			<dict>
-				<key>Arch</key>
-				<string>x86_64</string>
-				<key>BundlePath</key>
 				<string>SimpleHDA.kext</string>
 				<key>Comment</key>
 				<string>SimpleHDA 1.0.3 (native AppleHDA + embedded AppleALC, MTL 8086:7E28 spoof 0x7F50 + ALC256 layout 95)</string>
@@ -337,7 +301,7 @@
 				<key>Comment</key>
 				<string>ECEnabler 1.0.6 (disabled; superseded by native 8-bit NoLock SSDT-BAT0)</string>
 				<key>Enabled</key>
-				<false/>
+				<true/>
 				<key>ExecutablePath</key>
 				<string>Contents/MacOS/ECEnabler</string>
 				<key>MaxKernel</key>
@@ -484,24 +448,6 @@
 				<true/>
 				<key>ExecutablePath</key>
 				<string></string>
-				<key>MaxKernel</key>
-				<string></string>
-				<key>MinKernel</key>
-				<string></string>
-				<key>PlistPath</key>
-				<string>Contents/Info.plist</string>
-			</dict>
-			<dict>
-				<key>Arch</key>
-				<string>x86_64</string>
-				<key>BundlePath</key>
-				<string>UEFIGraphicsFB.kext</string>
-				<key>Comment</key>
-				<string>Bind UEFI GOP FB (0x70800000) to IONDRVFramebuffer for pre-XeGfx boot</string>
-				<key>Enabled</key>
-				<false/>
-				<key>ExecutablePath</key>
-				<string>Contents/MacOS/UEFIGraphicsFB</string>
 				<key>MaxKernel</key>
 				<string></string>
 				<key>MinKernel</key>
@@ -679,7 +625,7 @@
 				<key>Comment</key>
 				<string>lshbluesky IntelBTPatcher 2.5.4 (disabled; rollback for BTLEAdvFixup 0.9.13)</string>
 				<key>Enabled</key>
-				<false/>
+				<true/>
 				<key>ExecutablePath</key>
 				<string>Contents/MacOS/IntelBTPatcher</string>
 				<key>MaxKernel</key>
@@ -711,29 +657,11 @@
 				<key>Arch</key>
 				<string>x86_64</string>
 				<key>BundlePath</key>
-				<string>BTLEAdvFixup.kext</string>
-				<key>Comment</key>
-				<string>retropineaple BTLEAdvFixup 0.9.13 (Tahoe 25G342 BLE Adv/IRK/Continuity; replaces IntelBTPatcher)</string>
-				<key>Enabled</key>
-				<true/>
-				<key>ExecutablePath</key>
-				<string>Contents/MacOS/BTLEAdvFixup</string>
-				<key>MaxKernel</key>
-				<string>25.99.99</string>
-				<key>MinKernel</key>
-				<string>25.0.0</string>
-				<key>PlistPath</key>
-				<string>Contents/Info.plist</string>
-			</dict>
-			<dict>
-				<key>Arch</key>
-				<string>x86_64</string>
-				<key>BundlePath</key>
 				<string>AMFIPass.kext</string>
 				<key>Comment</key>
 				<string>AMFIPass 1.4.1 (disabled; rollback for NMTrust native AMFI)</string>
 				<key>Enabled</key>
-				<false/>
+				<true/>
 				<key>ExecutablePath</key>
 				<string>Contents/MacOS/AMFIPass</string>
 				<key>MaxKernel</key>
@@ -765,45 +693,9 @@
 				<key>Arch</key>
 				<string>x86_64</string>
 				<key>BundlePath</key>
-				<string>VoodooHDA_BL.kext</string>
-				<key>Comment</key>
-				<string>VoodooHDA_BL 3.7.1 (rollback fallback; disabled while SimpleHDA 1.0.3 is active)</string>
-				<key>Enabled</key>
-				<false/>
-				<key>ExecutablePath</key>
-				<string>Contents/MacOS/VoodooHDA_BL</string>
-				<key>MaxKernel</key>
-				<string></string>
-				<key>MinKernel</key>
-				<string></string>
-				<key>PlistPath</key>
-				<string>Contents/Info.plist</string>
-			</dict>
-			<dict>
-				<key>Arch</key>
-				<string>x86_64</string>
-				<key>BundlePath</key>
-				<string>XeGfx.kext</string>
-				<key>Comment</key>
-				<string>KMS XeGfx 0.0.44 (multipage shmem + vm_lowmem + XGDR + xg_surf_sync + dyn-PSR1/DC5/pm_diag, ESP-only)</string>
-				<key>Enabled</key>
-				<true/>
-				<key>ExecutablePath</key>
-				<string>Contents/MacOS/XeGfx</string>
-				<key>MaxKernel</key>
-				<string></string>
-				<key>MinKernel</key>
-				<string></string>
-				<key>PlistPath</key>
-				<string>Contents/Info.plist</string>
-			</dict>
-			<dict>
-				<key>Arch</key>
-				<string>x86_64</string>
-				<key>BundlePath</key>
 				<string>FLMHHybridPM.kext</string>
 				<key>Comment</key>
-				<string>FLMHHybridPM 0.4.0 (Meteor Lake HWP rescale, live temp/RAPL MSR 0x610, Huawei WMI1 fans/bat_limit)</string>
+				<string>FLMHHybridPM 0.5.1 (routeMultipleShort + MTL HWP rescale + VirtualSMC sensors + WMI1 fans)</string>
 				<key>Enabled</key>
 				<true/>
 				<key>ExecutablePath</key>
@@ -833,6 +725,24 @@
 				<key>PlistPath</key>
 				<string>Contents/Info.plist</string>
 			</dict>
+			<dict>
+				<key>Enabled</key>
+				<true/>
+				<key>BundlePath</key>
+				<string>IntelXe.kext</string>
+				<key>ExecutablePath</key>
+				<string>Contents/MacOS/IntelXe</string>
+				<key>PlistPath</key>
+				<string>Contents/Info.plist</string>
+				<key>Arch</key>
+				<string>x86_64</string>
+				<key>Comment</key>
+				<string>IntelXe MTL</string>
+				<key>MinKernel</key>
+				<string></string>
+				<key>MaxKernel</key>
+				<string></string>
+			</dict>
 		</array>
 		<key>Block</key>
 		<array/>
@@ -856,7 +766,44 @@
 		<key>Force</key>
 		<array/>
 		<key>Patch</key>
-		<array/>
+		<array>
+			<dict>
+				<key>Arch</key>
+				<string>x86_64</string>
+				<key>Base</key>
+				<string></string>
+				<key>Comment</key>
+				<string>AppleACPIEC: poll IBF clear instead of 1s SCI timeout on FLMH HWEC (Tahoe 25.6.0)</string>
+				<key>Count</key>
+				<integer>1</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				TInvSIneSItVsEiLTbhBuAEAAADoBfr//w==
+				</data>
+				<key>Identifier</key>
+				<string>com.apple.driver.AppleACPIEC</string>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>MaxKernel</key>
+				<string>25.6.0</string>
+				<key>MinKernel</key>
+				<string>25.6.0</string>
+				<key>Replace</key>
+				<data>
+				TInvMfaQSItVsEiLTbhBuAEAAADoBfr//w==
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+			</dict>
+		</array>
 		<key>Quirks</key>
 		<dict>
 			<key>AppleCpuPmCfgLock</key>
@@ -953,7 +900,7 @@
 			<key>TakeoffDelay</key>
 			<integer>0</integer>
 			<key>Timeout</key>
-			<integer>1</integer>
+			<integer>5</integer>
 		</dict>
 		<key>Debug</key>
 		<dict>
@@ -1001,7 +948,7 @@
 			<data>
 			</data>
 			<key>ScanPolicy</key>
-			<integer>17760515</integer>
+			<integer>0</integer>
 			<key>SecureBootModel</key>
 			<string>Disabled</string>
 			<key>Vault</key>
@@ -1074,7 +1021,7 @@
 				AAAAAAAAAAAAAAAAAAA=
 				</data>
 				<key>boot-args</key>
-				<string>keepsyms=1 revpatch=sbvmm,cpuname revcpu=1 xegfx.nvram_trace=0 xegfx.irqoff_check=0 itlwm_mtl_internal_aux=1 itlwm_he=1 -xedisp=1 ibtidle=0 -s0ixpwrbtnwake xegfx.s0ix_pm=1 xegfx.dyn_psr=1 -s0ixhdapm -s0ixwifipm -s0ixl12 -s0ixclkpm -s0ixpcidump -s0ixd3 -s0ixl12noclkpm -s0ixtpmidle -flmhpm flmhpmepp=48 flmhpmcst=1 hcpower=4,4 hcboost=8 -hctput -btleadv -btleadvnodupfilter -btleadvlocalkeys -btleadvirklist</string>
+				<string>keepsyms=1 revpatch=sbvmm,cpuname revcpu=1 amfi_get_out_of_my_way=0x1 amfi=0x80 ipc_control_port_options=0 itlwm_mtl_internal_aux=1 itlwm_he=1 ibtidle=0 -intelxe_allow_mtl -intelxefb_allow_mtl -flmhpm flmhpmepp=48 flmhpmeppbat=128 hcpower=4,4 hcboost=8 -hctput</string>
 				<key>csr-active-config</key>
 				<data>
 				QwoAAA==
@@ -1132,14 +1079,14 @@
 			<key>AdviseFeatures</key>
 			<false/>
 			<key>MLB</key>
-			<string>00000000000000000</string>
+			<string>REPLACE_WITH_YOUR_MLB</string>
 			<key>MaxBIOSVersion</key>
 			<false/>
 			<key>ProcessorType</key>
 			<integer>3841</integer>
 			<key>ROM</key>
 			<data>
-			AAAAAAAA
+			ESIzRFVm
 			</data>
 			<key>SpoofVendor</key>
 			<true/>
@@ -1148,7 +1095,7 @@
 			<key>SystemProductName</key>
 			<string>MacBookPro16,1</string>
 			<key>SystemSerialNumber</key>
-			<string>000000000000</string>
+			<string>REPLACE_WITH_YOUR_SERIAL</string>
 			<key>SystemUUID</key>
 			<string>00000000-0000-0000-0000-000000000000</string>
 		</dict>
