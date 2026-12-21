@@ -20,6 +20,8 @@
 
 [本机分项验收记录](../platform/reports/2026-12-19-native-experience.md)覆盖异步编译、ANV 资源分配、播放器首帧、内核 RCU 宽限期与电池温度补充表。**2026-12-20 实机签收更新**：① 切片 50–52 与 ANV 配对更新、切片 49（中断压至 `3–8 µs`，三阶高压 1,101 次 Stackshot + `fs_usage` 正式解禁诊断工具）与 `SSDT-BTMP` 全部落盘签收；② 切片 53–55 与 `FLMHHybridPM 0.5.0` 完成实装重启，实机对齐原生 `Intel Arc Graphics` / 7 核 / 16384 MB / `Metal 3`、`IOReport` GPU 利用率及 VirtualSMC 温度/功耗/双风扇传感器（`vsmc=1`，`gt=51 °C / pkg=54 °C / 3240+3120 rpm`）；③ 经机主授权解除本机 `SleepDisabled` 后完成 3.37 h 纯电池合盖实测（16 轮 0 panic/0 EC 误醒，`PC10 99%`，`SLP_S0 94.5%`，开盖 `1.250 s`，`irq_max=6 µs`，接收器安静后 117 min 纯深睡掉电 `~0.5%/h`）；④ 裸进程 VT 冷启（`-12906/-12908`）已由 `25G342` 反汇编（`CoreMedia` `figRegistryAddResultItem` `anchor apple` 静态验签）定性为系统签名硬边界，不以放宽验签换分；⑤ 热态基线实测 `empty_cb=0.030 ms`、`CoreImage 1080p blur=1.35 ms`、`Vision OCR=517 ms`，当前冷编译主瓶颈定位为 `fc cache` + `refl cache` 重复 AIR 解析（Wave 22 正在消除）。8 h 过夜长睡与外屏继续按原计划推进。
 
+**云端原生对照**：见[2026-12-20 原生 macOS 云端对照](../platform/reports/2026-12-20-native-mac-parity.md)。Apple Silicon VM 只用于核对原生用户态接口、应用进程分工和 VT 冷建语义，不能替代 MateBook Xe 实机的显示、ANV、帧率或硬件媒体结论。
+
 ### 12 月 18 日起点
 
 源码基线为 `1c77110`（已合入 PR #117–#122 并完成实机重启验证）。下表分开记录仓库实现、历史实测与最新只读/实机核验。无法对应到具体构建的运行数据只用于选题。后续结果归入质量矩阵，操作和回退遵循[恢复手册](runbooks/recovery.md)。计划不授权部署、修改引导或电源策略。
