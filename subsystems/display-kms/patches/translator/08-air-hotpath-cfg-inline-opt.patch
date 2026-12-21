@@ -1,0 +1,298 @@
+diff --git a/translator/translator/src/native/cfg/blocks.rs b/translator/translator/src/native/cfg/blocks.rs
+index 776d2fc..be8f6f9 100644
+--- a/translator/translator/src/native/cfg/blocks.rs
++++ b/translator/translator/src/native/cfg/blocks.rs
+@@ -932,15 +932,39 @@ fn infer_loop_exit(
+ 
+ pub(in crate::native) fn infer_switch_merges(blocks: &[BodyBlock]) -> HashMap<String, String> {
+     let by_name: HashMap<String, &BodyBlock> = blocks.iter().map(|b| (b.name.clone(), b)).collect();
+-    let order: HashMap<String, usize> = blocks
++    let name_to_idx: HashMap<&str, usize> = blocks
+         .iter()
+         .enumerate()
+-        .map(|(i, b)| (b.name.clone(), i))
++        .map(|(i, b)| (b.name.as_str(), i))
+         .collect();
+-    let successors: HashMap<String, Vec<String>> = blocks
++    let (adj, has_missing_succ): (Vec<Vec<usize>>, Vec<bool>) = blocks
+         .iter()
+-        .map(|b| (b.name.clone(), block_successors(b)))
++        .map(|block| {
++            let successors = block_successors(block);
++            let mut has_missing = false;
++            let dense = successors
++                .iter()
++                .filter_map(|target| match name_to_idx.get(target.as_str()).copied() {
++                    Some(index) => Some(index),
++                    None => {
++                        has_missing = true;
++                        None
++                    }
++                })
++                .collect();
++            (dense, has_missing)
++        })
++        .unzip();
++    let unreachable_flags: Vec<bool> = blocks
++        .iter()
++        .map(|block| block_is_unreachable(&block.name, &by_name))
+         .collect();
++    let words = (blocks.len() + 63) / 64;
++    let mut reachability: Vec<Option<Vec<u64>>> = vec![None; blocks.len()];
++    let mut reach_stack = Vec::new();
++    let mut visited_epoch = vec![0u32; blocks.len()];
++    let mut epoch = 0u32;
++    let mut all_paths_stack: Vec<(usize, usize)> = Vec::new();
+     let mut merges = HashMap::new();
+     for block in blocks {
+         let Some(targets) = switch_targets(block) else {
+@@ -948,26 +972,77 @@ pub(in crate::native) fn infer_switch_merges(blocks: &[BodyBlock]) -> HashMap<St
+         };
+         let live_targets = targets
+             .iter()
+-            .filter(|target| !block_is_unreachable(target, &by_name))
++            .filter(|target| {
++                name_to_idx
++                    .get(target.as_str())
++                    .map(|idx| !unreachable_flags[*idx])
++                    .unwrap_or(true)
++            })
+             .collect::<Vec<_>>();
+         if live_targets.is_empty() {
+             continue;
+         }
+-        let reachable = live_targets
+-            .iter()
+-            .map(|target| (*target, reachable_from(target, &successors)))
+-            .collect::<Vec<_>>();
+-        let Some(start) = order.get(&block.name).map(|i| i + 1) else {
++        let Some(&block_idx) = name_to_idx.get(block.name.as_str()) else {
+             continue;
+         };
++        let mut common = vec![u64::MAX; words];
++        let mut target_indices = Vec::with_capacity(live_targets.len());
++        for target in live_targets {
++            if let Some(&target_idx) = name_to_idx.get(target.as_str()) {
++                target_indices.push(target_idx);
++            } else {
++                common.fill(0);
++            }
++        }
++        target_indices.sort_unstable();
++        target_indices.dedup();
++        if common.iter().any(|word| *word != 0) {
++            for target_idx in target_indices.iter().copied() {
++                let seen = reachability[target_idx].get_or_insert_with(|| {
++                    let mut bits = vec![0u64; words];
++                    reach_stack.clear();
++                    reach_stack.push(target_idx);
++                    while let Some(node) = reach_stack.pop() {
++                        let word = node / 64;
++                        let bit = 1u64 << (node % 64);
++                        if bits[word] & bit != 0 {
++                            continue;
++                        }
++                        bits[word] |= bit;
++                        reach_stack.extend(adj[node].iter().copied());
++                    }
++                    bits
++                });
++                for (common_word, seen_word) in common.iter_mut().zip(seen.iter()) {
++                    *common_word &= *seen_word;
++                }
++            }
++        }
++        let start = block_idx + 1;
+         for candidate in blocks.iter().skip(start) {
+-            if reachable
+-                .iter()
+-                .all(|(_, seen)| seen.contains(&candidate.name))
+-                && reachable
+-                    .iter()
+-                    .all(|(target, _)| all_paths_reach_target(target, &candidate.name, &successors))
+-            {
++            let Some(&candidate_idx) = name_to_idx.get(candidate.name.as_str()) else {
++                continue;
++            };
++            let word = candidate_idx / 64;
++            let bit = 1u64 << (candidate_idx % 64);
++            if common[word] & bit == 0 {
++                continue;
++            }
++            if epoch == u32::MAX {
++                visited_epoch.fill(0);
++                epoch = 1;
++            } else {
++                epoch += 1;
++            }
++            if live_targets_reach_target(
++                &adj,
++                &mut visited_epoch,
++                epoch,
++                &target_indices,
++                candidate_idx,
++                &has_missing_succ,
++                &mut all_paths_stack,
++            ) {
+                 merges.insert(block.name.clone(), candidate.name.clone());
+                 break;
+             }
+@@ -976,6 +1051,71 @@ pub(in crate::native) fn infer_switch_merges(blocks: &[BodyBlock]) -> HashMap<St
+     merges
+ }
+ 
++fn live_targets_reach_target(
++    adj: &[Vec<usize>],
++    visited_epoch: &mut [u32],
++    epoch: u32,
++    starts: &[usize],
++    target: usize,
++    has_missing_succ: &[bool],
++    stack: &mut Vec<(usize, usize)>,
++) -> bool {
++    for &start in starts {
++        if !all_paths_reach_target_idx(
++            adj,
++            has_missing_succ,
++            visited_epoch,
++            epoch,
++            start,
++            target,
++            stack,
++        ) {
++            return false;
++        }
++    }
++    true
++}
++
++fn all_paths_reach_target_idx(
++    adj: &[Vec<usize>],
++    has_missing_succ: &[bool],
++    visited_epoch: &mut [u32],
++    epoch: u32,
++    start: usize,
++    target: usize,
++    stack: &mut Vec<(usize, usize)>,
++) -> bool {
++    stack.clear();
++    stack.push((start, 0));
++    while let Some((node, next)) = stack.last_mut() {
++        if *node == target {
++            stack.pop();
++            continue;
++        }
++        if *next == 0 {
++            if visited_epoch[*node] == epoch {
++                stack.pop();
++                continue;
++            }
++            visited_epoch[*node] = epoch;
++            if adj[*node].is_empty() || has_missing_succ[*node] {
++                return false;
++            }
++        }
++        if *next == adj[*node].len() {
++            stack.pop();
++            continue;
++        }
++        let successor = adj[*node][*next];
++        *next += 1;
++        if successor == target || visited_epoch[successor] == epoch {
++            continue;
++        }
++        stack.push((successor, 0));
++    }
++    true
++}
++
+ pub(in crate::native) fn switch_default_is_inferred_merge(blocks: &[BodyBlock]) -> bool {
+     let merges = infer_switch_merges(blocks);
+     blocks.iter().any(|block| {
+diff --git a/translator/translator/src/native/inline.rs b/translator/translator/src/native/inline.rs
+index 5a86d33..46f1c60 100644
+--- a/translator/translator/src/native/inline.rs
++++ b/translator/translator/src/native/inline.rs
+@@ -480,9 +480,15 @@ fn rename_line(
+     value_map: &HashMap<String, String>,
+     label_map: &HashMap<String, String>,
+ ) -> String {
++    if value_map.is_empty() && label_map.is_empty() {
++        return line.to_string();
++    }
+     if let Some(rewritten) = rewrite_block_label_line(line, label_map) {
+         return rewritten;
+     }
++    if !line.as_bytes().contains(&b'%') && !line.contains("label ") {
++        return line.to_string();
++    }
+ 
+     let bytes = line.as_bytes();
+     let mut out = String::with_capacity(line.len() + 16);
+diff --git a/translator/translator/src/native/tir/substitute.rs b/translator/translator/src/native/tir/substitute.rs
+index b289604..bcec24d 100644
+--- a/translator/translator/src/native/tir/substitute.rs
++++ b/translator/translator/src/native/tir/substitute.rs
+@@ -42,7 +42,13 @@ fn mentions_key(value: &LlValue, substitutions: &Substitutions) -> bool {
+     }
+ }
+ 
+-fn rename_in_place(line: &mut String, tokens: &HashMap<String, String>) {
++fn rename_in_place<K>(line: &mut String, tokens: &HashMap<K, String>)
++where
++    K: std::borrow::Borrow<str> + Eq + std::hash::Hash,
++{
++    if !line.as_bytes().contains(&b'%') {
++        return;
++    }
+     if line.is_ascii() {
+         let bytes = line.as_bytes();
+         let mut i = 0usize;
+@@ -191,18 +197,21 @@ fn replacement_token(value: &TypedValue) -> String {
+     }
+ }
+ 
+-fn token_map(substitutions: &Substitutions) -> HashMap<String, String> {
++fn token_map<'a>(substitutions: &'a Substitutions) -> HashMap<&'a str, String> {
+     substitutions
+         .iter()
+-        .map(|(name, value)| (name.clone(), replacement_token(value)))
++        .map(|(name, value)| (name.as_str(), replacement_token(value)))
+         .collect()
+ }
+ 
+-fn substitute_inst(
++fn substitute_inst<K>(
+     inst: &mut TirInst,
+     substitutions: &Substitutions,
+-    tokens: &HashMap<String, String>,
+-) {
++    tokens: &HashMap<K, String>,
++)
++where
++    K: std::borrow::Borrow<str> + Eq + std::hash::Hash,
++{
+     if let Some(stored_uses) = &mut inst.uses {
+         if stored_uses
+             .iter()
+@@ -321,17 +330,17 @@ impl TirBlock {
+         match &mut self.terminator {
+             TirTerminator::Br(_) | TirTerminator::Ret(None) | TirTerminator::Unreachable => {}
+             TirTerminator::BrCond { cond, .. } => {
+-                if let Some(replacement) = tokens.get(cond) {
++                if let Some(replacement) = tokens.get(cond.as_str()) {
+                     *cond = replacement.clone();
+                 }
+             }
+             TirTerminator::Switch { selector, .. } => {
+-                if let Some(replacement) = tokens.get(selector) {
++                if let Some(replacement) = tokens.get(selector.as_str()) {
+                     *selector = replacement.clone();
+                 }
+             }
+             TirTerminator::Ret(Some(value)) => {
+-                if let Some(replacement) = tokens.get(value) {
++                if let Some(replacement) = tokens.get(value.as_str()) {
+                     *value = replacement.clone();
+                 }
+             }

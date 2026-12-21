@@ -229,3 +229,5 @@ ArrowWhatever component chains before the FLMH stack and fails on missing inputs
 Run `python3 platform/tools/upstream_canary.py --strict` with those inputs for an offline replay.
 
 Translator Patch 07 performs one sanitized AIR reflection alongside translation, returns the same reflection JSON through backward-compatible fused C ABI entry points, and skips visible-function reference specialization when the specialized AIR has no `.MTL_VISIBLE_FN_REF`. Slice 56 loads those entry points when available, seeds the existing `refl1` memory and atomic disk caches, and falls back to the legacy translator symbols on older dylibs.
+
+Translator Patch 08 reduces the `fixed_frag_lph_cpf` translation hot path. It reuses indexed CFG reachability and all-path state for switch merge inference, avoids redundant token-map key allocation and no-op line scans during TIR substitution, and skips no-op inline renaming scans while preserving the existing output and candidate ordering.
