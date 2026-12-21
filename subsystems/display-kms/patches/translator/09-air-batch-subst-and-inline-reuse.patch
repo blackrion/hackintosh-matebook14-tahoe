@@ -1,7 +1,16 @@
 diff --git a/translator/translator/src/native/inline.rs b/translator/translator/src/native/inline.rs
-index 46f1c60..60cd1de 100644
+index 46f1c60..ed504bb 100644
 --- a/translator/translator/src/native/inline.rs
 +++ b/translator/translator/src/native/inline.rs
+@@ -98,7 +98,7 @@ pub(super) fn inline_pointer_select_consumers(
+     san_ll: &str,
+     entry_name: Option<&str>,
+ ) -> PointerConsumerInlining {
+-    let Some(items) = parse_items(san_ll) else {
++    let Some(mut items) = parse_items(san_ll) else {
+         return PointerConsumerInlining {
+             source: san_ll.to_string(),
+             requires_relooper: false,
 @@ -154,16 +154,19 @@ pub(super) fn inline_pointer_select_consumers(
              }
          }
@@ -172,8 +181,8 @@ index 46f1c60..60cd1de 100644
 +    }
 +    *items = out_items;
 +    true
-+}
-+
+ }
+ 
 +fn next_inline_ordinal_items(items: &[Item]) -> usize {
 +    let mut next = 0usize;
 +    for item in items {
@@ -207,8 +216,8 @@ index 46f1c60..60cd1de 100644
 +        }
 +    }
 +    next
- }
- 
++}
++
 +
 +#[cfg(test)]
  fn next_inline_ordinal(source: &str) -> usize {
